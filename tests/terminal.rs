@@ -4397,24 +4397,273 @@ fn large_paste_memory_benchmark() {
     process.report_peak_rss();
 }
 
+/// A socket owned by the test, with no access to the user's tmux sessions.
+struct TmuxServer(std::path::PathBuf);
+
+impl TmuxServer {
+    fn command(&self) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .arg("-S")
+            .arg(&self.0)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE");
+        command
+    }
+
+    fn attach(&self, session: &str) -> PtyChild {
+        let mut command = self.command();
+        command.args(["-T", "clipboard", "attach-session", "-t", session]);
+        PtyChild::spawn(command)
+    }
+
+    fn run(&self, args: &[&str]) -> Vec<u8> {
+        let result = self.command().args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    }
+
+    fn editor(&self, root: &std::path::Path, session: &str, args: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .arg("-f")
+            .arg(root.join("tmux.conf"))
+            .args([
+                "new-session",
+                "-ds",
+                session,
+                "--",
+                env!("CARGO_BIN_EXE_ede"),
+            ])
+            .args(args)
+            .arg(root.join("document"))
+            .env("EDE_STATE_DIR", root.join(session))
+            .env("XDG_CONFIG_HOME", root);
+        command
+    }
+}
+
+impl Drop for TmuxServer {
+    fn drop(&mut self) {
+        let _ = self
+            .command()
+            .arg("kill-server")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;3;2M\x1b[<32;4;3M\x1b[<0;5;3m\x03";
+const TMUX_DOCUMENT: &str = "abc界def\n0123456789\nlast";
+const TMUX_SELECTION: &str = "c界def\n0123";
+
+fn tmux_clipboard_fixture() -> (tempfile::TempDir, TmuxServer) {
+    let directory = tempfile::tempdir().unwrap();
+    let server = TmuxServer(directory.path().join("tmux,test.sock"));
+    std::fs::write(directory.path().join("document"), TMUX_DOCUMENT).unwrap();
+    std::fs::write(
+        directory.path().join("tmux.conf"),
+        "set -s set-clipboard external\nset -g status off\nset -g mouse on\n",
+    )
+    .unwrap();
+    (directory, server)
+}
+
+/// Observe the decoded editor selection on the attached client's PTY, outside tmux.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_reaches_attached_client() {
+    use base64::Engine;
+
+    let (directory, server) = tmux_clipboard_fixture();
+    assert!(
+        server
+            .editor(directory.path(), "editor", &[])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut client = server.attach("editor");
+    client.expect_status("Ready");
+    server.run(&[
+        "new-session",
+        "-ds",
+        "other",
+        "--",
+        "sh",
+        "-c",
+        "printf unrelated-client; exec sleep 60",
+    ]);
+    let mut other = server.attach("other");
+    other.expect("unrelated-client");
+
+    server.run(&["set-buffer", "previous tmux buffer"]);
+    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
+    let previous = buffers();
+
+    let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
+    for mode in ["external", "on"] {
+        server.run(&["set-option", "-s", "set-clipboard", mode]);
+        client.reset_output();
+        client.send(TMUX_MOUSE_COPY);
+        client.expect_raw(&format!(";{payload}\x07"));
+        assert_has_osc52(&mut client, true);
+        assert_has_osc52(&mut other, false);
+        if mode == "external" {
+            client.expect_status("Terminal copy sent | unconfirmed");
+            assert_eq!(
+                buffers(),
+                previous,
+                "external copy changed tmux buffer history"
+            );
+            client.reset_output();
+            client.send(b"\x18");
+            client.expect_raw(&format!(";{payload}\x07"));
+            client.expect_body("ab456789", TIMEOUT);
+            client.send(b"\x16");
+            client.expect_body("abc界def", TIMEOUT);
+        }
+    }
+
+    server.run(&["set-option", "-s", "set-clipboard", "external"]);
+    let mut mirror = server.attach("editor");
+    mirror.expect_status("Terminal copy sent | unconfirmed");
+    client.reset_output();
+    client.send(TMUX_MOUSE_COPY);
+    client.expect_status("Copied internally | system write failed");
+    assert_has_osc52(&mut client, false);
+    assert_has_osc52(&mut mirror, false);
+    mirror.send(b"\x02d");
+    assert!(mirror.wait().success());
+
+    server.run(&["set-option", "-s", "set-clipboard", "off"]);
+    client.reset_output();
+    client.send(TMUX_MOUSE_COPY);
+    client.send(b"\x1b[1;5F\r\x16\x13");
+    client.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("document")).unwrap(),
+        format!("{TMUX_DOCUMENT}\n{TMUX_SELECTION}")
+    );
+    assert_has_osc52(&mut client, false);
+}
+
+/// An opt-out selected after the probe must still prevent the server clipboard write.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_clipboard_rechecks_policy_after_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, server) = tmux_clipboard_fixture();
+    let original_path = std::env::var_os("PATH").unwrap();
+    let real_tmux = std::env::split_paths(&original_path)
+        .map(|path| path.join("tmux"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(directory.path().to_owned()).chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+    let wrapper = directory.path().join("tmux");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+if [ "$3" = if-shell ]; then
+    "$EDE_TEST_REAL_TMUX" "$1" "$2" set-option -s set-clipboard off
+fi
+exec "$EDE_TEST_REAL_TMUX" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        server
+            .editor(directory.path(), "editor", &[])
+            .env("PATH", path)
+            .env("EDE_TEST_REAL_TMUX", real_tmux)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut client = server.attach("editor");
+    client.expect_status("Ready");
+    client.reset_output();
+    client.send(TMUX_MOUSE_COPY);
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        client.drain();
+        let status = client.parser.screen().rows(0, 80).last().unwrap();
+        if status.contains("system write failed") || status.contains("Terminal copy sent") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "copy did not complete: {status}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        server.run(&["show-options", "-sv", "set-clipboard"]),
+        b"off\n"
+    );
+    assert_has_osc52(&mut client, false);
+    assert!(status.contains("system write failed"), "{status}");
+}
+
+/// Internal preference and safe mode both retain the mouse selection without a tmux write.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_clipboard_respects_private_editor_modes() {
+    let (directory, server) = tmux_clipboard_fixture();
+    let config = directory.path().join("ede");
+    std::fs::create_dir(&config).unwrap();
+    let config = config.join("config.toml");
+    for (session, args, settings) in [
+        ("private", &[][..], "[clipboard]\nmode = \"internal\"\n"),
+        (
+            "safe",
+            &["--safe-config"][..],
+            "[clipboard]\nmode = \"both\"\n",
+        ),
+    ] {
+        std::fs::write(&config, settings).unwrap();
+        assert!(
+            server
+                .editor(directory.path(), session, args)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut client = server.attach(session);
+        client.expect_status("Ready");
+        client.reset_output();
+        client.send(TMUX_MOUSE_COPY);
+        client.expect_status("Copied internally");
+        client.send(b"\x1b[1;5F\rlocal:\x16");
+        client.expect_body("local:c界def", TIMEOUT);
+        assert_has_osc52(&mut client, false);
+        client.send(b"\x02d");
+        assert!(client.wait().success());
+    }
+}
+
+/// Detect a clipboard write in the captured client output, without examining its pasteboard.
+fn assert_has_osc52(client: &mut PtyChild, expected: bool) {
+    client.drain();
+    assert_eq!(
+        client.output.windows(5).any(|bytes| bytes == b"\x1b]52;"),
+        expected
+    );
+}
+
 /// Isolated tmux acceptance: portable editing/clipboard/paste, guarded saves and real job control.
 #[test]
 #[ignore = "requires local tmux: run explicitly with an isolated socket"]
 fn isolated_tmux_editing_and_suspend_smoke() {
-    use std::path::{Path, PathBuf};
-    /// This socket belongs only to the test; cleanup cannot reach a user's tmux server.
-    struct Server(PathBuf);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .arg("-S")
-                .arg(&self.0)
-                .arg("kill-server")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    use std::path::Path;
     /// Quote fixture paths as one shell argument without interpreting embedded shell syntax.
     fn quote(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
@@ -4441,7 +4690,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
         }
     }
     let directory = tempfile::tempdir().unwrap();
-    let server = Server(directory.path().join("tmux.sock"));
+    let server = TmuxServer(directory.path().join("tmux.sock"));
     let path = directory.path().join("document");
     std::fs::write(&path, b"first\nsecond").unwrap();
     let mut command = Command::new("tmux");

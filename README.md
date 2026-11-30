@@ -169,10 +169,11 @@ session. Cut waits for the desktop handoff before deleting the selection.
 Ctrl+V reads the current desktop clipboard on that route. Empty or unreadable
 clipboard data leaves the document intact.
 
-SSH, tmux, other remote transports, and unidentified sessions send an OSC 52
-write and use ede's retained selection for Ctrl+V. Requests over 8,192 UTF-8 bytes
-are skipped, and the full selection remains available in ede. A sent request
-means the tty accepted the frame. The terminal decides whether to deliver it.
+SSH, tmux, other remote transports, and unidentified sessions use OSC 52 for
+system copies and ede's retained selection for Ctrl+V. Requests over 8,192 UTF-8
+bytes are skipped, and the full selection remains available in ede. A sent
+request means ede handed it to the tty or tmux. The client terminal decides
+whether to deliver it.
 The Ubuntu desktop route uses X11 CLIPBOARD through Xorg or through the GNOME
 Wayland session's Xwayland clipboard bridge.
 
@@ -198,10 +199,11 @@ operations private. The legacy `copy_to_system = false` and `--safe-config`
 also select private operation. A missing setting, legacy `"system"` or
 `"both"`, or `copy_to_system = true` select automatic routing.
 
-For iTerm2, check its clipboard write permission. An intervening tmux server
-needs to accept writes from programs inside a pane and forward them to the
-client. Its `set-clipboard external` mode can forward tmux copy-mode selections
-while ignoring application writes. When the terminal path cannot accept OSC 52,
+For iTerm2, check its clipboard write permission. In the default tmux
+`set-clipboard external` mode, ede asks tmux 3.4 or later to copy through the
+single writable terminal client with its pane active. `set-clipboard on` uses
+normal OSC 52 forwarding.
+`set-clipboard off` keeps the copy in ede. When the terminal path cannot accept OSC 52,
 use ede's internal clipboard, terminal-native selection with mouse capture
 paused, or tmux copy mode. See the
 [iTerm2 clipboard settings](https://iterm2.com/documentation-preferences-general.html)

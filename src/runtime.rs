@@ -440,7 +440,7 @@ fn event_loop_impl(
     }
 }
 
-/// Validate dispatch authority at the tty and report what reached the endpoint.
+/// Validate dispatch authority and report whether the terminal transport accepted the copy.
 fn deliver_clipboard(
     host: &mut impl Host,
     app: &mut AppState,
@@ -898,7 +898,7 @@ mod tests {
         app.screen.view = None;
 
         // An unsuccessful nonblocking attempt does not reserve output authority.
-        let first = old.write_first(|_| Err(io::ErrorKind::WouldBlock.into()));
+        let first = old.admit::<usize>(|| Err(io::ErrorKind::WouldBlock.into()));
         assert_eq!(first.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 
         // The worker can finish these during a readiness wait before the first
@@ -937,6 +937,7 @@ mod tests {
             cut: false,
             sequence: 11,
             frame: b"test frame".to_vec(),
+            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -973,6 +974,7 @@ mod tests {
             cut: false,
             sequence: 0,
             frame: b"pending".to_vec(),
+            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -995,6 +997,7 @@ mod tests {
             cut: false,
             sequence: 0,
             frame: b"new".to_vec(),
+            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -1021,6 +1024,7 @@ mod tests {
             cut: false,
             sequence: 0,
             frame: b"still delivered".to_vec(),
+            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -1179,9 +1183,9 @@ mod tests {
 
     impl Host for Fake {
         fn clipboard(&mut self, transfer: &ClipboardTransfer) -> ClipboardWrite {
-            match transfer.write_first(|frame| {
-                self.clipboard_frames.push(frame.to_vec());
-                Ok(frame.len())
+            match transfer.admit(|| {
+                self.clipboard_frames.push(transfer.frame.clone());
+                Ok(())
             }) {
                 Ok(_) => ClipboardWrite::Sent,
                 Err(_) => ClipboardWrite::Unavailable,

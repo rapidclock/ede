@@ -21,6 +21,8 @@ use nix::sys::termios::{self, SetArg, Termios};
 use nix::unistd::{getpgid, getpgrp, getpid, getppid, getsid, tcgetpgrp};
 use signal_hook::{SigId, consts::signal::*, flag, low_level};
 
+mod tmux;
+
 /// One acquired terminal resource, restored in reverse acquisition order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
@@ -65,7 +67,7 @@ pub(crate) struct UnixTerminal {
     output_lost: Rc<Cell<bool>>,
 }
 
-/// None, all, or only part of a framed clipboard request reached the tty.
+/// The clipboard request was handed off, skipped, or left a partial frame on the tty.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardWrite {
     Sent,
@@ -277,16 +279,19 @@ impl TerminalSession<UnixTerminal> {
         let Ok(mut tty) = self.driver.clipboard_output() else {
             return ClipboardWrite::Unavailable;
         };
+        if let Some(outcome) = tmux::copy(transfer, &interrupted) {
+            return outcome;
+        }
         let mut deadline = Instant::now() + Duration::from_millis(25);
         let mut started = false;
         self.write_clipboard(&transfer.frame, |remaining| {
             while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
                 let result = if started {
                     tty.write(remaining)
-                } else if interrupted() {
+                } else if interrupted() || tcgetpgrp(&tty) != Ok(getpgrp()) {
                     return Err(io::ErrorKind::Interrupted.into());
                 } else {
-                    transfer.write_first(|bytes| tty.write(bytes))
+                    transfer.admit(|| tty.write(remaining))
                 };
                 match result {
                     Ok(count) if count > 0 && !started => {
