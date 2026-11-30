@@ -342,6 +342,8 @@ impl Default for Keymap {
         ] {
             map.add(X::Picker, command, None);
         }
+        map.add(X::Picker, C::Delete, None);
+        map.add(X::Picker, C::SelectAll, None);
         map.add(X::Dialog, C::SaveAs, Some(Chord(K::F(4), M::NONE)));
         map.add(
             X::Dialog,
@@ -440,6 +442,7 @@ impl Keymap {
         if !competing_f5 {
             settings.defaults.push(f5);
         }
+        self.apply_picker_field_defaults();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -509,6 +512,40 @@ impl Keymap {
         Ok(())
     }
 
+    /// New defaults yield to shortcuts already assigned by a picker configuration.
+    fn apply_picker_field_defaults(&mut self) {
+        for (command, chords) in [
+            (C::Delete, &[Chord(K::Delete, M::NONE)][..]),
+            (
+                C::SelectAll,
+                &[
+                    Chord(K::Char('a'), M::CONTROL),
+                    Chord(K::Char('a'), M::SUPER),
+                ][..],
+            ),
+        ] {
+            let available = chords
+                .iter()
+                .copied()
+                .filter(|chord| {
+                    !self.rows.iter().any(|row| {
+                        row.context == X::Picker
+                            && row.command != command
+                            && row
+                                .override_keys
+                                .as_ref()
+                                .is_some_and(|keys| keys.contains(chord))
+                    })
+                })
+                .collect();
+            self.rows
+                .iter_mut()
+                .find(|row| row.context == X::Picker && row.command == command)
+                .expect("picker field command")
+                .defaults = available;
+        }
+    }
+
     /// Resolve the current local context first and consume unavailable or repeated bindings.
     pub fn command(&self, context: X, key: KeyEvent) -> Option<C> {
         if key.kind == KeyEventKind::Release {
@@ -525,6 +562,55 @@ impl Keymap {
             })
             .copied()
             .filter(|command| key.kind == KeyEventKind::Press || command.repeatable())
+    }
+
+    /// Tab completes in the path field unless the user assigned it another action.
+    pub(crate) fn picker_tab_completes(&self) -> bool {
+        let tab = Chord(K::Tab, M::NONE);
+        matches!(
+            self.dispatch.get(&(X::Picker, tab)),
+            None | Some(C::FocusNext)
+        ) && (self.picker_has_non_tab_focus()
+            || [M::NONE, M::SHIFT].into_iter().any(|modifier| {
+                !self
+                    .dispatch
+                    .contains_key(&(X::Picker, Chord(K::F(6), modifier)))
+            }))
+    }
+
+    fn picker_has_non_tab_focus(&self) -> bool {
+        let tab = Chord(K::Tab, M::NONE);
+        self.dispatch.iter().any(|(&(context, chord), command)| {
+            context == X::Picker
+                && chord != tab
+                && chord.portable()
+                && matches!(command, C::FocusNext | C::FocusPrevious)
+        })
+    }
+
+    /// A legacy map whose only focus key is Tab still needs a way out of the field.
+    pub(crate) fn picker_field_command(&self, key: KeyEvent) -> Option<C> {
+        let command = self.command(X::Picker, key);
+        if key.kind == KeyEventKind::Release {
+            return command;
+        }
+        let chord = Chord::delivered(key)?;
+        if chord == Chord(K::Tab, M::NONE) && self.picker_tab_completes() {
+            return (key.kind == KeyEventKind::Press).then_some(C::Tab);
+        }
+        if chord.0 == K::F(6)
+            && matches!(chord.1, M::NONE | M::SHIFT)
+            && !self.dispatch.contains_key(&(X::Picker, chord))
+            && !self.picker_has_non_tab_focus()
+            && self.picker_tab_completes()
+        {
+            return Some(if chord.1 == M::SHIFT {
+                C::FocusPrevious
+            } else {
+                C::FocusNext
+            });
+        }
+        command
     }
 
     /// Display the effective shortcuts for a specific command and context.
@@ -561,6 +647,80 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_completion_keeps_custom_maps_reachable() {
+        let tab = KeyEvent::new(K::Tab, M::NONE);
+        let f6 = KeyEvent::new(K::F(6), M::NONE);
+        let mut map = Keymap::default();
+        map.set_override(X::Picker, "focus_next", vec!["Tab".parse().unwrap()])
+            .unwrap();
+        map.set_override(X::Picker, "focus_previous", vec![])
+            .unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(map.picker_field_command(tab), Some(C::Tab));
+        assert_eq!(map.picker_field_command(f6), Some(C::FocusNext));
+        assert_eq!(
+            map.picker_field_command(KeyEvent::new(K::F(6), M::SHIFT)),
+            Some(C::FocusPrevious)
+        );
+        assert_eq!(map.command(X::Picker, tab), Some(C::FocusNext));
+
+        map.set_override(
+            X::Picker,
+            "activate",
+            vec!["Enter".parse().unwrap(), "F6".parse().unwrap()],
+        )
+        .unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(map.picker_field_command(f6), Some(C::Activate));
+        assert_eq!(map.picker_field_command(tab), Some(C::Tab));
+        map.set_override(
+            X::Picker,
+            "cancel",
+            vec!["Escape".parse().unwrap(), "Shift+F6".parse().unwrap()],
+        )
+        .unwrap();
+        map.revalidate().unwrap();
+        assert!(!map.picker_tab_completes());
+        assert_eq!(map.picker_field_command(tab), Some(C::FocusNext));
+
+        map.set_override(X::Picker, "activate", vec!["Enter".parse().unwrap()])
+            .unwrap();
+        map.set_override(X::Picker, "focus_next", vec!["F6".parse().unwrap()])
+            .unwrap();
+        map.revalidate().unwrap();
+        assert!(map.picker_tab_completes());
+        assert_eq!(map.picker_field_command(tab), Some(C::Tab));
+
+        map.set_override(
+            X::Picker,
+            "cancel",
+            vec!["Escape".parse().unwrap(), "Tab".parse().unwrap()],
+        )
+        .unwrap();
+        map.revalidate().unwrap();
+        assert!(!map.picker_tab_completes());
+        assert_eq!(map.picker_field_command(tab), Some(C::Cancel));
+    }
+
+    #[test]
+    fn picker_field_defaults_preserve_existing_explicit_assignments() {
+        let mut map = Keymap::default();
+        for (shortcut, key) in [
+            ("Delete", KeyEvent::new(K::Delete, M::NONE)),
+            ("Ctrl+A", KeyEvent::new(K::Char('a'), M::CONTROL)),
+        ] {
+            map.set_override(
+                X::Picker,
+                "activate",
+                vec!["Enter".parse().unwrap(), shortcut.parse().unwrap()],
+            )
+            .unwrap();
+            map.revalidate().unwrap();
+            assert_eq!(map.picker_field_command(key), Some(C::Activate));
+        }
+    }
 
     #[test]
     fn exact_chords_normalize_only_supported_aliases() {

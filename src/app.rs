@@ -8,7 +8,7 @@ use crate::{
         Screen, TabId,
     },
     input::Input,
-    picker::{self, Browse},
+    picker,
     settings::{self, ClipboardMode, Context},
     status::{Severity, StatusMessage},
     syntax::Choice,
@@ -40,15 +40,9 @@ pub(crate) enum Intent {
     CancelWork { keep_search: bool },
     Picker(picker::Request),
     CancelPicker,
+    CancelGuardedPicker,
     DismissSearch,
     MinimizeSearch,
-}
-/// Direct-path dialog intent; paths remain separate from safe display labels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PathKind {
-    Save,
-    GoTo,
-    Export,
 }
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
@@ -64,7 +58,7 @@ pub(crate) enum Modal {
         config: Arc<crate::syntax::Config>,
         row: usize,
     },
-    Path(PathKind, String),
+    GoTo(String),
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
     Confirm(After, Option<JobId>),
@@ -100,6 +94,7 @@ struct Capture {
 enum FieldEdit {
     Text(String),
     Backspace,
+    Picker(picker::FieldEdit),
 }
 /// Preserve ordering without doing clipboard file I/O on the terminal thread.
 struct FieldPaste {
@@ -366,7 +361,7 @@ impl AppState {
     }
 
     fn field_open(&self) -> bool {
-        matches!(self.modal, Some(Modal::Path(..) | Modal::Open(_)))
+        matches!(self.modal, Some(Modal::GoTo(_) | Modal::Open(_)))
             || self.search_field_focused()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
@@ -593,15 +588,12 @@ impl AppState {
             }
             Event::NeedSaveAs(sequence, tab) => {
                 if self.save_dialog == Some(sequence) {
-                    self.path(PathKind::Save);
-                    self.path_tab = Some(tab);
+                    return self.open_picker(picker::Mode::Save, Some(tab), None);
                 }
             }
             Event::NeedGuardSaveAs(sequence, after, tab) => {
                 if self.guard_request == Some(sequence) {
-                    self.path(PathKind::Save);
-                    self.path_tab = Some(tab);
-                    self.guarded_path = Some(after);
+                    return self.open_picker(picker::Mode::Save, Some(tab), Some(after));
                 }
             }
             Event::GuardSaveStopped(sequence) => {
@@ -668,6 +660,13 @@ impl AppState {
                     self.field_submit = Some(generation);
                 }
                 self.dirty = true;
+                if pending.search_field.is_none()
+                    && matches!(self.modal, Some(Modal::Open(_)))
+                    && !pending.submit
+                    && accepted
+                {
+                    return self.inspect_picker(picker::Inspect::Preview);
+                }
                 if let Some(field) = pending.search_field {
                     return Some(if field == 1 {
                         Intent::Editor(Action::InvalidateReplacement)
@@ -734,23 +733,26 @@ impl AppState {
         self.abort_guard();
         self.modal = self.guard_return.take();
     }
-    /// Open a path field with no shell interpretation.
-    fn path(&mut self, kind: PathKind) {
-        if self.modal.is_none() && self.guard_request.is_none() {
-            self.opener = self.focus;
-        }
+    /// Clear pending field input before creating a new modal.
+    fn reset_path_field(&mut self) {
         self.field_generation = self.field_generation.wrapping_add(1);
         self.field_paste = None;
         self.field_submit = None;
         self.search_submit_field = None;
         self.field_error = None;
         self.save_dialog = None;
-        self.path_tab = self.screen.tab;
         self.help = false;
-        self.modal = Some(Modal::Path(kind, String::new()));
-        self.focus = Some(Control::PathField);
         self.capture = None;
         self.dirty = true;
+    }
+
+    fn open_go_to(&mut self) {
+        if self.modal.is_none() {
+            self.opener = self.focus;
+        }
+        self.reset_path_field();
+        self.modal = Some(Modal::GoTo(String::new()));
+        self.focus = Some(Control::PathField);
     }
 
     fn show_open_error(&mut self) {
@@ -855,7 +857,20 @@ impl AppState {
                     self.edit_field(FieldEdit::Text(text));
                     return Some(self.search_field_changed());
                 }
-                if self.field_open() && self.focus == Some(Control::PathField) {
+                if layout.overlay.is_some()
+                    && matches!(self.modal, Some(Modal::Open(_)))
+                    && matches!(
+                        self.focus,
+                        Some(Control::PathField | Control::PickerList | Control::PickerRow(_))
+                    )
+                {
+                    self.focus = Some(Control::PathField);
+                    return self.picker_edit(picker::FieldEdit::Text(text));
+                }
+                if self.field_open()
+                    && self.focus == Some(Control::PathField)
+                    && !matches!(self.modal, Some(Modal::Open(_)))
+                {
                     self.edit_field(FieldEdit::Text(text));
                 } else if self.editor_focused() && self.ready() && self.guard_request.is_none() {
                     return Some(Intent::Editor(Action::Insert(text)));
@@ -865,6 +880,9 @@ impl AppState {
             Input::Pointer(mouse) => self.pointer(mouse, layout),
             Input::Paste(paste) => {
                 self.dirty = true;
+                if self.paste.is_none() {
+                    self.focus_picker_paste(layout);
+                }
                 let target = match self.paste.take() {
                     Some((cancel, _)) if cancel.is_cancelled() => {
                         self.message("Paste cancelled");
@@ -881,6 +899,7 @@ impl AppState {
                             self.field_message("Busy: field paste rejected; retry when ready");
                             return None;
                         }
+                        self.revoke_picker();
                         self.field_paste = Some(FieldPaste {
                             search_field: None,
                             generation,
@@ -923,9 +942,10 @@ impl AppState {
                 }
             }
             Input::PasteStarted(cancel) => {
+                let picker = self.focus_picker_paste(layout);
                 self.paste = Some((cancel, self.paste_target()));
                 self.dirty = true;
-                None
+                picker.then_some(Intent::CancelPicker)
             }
             Input::Notice(message) => {
                 self.paste = None;
@@ -977,7 +997,12 @@ impl AppState {
 
     fn key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) -> Option<Intent> {
         let context = self.key_context();
-        let command = self.settings.applied.map.command(context, key);
+        let map = &self.settings.applied.map;
+        let command = if context == Context::Picker && self.focus == Some(Control::PathField) {
+            map.picker_field_command(key)
+        } else {
+            map.command(context, key)
+        };
         if context == Context::Settings {
             return self.settings_key(key, command, layout);
         }
@@ -1195,7 +1220,10 @@ impl AppState {
         }
         if command == Command::Cancel {
             self.revoke_native_clipboard();
-            if self.guard_request.is_some() && (layout.area.width < 40 || layout.area.height < 8) {
+            if self.guard_request.is_some()
+                && !matches!(self.modal, Some(Modal::Open(_)))
+                && (layout.area.width < 40 || layout.area.height < 8)
+            {
                 return None;
             }
             if self.cancel_receiving_paste() {
@@ -1226,12 +1254,11 @@ impl AppState {
                 self.capture = None;
                 self.dirty = true;
                 self.show_open_error();
-                return if picker {
-                    Some(Intent::CancelPicker)
-                } else if guarded {
-                    Some(Intent::Editor(Action::CancelGuard))
-                } else {
-                    None
+                return match (picker, guarded) {
+                    (true, true) => Some(Intent::CancelGuardedPicker),
+                    (true, false) => Some(Intent::CancelPicker),
+                    (false, true) => Some(Intent::Editor(Action::CancelGuard)),
+                    (false, false) => None,
                 };
             }
             if self.switching.is_some() || (self.screen.loading && self.screen.tab.is_none()) {
@@ -1281,25 +1308,15 @@ impl AppState {
             self.dirty = true;
             return None;
         }
-        if matches!(self.modal, Some(Modal::Path(..))) && command == Command::Backspace {
+        if matches!(self.modal, Some(Modal::GoTo(_))) && command == Command::Backspace {
             self.edit_field(FieldEdit::Backspace);
             return None;
         }
-        if let Some(Modal::Path(kind, field)) = &mut self.modal {
+        if let Some(Modal::GoTo(field)) = &self.modal {
             match command {
-                Command::Newline | Command::Activate
-                    if layout.area.width >= 40 && layout.area.height >= 8 =>
-                {
+                Command::Newline | Command::Activate if layout.overlay.is_some() => {
                     if self.focus == Some(Control::PathCancel) {
-                        self.field_paste = None;
-                        self.field_submit = None;
-                        self.search_submit_field = None;
-                        self.modal = None;
-                        self.focus = Some(Control::Content);
-                        let guarded = self.guard_request.is_some();
-                        self.restore_guard_surface();
-                        self.dirty = true;
-                        return guarded.then_some(Intent::Editor(Action::CancelGuard));
+                        return self.command(Command::Cancel, layout);
                     }
                     if let Some(pending) = &mut self.field_paste {
                         pending.submit = true;
@@ -1309,49 +1326,25 @@ impl AppState {
                         self.field_message("Enter a path or line number");
                         return None;
                     }
-                    let kind = *kind;
-                    if kind == PathKind::GoTo {
-                        let mut values = field.split(':');
-                        let line = values
-                            .next()
-                            .and_then(|n| n.parse::<u64>().ok())
-                            .filter(|n| *n > 0);
-                        let column = values
-                            .next()
-                            .map_or(Some(1), |n| n.parse::<u64>().ok())
-                            .filter(|n| *n > 0);
-                        if let (Some(line), Some(column), None) = (line, column, values.next()) {
-                            self.modal = None;
-                            self.focus = Some(Control::Content);
-                            self.dirty = true;
-                            return Some(Intent::Editor(Action::GoTo {
-                                line: line - 1,
-                                column: column - 1,
-                            }));
-                        }
-                        self.field_message("Use LINE[:CELL], starting at 1");
-                        return None;
-                    }
-                    let path = PathBuf::from(field.as_str());
-                    if kind == PathKind::Export {
+                    let mut values = field.split(':');
+                    let line = values
+                        .next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .filter(|n| *n > 0);
+                    let column = values
+                        .next()
+                        .map_or(Some(1), |n| n.parse::<u64>().ok())
+                        .filter(|n| *n > 0);
+                    if let (Some(line), Some(column), None) = (line, column, values.next()) {
                         self.modal = None;
                         self.focus = Some(Control::Content);
                         self.dirty = true;
-                        return self
-                            .path_tab
-                            .map(|tab| Intent::Editor(Action::ExportRetained(tab, path)));
+                        return Some(Intent::Editor(Action::GoTo {
+                            line: line - 1,
+                            column: column - 1,
+                        }));
                     }
-                    self.modal = None;
-                    self.focus = Some(Control::Content);
-                    self.dirty = true;
-                    let action = if let Some(after) = self.guarded_path.take() {
-                        Action::SaveGuard(after, Some(path))
-                    } else if let Some(tab) = self.path_tab.take() {
-                        Action::ForTab(tab, Box::new(Action::Save(Some(path))))
-                    } else {
-                        Action::Save(Some(path))
-                    };
-                    return Some(Intent::Editor(action));
+                    self.field_message("Use LINE[:CELL], starting at 1");
                 }
                 Command::Tab | Command::FocusNext | Command::FocusPrevious => {
                     self.focus = layout.next(self.focus, command == Command::FocusPrevious);
@@ -1424,8 +1417,8 @@ impl AppState {
                 || (matches!(command, Command::Activate | Command::Newline)
                     && self.focus == Some(Control::SaveErrorAs))
             {
-                self.path(PathKind::Save);
-                self.path_tab = self.save_error_tab.take();
+                let tab = self.save_error_tab.take().or(self.screen.tab);
+                return self.open_picker(picker::Mode::Save, tab, None);
             } else if matches!(command, Command::Activate | Command::Newline) {
                 let retry = self.focus == Some(Control::RecoveryErrorRetry);
                 self.modal = None;
@@ -1452,9 +1445,8 @@ impl AppState {
                 || (matches!(command, Command::Activate | Command::Newline)
                     && self.focus == Some(Control::SaveErrorAs))
             {
-                self.path(PathKind::Save);
-                self.path_tab = self.save_error_tab.take();
-                return None;
+                let tab = self.save_error_tab.take().or(self.screen.tab);
+                return self.open_picker(picker::Mode::Save, tab, None);
             }
             if matches!(command, Command::Activate | Command::Newline) {
                 self.modal = None;
@@ -1628,24 +1620,12 @@ impl AppState {
                 if self.switching.is_some() {
                     return None;
                 }
-                let directory = self
-                    .screen
-                    .path
-                    .as_deref()
-                    .and_then(std::path::Path::parent)
-                    .map_or_else(|| self.launch_directory.clone(), std::path::Path::to_owned);
-                self.field_generation = self.field_generation.wrapping_add(1);
-                self.field_error = None;
-                self.field_paste = None;
-                self.field_submit = None;
-                self.search_submit_field = None;
-                self.opener = self.focus;
-                self.help = false;
-                let mut picker = picker::Dialog::new(directory.clone());
-                picker.follow = command == Command::FollowFile;
-                self.modal = Some(Modal::Open(Box::new(picker)));
-                self.focus = Some(Control::PickerList);
-                self.request_picker(directory, Some(Browse::First))
+                let mode = if command == Command::FollowFile {
+                    picker::Mode::Follow
+                } else {
+                    picker::Mode::Open
+                };
+                self.open_picker(mode, None, None)
             }
             Command::Tabs => {
                 self.opener = self.focus;
@@ -1732,7 +1712,7 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|status| status.stopped)
                 {
-                    self.path(PathKind::Export);
+                    return self.open_picker(picker::Mode::Export, self.screen.tab, None);
                 }
                 None
             }
@@ -1750,7 +1730,7 @@ impl AppState {
                 Some(Intent::Editor(Action::Save(None)))
             }
             Command::GoTo if self.ready() => {
-                self.path(PathKind::GoTo);
+                self.open_go_to();
                 None
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
@@ -1758,8 +1738,7 @@ impl AppState {
                     self.message("Document is read-only");
                     return None;
                 }
-                self.path(PathKind::Save);
-                None
+                self.open_picker(picker::Mode::Save, self.screen.tab, None)
             }
             Command::Save | Command::GoTo | Command::SaveAs => None,
             Command::Suspend => Some(Intent::Suspend),
@@ -1935,6 +1914,16 @@ impl AppState {
         ) && (self.help || self.modal.is_some())
         {
             let up = mouse.kind == MouseEventKind::ScrollUp;
+            if layout.overlay.is_some()
+                && let Some(Modal::Open(dialog)) = &mut self.modal
+            {
+                let prior = dialog.highlight;
+                dialog.scroll(if up { -3 } else { 3 });
+                if dialog.highlight != prior {
+                    return self.picker_select_row();
+                }
+                return None;
+            }
             if self.dialog_wheel(up, layout) {
                 return None;
             }
@@ -2097,11 +2086,22 @@ impl AppState {
                             (capture.control, &mut self.modal)
                         {
                             let activate = picker.click(row, mouse.row, Instant::now());
-                            self.focus = Some(Control::PickerList);
-                            self.dirty = true;
-                            return activate
-                                .then(|| self.picker_command(Command::Activate, layout))
-                                .flatten();
+                            let intent = self.picker_select_row();
+                            return if activate {
+                                self.picker_command(Command::Activate, layout)
+                            } else {
+                                intent
+                            };
+                        }
+                        if capture.control == Control::PathField
+                            && let Some(Modal::Open(dialog)) = &self.modal
+                            && let Some(area) = layout.target_area(Control::PathField)
+                        {
+                            let offset = dialog.field.hit(
+                                usize::from(mouse.column.saturating_sub(area.x)),
+                                usize::from(area.width),
+                            );
+                            return self.picker_edit(picker::FieldEdit::Click(offset));
                         }
                         if self.dialog_click(capture.control) {
                             return None;
@@ -2186,7 +2186,7 @@ impl AppState {
                 | Modal::Tabs(_)
                 | Modal::Open(_)
                 | Modal::Recovery(_)
-                | Modal::Path(..)
+                | Modal::GoTo(_)
                 | Modal::Details(_)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
@@ -2275,6 +2275,9 @@ impl AppState {
                 .map(Control::Search)
                 .or(Some(Control::PathField));
             return self.command(Command::Newline, layout);
+        }
+        if let Some(intent) = self.finish_picker(layout) {
+            return Some(intent);
         }
         if let Some(intent) = self.search_fetch(layout) {
             return Some(intent);
@@ -2367,7 +2370,8 @@ impl AppState {
         if let Some(pending) = &mut self.field_paste {
             let bytes = match &edit {
                 FieldEdit::Text(text) => text.len(),
-                FieldEdit::Backspace => 0,
+                FieldEdit::Picker(picker::FieldEdit::Text(text)) => text.len(),
+                _ => 0,
             };
             if pending.submit || pending.edits.len() >= 256 || pending.bytes + bytes > 4096 {
                 self.field_message("Busy: field input rejected; retry when ready");
@@ -2388,6 +2392,30 @@ impl AppState {
     fn apply_target_field_edit(&mut self, target: Option<u8>, edit: FieldEdit) -> bool {
         use unicode_segmentation::UnicodeSegmentation;
 
+        if target.is_none()
+            && let Some(Modal::Open(dialog)) = &mut self.modal
+        {
+            let edit = match edit {
+                FieldEdit::Text(text) => picker::FieldEdit::Text(text),
+                FieldEdit::Backspace => picker::FieldEdit::Backspace,
+                FieldEdit::Picker(edit) => edit,
+            };
+            match dialog.field.edit(edit) {
+                Ok(changed) => {
+                    dialog.field_target = true;
+                    if changed {
+                        dialog.offending = None;
+                    }
+                    self.field_error = None;
+                    self.dirty = true;
+                    return true;
+                }
+                Err(error) => {
+                    self.field_message(error);
+                    return false;
+                }
+            }
+        }
         let offset = target.map(|field| {
             let text = if field == 1 {
                 &self.search.replacement
@@ -2404,8 +2432,7 @@ impl AppState {
             }
         } else {
             match &mut self.modal {
-                Some(Modal::Path(_, field)) => field,
-                Some(Modal::Open(picker)) => &mut picker.field,
+                Some(Modal::GoTo(field)) => field,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
                     _ => return false,
@@ -2436,6 +2463,7 @@ impl AppState {
                     field.len()
                 }
             }
+            FieldEdit::Picker(_) => return false,
         };
         if let Some(target) = target {
             self.search.set_field_cursor(target, caret);
@@ -2677,7 +2705,7 @@ mod tests {
     #[test]
     fn field_paste_ordering_and_cancellation() {
         let mut app = AppState::new();
-        app.path(PathKind::Save);
+        app.open_picker(picker::Mode::Save, None, None);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
         let mut spool = crate::spool::Spool::new().unwrap();
         spool.append(b"destination").unwrap();
@@ -2698,15 +2726,17 @@ mod tests {
         let tiny = LayoutSnapshot::for_app(Rect::new(0, 0, 20, 4), &app, 2);
         assert!(app.tick(Duration::ZERO, &tiny).is_none());
         assert!(
-            matches!(app.tick(Duration::ZERO, &layout), Some(Intent::Editor(Action::Save(Some(path)))) if path == std::path::Path::new("destination.txt"))
+            matches!(app.tick(Duration::ZERO, &layout), Some(Intent::Picker(picker::Request { operation: picker::Operation::Inspect { draft, purpose: picker::Inspect::Submit, .. }, .. })) if draft.ends_with("/destination.txt"))
         );
-        app.path(PathKind::GoTo);
+        app.open_go_to();
         app.input(Input::Paste(paste), &layout);
         let generation = app.field_generation;
         app.input(Input::Command(Command::Cancel), &layout);
-        app.path(PathKind::Save);
+        app.open_picker(picker::Mode::Save, None, None);
         app.event(Event::FieldPaste(generation, Ok("obsolete".into())));
-        assert!(matches!(&app.modal, Some(Modal::Path(PathKind::Save, field)) if field.is_empty()));
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text.ends_with('/'))
+        );
     }
     /// Dialog ownership protects work and routed text never leaks into the document.
     #[test]
@@ -2724,12 +2754,12 @@ mod tests {
             Some(Intent::Editor(Action::CancelGuard))
         ));
         assert!(app.modal.is_none());
-        app.path(PathKind::Save);
+        app.open_picker(picker::Mode::Save, None, None);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 2);
         app.input(Input::Text("destination".into()), &layout);
         assert!(app.input(Input::Command(Command::Quit), &layout).is_none());
         assert!(
-            matches!(app.input(Input::Command(Command::Newline),&layout),Some(Intent::Editor(Action::Save(Some(path)))) if path==std::path::Path::new("destination"))
+            matches!(app.input(Input::Command(Command::Newline),&layout),Some(Intent::Picker(picker::Request { operation: picker::Operation::Inspect { draft, purpose: picker::Inspect::Submit, .. }, .. })) if draft.ends_with("/destination"))
         );
     }
     /// A focus change during a mouse press cannot turn Save into Discard; new warnings cancel capture.

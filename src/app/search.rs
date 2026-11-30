@@ -1062,7 +1062,7 @@ mod tests {
     fn opening_path_clears_delayed_search_field_submission() {
         let mut app = AppState::new();
         app.search_submit_field = Some(1);
-        app.path(PathKind::Save);
+        app.open_picker(picker::Mode::Save, None, None);
         assert!(app.search_submit_field.is_none());
     }
 }

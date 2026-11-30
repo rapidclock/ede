@@ -1,6 +1,7 @@
 //! Modal routing for the file picker and the overflow tab list.
 
 use super::*;
+use crate::picker::Browse;
 
 impl AppState {
     /// Open a details dialog without changing the active document or its viewport.
@@ -191,86 +192,268 @@ impl AppState {
         }
     }
 
-    pub(super) fn request_picker(
+    /// A paste from the list starts editing the displayed path.
+    pub(super) fn focus_picker_paste(&mut self, layout: &LayoutSnapshot) -> bool {
+        if layout.overlay.is_some()
+            && matches!(
+                self.focus,
+                Some(Control::PathField | Control::PickerList | Control::PickerRow(_))
+            )
+            && let Some(dialog) = self.revoke_picker()
+        {
+            dialog.field_target = true;
+            self.focus = Some(Control::PathField);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open the shared picker and capture the original destination tab and guard.
+    pub(super) fn open_picker(
         &mut self,
-        path: PathBuf,
-        browse: Option<Browse>,
+        mode: picker::Mode,
+        tab: Option<TabId>,
+        after: Option<After>,
     ) -> Option<Intent> {
-        let Some(Modal::Open(picker)) = &mut self.modal else {
+        if self.modal.is_none() && self.guard_request.is_none() {
+            self.opener = self.focus;
+        }
+        let directory = if mode.destination() {
+            self.launch_directory.clone()
+        } else {
+            self.screen
+                .path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map_or_else(|| self.launch_directory.clone(), std::path::Path::to_owned)
+        };
+        self.reset_path_field();
+        self.path_tab = tab;
+        self.guarded_path = after;
+        self.modal = Some(Modal::Open(Box::new(picker::Dialog::new(
+            directory.clone(),
+            mode,
+        ))));
+        self.focus = Some(if mode.destination() {
+            Control::PathField
+        } else {
+            Control::PickerList
+        });
+        self.request_picker(picker::Operation::Browse {
+            directory,
+            page: Browse::First,
+            prefix: None,
+            enter: true,
+        })
+    }
+
+    /// Revoke earlier work before changing any target.
+    pub(super) fn revoke_picker(&mut self) -> Option<&mut picker::Dialog> {
+        let Some(Modal::Open(dialog)) = &mut self.modal else {
             return None;
         };
         self.picker_generation = self.picker_generation.wrapping_add(1);
-        picker.generation = self.picker_generation;
+        dialog.generation = self.picker_generation;
+        dialog.loading = false;
+        dialog.deferred = None;
         self.capture = None;
         self.dirty = true;
-        if browse.is_none()
-            && self
-                .screen
-                .reserved_paths
-                .iter()
-                .any(|reserved| reserved.as_os_str() == path.as_os_str())
+        Some(dialog)
+    }
+
+    pub(super) fn request_picker(&mut self, operation: picker::Operation) -> Option<Intent> {
+        if let picker::Operation::Activate(path, _) = &operation
+            && self.picker_path_busy(path)
         {
-            picker.loading = false;
-            picker.requested_file = None;
-            self.field_message(&format!(
-                "Path busy with Save As — {}",
-                crate::text::safe(&path.to_string_lossy())
-            ));
+            self.revoke_picker()?;
+            self.report_busy_picker_path(path);
             return Some(Intent::CancelPicker);
         }
-        picker.loading = true;
-        picker.requested_file = browse.is_none().then(|| path.clone());
+        let dialog = self.revoke_picker()?;
+        dialog.loading = true;
+        let generation = dialog.generation;
         self.field_error = None;
         Some(Intent::Picker(picker::Request {
-            generation: picker.generation,
-            path,
-            browse,
+            generation,
+            operation,
         }))
     }
 
-    /// Only the current dialog request can install a page or open a tab.
-    pub fn picker_reply(&mut self, reply: picker::Reply) -> Option<Intent> {
-        let Some(Modal::Open(picker)) = &mut self.modal else {
+    fn picker_path_busy(&self, path: &std::path::Path) -> bool {
+        self.screen
+            .reserved_paths
+            .iter()
+            .any(|reserved| reserved.as_os_str() == path.as_os_str())
+    }
+
+    fn report_busy_picker_path(&mut self, path: &std::path::Path) {
+        self.field_message(&format!(
+            "Path busy with Save As — {}",
+            crate::text::safe(&path.to_string_lossy())
+        ));
+    }
+
+    /// Accept a worker reply only when it still belongs to the same input and dialog.
+    pub fn picker_reply(&mut self, reply: picker::Reply) {
+        let Some(Modal::Open(dialog)) = &mut self.modal else {
+            return;
+        };
+        if dialog.generation != reply.generation {
+            return;
+        }
+        dialog.loading = false;
+        dialog.deferred = Some(reply.result);
+        self.dirty = true;
+    }
+
+    /// Do not apply field or target changes to a picker hidden by the terminal size.
+    pub(super) fn finish_picker(&mut self, layout: &LayoutSnapshot) -> Option<Intent> {
+        layout.overlay?;
+        let Some(Modal::Open(dialog)) = &mut self.modal else {
             return None;
         };
-        if picker.generation != reply.generation {
-            return None;
-        }
-        picker.loading = false;
-        self.capture = None;
-        self.dirty = true;
-        if let Some(path) = picker.requested_file.take()
-            && self
-                .screen
-                .reserved_paths
-                .iter()
-                .any(|reserved| reserved.as_os_str() == path.as_os_str())
-        {
-            self.field_message(&format!(
-                "Path busy with Save As — {}",
-                crate::text::safe(&path.to_string_lossy())
-            ));
-            return None;
-        }
-        match reply.result {
-            Ok(picker::Outcome::Page(page)) => {
-                picker.accept(page);
+        let path = match dialog.deferred.take()? {
+            Ok(picker::Outcome::Page { page, enter }) => {
+                dialog.accept(page, enter);
+                if !enter {
+                    dialog.mirror_row();
+                }
+                dialog.offending = None;
                 self.field_error = None;
+                self.dirty = true;
+                return None;
             }
-            Ok(picker::Outcome::File(path)) => {
-                let follow = picker.follow;
-                self.modal = None;
-                self.field_paste = None;
-                self.field_submit = None;
-                return self.tab_change(if follow {
-                    Action::Follow(path)
-                } else {
-                    Action::Open(path)
-                });
+            Ok(picker::Outcome::Draft {
+                page,
+                completion,
+                diagnostic,
+                message,
+            }) => {
+                if let Some((range, replacement)) = completion
+                    && let Err(error) = dialog.field.replace(range, &replacement)
+                {
+                    self.field_message(error);
+                    return None;
+                }
+                if let Some(page) = page {
+                    dialog.accept(page, false);
+                }
+                dialog.offending = diagnostic.as_ref().map(|error| error.component.clone());
+                self.field_error = None;
+                match (diagnostic, message) {
+                    (Some(error), Some(message)) => {
+                        self.field_message(&format!("{message} — {}", error.message));
+                    }
+                    (Some(error), None) => self.field_message(&error.message),
+                    (None, Some(message)) => self.field_message(message),
+                    (None, None) => {}
+                }
+                self.dirty = true;
+                return None;
             }
-            Err(error) => self.field_message(&error),
+            Ok(picker::Outcome::File(path)) => path,
+            Err(error) => {
+                self.field_message(&error);
+                return None;
+            }
+        };
+        let mode = dialog.mode;
+        if self.picker_path_busy(&path) {
+            self.report_busy_picker_path(&path);
+            return None;
         }
-        None
+        self.modal = None;
+        self.field_paste = None;
+        self.field_submit = None;
+        let action = match mode {
+            picker::Mode::Open => Action::Open(path),
+            picker::Mode::Follow => Action::Follow(path),
+            picker::Mode::Save => {
+                if let Some(after) = self.guarded_path.take() {
+                    Action::SaveGuard(after, Some(path))
+                } else if let Some(tab) = self.path_tab.take() {
+                    Action::ForTab(tab, Box::new(Action::Save(Some(path))))
+                } else {
+                    Action::Save(Some(path))
+                }
+            }
+            picker::Mode::Export => Action::ExportRetained(self.path_tab.take()?, path),
+        };
+        if mode.destination() {
+            self.focus = Some(Control::Content);
+            self.capture = None;
+            self.dirty = true;
+            Some(Intent::Editor(action))
+        } else {
+            self.tab_change(action)
+        }
+    }
+
+    /// Request validation of the current draft without changing the relative base.
+    pub(super) fn inspect_picker(&mut self, purpose: picker::Inspect) -> Option<Intent> {
+        let Some(Modal::Open(dialog)) = &self.modal else {
+            return None;
+        };
+        if dialog.field.native_only {
+            if matches!(purpose, picker::Inspect::Submit) {
+                self.revoke_picker();
+                self.field_message("Select the native path from the list or replace it");
+                return Some(Intent::CancelPicker);
+            }
+            return None;
+        }
+        if dialog.field.text.is_empty() && matches!(purpose, picker::Inspect::Submit) {
+            self.revoke_picker();
+            self.field_message("Enter a file or directory path");
+            return Some(Intent::CancelPicker);
+        }
+        let operation = picker::Operation::Inspect {
+            base: dialog.base.clone(),
+            draft: dialog.field.text.clone(),
+            mode: dialog.mode,
+            purpose,
+        };
+        self.request_picker(operation)
+    }
+
+    /// Field edits can wait behind a paste without giving stale replies authority.
+    pub(super) fn picker_edit(&mut self, edit: picker::FieldEdit) -> Option<Intent> {
+        self.revoke_picker()?;
+        self.edit_field(FieldEdit::Picker(edit));
+        if self.field_paste.is_some() || self.field_error.is_some() {
+            return Some(Intent::CancelPicker);
+        }
+        self.inspect_picker(picker::Inspect::Preview)
+            .or(Some(Intent::CancelPicker))
+    }
+
+    pub(super) fn picker_select_row(&mut self) -> Option<Intent> {
+        self.revoke_picker()?.mirror_row();
+        self.field_error = None;
+        self.revoke_picker_paste();
+        self.focus = Some(Control::PickerList);
+        Some(Intent::CancelPicker)
+    }
+
+    fn revoke_picker_paste(&mut self) {
+        self.field_generation = self.field_generation.wrapping_add(1);
+        self.field_paste = None;
+        self.field_submit = None;
+    }
+
+    fn picker_page(&mut self, backwards: bool) -> Option<Intent> {
+        let Some(Modal::Open(dialog)) = &self.modal else {
+            return None;
+        };
+        let operation = picker::Operation::Browse {
+            directory: dialog.directory.clone(),
+            page: dialog.page_request(backwards)?,
+            prefix: dialog.page.as_ref()?.prefix.clone(),
+            enter: false,
+        };
+        self.revoke_picker_paste();
+        self.request_picker(operation)
     }
 
     pub(super) fn picker_command(
@@ -279,23 +462,41 @@ impl AppState {
         layout: &LayoutSnapshot,
     ) -> Option<Intent> {
         layout.overlay?;
-        let Some(Modal::Open(picker)) = &mut self.modal else {
+        let Some(Modal::Open(dialog)) = &mut self.modal else {
             return None;
         };
+        if self.focus == Some(Control::PathField) {
+            use picker::FieldEdit as Edit;
+            let edit = match command {
+                Command::Backspace => Some(Edit::Backspace),
+                Command::Delete => Some(Edit::Delete),
+                Command::SelectAll => Some(Edit::SelectAll),
+                Command::Move(Movement::Left, _) => Some(Edit::Left),
+                Command::Move(Movement::Right, _) => Some(Edit::Right),
+                Command::Move(Movement::Home | Movement::Start, _) => Some(Edit::Home),
+                Command::Move(Movement::End | Movement::Finish, _) => Some(Edit::End),
+                _ => None,
+            };
+            if let Some(edit) = edit {
+                return self.picker_edit(edit);
+            }
+            if command == Command::Tab {
+                if self.field_paste.is_some() {
+                    return None;
+                }
+                let caret = dialog.field.caret;
+                dialog.field_target = true;
+                return self.inspect_picker(picker::Inspect::Complete(caret));
+            }
+        }
         let target = match command {
             Command::PickerParent => Some(Control::PickerUp),
             Command::PickerPrevious => Some(Control::PickerPrevious),
             Command::PickerNext => Some(Control::PickerNext),
             Command::SelectRow => Some(Control::PickerList),
-            _ => None,
+            _ => self.focus,
         };
-        if target.is_some_and(|target| !layout.contains(target)) {
-            return None;
-        }
         match command {
-            Command::Backspace if self.focus == Some(Control::PathField) => {
-                self.edit_field(FieldEdit::Backspace)
-            }
             Command::Tab | Command::FocusNext | Command::FocusPrevious => {
                 self.focus = layout.next(self.focus, command == Command::FocusPrevious);
                 self.dirty = true;
@@ -310,18 +511,21 @@ impl AppState {
                     _ => return None,
                 };
                 let at_boundary = if delta < 0 {
-                    picker.highlight == 0
+                    dialog.highlight == 0
                 } else {
-                    picker.highlight + 1 >= picker.count()
+                    dialog.highlight + 1 >= dialog.count()
                 };
                 if at_boundary
                     && matches!(movement, Movement::PageUp | Movement::PageDown)
-                    && let Some(browse) = picker.page_request(delta < 0)
+                    && dialog.page_request(delta < 0).is_some()
                 {
-                    let directory = picker.directory.clone();
-                    return self.request_picker(directory, Some(browse));
+                    return self.picker_page(delta < 0);
                 }
-                picker.scroll(delta);
+                let prior = dialog.highlight;
+                dialog.scroll(delta);
+                if dialog.highlight != prior {
+                    return self.picker_select_row();
+                }
                 self.focus = Some(Control::PickerList);
                 self.dirty = true;
             }
@@ -330,36 +534,38 @@ impl AppState {
             | Command::PickerParent
             | Command::PickerPrevious
             | Command::PickerNext
-            | Command::SelectRow => match target.or(self.focus) {
-                Some(Control::PathCancel) => return self.command(Command::Cancel, layout),
-                Some(Control::PathField) => {
-                    if let Some(pending) = &mut self.field_paste {
-                        pending.submit = true;
-                        return None;
+            | Command::SelectRow => {
+                let target = target.filter(|&target| layout.contains(target))?;
+                match target {
+                    Control::PathCancel => return self.command(Command::Cancel, layout),
+                    Control::PathField | Control::PickerOpen
+                        if target == Control::PathField || dialog.field_target =>
+                    {
+                        dialog.field_target = true;
+                        if let Some(pending) = &mut self.field_paste {
+                            pending.submit = true;
+                            return None;
+                        }
+                        return self.inspect_picker(picker::Inspect::Submit);
                     }
-                    if picker.field.is_empty() {
-                        self.field_message("Enter a file or directory path");
-                        return None;
+                    Control::PickerUp => {
+                        let operation = picker::Operation::Parent(dialog.directory.clone());
+                        self.revoke_picker_paste();
+                        return self.request_picker(operation);
                     }
-                    let path = picker.field_path();
-                    return self.request_picker(path, None);
+                    Control::PickerPrevious | Control::PickerNext => {
+                        return self.picker_page(target == Control::PickerPrevious);
+                    }
+                    Control::PickerList | Control::PickerOpen => {
+                        let operation =
+                            picker::Operation::Activate(dialog.selected_path()?, dialog.mode);
+                        dialog.field_target = false;
+                        self.revoke_picker_paste();
+                        return self.request_picker(operation);
+                    }
+                    _ => {}
                 }
-                Some(Control::PickerUp) => {
-                    let path = picker.parent()?;
-                    return self.request_picker(path, Some(Browse::First));
-                }
-                Some(Control::PickerPrevious | Control::PickerNext) => {
-                    let browse = picker
-                        .page_request(target.or(self.focus) == Some(Control::PickerPrevious))?;
-                    let directory = picker.directory.clone();
-                    return self.request_picker(directory, Some(browse));
-                }
-                Some(Control::PickerList | Control::PickerOpen) => {
-                    let path = picker.directory.join(&picker.row(picker.highlight)?.name);
-                    return self.request_picker(path, None);
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
         None
@@ -457,11 +663,6 @@ impl AppState {
             }
             return true;
         }
-        if let Some(Modal::Open(picker)) = &mut self.modal {
-            picker.scroll(if up { -3 } else { 3 });
-            self.dirty = true;
-            return true;
-        }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             for _ in 0..3 {
                 self.tabs_command(
@@ -499,6 +700,101 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::layout::Rect;
+
+    /// Each intent that changes the selected target invalidates older in-flight replies.
+    #[test]
+    fn picker_edits_selection_and_reopening_revoke_deferred_work() {
+        let mut app = AppState::new();
+        app.open_picker(picker::Mode::Open, None, None);
+        let old = app.picker_generation;
+        app.picker_edit(picker::FieldEdit::Text("edit".into()));
+        for generation in [old, app.picker_generation] {
+            if generation != old {
+                app.picker_select_row();
+            }
+            app.picker_reply(picker::Reply {
+                generation,
+                result: Ok(picker::Outcome::File("/tmp/obsolete".into())),
+            });
+            assert!(matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.deferred.is_none()));
+        }
+        let previous = app.picker_generation;
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert!(matches!(
+            app.command(Command::Cancel, &layout),
+            Some(Intent::CancelPicker)
+        ));
+        app.open_picker(picker::Mode::Save, Some(TabId(2)), None);
+        app.picker_reply(picker::Reply {
+            generation: previous,
+            result: Ok(picker::Outcome::File("/tmp/obsolete".into())),
+        });
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.mode == picker::Mode::Save && dialog.deferred.is_none())
+        );
+    }
+
+    /// A completion reply cannot change the draft before the hidden picker becomes usable again.
+    #[test]
+    fn picker_delays_completion_during_resize_and_keeps_the_draft_on_navigation_failure() {
+        let mut app = AppState::new();
+        app.set_launch_directory("/tmp".into());
+        app.open_picker(picker::Mode::Save, Some(TabId(2)), None);
+        app.picker_edit(picker::FieldEdit::SelectAll);
+        app.picker_edit(picker::FieldEdit::Text("dr".into()));
+        app.inspect_picker(picker::Inspect::Complete(2));
+        app.picker_reply(picker::Reply {
+            generation: app.picker_generation,
+            result: Ok(picker::Outcome::Draft {
+                page: None,
+                completion: Some((0..2, "draft.txt".into())),
+                diagnostic: None,
+                message: None,
+            }),
+        });
+        let tiny = LayoutSnapshot::for_app(Rect::new(0, 0, 39, 7), &app, 1);
+        assert!(app.tick(Duration::ZERO, &tiny).is_none());
+        assert!(matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "dr"));
+        let fits = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 2);
+        assert!(app.tick(Duration::ZERO, &fits).is_none());
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "draft.txt")
+        );
+        app.focus = Some(Control::PickerUp);
+        assert!(matches!(
+            app.picker_command(Command::Activate, &fits),
+            Some(Intent::Picker(_))
+        ));
+        app.picker_reply(picker::Reply {
+            generation: app.picker_generation,
+            result: Err("Directory disappeared".into()),
+        });
+        assert!(app.tick(Duration::ZERO, &fits).is_none());
+        assert_eq!(app.field_error.as_deref(), Some("Directory disappeared"));
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "draft.txt")
+        );
+    }
+
+    /// Destination dialogs start in the launch directory even with a named tab elsewhere.
+    #[test]
+    fn picker_destinations_use_the_launch_directory() {
+        let mut app = AppState::new();
+        app.set_launch_directory("/tmp/launch".into());
+        app.screen.path = Some("/tmp/work/open.txt".into());
+        for mode in [picker::Mode::Save, picker::Mode::Export] {
+            app.open_picker(mode, Some(TabId(2)), None);
+            app.picker_edit(picker::FieldEdit::SelectAll);
+            app.picker_edit(picker::FieldEdit::Text("bare.txt".into()));
+            assert!(matches!(
+                app.inspect_picker(picker::Inspect::Submit),
+                Some(Intent::Picker(picker::Request {
+                    operation: picker::Operation::Inspect { base, draft, mode: actual, .. }, ..
+                })) if base == std::path::Path::new("/tmp/launch") && draft == "bare.txt" && actual == mode
+            ));
+        }
+    }
 
     /// A busy Save As destination revokes any older picker reply and keeps field input.
     #[test]
@@ -506,26 +802,28 @@ mod tests {
         let mut app = AppState::new();
         let path = PathBuf::from("/tmp/pending-save");
         app.screen.reserved_paths = vec![Arc::from(path.as_path())].into();
-        let mut dialog = picker::Dialog::new(PathBuf::from("/tmp"));
-        dialog.field = "pending-save".into();
+        let mut dialog = picker::Dialog::new(PathBuf::from("/tmp"), picker::Mode::Open);
+        dialog.field.text = "pending-save".into();
         app.modal = Some(Modal::Open(Box::new(dialog)));
         app.focus = Some(Control::PathField);
         assert!(matches!(
-            app.request_picker("/tmp".into(), Some(Browse::First)),
+            app.request_picker(picker::Operation::Activate(
+                "/tmp/old".into(),
+                picker::Mode::Open
+            )),
             Some(Intent::Picker(_))
         ));
         assert!(matches!(
-            app.request_picker(path, None),
+            app.request_picker(picker::Operation::Activate(path, picker::Mode::Open)),
             Some(Intent::CancelPicker)
         ));
+        app.picker_reply(picker::Reply {
+            generation: 1,
+            result: Ok(picker::Outcome::File("/tmp/old".into())),
+        });
         assert!(
-            app.picker_reply(picker::Reply {
-                generation: 1,
-                result: Ok(picker::Outcome::File("/tmp/old".into())),
-            })
-            .is_none()
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "pending-save" && dialog.deferred.is_none())
         );
-        assert!(matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field == "pending-save"));
         assert!(
             app.field_error
                 .as_deref()

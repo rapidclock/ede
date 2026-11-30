@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(app.focus, Some(Control::RecoveryErrorCancel));
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
         app.command(Command::SaveAs, &layout);
-        assert!(matches!(app.modal, Some(Modal::Path(PathKind::Save, _))));
+        assert!(matches!(app.modal, Some(Modal::Open(_))));
         assert_eq!(app.path_tab, Some(TabId(2)));
     }
 
