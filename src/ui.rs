@@ -1,9 +1,10 @@
 //! Rendering, focus order, and pointer targets derive from the same immutable geometry.
 use crate::text::Span;
 use crate::{
-    app::{AppState, Modal, PathKind, menu, settings_ui},
+    app::{AppState, Modal, menu, settings_ui},
     command::Command,
     editor::{After, TabId, TabSummary},
+    picker::{self, Mode},
     settings::Context,
     syntax::{Choice, Foreground, Status as SyntaxStatus, ViewKey},
     text::safe,
@@ -12,9 +13,11 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::{Line, Span as StyledSpan},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod search;
 
@@ -319,7 +322,7 @@ impl LayoutSnapshot {
             Some(Modal::Menu(menu)) => (1, menu.layout_key()),
             Some(Modal::Language { row, .. }) => (12, *row as u64),
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
-            Some(Modal::Path(..)) => (2, 0),
+            Some(Modal::GoTo(_)) => (2, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             Some(Modal::Details(_)) => (4, u64::from(app.details_refresh_target().is_some())),
             Some(Modal::SearchDetails(_)) => (18, 0),
@@ -594,7 +597,7 @@ impl LayoutSnapshot {
                 }
                 result.add(Control::PathCancel, Rect::new(overlay.x + 1, y, 10, 1));
             }
-            Some(Modal::Path(..)) => {
+            Some(Modal::GoTo(_)) => {
                 result.add(
                     Control::PathField,
                     Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
@@ -724,7 +727,7 @@ impl LayoutSnapshot {
                 }
                 result.add(
                     Control::PathField,
-                    Rect::new(overlay.x + 6, y - 1, overlay.width - 7, 1),
+                    Rect::new(overlay.x + 12, y - 1, overlay.width - 13, 1),
                 );
                 if dialog.parent().is_some() {
                     result.add(Control::PickerUp, Rect::new(overlay.x + 1, y, 5, 1));
@@ -735,7 +738,7 @@ impl LayoutSnapshot {
                 if dialog.page_request(false).is_some() {
                     result.add(Control::PickerNext, Rect::new(overlay.x + 12, y, 6, 1));
                 }
-                result.add(Control::PickerOpen, Rect::new(overlay.x + 19, y, 6, 1));
+                result.add(Control::PickerOpen, Rect::new(overlay.x + 18, y, 8, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 26, y, 8, 1));
             }
             Some(Modal::Confirm(..)) => {
@@ -892,7 +895,15 @@ impl LayoutSnapshot {
 
     /// Test whether a focus target exists in this frame.
     pub fn contains(&self, control: Control) -> bool {
-        self.targets.iter().any(|t| t.control == control)
+        self.target_area(control).is_some()
+    }
+
+    /// Geometry shared by painting and pointer placement inside a control.
+    pub(crate) fn target_area(&self, control: Control) -> Option<Rect> {
+        self.targets
+            .iter()
+            .find(|target| target.control == control)
+            .map(|target| target.area)
     }
     /// Exclusive right/bottom boundaries; later targets are on top.
     pub fn hit(&self, x: u16, y: u16) -> Option<Control> {
@@ -1369,14 +1380,16 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             Some(Modal::Menu(_)) => " Actions (wheel/arrows) ",
             Some(Modal::Language { .. }) => &language_title,
             Some(Modal::SyntaxTheme { .. }) => &theme_title,
-            Some(Modal::Open(dialog)) if dialog.follow => " Follow file ",
-            Some(Modal::Open(_)) => " Open file ",
+            Some(Modal::Open(dialog)) => match dialog.mode {
+                Mode::Open => " Open file ",
+                Mode::Follow => " Follow file ",
+                Mode::Save => " Save As (new path) ",
+                Mode::Export => " Export Retained Copy (new path) ",
+            },
             Some(Modal::Tabs(_)) => &tabs_title,
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
-            Some(Modal::Path(PathKind::Save, _)) => " Save As (new path) ",
-            Some(Modal::Path(PathKind::GoTo, _)) => " Go to line[:cell] (from 1) ",
-            Some(Modal::Path(PathKind::Export, _)) => " Export Retained Copy (new path) ",
+            Some(Modal::GoTo(_)) => " Go to line[:cell] (from 1) ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
                 " Discard stream history "
@@ -1421,7 +1434,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 | Modal::Language { .. }
                 | Modal::SyntaxTheme { .. }
                 | Modal::SearchDetails(_)
-                | Modal::Path(..)
+                | Modal::GoTo(_)
                 | Modal::Open(_)
                 | Modal::Tabs(_),
             ) => String::new(),
@@ -1543,65 +1556,62 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             }
         };
         if let Some(Modal::Open(dialog)) = &app.modal {
-            let directory = safe(&dialog.directory.to_string_lossy());
-            let directory_width = if app.field_error.is_some() {
-                inner.width / 3
-            } else {
-                inner.width
-            };
-            let status = if dialog.loading { "Loading " } else { "Dir " };
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{status}{}",
-                    tail_cells(
-                        &directory,
-                        directory_width.saturating_sub(status.len() as u16)
-                    )
-                )),
-                Rect::new(inner.x, inner.y, directory_width, 1),
-            );
-            if let Some(error) = &app.field_error {
-                frame.render_widget(
-                    Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
-                    Rect::new(
-                        inner.x + directory_width,
-                        inner.y,
-                        inner.width - directory_width,
-                        1,
-                    ),
-                );
-            }
-            let y = overlay.bottom() - 3;
-            frame.render_widget(Paragraph::new("Path"), Rect::new(inner.x, y, 5, 1));
-            if let Some(target) = layout
-                .targets
-                .iter()
-                .find(|target| target.control == Control::PathField)
+            let width = inner.width;
+            let status = if let Some(error) = &app.field_error {
+                (safe(error), Style::default().fg(Color::Red))
+            } else if dialog.field.native_only {
+                (
+                    "Native path. Select row or type to replace.".into(),
+                    Style::default(),
+                )
+            } else if dialog.mode == Mode::Export {
+                let prefix_only = app
+                    .screen
+                    .stream
+                    .as_ref()
+                    .is_some_and(|stream| !stream.retry);
+                let text = match (prefix_only, width >= 60) {
+                    (true, true) => "Only the committed prefix will be copied. Enter a new path.",
+                    (false, true) => "Export the complete retained extent to a new path.",
+                    (true, false) => "Only the committed prefix is copied",
+                    (false, false) => "Export the complete retained extent",
+                };
+                (text.into(), Style::default())
+            } else if dialog.mode == Mode::Save
+                && let Some(label) = app.guarded_save_label()
             {
-                render_field(frame, app, &dialog.field, target.area);
-            }
-        } else if let Some(Modal::Path(kind, field)) = &app.modal {
-            let save_label = app
-                .guarded_save_label()
-                .map(|label| format!("Save {}", tail_cells(label, inner.width.saturating_sub(5))));
-            let label = match kind {
-                PathKind::GoTo => "Line[:cell], starting at 1:",
-                PathKind::Export
-                    if app
-                        .screen
-                        .stream
-                        .as_ref()
-                        .is_some_and(|stream| !stream.retry) =>
-                {
-                    "Only the committed prefix will be copied. Enter a new path."
-                }
-                PathKind::Export => "Export the complete retained extent to a new path.",
-                PathKind::Save => save_label
-                    .as_deref()
-                    .unwrap_or("Path (no shell expansion):"),
+                (
+                    format!("Save {}", tail_cells(label, width.saturating_sub(5))),
+                    Style::default(),
+                )
+            } else {
+                let prefix = if dialog.loading { "Loading " } else { "Dir " };
+                let directory = safe(&dialog.directory.to_string_lossy());
+                (
+                    format!(
+                        "{prefix}{}",
+                        tail_cells(&directory, width.saturating_sub(prefix.len() as u16))
+                    ),
+                    Style::default(),
+                )
             };
             frame.render_widget(
-                Paragraph::new(label),
+                Paragraph::new(status.0).style(status.1),
+                Rect::new(inner.x, inner.y, width, 1),
+            );
+            let y = overlay.bottom() - 3;
+            let label = if app.settings.applied.map.picker_tab_completes() {
+                "Path [Tab]"
+            } else {
+                "Path"
+            };
+            frame.render_widget(Paragraph::new(label), Rect::new(inner.x, y, 10, 1));
+            if let Some(area) = layout.target_area(Control::PathField) {
+                render_picker_field(frame, dialog, app.focus == Some(Control::PathField), area);
+            }
+        } else if let Some(Modal::GoTo(field)) = &app.modal {
+            frame.render_widget(
+                Paragraph::new("Line[:cell], starting at 1:"),
                 Rect::new(inner.x, inner.y, inner.width, 1),
             );
             render_field(
@@ -1716,8 +1726,15 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     app.focus == Some(Control::ToggleFollow),
                 )
             }),
-            (Control::PickerOpen, Some(Modal::Open(dialog))) if dialog.follow => {
-                Some(("Follow".into(), app.focus == Some(Control::PickerOpen)))
+            (Control::PickerOpen, Some(Modal::Open(dialog))) => {
+                let label = dialog.mode.label();
+                let focused = app.focus == Some(Control::PickerOpen);
+                let text = if focused {
+                    format!(">{label}<")
+                } else {
+                    format!("[{label}]")
+                };
+                Some((text, focused))
             }
             (Control::TabListRow(id), _) => {
                 app.screen.tabs.iter().find(|tab| tab.id == id).map(|tab| {
@@ -2100,6 +2117,38 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
 }
 
+/// Render escaped path text with the byte range and caret from the same draft.
+fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: bool, area: Rect) {
+    let field = &dialog.field;
+    let (start, caret) = field.window(usize::from(area.width));
+    let mut used = 0;
+    let mut spans = Vec::new();
+    for (offset, part) in field.text[start..].grapheme_indices(true) {
+        let display = safe(part);
+        used += display.width();
+        if used > usize::from(area.width) {
+            break;
+        }
+        let at = start + offset;
+        let mut style = Style::default();
+        if dialog
+            .offending
+            .as_ref()
+            .is_some_and(|range| range.start < at + part.len() && at < range.end)
+        {
+            style = style.fg(Color::Red);
+        }
+        if focused && field.selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        spans.push(StyledSpan::styled(display, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if focused {
+        frame.set_cursor_position((area.x + caret as u16, area.y));
+    }
+}
+
 fn render_field(frame: &mut Frame<'_>, app: &AppState, field: &str, area: Rect) {
     let field = safe(field);
     let width = field.width();
@@ -2353,7 +2402,7 @@ mod tests {
                     row: 2,
                     commands_focused: true,
                 })),
-                Some(Modal::Path(PathKind::GoTo, "test".into())),
+                Some(Modal::GoTo("test".into())),
                 Some(Modal::Confirm(After::Quit, None)),
             ] {
                 let mut app = AppState::new();

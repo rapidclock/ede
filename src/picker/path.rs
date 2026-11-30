@@ -1,0 +1,617 @@
+//! Resolve typed components without normalizing native path traversal.
+
+use super::{Browse, Diagnostic, Entry, Inspect, Mode, Outcome, Page, list, scan};
+use crate::{document::Cancellation, text::safe};
+use std::{
+    env, fs, io,
+    ops::Range,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use unicode_width::UnicodeWidthStr;
+
+/// The path's root and the byte offset where editable native components begin.
+struct Root {
+    directory: PathBuf,
+    start: usize,
+}
+
+impl Root {
+    fn new(base: &Path, draft: &str) -> io::Result<Self> {
+        let (directory, start) = if draft.starts_with('/') {
+            (PathBuf::from("/"), 1)
+        } else if draft == "~" || draft.starts_with("~/") {
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| io::Error::other("Home directory is unavailable"))?;
+            (home, draft.len().min(2))
+        } else {
+            (base.to_owned(), 0)
+        };
+        Ok(Self { directory, start })
+    }
+
+    fn through(&self, draft: &str, end: usize) -> PathBuf {
+        let tail = &draft[self.start..end];
+        if self.directory == Path::new("/") && self.start == 1 && draft.starts_with('/') {
+            PathBuf::from(&draft[..end])
+        } else if tail.is_empty() {
+            self.directory.clone()
+        } else {
+            self.directory.join(tail.trim_start_matches('/'))
+        }
+    }
+}
+
+/// Visit component spans by their original byte positions, skipping repeated separators.
+fn components(draft: &str, start: usize) -> impl Iterator<Item = Range<usize>> {
+    let mut offset = start;
+    draft[start..].split('/').filter_map(move |part| {
+        let begin = offset;
+        offset += part.len() + 1;
+        (!part.is_empty()).then_some(begin..begin + part.len())
+    })
+}
+
+/// Validate the parent path one component at a time and keep its deepest readable prefix.
+fn readable_prefix(
+    root: &Root,
+    draft: &str,
+    end: usize,
+    cancel: &Cancellation,
+) -> Result<PathBuf, (Option<PathBuf>, Diagnostic)> {
+    let mut parent = root.directory.clone();
+    if let Err(error) = fs::read_dir(&parent) {
+        return Err((None, invalid(draft, 0..root.start, &error.to_string())));
+    }
+    for component in components(&draft[..end], root.start) {
+        let path = root.through(draft, component.end);
+        let result = if cancel.is_cancelled() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            fs::read_dir(&path)
+        };
+        if let Err(error) = result {
+            return Err((Some(parent), invalid(draft, component, &error.to_string())));
+        }
+        parent = path;
+    }
+    Ok(parent)
+}
+
+fn invalid(draft: &str, component: Range<usize>, reason: &str) -> Diagnostic {
+    let part = safe(&draft[component.clone()]);
+    let message = if part.is_empty() {
+        format!("Invalid path: {reason}")
+    } else if part.width() > 16 {
+        format!("{reason} — {part}")
+    } else {
+        format!("{part}: {reason}")
+    };
+    Diagnostic { message, component }
+}
+
+fn advisory(page: Option<Page>, diagnostic: Option<Diagnostic>) -> Outcome {
+    Outcome::Draft {
+        page,
+        completion: None,
+        diagnostic,
+        message: None,
+    }
+}
+
+fn invalid_with_parent(
+    parent: Option<PathBuf>,
+    diagnostic: Diagnostic,
+    cancel: &Cancellation,
+) -> Outcome {
+    advisory(
+        parent.and_then(|parent| list(&parent, &Browse::First, None, cancel).ok()),
+        Some(diagnostic),
+    )
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+/// Keep the display spelling when its lexical parent is also the native parent.
+pub(super) fn native_parent(directory: &Path) -> io::Result<PathBuf> {
+    let native = directory.join("..");
+    let metadata = fs::metadata(&native)?;
+    if let Some(lexical) = directory.parent()
+        && fs::metadata(lexical).is_ok_and(|candidate| same_file(&metadata, &candidate))
+    {
+        Ok(lexical.to_owned())
+    } else {
+        fs::canonicalize(native)
+    }
+}
+
+/// On a case-folding or normalizing filesystem, the input may resolve under another spelling.
+fn equivalent_entry(
+    parent: &Path,
+    path: &Path,
+    name: &str,
+    cancel: &Cancellation,
+) -> io::Result<Entry> {
+    let metadata = fs::symlink_metadata(path)?;
+    let folded = name.to_lowercase();
+    let mut candidate = None;
+    for entry in fs::read_dir(parent)? {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let entry = entry?;
+        if entry
+            .metadata()
+            .is_ok_and(|other| same_file(&metadata, &other))
+        {
+            let native = entry.file_name();
+            if native
+                .to_str()
+                .is_some_and(|text| text.to_lowercase() == folded)
+            {
+                return Ok(Entry {
+                    file: true,
+                    name: native,
+                });
+            }
+            candidate.get_or_insert(native);
+        }
+    }
+    candidate
+        .map(|name| Entry { file: true, name })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Entry disappeared"))
+}
+
+fn usable_match(parent: &Path, entry: &Entry) -> bool {
+    let path = parent.join(&entry.name);
+    fs::metadata(&path)
+        .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir() && fs::read_dir(path).is_ok())
+}
+
+/// Inspect a draft for preview, completion, or final submission.
+pub(super) fn inspect(
+    base: &Path,
+    draft: &str,
+    mode: Mode,
+    purpose: Inspect,
+    cancel: &Cancellation,
+) -> io::Result<Outcome> {
+    let root = match Root::new(base, draft) {
+        Ok(root) => root,
+        Err(error) => {
+            return Ok(advisory(
+                None,
+                Some(invalid(draft, 0..1, &error.to_string())),
+            ));
+        }
+    };
+    if let Inspect::Complete(caret) = purpose {
+        return complete(base, &root, draft, caret, mode, cancel);
+    }
+    let submit = matches!(purpose, Inspect::Submit);
+    let Some(last) = components(draft, root.start).last() else {
+        return match list(
+            &root.through(draft, draft.len()),
+            &Browse::First,
+            None,
+            cancel,
+        ) {
+            Ok(page) if submit => Ok(Outcome::Page { page, enter: true }),
+            Ok(page) => Ok(advisory(Some(page), None)),
+            Err(error) => Ok(advisory(
+                None,
+                Some(invalid(draft, 0..root.start, &error.to_string())),
+            )),
+        };
+    };
+    let parent = match readable_prefix(&root, draft, last.start, cancel) {
+        Ok(parent) => parent,
+        Err((parent, diagnostic)) => return Ok(invalid_with_parent(parent, diagnostic, cancel)),
+    };
+    let path = root.through(draft, last.end);
+    let trailing_slash = draft.ends_with('/');
+    let failure = match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {
+            match list(
+                &root.through(draft, draft.len()),
+                &Browse::First,
+                None,
+                cancel,
+            ) {
+                Ok(page) if submit => return Ok(Outcome::Page { page, enter: true }),
+                Ok(page) => return Ok(advisory(Some(page), None)),
+                Err(error) => error.to_string(),
+            }
+        }
+        Ok(_) if trailing_slash => "Expected a directory".into(),
+        Ok(_) if mode.destination() => "Destination exists. Enter a new name".into(),
+        Ok(metadata) if metadata.is_file() && submit => return Ok(Outcome::File(path)),
+        Ok(metadata) if metadata.is_file() => {
+            let name = &draft[last.clone()];
+            let anchor = Entry {
+                file: true,
+                name: name.into(),
+            };
+            let page = list(&parent, &Browse::At(anchor), None, cancel).or_else(|error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+                let native = equivalent_entry(&parent, &path, name, cancel)?;
+                list(&parent, &Browse::At(native), None, cancel)
+            });
+            match page {
+                Ok(page) => return Ok(advisory(Some(page), None)),
+                Err(error) => error.to_string(),
+            }
+        }
+        Ok(_) => "Choose a regular file or a directory".into(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(&path) {
+                Ok(_) if mode.destination() => "Destination exists. Enter a new name".into(),
+                Ok(_) => "Broken link or unsupported entry".into(),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => error.to_string(),
+                Err(_) => {
+                    if mode.destination() && !trailing_slash && submit {
+                        return Ok(Outcome::File(path));
+                    }
+                    if !trailing_slash && !submit {
+                        let mut usable = false;
+                        let page = scan(
+                            &parent,
+                            &Browse::First,
+                            Some(&draft[last.clone()]),
+                            cancel,
+                            |entry| {
+                                usable |= !usable && usable_match(&parent, entry);
+                            },
+                        )?;
+                        let error = (!usable && !mode.destination())
+                            .then(|| invalid(draft, last, "Entry does not exist"));
+                        return Ok(advisory(Some(page), error));
+                    }
+                    if trailing_slash {
+                        "Directory does not exist".into()
+                    } else {
+                        "Entry does not exist".into()
+                    }
+                }
+            }
+        }
+        Err(error) => error.to_string(),
+    };
+    Ok(invalid_with_parent(
+        Some(parent),
+        invalid(draft, last, &failure),
+        cancel,
+    ))
+}
+
+/// Complete just the component at the caret and retain the suffix after it.
+fn complete(
+    base: &Path,
+    root: &Root,
+    draft: &str,
+    caret: usize,
+    mode: Mode,
+    cancel: &Cancellation,
+) -> io::Result<Outcome> {
+    if caret < root.start {
+        return Ok(advisory(None, None));
+    }
+    let start = draft[..caret]
+        .rfind('/')
+        .map_or(root.start, |at| at + 1)
+        .max(root.start);
+    let end = draft[caret..]
+        .find('/')
+        .map_or(draft.len(), |at| caret + at);
+    let parent = match readable_prefix(root, draft, start, cancel) {
+        Ok(parent) => parent,
+        Err((parent, diagnostic)) => return Ok(invalid_with_parent(parent, diagnostic, cancel)),
+    };
+    let prefix = &draft[start..caret];
+    let mut first = None;
+    let mut shared = String::new();
+    let mut multiple = false;
+    let page = scan(&parent, &Browse::First, Some(prefix), cancel, |entry| {
+        if !usable_match(&parent, entry) {
+            return;
+        }
+        let name = entry
+            .name
+            .to_str()
+            .expect("only UTF-8 names match a text prefix");
+        if first.is_none() {
+            shared.push_str(name);
+            first = Some(entry.file);
+        } else {
+            multiple = true;
+            let common = shared
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
+            shared.truncate(common);
+        }
+    })?;
+    let mut completed = draft.to_owned();
+    let completion = first.and_then(|file| {
+        if multiple && shared == prefix {
+            return None;
+        }
+        if !multiple && !file && end == draft.len() {
+            shared.push('/');
+        }
+        completed.replace_range(start..end, &shared);
+        Some((start..end, shared))
+    });
+    let Outcome::Draft {
+        page: preview,
+        diagnostic,
+        ..
+    } = inspect(base, &completed, mode, Inspect::Preview, cancel)?
+    else {
+        unreachable!("preview is advisory")
+    };
+    Ok(Outcome::Draft {
+        page: if first.is_some() && !multiple {
+            preview
+        } else {
+            Some(page)
+        },
+        completion,
+        diagnostic,
+        message: first.is_none().then_some("No matching names"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
+
+    fn checked(base: &Path, draft: &str, mode: Mode, purpose: Inspect) -> Outcome {
+        inspect(base, draft, mode, purpose, &Cancellation::default()).unwrap()
+    }
+
+    #[test]
+    fn reports_first_invalid_component_and_retains_deepest_readable_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::create_dir(base.join("one")).unwrap();
+        fs::write(base.join("one/report with spaces"), "").unwrap();
+        for (draft, component, reason) in [
+            ("one/bogus/report", "bogus", "No such file"),
+            (
+                "one/report with spaces/",
+                "report with spaces",
+                "Expected a directory",
+            ),
+            (
+                "one/report with spaces/next",
+                "report with spaces",
+                "Not a directory",
+            ),
+        ] {
+            let Outcome::Draft {
+                page: Some(page),
+                diagnostic: Some(error),
+                ..
+            } = checked(base, draft, Mode::Open, Inspect::Preview)
+            else {
+                panic!("expected a diagnostic and a usable listing for {draft}");
+            };
+            assert_eq!(page.directory, base.join("one"));
+            assert_eq!(&draft[error.component], component);
+            assert!(error.message.contains(reason), "{}", error.message);
+        }
+        let blocked = base.join("one/blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&blocked).is_err() {
+            let draft = "one/blocked/file";
+            assert!(matches!(
+                checked(base, draft, Mode::Open, Inspect::Preview),
+                Outcome::Draft { page: Some(page), diagnostic: Some(error), .. }
+                    if page.directory == base.join("one")
+                        && &draft[error.component.clone()] == "blocked"
+                        && error.message.contains("Permission denied")
+            ));
+        }
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let draft = format!("one/{}/file", "missing".repeat(8));
+        assert!(matches!(
+            checked(base, &draft, Mode::Open, Inspect::Preview),
+            Outcome::Draft { diagnostic: Some(error), .. }
+                if error.message.starts_with("No such file or directory")
+                    && error.component.len() == 56
+        ));
+    }
+
+    #[test]
+    fn follows_native_dot_and_symlink_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::create_dir_all(base.join("deep/inside")).unwrap();
+        fs::write(base.join("deep/report with spaces"), "").unwrap();
+        symlink("deep/inside", base.join("link")).unwrap();
+        assert_eq!(
+            native_parent(&base.join("link/.."))
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            base.canonicalize().unwrap()
+        );
+        let draft = "./link/../report with spaces";
+        for mode in [Mode::Open, Mode::Follow] {
+            let Outcome::File(path) = checked(base, draft, mode, Inspect::Submit) else {
+                panic!("expected regular file after native .. traversal");
+            };
+            assert_eq!(path.as_os_str(), base.join(draft).as_os_str());
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                base.join("deep/report with spaces").canonicalize().unwrap()
+            );
+        }
+        if let Some(home) = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            assert_eq!(Root::new(base, "~").unwrap().through("~", 1), home);
+            assert_eq!(
+                Root::new(base, "~/a").unwrap().through("~/a", 3),
+                home.join("a")
+            );
+        }
+    }
+
+    #[test]
+    fn completes_hidden_unicode_and_off_page_entries_without_rewriting_other_components() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        for index in 0..200 {
+            fs::write(base.join(format!("entry-{index:03}")), "").unwrap();
+        }
+        fs::write(base.join(".藏-note"), "").unwrap();
+        fs::write(base.join("z-archive-a"), "").unwrap();
+        fs::write(base.join("z-archive-b"), "").unwrap();
+        fs::create_dir_all(base.join("folder/subfolder")).unwrap();
+        fs::write(base.join("folder/subfolder/report"), "").unwrap();
+
+        for (draft, caret, replacement) in [
+            (".藏", ".藏".len(), ".藏-note"),
+            ("z-ar", "z-ar".len(), "z-archive-"),
+            ("folder/sub-old/report", "folder/sub".len(), "subfolder"),
+        ] {
+            let Outcome::Draft {
+                completion: Some((range, text)),
+                diagnostic: None,
+                ..
+            } = checked(base, draft, Mode::Open, Inspect::Complete(caret))
+            else {
+                panic!("expected an advisory completion for {draft}");
+            };
+            assert_eq!(text, replacement);
+            if draft.contains('/') {
+                let mut completed = draft.to_owned();
+                completed.replace_range(range, &text);
+                assert_eq!(completed, "folder/subfolder/report");
+            }
+        }
+        let shared = "z-archive-";
+        assert!(matches!(
+            checked(base, shared, Mode::Open, Inspect::Complete(shared.len())),
+            Outcome::Draft { page: Some(page), completion: None, .. } if page.entries.len() == 2
+        ));
+        assert!(matches!(
+            checked(base, "no-such-prefix", Mode::Open, Inspect::Complete(14)),
+            Outcome::Draft {
+                message: Some("No matching names"),
+                completion: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            checked(base, "entry-198", Mode::Open, Inspect::Preview),
+            Outcome::Draft { page: Some(page), diagnostic: None, .. }
+                if page.previous && page.entries[0].name == "entry-198"
+        ));
+    }
+
+    #[test]
+    fn exact_preview_uses_filesystem_spelling_but_completion_uses_literal_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::write(base.join("Report.txt"), "").unwrap();
+        if base.join("report.txt").exists() {
+            assert!(matches!(
+                checked(base, "report.txt", Mode::Open, Inspect::Preview),
+                Outcome::Draft { page: Some(page), diagnostic: None, .. }
+                    if page.entries[0].name == "Report.txt"
+            ));
+        }
+        assert!(matches!(
+            checked(base, "rep", Mode::Open, Inspect::Complete(3)),
+            Outcome::Draft {
+                message: Some("No matching names"),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_suffix_and_unusable_matches_still_report_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        symlink("missing", base.join("broken")).unwrap();
+        fs::create_dir(base.join("folder")).unwrap();
+        fs::create_dir(base.join("folder-alternate")).unwrap();
+        for purpose in [Inspect::Preview, Inspect::Complete(2)] {
+            assert!(matches!(
+                checked(base, "br", Mode::Open, purpose),
+                Outcome::Draft { completion: None, diagnostic: Some(error), .. }
+                    if error.component == (0..2)
+            ));
+        }
+        let draft = "folder/missing/file";
+        assert!(matches!(
+            checked(base, draft, Mode::Open, Inspect::Complete(6)),
+            Outcome::Draft { diagnostic: Some(error), completion: None, .. }
+                if &draft[error.component.clone()] == "missing"
+        ));
+    }
+
+    #[test]
+    fn destination_validation_rejects_occupied_entries_and_rechecks_after_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        for mode in [Mode::Save, Mode::Export] {
+            let draft = mode.label();
+            assert!(matches!(
+                checked(base, draft, mode, Inspect::Preview),
+                Outcome::Draft {
+                    diagnostic: None,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                checked(base, draft, mode, Inspect::Submit),
+                Outcome::File(path) if path == base.join(draft)
+            ));
+            fs::write(base.join(draft), "other contents").unwrap();
+            assert!(matches!(
+                checked(base, draft, mode, Inspect::Submit),
+                Outcome::Draft { diagnostic: Some(error), .. }
+                    if error.message.contains("Destination exists")
+            ));
+            assert_eq!(
+                fs::read_to_string(base.join(draft)).unwrap(),
+                "other contents"
+            );
+            for invalid in ["missing/subfile", "not-a-directory/"] {
+                assert!(matches!(
+                    checked(base, invalid, mode, Inspect::Submit),
+                    Outcome::Draft {
+                        diagnostic: Some(_),
+                        ..
+                    }
+                ));
+            }
+        }
+        symlink("missing-target", base.join("broken")).unwrap();
+        assert!(matches!(
+            checked(base, "broken", Mode::Export, Inspect::Submit),
+            Outcome::Draft { diagnostic: Some(error), .. }
+                if error.message.contains("Destination exists")
+        ));
+    }
+}

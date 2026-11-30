@@ -293,11 +293,8 @@ fn event_loop_impl(
                 }
             }
         }
-        if let Some(reply) = picker.and_then(crate::picker::Picker::poll)
-            && let Some(intent) = app.picker_reply(reply)
-            && effect(intent, host, app, editor.as_deref_mut(), picker)?
-        {
-            return Ok(Exit { code: 0 });
+        if let Some(reply) = picker.and_then(crate::picker::Picker::poll) {
+            app.picker_reply(reply);
         }
         app.poll_settings(editor.as_deref_mut());
         if let Some((tab, status)) = app.details_line_ending() {
@@ -492,6 +489,14 @@ fn effect(
     editor: Option<&mut Editor>,
     picker: Option<&crate::picker::Picker>,
 ) -> io::Result<bool> {
+    let intent = if matches!(intent, Intent::CancelGuardedPicker) {
+        if let Some(picker) = picker {
+            picker.cancel();
+        }
+        Intent::Editor(Action::CancelGuard)
+    } else {
+        intent
+    };
     match intent {
         Intent::Quit => {
             if let Some(editor) = editor {
@@ -510,7 +515,7 @@ fn effect(
                 picker.request(request);
             }
         }
-        Intent::CancelPicker => {
+        Intent::CancelPicker | Intent::CancelGuardedPicker => {
             if let Some(picker) = picker {
                 picker.cancel();
             }
@@ -1039,8 +1044,8 @@ mod tests {
     #[test]
     fn deferred_path_submission_reconciles_focus_and_geometry() {
         use crate::{
-            app::{Modal, PathKind},
-            editor::Event,
+            editor::{Event, TabId},
+            picker,
             spool::Spool,
             ui::Control,
         };
@@ -1048,23 +1053,36 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut app = AppState::new();
         app.screen.loading = false;
-        app.screen.tab = Some(crate::editor::TabId(1));
+        app.screen.tab = Some(TabId(1));
         app.screen.document = Some(crate::document::DocumentId(1));
-        app.modal = Some(Modal::Path(PathKind::Save, String::new()));
-        app.focus = Some(Control::PathField);
         let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(matches!(
+            app.input(Input::Command(Command::SaveAs), &layout),
+            Some(Intent::Picker(_))
+        ));
+        reconcile_layout(area, &mut app, &mut layout);
         let mut spool = Spool::new().unwrap();
         spool.append(b"destination").unwrap();
-        assert!(matches!(
-            app.input(Input::Paste(Arc::new(spool)), &layout),
-            Some(Intent::Editor(Action::FieldPaste(_, 0)))
-        ));
+        let Some(Intent::Editor(Action::FieldPaste(_, generation))) =
+            app.input(Input::Paste(Arc::new(spool)), &layout)
+        else {
+            panic!("expected a field paste");
+        };
         app.input(Input::Command(Command::Newline), &layout);
-        app.event(Event::FieldPaste(0, Ok("destination".into())));
+        app.event(Event::FieldPaste(generation, Ok("destination".into())));
         reconcile_layout(area, &mut app, &mut layout);
+        let Some(Intent::Picker(request)) = app.tick(Duration::ZERO, &layout) else {
+            panic!("expected worker submission");
+        };
+        let path = std::path::PathBuf::from("/tmp/destination");
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::File(path.clone())),
+        });
         assert!(matches!(
             app.tick(Duration::ZERO, &layout),
-            Some(Intent::Editor(Action::Save(Some(_))))
+            Some(Intent::Editor(Action::ForTab(TabId(1), action)))
+                if matches!(action.as_ref(), Action::Save(Some(target)) if *target == path)
         ));
         reconcile_layout(area, &mut app, &mut layout);
         assert_eq!(layout.signature, LayoutSnapshot::signature(&app));

@@ -1205,9 +1205,9 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
     process.expect("Save As (new path)");
     process.send(busy.as_os_str().as_encoded_bytes());
     process.send(b"\r");
-    process.expect("work retained");
+    process.expect("Destination exists");
     process.send(b"\x1b");
-    process.expect_absent("work retained");
+    process.expect_absent("Save As (new path)");
     show_language("Language: Rust (Auto)", &mut process);
 
     process.send(b"\x1bOS");
@@ -2965,6 +2965,210 @@ fn picker_browses_directories_and_opens_literal_pasted_path() {
     process.assert_restored();
 }
 
+/// Completion browses and selects a file without submitting it.
+#[test]
+fn picker_completes_a_path_and_previews_without_opening() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.txt");
+    let child = directory.path().join("nested files");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(&original, "original payload").unwrap();
+    std::fs::write(child.join("report.txt"), "selected payload").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
+    process.expect_status("Ready");
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.send(b"\x01nes\t");
+    process.expect("report.txt");
+    process.send(b"rep\t");
+    process.expect("nested files/report.txt");
+    process.expect_absent("selected payload");
+    process.send(b"\r");
+    process.expect_body("selected payload", TIMEOUT);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Follow previews a pasted file while the original tab remains active.
+#[test]
+fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path();
+    let original = base.join("original.txt");
+    std::fs::write(&original, "original document").unwrap();
+    std::fs::create_dir_all(base.join("a/b")).unwrap();
+    std::fs::write(base.join("a/b/live file.log"), "live history").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
+    process.expect_status("Ready");
+    run_action(&mut process, "Streams", 0);
+    process.expect("Follow file");
+    process.send(b"\t\x01a/bogus/live file.log");
+    process.expect("bogus:");
+    let (row, col) = process
+        .parser
+        .screen()
+        .rows(0, 80)
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.contains("Path [Tab]").then(|| {
+                let start = line.find("bogus").unwrap();
+                (
+                    row as u16,
+                    unicode_width::UnicodeWidthStr::width(&line[..start]) as u16,
+                )
+            })
+        })
+        .unwrap();
+    for offset in 0..5 {
+        syntax_color(&mut process, row, col + offset, vt100::Color::Idx(1));
+    }
+    assert_ne!(
+        process
+            .parser
+            .screen()
+            .cell(row, col + 5)
+            .unwrap()
+            .fgcolor(),
+        vt100::Color::Idx(1)
+    );
+    let (x, y) = (col + 2, row + 1);
+    process.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    for _ in 0..4 {
+        process.send(b"\x1b[3~");
+    }
+    process.expect("> live file.log");
+    process.expect_absent("live history");
+    process.send(b"\r");
+    process.expect_body("live history", TIMEOUT);
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A typed destination can browse into an existing folder without saving there.
+#[test]
+fn save_picker_browses_before_committing_a_new_destination() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = directory.path().join("new files");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("visible.txt"), "neighbor").unwrap();
+    let mut process = PtyChild::editor();
+    process.expect_status("Ready");
+    process.send(b"draft payload\x13");
+    process.expect("Save As (new path)");
+    process.send(b"\x1b[200~");
+    process.send(child.as_os_str().as_encoded_bytes());
+    process.send(b"\x1b[201~\r");
+    process.expect("visible.txt");
+    assert_eq!(std::fs::read_dir(&child).unwrap().count(), 1);
+    process.send(b"draft.txt\r");
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read(child.join("draft.txt")).unwrap(),
+        b"draft payload"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A failed capture exports its committed prefix after explicit browsing and submission.
+#[test]
+fn export_picker_cancels_and_publishes_only_to_a_new_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("retained.txt");
+    let (mut process, mut writer) = piped_editor();
+    let bytes = b"retained stream payload\n";
+    writer.write_all(bytes).unwrap();
+    process.expect_body("retained stream payload", TIMEOUT);
+    writer.write_all(b"\xff").unwrap();
+    process.expect_status("Incomplete capture");
+    run_action(&mut process, "Streams", 3);
+    process.expect("Export Retained Copy (new path)");
+    process.expect("Only the committed prefix will be copied.");
+    process.send(destination.as_os_str().as_encoded_bytes());
+    process.send(b"\x1b");
+    process.expect_absent("Export Retained Copy (new path)");
+    assert!(!destination.exists());
+    run_action(&mut process, "Streams", 3);
+    process.expect("Export Retained Copy (new path)");
+    process.send(b"\x1b[200~");
+    process.send(destination.as_os_str().as_encoded_bytes());
+    process.send(b"\x1b[201~\r");
+    process.expect_status("Exported retained copy");
+    assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Keyboard focus and pointer paging remain usable at the minimum supported size.
+#[test]
+fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.txt");
+    std::fs::write(&original, "original document").unwrap();
+    for index in 0..140 {
+        std::fs::write(directory.path().join(format!("entry-{index:03}")), "entry").unwrap();
+    }
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
+    process.expect_status("Ready");
+    process.resize(40, 8);
+    process.send(b"\x0f");
+    process.expect("Path [Tab]");
+    process.expect("> entry-000");
+    process.send(b"\x1b[B");
+    process.expect("/entry-001");
+    process.send(b"\x1b[17~\x1b[17~");
+    process.expect(">Up<");
+    process.click_label("[Next]", 1);
+    process.expect("> entry-128");
+    process.expect("/entry-128");
+    process.click_label("entry-128", 1);
+    process.send(b"\x1b[17~\x01entry-139");
+    process.expect("> entry-139");
+    process.resize(38, 7);
+    process.expect_absent("Open file");
+    process.send(b"\r");
+    process.resize(40, 8);
+    process.expect("> entry-139");
+    process.click_label("[Cancel]", 1);
+    process.expect_absent("Open file");
+    process.expect_body("original document", TIMEOUT);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The primary button uses the surface that last submitted a target.
+#[test]
+fn picker_primary_button_follows_the_last_explicit_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original.txt");
+    std::fs::write(&original, "original document").unwrap();
+    let nested = directory.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("picked.txt"), "selected document").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
+    process.expect_status("Ready");
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.send(b"\t\x01nes");
+    process.expect("Path [Tab] nes");
+    process.send(b"\x1b[Z\r");
+    process.expect("> picked.txt");
+    process.click_label("[Open]", 1);
+    process.expect_body("selected document", TIMEOUT);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// A double click uses the same file/directory activation as keyboard Enter.
 #[test]
 fn picker_double_click_enters_folder_and_opens_file() {
@@ -3364,7 +3568,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     process.expect("Save As (new path)");
     process.send(other.as_os_str().as_encoded_bytes());
     process.send(b"\r");
-    process.expect("destination is busy");
+    process.expect("Destination exists");
     process.send(b"\x1b");
     process.expect_body("local edits", TIMEOUT);
     process.expect_absent("Save As (new path)");
@@ -4329,10 +4533,9 @@ fn save_as_existing_destination_retains_both_contents() {
     process.expect("Save As (new path)");
     process.send(existing.as_os_str().as_encoded_bytes());
     process.send(b"\r");
-    process.expect("work retained");
+    process.expect("Destination exists");
     assert_eq!(std::fs::read(&existing).unwrap(), b"external");
-    process.send(b"\x1bOS");
-    process.expect("Save As (new path)");
+    process.send(b"\x01");
     process.send(fresh.as_os_str().as_encoded_bytes());
     process.send(b"\r");
     process.expect_status("Saved");
@@ -4890,7 +5093,7 @@ fn enhanced_shift_tab_moves_dialog_focus() {
     process.expect("Ready");
     process.send(b"\x1b[14~");
     process.expect("Save As (new path)");
-    process.send(b"\x1b[9;2u\rx");
+    process.send(b"\x1b[9;2u\x1b[9;2u\rx");
     process.expect_body("xoriginal", TIMEOUT);
     process.send(b"\x13");
     process.expect_status("Saved");

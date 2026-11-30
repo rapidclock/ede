@@ -144,11 +144,18 @@ Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement
 range.
 
-Open starts in the active file's parent directory or the launch directory.
-Use arrows or the wheel to select an entry and Enter to open it. Double-click
-a directory to browse it or a file to open it. Up and the page buttons browse
-directories. Tab to Path to enter a literal absolute or relative path. The
-listing includes hidden entries.
+Open and Follow File start in the active file's parent or the launch directory.
+Save As and Export Retained Copy start in the launch directory. Arrows, the
+wheel, and clicks select a row and fill the Path field. Enter or double-click a
+directory to browse it. Use Up and the page buttons to navigate the listing.
+
+Type or paste to edit the displayed path. Use Ctrl+A to replace it or enter
+an absolute path starting with `/` or `~` at the end of a path supplied by the
+picker. Relative paths start from the last directory you explicitly entered.
+Spaces are literal, and `~` and `~/` resolve to your home directory. The listing
+previews your input as you edit. Tab in the Path field completes the current
+component from matching names, including hidden entries. F6 and Shift+F6 move
+between controls. Press Enter to submit the path or selected row.
 
 Click to place the caret, Shift-click to extend, or drag to select. Dragging beyond
 the text area autoscrolls while the terminal continues reporting pointer events.
@@ -441,6 +448,7 @@ that a command starts unbound and is available when its surface permits it.
 | `search` | `toggle_whole_word` | — |
 | `picker` | `activate` | Enter |
 | `picker` | `cancel` | Escape |
+| `picker` | `delete` | Delete |
 | `picker` | `field_backspace` | Backspace |
 | `picker` | `focus_next` | Tab / F6 |
 | `picker` | `focus_previous` | Shift+Tab / Shift+F6 |
@@ -457,6 +465,7 @@ that a command starts unbound and is available when its surface permits it.
 | `picker` | `picker_next` | — |
 | `picker` | `picker_parent` | — |
 | `picker` | `picker_previous` | — |
+| `picker` | `select_all` | Ctrl+A / Cmd+A |
 | `picker` | `select_row` | — |
 | `dialog` | `activate` | Enter |
 | `dialog` | `cancel` | Escape |

@@ -1,8 +1,9 @@
 # Improvement Spec — Type and browse file paths
 
-**Status** — Draft for review. Implementation is pending authorization.
+**Status** — Implemented, tested, and independently reviewed in PR
+[#22](https://github.com/rapidclock/ede/pull/22).
 **Release** — The user confirmed `0.1.3`, the patch release already underway
-on `main` at `0.1.3-dev.1`.
+on `main` at `0.1.3-dev.1`. This branch uses `0.1.3-dev.2`.
 **Branch** — `enhance/file-picker-path`, based on `main` at `0dd50c8`.
 
 ## Current behavior and scope
@@ -134,14 +135,39 @@ destination entry for retained export in
 - Draft basis — Inspected upstream `main` at `0dd50c8`, including the picker,
   dialog routing, key bindings, save and export paths, and existing terminal
   regressions. The user selected all four dialogs, highlight mirroring, and
-  longest-common-prefix completion. The remaining interaction details above
-  are proposed defaults for review.
-- Pending after implementation authorization — Write focused Rust checks first
-  and confirm the expected failures. Use native PTY tests for A1–A5 and the
-  paste ordering in A6, filesystem fixtures for resolution and completion,
-  and explicitly ordered worker tests for A6. Verify that a deliberate break
-  in any changed user-data guard fails its intended assertion. Run formatting,
-  strict Clippy, and the locked regression suite. Record actual platforms,
-  results, and gaps here.
+  longest-common-prefix completion.
+- Test-first baseline — `picker_completes_a_path_and_previews_without_opening`
+  failed on macOS before implementation because Tab did not reveal the completed
+  directory's contents.
+- A1–A3 — PTY tests exercised Open and Follow through field preview, completion,
+  correction, and explicit submission. Filesystem fixtures covered relative and
+  home path resolution, symlink traversal, unreadable and unsupported entries,
+  an exact selection past the first page, and hidden, Unicode, and
+  middle-component completion. The exact-spelling fallback was exercised on
+  the case-insensitive macOS filesystem.
+- A4 — PTY tests covered keyboard navigation, paging, mouse caret placement,
+  primary-button routing, double-clicks, and resize below and back to 40×8.
+  The Ubuntu suite exercised native non-UTF-8 rows. Keymap tests verified
+  traversal and existing custom assignments.
+- A5 — PTY tests covered ordinary and guarded Save As, an inactive target,
+  occupied-path rejection, and cancellation and publication of a retained
+  copy. Unit checks exercised launch-directory resolution, source protection,
+  and publication races. Independent review deliberately bypassed the occupied
+  destination guard in an isolated copy. The focused check compiled and failed
+  on the expected destination diagnostic assertion.
+- A6 — Two explicit worker gates verified that a superseded request could
+  neither publish a reply nor survive a cancellation ahead of the latest
+  request. App tests verified stale-reply revocation and delayed completion
+  below 40×8. PTY tests covered paste followed immediately by Enter.
+- Local macOS 27.2.1 ARM64 — Formatting, strict all-targets Clippy, and the
+  locked workspace suite passed on Rust 1.100.0. The suite passed 412 tests
+  and left 13 ignored.
+- Ubuntu 26.10 ARM64 on UTM — Formatting, strict all-targets Clippy, and the
+  locked workspace suite passed on Rust 1.100.0 with tmux 3.7b. The suite
+  passed 415 tests and left 14 ignored.
+- Review — A separate reviewer verified the fixes against A1–A6, reran focused
+  macOS checks and the publication-race check, and reported no open findings.
+- Scope of checks — The default suite leaves stress benchmarks ignored.
+  The Ubuntu count also excludes the optional Xvfb clipboard check.
 
 END
