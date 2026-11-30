@@ -65,7 +65,7 @@ struct ViewControl {
     streamed: AtomicBool,
     export: Mutex<Option<Cancellation>>,
     clipboard: Mutex<Option<ClipboardTransfer>>,
-    /// Serializes successful copies with the first nonblocking tty write.
+    /// Serializes successful copies with admission to the terminal clipboard transport.
     clipboard_generation: Arc<Mutex<u64>>,
 }
 
@@ -75,17 +75,18 @@ pub(crate) struct ClipboardTransfer {
     pub cut: bool,
     pub sequence: u64,
     pub frame: Vec<u8>,
+    pub spool: Arc<Spool>,
     pub generation: u64,
     pub authority: Arc<Mutex<u64>>,
 }
 
 impl ClipboardTransfer {
-    /// Admit the first byte only while this is still the newest successful copy.
-    /// The caller must perform one nonblocking write and release before waiting.
-    pub(crate) fn write_first(
+    /// Admit a tty write or start a clipboard helper only for the latest successful copy.
+    /// The caller releases the lock before waiting on the transport.
+    pub(crate) fn admit<T>(
         &self,
-        write: impl FnOnce(&[u8]) -> std::io::Result<usize>,
-    ) -> std::io::Result<usize> {
+        start: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let generation = self
             .authority
             .lock()
@@ -93,7 +94,7 @@ impl ClipboardTransfer {
         if *generation != self.generation {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        write(&self.frame)
+        start()
     }
 }
 
@@ -2022,16 +2023,17 @@ mod tests {
             cut: false,
             sequence: 1,
             frame: b"first frame".to_vec(),
+            spool: Arc::new(Spool::new().unwrap()),
             generation: 1,
             authority: authority.clone(),
         };
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, held) = mpsc::sync_channel(1);
         let writer = thread::spawn(move || {
-            transfer.write_first(|bytes| {
+            transfer.admit(|| {
                 entered.send(()).unwrap();
                 held.recv_timeout(Duration::from_secs(5)).unwrap();
-                Ok(bytes.len())
+                Ok(transfer.frame.len())
             })
         });
         reached.recv_timeout(Duration::from_secs(5)).unwrap();

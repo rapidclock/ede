@@ -95,7 +95,7 @@ impl Coordinator {
             } else {
                 COPIED_INTERNALLY
             };
-            let reason = epoch.and_then(|epoch| self.prepare_clipboard(&spool, epoch, cut).err());
+            let reason = epoch.and_then(|epoch| self.prepare_clipboard(spool, epoch, cut).err());
             self.clipboard_status(
                 reason.map_or_else(|| status.into(), |reason| format!("{status} | {reason}")),
             );
@@ -103,7 +103,12 @@ impl Coordinator {
         result
     }
 
-    fn prepare_clipboard(&self, spool: &Spool, epoch: u64, cut: bool) -> Result<(), &'static str> {
+    fn prepare_clipboard(
+        &self,
+        spool: Arc<Spool>,
+        epoch: u64,
+        cut: bool,
+    ) -> Result<(), &'static str> {
         use base64::Engine;
 
         if spool.len > SYSTEM_CLIPBOARD_LIMIT {
@@ -139,6 +144,7 @@ impl Coordinator {
             cut,
             sequence: self.active_sequence,
             frame,
+            spool,
             generation,
             authority: self.view_cancel.clipboard_generation.clone(),
         });
