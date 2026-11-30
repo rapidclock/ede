@@ -143,3 +143,5 @@ destination entry for retained export in
   in any changed user-data guard fails its intended assertion. Run formatting,
   strict Clippy, and the locked regression suite. Record actual platforms,
   results, and gaps here.
+
+END
