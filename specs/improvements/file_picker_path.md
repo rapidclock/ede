@@ -3,7 +3,8 @@
 **Status** — Implemented, tested, and independently reviewed in PR
 [#22](https://github.com/rapidclock/ede/pull/22).
 **Release** — The user confirmed `0.1.3`, the patch release already underway
-on `main` at `0.1.3-dev.1`. This branch uses `0.1.3-dev.2`.
+on `main` at `0.1.3-dev.1`. The branch used `0.1.3-dev.2` for development and
+was finalized at `0.1.3` with the user's approval.
 **Branch** — `enhance/file-picker-path`, based on `main` at `0dd50c8`.
 
 ## Current behavior and scope
@@ -169,5 +170,9 @@ destination entry for retained export in
   macOS checks and the publication-race check, and reported no open findings.
 - Scope of checks — The default suite leaves stress benchmarks ignored.
   The Ubuntu count also excludes the optional Xvfb clipboard check.
+- Version finalization — Verified the manifest and lockfile agree on
+  `0.1.3` and both compiled binaries report `ede 0.1.3`. Formatting,
+  strict Clippy, and both locked workspace suites passed again with the
+  same counts.
 
 END
