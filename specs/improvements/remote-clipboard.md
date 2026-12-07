@@ -121,8 +121,8 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
   rejection, partial send count and configured timeout. The tests inspect
   both terminal output and visible status.
 - Independent review verified in isolated builds that removing the tmux
-  policy check or independent-focus check caused the expected no-OSC
-  assertions to fail.
+  policy, independent-focus or same-pane check caused the corresponding
+  no-OSC assertion to fail.
 - Formatting, Clippy with warnings denied and the full default workspace
   test suite passed. Reviewed against main 0.1.3 at `958afe3`. The branch
   uses `0.1.4-dev.1` until final version approval.
