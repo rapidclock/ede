@@ -849,6 +849,104 @@ fn actions_outside_click_and_direct_settings_at_minimum_size() {
     assert!(process.wait().success());
 }
 
+/// Clipboard fields share draft validation and survive an editor restart.
+#[test]
+fn clipboard_settings_validate_save_and_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("ede/config.toml");
+    let start = || {
+        PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            None,
+            Some(root.path()),
+            None,
+        )
+    };
+    let mut process = start();
+    process.expect("New Scratch");
+    process.resize(40, 8);
+    process.send(b"\x1b[15~");
+    process.click_label("[Clip]", 1);
+    process.expect("Remote copy limit [10  ] [MB ▾]");
+    process.expect("tmux clipboard timeout [2   ] [s ▾]");
+    process.click_label("[MB ▾]", 1);
+    process.expect("[KB]");
+    process.expect("[MB]");
+    process.expect("[GB]");
+    process.send(b"\x1b[B\x1b");
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit [10  ] [MB ▾]");
+    process.click_label("[s ▾]", 1);
+    process.expect("[ms]");
+    process.expect("[s]");
+    process.send(b"\x1b");
+    process.expect_absent("[ms]");
+    process.resize(80, 24);
+    process.click_label("Remote copy limit", 1);
+    process.send(b"\x7f\x7f-1\r");
+    process.click_label("[MB ▾]", 1);
+    process.expect_absent("[GB]");
+    process.expect("Enter a whole number");
+    process.click_label("[Save]", 1);
+    process.expect("Enter a whole number");
+    assert!(!config.exists());
+    process.send(b"\x7f\x7f32\r");
+    process.expect("Remote copy limit [32  ] [MB ▾]");
+    process.click_label("[MB ▾]", 1);
+    process.click_label("Remote copy limit", 1);
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit [32  ] [MB ▾]");
+    process.send(b"\r");
+    let (row, column) = process.label_position("[GB]");
+    let (outside_row, outside_column) = process.label_position("Remote copy limit");
+    process.send(
+        format!("\x1b[<0;{column};{row}M\x1b[<0;{outside_column};{outside_row}m\r").as_bytes(),
+    );
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit [32  ] [MB ▾]");
+    process.send(b"\r");
+    process.click_label("[GB]", 1);
+    process.expect("Remote copy limit [32  ] [GB ▾]");
+    process.click_label("tmux clipboard timeout", 1);
+    process.send(b"\x7f500\t\r");
+    process.expect("[ms]");
+    process.expect("[s]");
+    process.send(b"\x1b[A\r");
+    process.expect("tmux clipboard timeout [500 ] [ms ▾]");
+    process.click_label("Copy to all tmux clients", 1);
+    process.expect("Copy to all tmux clients · On");
+    process.click_label("[Save]", 1);
+    process.expect_status("Settings saved");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    let clipboard = toml::from_str::<toml::Table>(&saved).unwrap();
+    let clipboard = &clipboard["clipboard"];
+    assert_eq!(clipboard["remote_copy_limit"].as_integer(), Some(32));
+    assert_eq!(clipboard["remote_copy_unit"].as_str(), Some("GB"));
+    assert_eq!(clipboard["tmux_timeout"].as_integer(), Some(500));
+    assert_eq!(clipboard["tmux_timeout_unit"].as_str(), Some("ms"));
+    assert_eq!(clipboard["tmux_copy_all"].as_bool(), Some(true));
+    process.click_label("Copy to all tmux clients", 1);
+    process.expect("Copy to all tmux clients · Off");
+    process.click_label("[Discard]", 1);
+    process.expect("Discard unsaved");
+    process.click_label("[Discard]", 1);
+    process.expect("Copy to all tmux clients · On");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+    process.click_label("[Exit]", 1);
+    process.expect_absent("Remote copy limit");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    let mut process = start();
+    process.expect_status("User config");
+    process.send(b"\x1b[15~");
+    process.click_label("Clipboard", 1);
+    process.expect("Remote copy limit [32  ] [GB ▾]");
+    process.expect("tmux clipboard timeout [500 ] [ms ▾]");
+    process.expect("Copy to all tmux clients · On");
+}
+
 /// Save commits a still-focused scalar, and a failed scalar edit survives a resize.
 #[test]
 fn settings_footer_saves_pending_value() {
@@ -1597,11 +1695,10 @@ impl PtyChild {
         self.output.clear();
     }
 
-    /// Send complete SGR button presses over a visible ASCII label.
-    fn click_label(&mut self, label: &str, count: usize) {
+    /// Locate a visible label in one-based terminal coordinates.
+    fn label_position(&mut self, label: &str) -> (usize, usize) {
         self.expect(label);
-        let (row, column) = self
-            .parser
+        self.parser
             .screen()
             .rows(0, 80)
             .enumerate()
@@ -1611,7 +1708,12 @@ impl PtyChild {
                     (row + 1, column + 1)
                 })
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Send complete SGR button presses over a visible label.
+    fn click_label(&mut self, label: &str, count: usize) {
+        let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
         self.send(click.repeat(count).as_bytes());
     }
@@ -3265,11 +3367,11 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
     std::fs::create_dir(&config).unwrap();
     std::fs::write(
         config.join("config.toml"),
-        "[clipboard]\ncopy_to_system = true\n",
+        "[clipboard]\ncopy_to_system = true\nremote_copy_limit = 32\nremote_copy_unit = \"KB\"\n",
     )
     .unwrap();
     let file = directory.path().join("clip.txt");
-    let bytes = vec![b'x'; 8 * 1024];
+    let bytes = vec![b'x'; 32_000];
     std::fs::write(&file, &bytes).unwrap();
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
@@ -3281,7 +3383,7 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
     process.resize(40, 8);
     process.expect_status("Ready");
     process.send(b"\x01");
-    process.expect_status("Col 8193");
+    process.expect_status("Col 32001");
     process.reset_output();
     process.send(b"\x18");
     let mut prefix = Vec::new();
@@ -3376,11 +3478,11 @@ fn oversized_system_copy_is_internal_and_round_trips() {
     std::fs::create_dir(&config).unwrap();
     std::fs::write(
         config.join("config.toml"),
-        "[clipboard]\ncopy_to_system = true\n",
+        "[clipboard]\ncopy_to_system = true\nremote_copy_limit = 8\nremote_copy_unit = \"KB\"\n",
     )
     .unwrap();
     let file = directory.path().join("clip.txt");
-    let text = "x".repeat(8193);
+    let text = format!("{}x", "é".repeat(4_000));
     std::fs::write(&file, &text).unwrap();
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
@@ -3391,7 +3493,7 @@ fn oversized_system_copy_is_internal_and_round_trips() {
     );
     process.expect_status("Ready");
     process.send(b"\x01\x03");
-    process.expect_status("system limit 8 KiB");
+    process.expect_status("Over 8 KB limit");
     assert!(!process.output.windows(5).any(|bytes| bytes == b"\x1b]52;"));
     process.send(b"\x1b[1;5F\x16\x13");
     process.expect_status("Saved");
@@ -3409,7 +3511,7 @@ fn oversized_legacy_system_copy_is_retained() {
     std::fs::create_dir(&config).unwrap();
     std::fs::write(
         config.join("config.toml"),
-        "[clipboard]\nmode = \"system\"\n",
+        "[clipboard]\nmode = \"system\"\nremote_copy_limit = 8\nremote_copy_unit = \"KB\"\n",
     )
     .unwrap();
     let file = directory.path().join("clip.txt");
@@ -3424,7 +3526,7 @@ fn oversized_legacy_system_copy_is_retained() {
     );
     process.expect_status("Ready");
     process.send(b"\x01\x03");
-    process.expect_status("Copied internally | system limit 8 KiB");
+    process.expect_status("Copied internally | Over 8 KB limit");
     assert!(!process.output.windows(5).any(|bytes| bytes == b"\x1b]52;"));
     process.send(b"\x1b[1;5F\x16\x13");
     process.expect_status("Saved");
@@ -4615,8 +4717,14 @@ impl TmuxServer {
     }
 
     fn attach(&self, session: &str) -> PtyChild {
+        self.attach_with(session, &[])
+    }
+
+    fn attach_with(&self, session: &str, flags: &[&str]) -> PtyChild {
         let mut command = self.command();
-        command.args(["-T", "clipboard", "attach-session", "-t", session]);
+        command
+            .args(["-T", "clipboard", "attach-session", "-t", session])
+            .args(flags);
         PtyChild::spawn(command)
     }
 
@@ -4738,7 +4846,7 @@ fn tmux_mouse_copy_reaches_attached_client() {
     mirror.expect_status("Terminal copy sent | unconfirmed");
     client.reset_output();
     client.send(TMUX_MOUSE_COPY);
-    client.expect_status("Copied internally | system write failed");
+    client.expect_status("Copied internally | 2 tmux clients");
     assert_has_osc52(&mut client, false);
     assert_has_osc52(&mut mirror, false);
     mirror.send(b"\x02d");
@@ -4756,44 +4864,66 @@ fn tmux_mouse_copy_reaches_attached_client() {
     assert_has_osc52(&mut client, false);
 }
 
-/// An opt-out selected after the probe must still prevent the server clipboard write.
+/// Copy and Cut reach both eligible clients and exclude a read-only client.
 #[test]
 #[ignore = "requires tmux 3.4 or later"]
-fn tmux_clipboard_rechecks_policy_after_probe() {
-    use std::os::unix::fs::PermissionsExt;
+fn tmux_clipboard_opt_in_targets_only_eligible_clients() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     let (directory, server) = tmux_clipboard_fixture();
-    let original_path = std::env::var_os("PATH").unwrap();
-    let real_tmux = std::env::split_paths(&original_path)
-        .map(|path| path.join("tmux"))
-        .find(|path| path.is_file())
-        .unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(directory.path().to_owned()).chain(std::env::split_paths(&original_path)),
-    )
-    .unwrap();
-    let wrapper = directory.path().join("tmux");
+    std::fs::create_dir(directory.path().join("ede")).unwrap();
     std::fs::write(
-        &wrapper,
-        r#"#!/bin/sh
-set -eu
-if [ "$3" = if-shell ]; then
-    "$EDE_TEST_REAL_TMUX" "$1" "$2" set-option -s set-clipboard off
-fi
-exec "$EDE_TEST_REAL_TMUX" "$@"
-"#,
+        directory.path().join("ede/config.toml"),
+        "[clipboard]\ntmux_copy_all = true\n",
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         server
             .editor(directory.path(), "editor", &[])
-            .env("PATH", path)
-            .env("EDE_TEST_REAL_TMUX", real_tmux)
             .status()
             .unwrap()
             .success()
     );
+    let mut first = server.attach("editor");
+    first.expect_status("Ready");
+    let mut second = server.attach("editor");
+    let mut read_only = server.attach_with("editor", &["-r"]);
+    for client in [&mut second, &mut read_only] {
+        client.expect_status("Ready");
+    }
+    let flags = server.run(&["list-clients", "-F", "#{client_readonly}|#{client_flags}"]);
+    let flags = String::from_utf8_lossy(&flags);
+    assert!(flags.lines().any(|line| line.starts_with("1|")), "{flags}");
+    let payload = STANDARD.encode(TMUX_SELECTION);
+    for keys in [TMUX_MOUSE_COPY, b"\x18".as_slice()] {
+        for client in [&mut first, &mut second, &mut read_only] {
+            client.reset_output();
+        }
+        first.send(keys);
+        for client in [&mut first, &mut second] {
+            client.expect_raw(&format!(";{payload}\x07"));
+            assert_has_osc52(client, true);
+        }
+        assert_has_osc52(&mut read_only, false);
+    }
+    first.send(b"\x1a");
+    first.expect_body("abc界def", TIMEOUT);
+}
+
+/// An opt-out selected after the probe must still prevent the server clipboard write.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_clipboard_rechecks_policy_after_probe() {
+    let (directory, server) = tmux_clipboard_fixture();
+    let mut editor = server.editor(directory.path(), "editor", &[]);
+    wrap_tmux(
+        &mut editor,
+        directory.path(),
+        r#"if [ "$3" = if-shell ]; then
+    "$EDE_TEST_REAL_TMUX" "$1" "$2" set-option -s set-clipboard off
+fi"#,
+    );
+    assert!(editor.status().unwrap().success());
     let mut client = server.attach("editor");
     client.expect_status("Ready");
     client.reset_output();
@@ -4802,7 +4932,8 @@ exec "$EDE_TEST_REAL_TMUX" "$@"
     let status = loop {
         client.drain();
         let status = client.parser.screen().rows(0, 80).last().unwrap();
-        if status.contains("system write failed") || status.contains("Terminal copy sent") {
+        if status.contains("tmux clipboard target changed") || status.contains("Terminal copy sent")
+        {
             break status;
         }
         assert!(Instant::now() < deadline, "copy did not complete: {status}");
@@ -4813,7 +4944,119 @@ exec "$EDE_TEST_REAL_TMUX" "$@"
         b"off\n"
     );
     assert_has_osc52(&mut client, false);
-    assert!(status.contains("system write failed"), "{status}");
+    assert!(status.contains("tmux clipboard target changed"), "{status}");
+}
+
+/// Install a wrapper only in the editor process.
+fn wrap_tmux(editor: &mut Command, directory: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let original_path = std::env::var_os("PATH").unwrap();
+    let real_tmux = std::env::split_paths(&original_path)
+        .map(|path| path.join("tmux"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(directory.to_owned()).chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+    let wrapper = directory.join("tmux");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nset -eu\n{script}\nexec \"$EDE_TEST_REAL_TMUX\" \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    editor
+        .env("PATH", path)
+        .env("EDE_TEST_REAL_TMUX", real_tmux);
+}
+
+/// Change the target's active pane immediately before tmux evaluates the handoff.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_clipboard_skips_a_client_that_switches_sessions() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (directory, server) = tmux_clipboard_fixture();
+    std::fs::create_dir(directory.path().join("ede")).unwrap();
+    std::fs::write(
+        directory.path().join("ede/config.toml"),
+        "[clipboard]\ntmux_copy_all = true\n",
+    )
+    .unwrap();
+    let target = directory.path().join("switch-client");
+    let mut editor = server.editor(directory.path(), "editor", &[]);
+    editor.env("EDE_TEST_SWITCH_CLIENT", &target);
+    wrap_tmux(
+        &mut editor,
+        directory.path(),
+        r#"if [ "$3" = if-shell ]; then
+    expected=$(cat "$EDE_TEST_SWITCH_CLIENT")
+    if [ "$6" = "$expected:" ]; then
+        "$EDE_TEST_REAL_TMUX" "$1" "$2" switch-client -c "$expected" -t other
+    fi
+fi"#,
+    );
+    assert!(editor.status().unwrap().success());
+    server.run(&[
+        "new-session",
+        "-ds",
+        "other",
+        "--",
+        "sh",
+        "-c",
+        "exec sleep 60",
+    ]);
+    let mut first = server.attach("editor");
+    first.expect_status("Ready");
+    let mut second = server.attach("editor");
+    second.expect_status("Ready");
+    let clients = server.run(&["list-clients", "-F", "#{client_tty}"]);
+    let tty = std::str::from_utf8(&clients)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap();
+    std::fs::write(target, tty).unwrap();
+    first.reset_output();
+    second.reset_output();
+    first.send(TMUX_MOUSE_COPY);
+    first.expect_raw(&format!(";{}\x07", STANDARD.encode(TMUX_SELECTION)));
+    first.expect_status("tmux sent 1/2");
+    assert_has_osc52(&mut second, false);
+    assert_eq!(
+        server.run(&["list-clients", "-t", "other", "-F", "#{client_tty}"]),
+        format!("{tty}\n").as_bytes()
+    );
+}
+
+/// The configured timeout bounds the targeted handoff.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_clipboard_uses_configured_timeout() {
+    let (directory, server) = tmux_clipboard_fixture();
+    std::fs::create_dir(directory.path().join("ede")).unwrap();
+    std::fs::write(
+        directory.path().join("ede/config.toml"),
+        "[clipboard]\ntmux_timeout = 50\ntmux_timeout_unit = 'ms'\n",
+    )
+    .unwrap();
+    let mut editor = server.editor(directory.path(), "editor", &[]);
+    wrap_tmux(
+        &mut editor,
+        directory.path(),
+        r#"if [ "$3" = if-shell ]; then
+    exec sleep 1
+fi"#,
+    );
+    assert!(editor.status().unwrap().success());
+    let mut client = server.attach("editor");
+    client.expect_status("Ready");
+    client.reset_output();
+    client.send(TMUX_MOUSE_COPY);
+    client.expect_status("Copied internally | tmux timed out");
+    assert_has_osc52(&mut client, false);
 }
 
 /// Internal preference and safe mode both retain the mouse selection without a tmux write.

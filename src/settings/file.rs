@@ -1,6 +1,6 @@
 //! Parse an entire settings revision and publish edits using a verified disk base.
 
-use super::{ClipboardMode, Context, Revision, Scalar, values::Values};
+use super::{ClipboardMode, ClipboardUnit, Context, Revision, Scalar, values::Values};
 use crate::document::Newline;
 use nix::{
     errno::Errno,
@@ -161,19 +161,65 @@ fn parse(text: &str) -> io::Result<Revision> {
             if key == RETIRED_LITERAL_PASTE && value.is_bool() {
                 continue;
             }
-            settings.values.clipboard_override = Some(match key.as_str() {
-                "mode" => value
-                    .as_str()
-                    .and_then(ClipboardMode::parse)
-                    .ok_or_else(|| invalid("clipboard.mode: expected internal, system, or both"))?,
-                "copy_to_system" => match value.as_bool() {
-                    Some(true) => ClipboardMode::Automatic,
-                    Some(false) => ClipboardMode::Internal,
-                    None => return Err(invalid("clipboard.copy_to_system: expected boolean")),
-                },
+            let units = |choices: &[ClipboardUnit], expected: &str| {
+                choices
+                    .iter()
+                    .copied()
+                    .find(|unit| value.as_str() == Some(unit.label()))
+                    .ok_or_else(|| invalid(format!("clipboard.{key}: expected {expected}")))
+            };
+            match key.as_str() {
+                "mode" => {
+                    settings.values.clipboard_override = Some(
+                        value
+                            .as_str()
+                            .and_then(ClipboardMode::parse)
+                            .ok_or_else(|| {
+                                invalid("clipboard.mode: expected internal, system, or both")
+                            })?,
+                    )
+                }
+                "copy_to_system" => {
+                    settings.values.clipboard_override = Some(match value.as_bool() {
+                        Some(true) => ClipboardMode::Automatic,
+                        Some(false) => ClipboardMode::Internal,
+                        None => return Err(invalid("clipboard.copy_to_system: expected boolean")),
+                    })
+                }
+                "remote_copy_unit" => {
+                    settings.values.remote_copy_unit =
+                        Some(units(&ClipboardUnit::SIZE, "KB, MB or GB")?)
+                }
+                "tmux_timeout_unit" => {
+                    settings.values.tmux_timeout_unit =
+                        Some(units(&ClipboardUnit::TIME, "ms or s")?)
+                }
+                "tmux_copy_all" => {
+                    settings.values.tmux_copy_all = Some(
+                        value
+                            .as_bool()
+                            .ok_or_else(|| invalid("clipboard.tmux_copy_all: expected boolean"))?,
+                    )
+                }
+                "remote_copy_limit" | "tmux_timeout" => {
+                    let scalar = if key == "remote_copy_limit" {
+                        Scalar::RemoteCopyLimit
+                    } else {
+                        Scalar::TmuxTimeout
+                    };
+                    let number = scalar
+                        .validate(
+                            value
+                                .as_integer()
+                                .and_then(|number| u64::try_from(number).ok()),
+                        )
+                        .map_err(invalid)?;
+                    settings.values.set(scalar, Some(number));
+                }
                 _ => return Err(invalid(format!("clipboard.{key}: unknown setting"))),
-            });
+            }
         }
+        settings.values.validate_clipboard().map_err(invalid)?;
     }
     if let Some(editor) = table.remove("editor") {
         let Value::Table(entries) = editor else {
@@ -355,6 +401,35 @@ fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
             change(clipboard, "mode", toml_edit::value(mode.id()));
         } else {
             remove(clipboard, "mode", &mut comments);
+        }
+    }
+    for (key, old, new) in [
+        (
+            "remote_copy_unit",
+            previous.values.remote_copy_unit,
+            draft.values.remote_copy_unit,
+        ),
+        (
+            "tmux_timeout_unit",
+            previous.values.tmux_timeout_unit,
+            draft.values.tmux_timeout_unit,
+        ),
+    ] {
+        if old != new {
+            let clipboard = table(doc.as_table_mut(), "clipboard")?;
+            if let Some(value) = new {
+                change(clipboard, key, toml_edit::value(value.label()));
+            } else {
+                remove(clipboard, key, &mut comments);
+            }
+        }
+    }
+    if previous.values.tmux_copy_all != draft.values.tmux_copy_all {
+        let clipboard = table(doc.as_table_mut(), "clipboard")?;
+        if let Some(enabled) = draft.values.tmux_copy_all {
+            change(clipboard, "tmux_copy_all", toml_edit::value(enabled));
+        } else {
+            remove(clipboard, "tmux_copy_all", &mut comments);
         }
     }
     if let Some(clipboard) = doc.get_mut("clipboard").and_then(Item::as_table_like_mut) {
@@ -786,8 +861,43 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_settings_validate_units_types_and_overflow() {
+        let valid = parse(
+            "[clipboard]\nremote_copy_limit = 12\nremote_copy_unit = 'KB'\n\
+             tmux_timeout = 3\ntmux_timeout_unit = 's'\ntmux_copy_all = true\n",
+        );
+        assert!(valid.is_ok(), "{valid:?}");
+        for (entry, key) in [
+            ("remote_copy_limit = -10", "remote_copy_limit"),
+            ("remote_copy_limit = 0", "remote_copy_limit"),
+            ("remote_copy_limit = 1.5", "remote_copy_limit"),
+            ("remote_copy_unit = 'TB'", "remote_copy_unit"),
+            (
+                "remote_copy_limit = 9223372036854775807",
+                "remote_copy_limit",
+            ),
+            ("tmux_timeout = -1", "tmux_timeout"),
+            (
+                "tmux_timeout = 9223372036854775807\ntmux_timeout_unit = 's'",
+                "tmux_timeout",
+            ),
+            ("tmux_timeout_unit = 'minutes'", "tmux_timeout_unit"),
+            ("tmux_copy_all = 'true'", "tmux_copy_all"),
+        ] {
+            let error = parse(&format!("[clipboard]\n{entry}")).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("clipboard.{key}:")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn full_schema_rejects_invalid_values_and_resolves_complete_effective_bindings() {
-        for scalar in Scalar::ALL {
+        for scalar in Scalar::ALL
+            .into_iter()
+            .filter(|scalar| scalar.table() != "clipboard")
+        {
             for valid in [1, scalar.maximum()] {
                 let text = format!("[{}]\n{} = {valid}", scalar.table(), scalar.id());
                 assert_eq!(parse(&text).unwrap().values.get(scalar), valid);

@@ -1,6 +1,6 @@
 //! Deliver a pane's explicit editor copy through tmux's client clipboard command.
 
-use super::ClipboardWrite;
+use super::{ClipboardWrite, TmuxClipboardFailure as Failure};
 use crate::editor::ClipboardTransfer;
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
@@ -18,7 +18,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const TIMEOUT: Duration = Duration::from_millis(150);
 const OUTPUT_LIMIT: u64 = 16 * 1024;
 
 /// Connect only to the server and pane named by a genuine foreground tmux launch.
@@ -34,48 +33,100 @@ pub(super) fn copy(
     if !socket.is_absolute() || pane.strip_prefix('%')?.parse::<u32>().is_err() {
         return None;
     }
-    if interrupted() {
-        return Some(ClipboardWrite::Unavailable);
+    match copy_to_clients(socket, &pane, transfer, interrupted) {
+        Ok(outcome) => outcome,
+        Err(failure) => Some(ClipboardWrite::TmuxFailed(failure)),
     }
+}
 
-    let deadline = Instant::now() + TIMEOUT;
+/// Probe and hand off within one deadline shared by all destinations.
+fn copy_to_clients(
+    socket: &Path,
+    pane: &str,
+    transfer: &ClipboardTransfer,
+    interrupted: &impl Fn() -> bool,
+) -> Result<Option<ClipboardWrite>, Failure> {
+    if interrupted() {
+        return Err(Failure::Interrupted);
+    }
+    let deadline = Instant::now()
+        .checked_add(transfer.settings.tmux_timeout())
+        .ok_or(Failure::Timeout)?;
     let mut probe = command(socket);
     probe.args([
         "display-message",
         "-p",
         "-t",
-        &pane,
+        pane,
         "#{pane_tty}|#{set-clipboard}|#{version}",
         ";",
         "list-clients",
         "-F",
-        "#{pane_id}|#{client_readonly}|#{client_control_mode}|#{client_uid}|#{client_tty}",
+        "#{pane_id}|#{client_readonly}|#{client_control_mode}|#{client_uid}|#{client_pid}|#{client_tty}|#{client_flags}",
     ]);
-    let result = wait(probe.spawn().ok()?, deadline, interrupted).ok()?;
+    let Ok(probe) = probe.spawn() else {
+        return Ok(None);
+    };
+    let result = match wait(probe, deadline, interrupted) {
+        Err(Failure::Command) => return Ok(None),
+        result => result?,
+    };
     let mut lines = result.lines();
-    let (pane_tty, settings) = lines.next()?.split_once('|')?;
-    let (mode, version) = settings.split_once('|')?;
+    let Some((pane_tty, mode, version)) = lines.next().and_then(|line| {
+        let (tty, settings) = line.split_once('|')?;
+        let (mode, version) = settings.split_once('|')?;
+        Some((tty, mode, version))
+    }) else {
+        return Ok(None);
+    };
     if !is_tty_path(pane_tty) || !foreground(pane_tty) {
-        return None;
+        return Ok(None);
     }
     match mode {
         "external" if supports_load_buffer(version) => {}
-        "off" => return Some(ClipboardWrite::Unavailable),
-        _ => return None,
+        "off" => return Err(Failure::Disabled),
+        _ => return Ok(None),
     }
-    let client = unique_client(&pane, lines);
-    let outcome = client.and_then(|client| {
-        send(
+
+    let clients = eligible_clients(pane, lines);
+    let total = clients.len();
+    if total == 0 {
+        return Err(Failure::NoClient);
+    }
+    if total > 1 && transfer.settings.tmux_copy_all != Some(true) {
+        return Err(Failure::Multiple(total));
+    }
+
+    let mut sent = 0;
+    let mut failure = None;
+    for client in clients {
+        match send(
             socket,
-            &pane,
+            pane,
             pane_tty,
             client,
             transfer,
             deadline,
             interrupted,
-        )
-    });
-    Some(outcome.unwrap_or(ClipboardWrite::Unavailable))
+        ) {
+            Ok(()) => sent += 1,
+            Err(reason) => {
+                failure = Some(reason);
+                if matches!(reason, Failure::Interrupted | Failure::Timeout) {
+                    break;
+                }
+            }
+        }
+    }
+    match (sent, failure) {
+        (_, None) => Ok(Some(ClipboardWrite::Sent)),
+        (0, Some(failure)) => Err(failure),
+        (sent, Some(failure)) => Ok(Some(ClipboardWrite::TmuxPartial {
+            sent,
+            total,
+            failure,
+        })),
+    }
 }
 
 /// Older tmux builds can crash in OSC 52 terminfo expansion with newer ncurses.
@@ -91,22 +142,36 @@ fn supports_load_buffer(version: &str) -> bool {
     )
 }
 
-/// Require exactly one interactive, writable client with this pane active.
-fn unique_client<'a>(pane: &str, clients: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+/// Capture the process ID with the tty to reject a later attachment reusing that tty.
+struct Client<'a> {
+    tty: &'a str,
+    pid: u32,
+}
+
+/// Snapshot interactive, writable clients from this user with this pane active.
+fn eligible_clients<'a>(pane: &str, clients: impl Iterator<Item = &'a str>) -> Vec<Client<'a>> {
     let uid = Uid::current().to_string();
-    let mut clients = clients.filter_map(|line| {
-        let mut fields = line.splitn(5, '|');
-        let active = fields.next()?;
-        if fields.next()? != "0" || fields.next()? != "0" {
-            return None;
-        }
-        let owner = fields.next()?;
-        let tty = fields.next()?;
-        // Older tmux versions do not expose client_uid and restrict access to the server owner.
-        (active == pane && (owner.is_empty() || owner == uid) && is_tty_path(tty)).then_some(tty)
-    });
-    let client = clients.next()?;
-    clients.next().is_none().then_some(client)
+    clients
+        .filter_map(|line| {
+            let mut fields = line.splitn(7, '|');
+            let active = fields.next()?;
+            if fields.next()? != "0" || fields.next()? != "0" {
+                return None;
+            }
+            let owner = fields.next()?;
+            let pid = fields.next()?.parse().ok()?;
+            let tty = fields.next()?;
+            // tmux reports the window's shared pane even for clients with independent focus.
+            if fields
+                .next()?
+                .split(',')
+                .any(|flag| matches!(flag, "active-pane" | "suspended"))
+            {
+                return None;
+            }
+            (active == pane && owner == uid && is_tty_path(tty)).then_some(Client { tty, pid })
+        })
+        .collect()
 }
 
 /// Check policy and client routing inside the server immediately before loading the selection.
@@ -114,50 +179,76 @@ fn send(
     socket: &Path,
     pane: &str,
     pane_tty: &str,
-    client: &str,
+    client: Client<'_>,
     transfer: &ClipboardTransfer,
     deadline: Instant,
     interrupted: &impl Fn() -> bool,
-) -> Option<ClipboardWrite> {
+) -> Result<(), Failure> {
     // Resolve policy and the client's pane again at admission, before tmux reads the spool.
     // A session named after the client tty would shadow the client in pane lookup.
     let same_pane = format!("#{{&&:#{{==:#{{pane_id}},{pane}}},#{{==:#{{pane_tty}},{pane_tty}}}}}");
-    let policy = format!("#{{&&:#{{==:#{{set-clipboard}},external}},#{{==:#{{N/s:{client}}},0}}}}");
-    let allowed = format!("#{{&&:{policy},{same_pane}}}");
+    let Client { tty, pid } = client;
+    let policy = format!("#{{&&:#{{==:#{{set-clipboard}},external}},#{{==:#{{N/s:{tty}}},0}}}}");
+    // L iterates all tmux clients. Compare identity and permissions on the same client.
+    let identity = format!("#{{&&:#{{==:#{{client_tty}},{tty}}},#{{==:#{{client_pid}},{pid}}}}}");
+    let writable = "#{&&:#{==:#{client_readonly},0},#{==:#{client_control_mode},0}}";
+    let shared_focus = "#{==:#{m:*#,active-pane#,*,#,#{client_flags}#,},0}";
+    let awake = "#{==:#{m:*#,suspended#,*,#,#{client_flags}#,},0}";
+    let uid = Uid::current();
+    let owner = format!("#{{==:#{{client_uid}},{uid}}}");
+    let allowed_client =
+        format!("#{{&&:{writable},#{{&&:{shared_focus},#{{&&:{awake},{owner}}}}}}}");
+    let eligible = format!("#{{L:#{{?#{{&&:{identity},{allowed_client}}},1,}}}}");
+    let allowed = format!("#{{&&:{policy},#{{&&:{same_pane},#{{==:{eligible},1}}}}}}");
     // Use a named buffer so the handoff does not evict automatic buffers from tmux history.
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .ok()?
+        .map_err(|_| Failure::Command)?
         .as_nanos();
     let buffer = format!(
         "ede-clipboard-{}-{}-{time}",
         std::process::id(),
         transfer.sequence
     );
-    let handoff = format!("load-buffer -w -t {client} -b {buffer} - ; delete-buffer -b {buffer}");
+    let handoff = format!("load-buffer -w -t {tty} -b {buffer} - ; delete-buffer -b {buffer}");
     let mut command = command(socket);
     command
         .args([
             "if-shell",
             "-F",
             "-t",
-            &format!("{client}:"),
+            &format!("{tty}:"),
             &allowed,
             &handoff,
             "display-message -p rejected",
         ])
         // Keep selection text out of command arguments and tmux's command log.
-        .stdin(transfer.spool.input_file().ok()?);
+        .stdin(transfer.spool.input_file().map_err(|_| Failure::Command)?);
     let child = transfer
         .admit(|| {
-            if interrupted() || Instant::now() >= deadline || !foreground(pane_tty) {
+            if interrupted() || !foreground(pane_tty) {
                 return Err(io::ErrorKind::Interrupted.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             command.spawn()
         })
-        .ok()?;
-    let output = wait(child, deadline, interrupted).ok()?;
-    output.is_empty().then_some(ClipboardWrite::Sent)
+        .map_err(classify)?;
+    let output = wait(child, deadline, interrupted)?;
+    if output.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Rejected)
+    }
+}
+
+fn classify(error: io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::TimedOut => Failure::Timeout,
+        io::ErrorKind::Interrupted | io::ErrorKind::PermissionDenied => Failure::Interrupted,
+        _ => Failure::Command,
+    }
 }
 
 /// tmux yields OS tty paths. Restrict characters before inserting one into a command.
@@ -194,7 +285,7 @@ fn wait(
     mut child: Child,
     deadline: Instant,
     interrupted: &impl Fn() -> bool,
-) -> io::Result<String> {
+) -> Result<String, Failure> {
     let result = (|| {
         loop {
             if let Some(status) = child.try_wait()? {
@@ -210,8 +301,11 @@ fn wait(
                 }
                 return Ok(output);
             }
-            if interrupted() || Instant::now() >= deadline {
+            if interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -220,12 +314,30 @@ fn wait(
         let _ = child.kill();
         let _ = child.wait();
     }
-    result
+    result.map_err(classify)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::supports_load_buffer;
+    use super::*;
+
+    #[test]
+    fn discovery_requires_same_owner_shared_focus_and_writable_client() {
+        let uid = Uid::current();
+        let other = u64::from(uid.as_raw()) + 1;
+        let rows = format!(
+            "%1|0|0|{uid}|123|/dev/pts/1|attached\n\
+             %1|0|0||124|/dev/pts/2|attached\n\
+             %1|0|0|{other}|125|/dev/pts/3|attached\n\
+             %1|0|0|{uid}|126|/dev/pts/4|attached,active-pane\n\
+             %1|1|0|{uid}|127|/dev/pts/5|attached,read-only\n\
+             %1|0|1|{uid}|128|/dev/pts/6|attached,control-mode\n\
+             %2|0|0|{uid}|129|/dev/pts/7|attached"
+        );
+        let clients = eligible_clients("%1", rows.lines());
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].pid, 123);
+    }
 
     #[test]
     fn clipboard_command_requires_tmux_3_4_or_later() {

@@ -14,7 +14,7 @@ mod values;
 pub(crate) use file::Base;
 pub(crate) use keys::{Chord, Context};
 pub(crate) use service::{SaveState, Service, Update};
-pub(crate) use values::{ClipboardMode, Scalar, SyntaxLimits, Values};
+pub(crate) use values::{ClipboardMode, ClipboardUnit, Scalar, SyntaxLimits, Values};
 
 /// An indivisible set of effective settings plus the explicit overrides used by the UI.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

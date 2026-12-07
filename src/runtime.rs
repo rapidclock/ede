@@ -124,8 +124,11 @@ impl Host for TerminalHost<'_> {
         self.session.set_mouse(enabled)
     }
     fn clipboard(&mut self, transfer: &ClipboardTransfer) -> ClipboardWrite {
-        self.session
-            .clipboard(transfer, || self.signals.output_interrupted())
+        self.session.clipboard(
+            transfer,
+            || self.signals.output_interrupted(),
+            || self.signals.terminating(),
+        )
     }
     /// Invalidate Ratatui's previous buffer following re-entry.
     fn clear(&mut self) -> io::Result<()> {
@@ -455,10 +458,25 @@ fn deliver_clipboard(
         return ClipboardWrite::Unavailable;
     }
     let outcome = host.clipboard(&transfer);
+    let retained = if transfer.cut {
+        crate::editor::CUT_INTERNALLY
+    } else {
+        crate::editor::COPIED_INTERNALLY
+    };
     let message = match outcome {
-        ClipboardWrite::Sent => "Terminal copy sent | unconfirmed",
-        ClipboardWrite::Unavailable if transfer.cut => "Cut internally | system write failed",
-        ClipboardWrite::Unavailable => "Copied internally | system write failed",
+        ClipboardWrite::Sent => "Terminal copy sent | unconfirmed".into(),
+        ClipboardWrite::Unavailable => format!("{retained} | Terminal write failed"),
+        ClipboardWrite::TmuxFailed(failure) => format!("{retained} | {}", failure.message()),
+        ClipboardWrite::TmuxPartial {
+            sent,
+            total,
+            failure,
+        } => {
+            format!(
+                "{retained} | tmux sent {sent}/{total} | {}",
+                failure.message()
+            )
+        }
         ClipboardWrite::Lost => return outcome,
     };
     app.report_clipboard(transfer.sequence, message);
@@ -908,6 +926,10 @@ mod tests {
 
         // The worker can finish these during a readiness wait before the first
         // nonblocking tty write. No copy has reached the fake tty yet.
+        let mut settings = crate::settings::Values::default();
+        settings.set(crate::settings::Scalar::RemoteCopyLimit, Some(8));
+        settings.remote_copy_unit = Some(crate::settings::ClipboardUnit::Kb);
+        assert!(editor.submit(Action::ApplySettings(settings, 1)));
         assert!(editor.submit(Action::Insert("n".repeat(8193))));
         assert!(editor.submit(Action::Command(Command::SelectAll)));
         assert!(editor.submit(Action::Clipboard {
@@ -915,7 +937,7 @@ mod tests {
             system: epoch
         }));
         let new_screen = ack(&editor);
-        assert!(new_screen.message.contains("system limit 8 KiB"));
+        assert!(new_screen.message.contains("Over 8 KB limit"));
         assert!(editor.take_clipboard(new_screen.acknowledged).is_none());
 
         assert_eq!(
@@ -941,8 +963,8 @@ mod tests {
             epoch: app.system_clipboard_epoch().unwrap(),
             cut: false,
             sequence: 11,
-            frame: b"test frame".to_vec(),
-            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
+            spool: test_spool(b"test frame"),
+            settings: crate::settings::Values::default(),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -978,8 +1000,8 @@ mod tests {
             epoch,
             cut: false,
             sequence: 0,
-            frame: b"pending".to_vec(),
-            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
+            spool: test_spool(b"pending"),
+            settings: crate::settings::Values::default(),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -1001,8 +1023,8 @@ mod tests {
             epoch: app.system_clipboard_epoch().unwrap(),
             cut: false,
             sequence: 0,
-            frame: b"new".to_vec(),
-            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
+            spool: test_spool(b"new"),
+            settings: crate::settings::Values::default(),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -1028,8 +1050,8 @@ mod tests {
             epoch: app.system_clipboard_epoch().unwrap(),
             cut: false,
             sequence: 0,
-            frame: b"still delivered".to_vec(),
-            spool: std::sync::Arc::new(crate::spool::Spool::new().unwrap()),
+            spool: test_spool(b"still delivered"),
+            settings: crate::settings::Values::default(),
             generation: 0,
             authority: std::sync::Arc::default(),
         };
@@ -1199,10 +1221,19 @@ mod tests {
         }
     }
 
+    /// Stage test bytes through the same disk-backed interface as the editor.
+    fn test_spool(bytes: &[u8]) -> std::sync::Arc<crate::spool::Spool> {
+        let mut spool = crate::spool::Spool::new().unwrap();
+        spool.append(bytes).unwrap();
+        std::sync::Arc::new(spool)
+    }
+
     impl Host for Fake {
         fn clipboard(&mut self, transfer: &ClipboardTransfer) -> ClipboardWrite {
             match transfer.admit(|| {
-                self.clipboard_frames.push(transfer.frame.clone());
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut transfer.spool.reader(), &mut bytes)?;
+                self.clipboard_frames.push(bytes);
                 Ok(())
             }) {
                 Ok(_) => ClipboardWrite::Sent,

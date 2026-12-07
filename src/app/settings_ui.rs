@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::document::Newline;
-use crate::settings::{Base, Chord, Revision, SaveState, Scalar, Update};
+use crate::settings::{Base, Chord, ClipboardUnit, Revision, SaveState, Scalar, Update};
 use unicode_width::UnicodeWidthStr;
 
 mod shortcuts;
@@ -11,7 +11,20 @@ use shortcuts::{Category, command_label};
 
 const EDITOR_ROW: usize = Scalar::FindMatchRows as usize;
 pub(crate) const FIND_MATCH_ROWS: usize = EDITOR_ROW + 1;
-const GENERAL_ROWS: usize = FIND_MATCH_ROWS + 1;
+const COPY_SIZE: usize = FIND_MATCH_ROWS + 1;
+const TMUX_TIMEOUT: usize = COPY_SIZE + 1;
+const TMUX_COPY_ALL: usize = TMUX_TIMEOUT + 1;
+const GENERAL_ROWS: usize = TMUX_COPY_ALL + 1;
+
+/// Map editable numeric rows to the fields in the settings schema.
+fn row_scalar(row: usize) -> Option<Scalar> {
+    match row {
+        0..EDITOR_ROW => Scalar::ALL.get(row).copied(),
+        COPY_SIZE => Some(Scalar::RemoteCopyLimit),
+        TMUX_TIMEOUT => Some(Scalar::TmuxTimeout),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
@@ -30,6 +43,7 @@ enum Confirmation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
     List,
+    UnitPicker(ClipboardUnit),
     Binding,
     Edit(Operation),
     Capture(Operation),
@@ -44,23 +58,28 @@ pub(crate) enum Section {
     Recovery,
     Highlighting,
     Editor,
+    Clipboard,
     Keyboard,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Recovery,
         Self::Highlighting,
         Self::Editor,
+        Self::Clipboard,
         Self::Keyboard,
     ];
 
     pub(crate) const fn label(self, compact: bool) -> &'static str {
         match (self, compact) {
-            (Self::Recovery, _) => "Recovery",
+            (Self::Recovery, true) => "Rec",
+            (Self::Recovery, false) => "Recovery",
             (Self::Highlighting, true) => "Limits",
             (Self::Highlighting, false) => "Highlighting Limits",
             (Self::Editor, _) => "Editor",
+            (Self::Clipboard, true) => "Clip",
+            (Self::Clipboard, false) => "Clipboard",
             (Self::Keyboard, true) => "Keys",
             (Self::Keyboard, false) => "Keyboard Shortcuts",
         }
@@ -247,7 +266,17 @@ impl Draft {
                 self.revision.values.default_line_ending().label()
             );
         }
-        let scalar = Scalar::ALL[index];
+        if index == TMUX_COPY_ALL {
+            return format!(
+                "Copy to all tmux clients · {}",
+                if self.revision.values.tmux_copy_all.unwrap_or_default() {
+                    "On"
+                } else {
+                    "Off"
+                }
+            );
+        }
+        let scalar = row_scalar(index).expect("numeric setting row");
         let source = if self.revision.values.override_value(scalar).is_some() {
             "override"
         } else {
@@ -258,6 +287,66 @@ impl Draft {
             scalar.label(),
             self.revision.values.get(scalar)
         )
+    }
+
+    /// Describe the two controls belonging to one clipboard quantity.
+    pub(crate) fn clipboard_quantity(&self, row: usize) -> Option<(Scalar, u64, ClipboardUnit)> {
+        let values = self.revision.values;
+        let (scalar, unit) = match row {
+            COPY_SIZE => (Scalar::RemoteCopyLimit, values.copy_unit()),
+            TMUX_TIMEOUT => (Scalar::TmuxTimeout, values.timeout_unit()),
+            _ => return None,
+        };
+        Some((scalar, values.get(scalar), unit))
+    }
+
+    /// Return the anchor row and all options when a unit dropdown is open.
+    pub(crate) fn unit_picker(&self) -> Option<(usize, &'static [ClipboardUnit])> {
+        if !matches!(self.page, Page::UnitPicker(_)) {
+            return None;
+        }
+        let units = match self.selected {
+            COPY_SIZE => &ClipboardUnit::SIZE[..],
+            TMUX_TIMEOUT => &ClipboardUnit::TIME[..],
+            _ => return None,
+        };
+        Some((self.selected, units))
+    }
+
+    /// Apply the chosen unit if the resulting size or duration fits.
+    fn apply_clipboard_unit(&mut self, unit: ClipboardUnit) {
+        let mut values = self.revision.values;
+        match self.selected {
+            COPY_SIZE => {
+                values.remote_copy_unit = if unit == self.original.values.copy_unit() {
+                    self.original.values.remote_copy_unit
+                } else {
+                    Some(unit)
+                };
+            }
+            TMUX_TIMEOUT => {
+                values.tmux_timeout_unit = if unit == self.original.values.timeout_unit() {
+                    self.original.values.tmux_timeout_unit
+                } else {
+                    Some(unit)
+                };
+            }
+            _ => unreachable!("clipboard unit row"),
+        }
+        self.feedback = match values.validate_clipboard() {
+            Ok(()) => {
+                self.revision.values = values;
+                None
+            }
+            Err(error) => Some(error),
+        };
+    }
+
+    /// Toggle sharing in the draft and explain the effect when enabling it.
+    fn toggle_tmux_sharing(&mut self) {
+        let enabled = !self.revision.values.tmux_copy_all.unwrap_or_default();
+        self.revision.values.tmux_copy_all = Some(enabled);
+        self.feedback = enabled.then(|| "Shares copied text with other attached computers".into());
     }
 
     /// Current draft height for the Find match list in either mode.
@@ -359,7 +448,8 @@ impl Draft {
         match self.selected {
             0 => Section::Recovery,
             1..EDITOR_ROW => Section::Highlighting,
-            EDITOR_ROW..GENERAL_ROWS => Section::Editor,
+            EDITOR_ROW..COPY_SIZE => Section::Editor,
+            COPY_SIZE..GENERAL_ROWS => Section::Clipboard,
             _ => Section::Keyboard,
         }
     }
@@ -368,13 +458,14 @@ impl Draft {
         match section {
             Section::Recovery => 0..1,
             Section::Highlighting => 1..EDITOR_ROW,
-            Section::Editor => EDITOR_ROW..GENERAL_ROWS,
+            Section::Editor => EDITOR_ROW..COPY_SIZE,
+            Section::Clipboard => COPY_SIZE..GENERAL_ROWS,
             Section::Keyboard => GENERAL_ROWS..self.count(),
         }
     }
 
     pub(crate) fn show_sections(&self) -> bool {
-        self.page == Page::List || self.inline_scalar().is_some()
+        matches!(self.page, Page::List | Page::UnitPicker(_)) || self.inline_scalar().is_some()
     }
 
     pub(crate) fn show_utilities(&self) -> bool {
@@ -527,7 +618,7 @@ impl Draft {
 
     pub(crate) fn lines(&self, settings: &settings::Service) -> Vec<(u16, String)> {
         match self.page {
-            Page::List => Vec::new(),
+            Page::List | Page::UnitPicker(_) => Vec::new(),
             Page::Binding => {
                 let row = &self.revision.map.rows[self.index()];
                 let value = row.keys().get(self.chord).map_or_else(
@@ -670,7 +761,10 @@ impl Draft {
                     .validate(self.field.parse().ok())
                     .map_err(|_| format!("Enter a whole number from 1 to {}", scalar.maximum()))?;
                 if value != self.revision.values.get(scalar) {
-                    self.revision.values.set(scalar, Some(value));
+                    let mut values = self.revision.values;
+                    values.set(scalar, Some(value));
+                    values.validate_clipboard()?;
+                    self.revision.values = values;
                 }
                 Ok(Page::List)
             }
@@ -691,6 +785,7 @@ impl Draft {
         use Button as B;
         match self.page {
             Page::List => Control::SettingsRow(self.selected),
+            Page::UnitPicker(unit) => Control::SettingsUnit(unit),
             Page::Edit(_) => Control::SettingsField,
             Page::Confirm(_) => Control::SettingsButton(B::KeepEditing),
             Page::Preview(..) => Control::SettingsButton(B::DiscardCapture),
@@ -846,6 +941,10 @@ impl AppState {
     ) -> Option<Intent> {
         use Button as B;
         let draft = self.settings_ui.as_ref()?;
+        if let Page::UnitPicker(current) = draft.page {
+            self.settings_unit_command(command, current, layout);
+            return None;
+        }
         if command == Command::Cancel {
             if layout.overlay.is_some() && !self.cancel_receiving_paste() {
                 self.settings_back(layout);
@@ -861,12 +960,27 @@ impl AppState {
                     draft.section(),
                     draft.shortcut_group(),
                     draft.focus(),
+                    draft.selected,
                 );
                 self.dirty = true;
                 return None;
             }
             Command::Move(movement, _) => {
                 let compact = area.width < crate::ui::SETTINGS_SPLIT_WIDTH;
+                let unit = Control::SettingsUnitButton(draft.selected);
+                let row = Control::SettingsRow(draft.selected);
+                if draft.page == Page::List && layout.contains(unit) {
+                    let next = match (self.focus, movement) {
+                        (Some(current), Movement::Right) if current == row => Some(unit),
+                        (Some(current), Movement::Left) if current == unit => Some(row),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        self.focus = Some(next);
+                        self.dirty = true;
+                        return None;
+                    }
+                }
                 if self.focus == Some(Control::SettingsRow(FIND_MATCH_ROWS))
                     && matches!(movement, Movement::Left | Movement::Right)
                 {
@@ -961,6 +1075,10 @@ impl AppState {
                     self.settings_row(row, layout);
                     return None;
                 }
+                Some(Control::SettingsUnitButton(row)) => {
+                    self.open_settings_unit_picker(row, layout);
+                    return None;
+                }
                 Some(Control::SettingsSection(section))
                     if layout.contains(Control::SettingsSection(section)) =>
                 {
@@ -1024,6 +1142,99 @@ impl AppState {
             }
             self.capture = None;
             self.dirty = true;
+        }
+    }
+
+    /// The open dropdown owns keyboard input until a selection or dismissal.
+    fn settings_unit_command(
+        &mut self,
+        command: Command,
+        current: ClipboardUnit,
+        layout: &LayoutSnapshot,
+    ) {
+        let Some((_, units)) = self
+            .settings_ui
+            .as_ref()
+            .and_then(|draft| draft.unit_picker())
+        else {
+            return;
+        };
+        match command {
+            Command::Cancel => {
+                self.dismiss_settings_unit_picker();
+            }
+            Command::Activate | Command::Newline | Command::AcceptSetting => {
+                self.choose_settings_unit(current, layout);
+            }
+            Command::Move(movement, _) if layout.overlay.is_some() => {
+                let index = units.iter().position(|unit| *unit == current).unwrap();
+                let next = match movement {
+                    Movement::Up => index.saturating_sub(1),
+                    Movement::Down => (index + 1).min(units.len() - 1),
+                    Movement::Home | Movement::Start => 0,
+                    Movement::End | Movement::Finish => units.len() - 1,
+                    _ => return,
+                };
+                self.switch_settings(Page::UnitPicker(units[next]));
+            }
+            _ => {}
+        }
+    }
+
+    /// Open the unit control on a quantity row, validating any in-progress numeric edit.
+    pub(super) fn open_settings_unit_picker(&mut self, row: usize, layout: &LayoutSnapshot) {
+        let Some(draft) = self.settings_ui.as_mut() else {
+            return;
+        };
+        if self.config_location.user_directory().is_none()
+            || !layout.contains(Control::SettingsUnitButton(row))
+            || !matches!(draft.page, Page::List | Page::Edit(Operation::Scalar(_)))
+        {
+            return;
+        }
+        if draft.inline_scalar().is_some() {
+            self.focus = Some(Control::SettingsField);
+            self.dirty = true;
+            if self.field_paste.is_some() {
+                return;
+            }
+            if let Err(error) = draft.accept_field() {
+                draft.feedback = Some(error);
+                return;
+            }
+        }
+        if let Some((_, _, unit)) = draft.clipboard_quantity(row) {
+            draft.selected = row;
+            draft.feedback = None;
+            self.switch_settings(Page::UnitPicker(unit));
+        }
+    }
+
+    /// Apply a visible dropdown option and return focus to its anchor.
+    pub(super) fn choose_settings_unit(&mut self, unit: ClipboardUnit, layout: &LayoutSnapshot) {
+        if let Some(draft) = self.settings_ui.as_mut()
+            && draft
+                .unit_picker()
+                .is_some_and(|(_, units)| units.contains(&unit))
+            && layout.contains(Control::SettingsUnit(unit))
+        {
+            draft.apply_clipboard_unit(unit);
+            self.dismiss_settings_unit_picker();
+        }
+    }
+
+    /// Close just the dropdown when input dismisses it.
+    pub(super) fn dismiss_settings_unit_picker(&mut self) -> bool {
+        if let Some((row, _)) = self
+            .settings_ui
+            .as_ref()
+            .and_then(|draft| draft.unit_picker())
+        {
+            self.switch_settings(Page::List);
+            self.focus = Some(Control::SettingsUnitButton(row));
+            true
+        } else {
+            false
         }
     }
 
@@ -1156,7 +1367,9 @@ impl AppState {
         match draft.page {
             Page::List if !draft.dirty() => self.close_settings(),
             Page::List => self.settings_button(Button::Exit, layout),
-            Page::Binding | Page::Edit(Operation::Scalar(_)) => self.switch_settings(Page::List),
+            Page::Binding | Page::UnitPicker(_) | Page::Edit(Operation::Scalar(_)) => {
+                self.switch_settings(Page::List)
+            }
             Page::Edit(_) => self.switch_settings(Page::Binding),
             Page::Capture(operation) | Page::Preview(operation, _) => {
                 self.switch_settings(Page::Edit(operation))
@@ -1222,7 +1435,12 @@ impl AppState {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
-                } else if let Some(scalar) = Scalar::ALL.get(draft.selected).copied() {
+                } else if draft.selected == TMUX_COPY_ALL {
+                    if writable {
+                        draft.toggle_tmux_sharing();
+                    }
+                    self.switch_settings(Page::List);
+                } else if let Some(scalar) = row_scalar(draft.selected) {
                     if writable {
                         draft.field = draft.revision.values.get(scalar).to_string();
                         draft.feedback = None;
@@ -1346,6 +1564,7 @@ impl AppState {
                 _ => {}
             }
             draft.revision.map.revalidate()?;
+            draft.revision.values.validate_clipboard()?;
             let base = draft
                 .base
                 .clone()
