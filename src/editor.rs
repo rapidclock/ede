@@ -74,8 +74,8 @@ pub(crate) struct ClipboardTransfer {
     pub epoch: u64,
     pub cut: bool,
     pub sequence: u64,
-    pub frame: Vec<u8>,
     pub spool: Arc<Spool>,
+    pub settings: crate::settings::Values,
     pub generation: u64,
     pub authority: Arc<Mutex<u64>>,
 }
@@ -98,7 +98,6 @@ impl ClipboardTransfer {
     }
 }
 
-const SYSTEM_CLIPBOARD_LIMIT: u64 = 8 * 1024;
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
@@ -893,6 +892,7 @@ struct Coordinator {
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
+    clipboard_settings: crate::settings::Values,
     export: Option<streams::Export>,
 }
 /// Text or staged bytes to insert in one replacement.
@@ -958,6 +958,7 @@ impl Coordinator {
             quit_ready: false,
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
+            clipboard_settings: crate::settings::Values::default(),
             export: None,
         }
     }
@@ -1547,6 +1548,7 @@ impl Coordinator {
         if let Action::ApplySettings(values, generation) = action {
             self.settings_generation = generation;
             self.default_line_ending = values.default_line_ending();
+            self.clipboard_settings = values;
             if let Some(retention) = &mut self.retention {
                 retention.set_interval(Instant::now(), values.checkpoint());
             }
@@ -2022,8 +2024,8 @@ mod tests {
             epoch: 0,
             cut: false,
             sequence: 1,
-            frame: b"first frame".to_vec(),
             spool: Arc::new(Spool::new().unwrap()),
+            settings: crate::settings::Values::default(),
             generation: 1,
             authority: authority.clone(),
         };
@@ -2033,7 +2035,7 @@ mod tests {
             transfer.admit(|| {
                 entered.send(()).unwrap();
                 held.recv_timeout(Duration::from_secs(5)).unwrap();
-                Ok(transfer.frame.len())
+                Ok(11)
             })
         });
         reached.recv_timeout(Duration::from_secs(5)).unwrap();

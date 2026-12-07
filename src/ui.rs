@@ -1013,9 +1013,12 @@ fn settings_body(overlay: Rect, draft: &settings_ui::Draft) -> Rect {
 /// Leave room for one shortcut below the group selector and headings at 40×8.
 fn settings_utilities(overlay: Rect, draft: &settings_ui::Draft) -> bool {
     draft.show_utilities()
-        && (draft.shortcut_group().is_none()
-            || overlay.width >= SETTINGS_SPLIT_WIDTH
-            || overlay.height > 7)
+        && if overlay.width >= SETTINGS_SPLIT_WIDTH {
+            // At minimum height the last section shares the action row.
+            overlay.height > settings_ui::Section::ALL.len() as u16 + 2
+        } else {
+            draft.shortcut_group().is_none() || overlay.height > 7
+        }
 }
 
 /// Account for group selectors, column headings, and any utility row.
@@ -1509,6 +1512,10 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                         .into(),
                     "Config clipboard.mode = \"internal\" keeps editor Copy and Cut private."
                         .into(),
+                    "Settings → Clipboard sets the remote copy limit and tmux timeout.".into(),
+                    "Several tmux clients? Detach the extras or enable Copy to all tmux clients."
+                        .into(),
+                    "Sharing can copy text to other computers with this pane active.".into(),
                     format!("{actions} opens Actions. Left/Right switches columns."),
                     "Mouse capture is under Actions → Settings.".into(),
                     "Click outside a pane to dismiss it. Confirmations need a choice.".into(),

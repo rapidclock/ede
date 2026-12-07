@@ -72,7 +72,42 @@ pub(crate) struct UnixTerminal {
 pub(crate) enum ClipboardWrite {
     Sent,
     Unavailable,
+    TmuxFailed(TmuxClipboardFailure),
+    TmuxPartial {
+        sent: usize,
+        total: usize,
+        failure: TmuxClipboardFailure,
+    },
     Lost,
+}
+
+/// Why a targeted tmux handoff could not be completed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TmuxClipboardFailure {
+    Multiple(usize),
+    NoClient,
+    Disabled,
+    Timeout,
+    Rejected,
+    Command,
+    Interrupted,
+}
+
+impl TmuxClipboardFailure {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Multiple(count) => format!(
+                "{count} tmux clients | Detach {} or enable sharing in Clipboard Settings",
+                if count == 2 { "one" } else { "all but one" }
+            ),
+            Self::NoClient => "No writable tmux client | Focus this pane".into(),
+            Self::Disabled => "tmux clipboard is off | Check set-clipboard".into(),
+            Self::Timeout => "tmux timed out | Check clipboard before retrying".into(),
+            Self::Rejected => "tmux clipboard target changed | Check clients and settings".into(),
+            Self::Command => "tmux clipboard command failed".into(),
+            Self::Interrupted => "tmux clipboard request interrupted".into(),
+        }
+    }
 }
 
 impl UnixTerminal {
@@ -139,18 +174,56 @@ impl UnixTerminal {
 
 /// Keep the complete frame under one output owner, including short writes.
 fn clipboard_frame(
-    frame: &[u8],
+    send: impl FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()>,
     mut write: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> ClipboardWrite {
-    let mut written = 0;
-    while written < frame.len() {
-        match write(&frame[written..]) {
-            Ok(count) if count != 0 => written += count,
-            _ if written == 0 => return ClipboardWrite::Unavailable,
-            _ => return ClipboardWrite::Lost,
+    let mut started = false;
+    let sent = send(&mut |mut bytes| {
+        while !bytes.is_empty() {
+            let count = write(bytes)?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            started = true;
+            bytes = &bytes[count..];
         }
+        Ok(())
+    });
+    match sent {
+        Ok(()) => ClipboardWrite::Sent,
+        Err(_) if started => ClipboardWrite::Lost,
+        Err(_) => ClipboardWrite::Unavailable,
     }
-    ClipboardWrite::Sent
+}
+
+/// Encode one OSC 52 frame without materializing the selection or frame in memory.
+fn send_osc52(
+    spool: &crate::spool::Spool,
+    send: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::Read;
+
+    // Encode complete groups until the last block, so padding occurs only at the end.
+    let mut input = [0; 12 * 1024];
+    let mut encoded = [0; 16 * 1024];
+    let mut reader = spool.reader();
+    let mut remaining = spool.len;
+    let mut first = true;
+    while remaining > 0 {
+        let count = remaining.min(input.len() as u64) as usize;
+        reader.read_exact(&mut input[..count])?;
+        let produced = STANDARD
+            .encode_slice(&input[..count], &mut encoded)
+            .map_err(io::Error::other)?;
+        if first {
+            send(b"\x1b]52;c;")?;
+            first = false;
+        }
+        send(&encoded[..produced])?;
+        remaining -= count as u64;
+    }
+    send(b"\x1b\\")
 }
 
 /// Output destination shared by terminal commands and the rendering backend.
@@ -270,11 +343,12 @@ pub(crate) struct TerminalSession<D: TerminalDriver> {
 }
 
 impl TerminalSession<UnixTerminal> {
-    /// Send a prepared frame between renders, with a finite tty output deadline.
+    /// Send a copy between renders, with bounded buffering and a tty output deadline.
     pub(crate) fn clipboard(
         &mut self,
         transfer: &crate::editor::ClipboardTransfer,
         interrupted: impl Fn() -> bool,
+        terminating: impl Fn() -> bool,
     ) -> ClipboardWrite {
         let Ok(mut tty) = self.driver.clipboard_output() else {
             return ClipboardWrite::Unavailable;
@@ -283,47 +357,57 @@ impl TerminalSession<UnixTerminal> {
             return outcome;
         }
         let mut deadline = Instant::now() + Duration::from_millis(25);
+        let mut finish_by = None;
         let mut started = false;
-        self.write_clipboard(&transfer.frame, |remaining| {
-            while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-                let result = if started {
-                    tty.write(remaining)
-                } else if interrupted() || tcgetpgrp(&tty) != Ok(getpgrp()) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                } else {
-                    transfer.admit(|| tty.write(remaining))
-                };
-                match result {
-                    Ok(count) if count > 0 && !started => {
-                        // Before admission we can skip a busy tty. After a short write,
-                        // the client needs time to drain the frame before output resumes.
-                        started = true;
-                        deadline = Instant::now() + Duration::from_secs(1);
-                        return Ok(count);
+        self.write_clipboard(
+            |send| send_osc52(&transfer.spool, send),
+            |remaining| {
+                while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                    if terminating() || (!started && interrupted()) {
+                        return Err(io::ErrorKind::Interrupted.into());
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
-                        let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::ZERO);
-                        match poll(&mut fd, timeout) {
-                            Ok(0) => break,
-                            Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
-                            Err(error) => return Err(error.into()),
+                    let result = if started {
+                        tty.write(remaining)
+                    } else if tcgetpgrp(&tty) != Ok(getpgrp()) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    } else {
+                        transfer.admit(|| tty.write(remaining))
+                    };
+                    match result {
+                        Ok(count) if count > 0 => {
+                            // Before admission we can skip a busy tty. After a short write,
+                            // the client needs time to drain the frame before output resumes.
+                            started = true;
+                            let now = Instant::now();
+                            let finish_by = *finish_by.get_or_insert(now + Duration::from_secs(10));
+                            deadline = (now + Duration::from_secs(1)).min(finish_by);
+                            return Ok(count);
                         }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
+                            let interval = wait.min(Duration::from_millis(25));
+                            let timeout =
+                                PollTimeout::try_from(interval).unwrap_or(PollTimeout::ZERO);
+                            match poll(&mut fd, timeout) {
+                                Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        result => return result,
                     }
-                    result => return result,
                 }
-            }
-            Err(io::Error::from(io::ErrorKind::TimedOut))
-        })
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            },
+        )
     }
 
     fn write_clipboard(
         &mut self,
-        frame: &[u8],
+        send: impl FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()>,
         write: impl FnMut(&[u8]) -> io::Result<usize>,
     ) -> ClipboardWrite {
-        let outcome = clipboard_frame(frame, write);
+        let outcome = clipboard_frame(send, write);
         if outcome == ClipboardWrite::Lost {
             // The client may still be parsing OSC. Restore termios, but send no more frames.
             self.driver.output_lost.set(true);
@@ -506,9 +590,14 @@ impl Signals {
 
     /// Defer an unstarted clipboard frame to terminal lifecycle requests.
     pub(crate) fn output_interrupted(&self) -> bool {
-        self.termination.load(Ordering::Relaxed) != 0
+        self.terminating()
             || self.suspend.load(Ordering::Relaxed)
             || self.continued.load(Ordering::Relaxed)
+    }
+
+    /// Check termination without consuming the signal needed for exit status.
+    pub(crate) fn terminating(&self) -> bool {
+        self.termination.load(Ordering::Relaxed) != 0
     }
 
     /// Take a requested job-control suspension.
@@ -542,6 +631,39 @@ mod tests {
 
     /// A partial OSC cannot be followed by cursor cleanup, redraw, or late tty writes.
     #[test]
+    fn osc52_streams_one_exact_frame_with_bounded_chunks() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let chunk = "界🙂abc\n".repeat(1_501);
+        let mut spool = crate::spool::Spool::new().unwrap();
+        for _ in 0..32 {
+            spool.append(chunk.as_bytes()).unwrap();
+        }
+        spool.append(b"!").unwrap();
+        let mut frame = Vec::new();
+        assert_eq!(
+            clipboard_frame(
+                |send| send_osc52(&spool, send),
+                |bytes| {
+                    assert!(bytes.len() <= 16 * 1024);
+                    let count = bytes.len().min(777);
+                    frame.extend_from_slice(&bytes[..count]);
+                    Ok(count)
+                },
+            ),
+            ClipboardWrite::Sent
+        );
+        let payload = frame
+            .strip_prefix(b"\x1b]52;c;")
+            .unwrap()
+            .strip_suffix(b"\x1b\\")
+            .unwrap();
+        let mut expected = chunk.repeat(32);
+        expected.push('!');
+        assert_eq!(STANDARD.decode(payload).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
     fn incomplete_clipboard_frame_poisoned_output_includes_renderer_drop() {
         use ratatui::{Terminal, backend::CrosstermBackend};
         use std::os::unix::fs::FileExt;
@@ -562,13 +684,16 @@ mod tests {
         .unwrap();
         renderer.hide_cursor().unwrap();
         assert_eq!(
-            session.write_clipboard(b"\x1b]52;c;YWJj\x1b\\", |bytes| {
-                if bytes.starts_with(b"\x1b]52;") {
-                    writer.write(&bytes[..5])
-                } else {
-                    Err(io::ErrorKind::BrokenPipe.into())
+            session.write_clipboard(
+                |send| send(b"\x1b]52;c;YWJj\x1b\\"),
+                |bytes| {
+                    if bytes.starts_with(b"\x1b]52;") {
+                        writer.write(&bytes[..5])
+                    } else {
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
                 }
-            }),
+            ),
             ClipboardWrite::Lost
         );
         let written = sink.metadata().unwrap().len();

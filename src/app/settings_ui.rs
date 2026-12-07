@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::document::Newline;
-use crate::settings::{Base, Chord, Revision, SaveState, Scalar, Update};
+use crate::settings::{Base, Chord, ClipboardUnit, Revision, SaveState, Scalar, Update};
 use unicode_width::UnicodeWidthStr;
 
 mod shortcuts;
@@ -11,7 +11,22 @@ use shortcuts::{Category, command_label};
 
 const EDITOR_ROW: usize = Scalar::FindMatchRows as usize;
 pub(crate) const FIND_MATCH_ROWS: usize = EDITOR_ROW + 1;
-const GENERAL_ROWS: usize = FIND_MATCH_ROWS + 1;
+const COPY_SIZE: usize = FIND_MATCH_ROWS + 1;
+const COPY_UNIT: usize = COPY_SIZE + 1;
+const TMUX_TIMEOUT: usize = COPY_UNIT + 1;
+const TIMEOUT_UNIT: usize = TMUX_TIMEOUT + 1;
+const TMUX_COPY_ALL: usize = TIMEOUT_UNIT + 1;
+const GENERAL_ROWS: usize = TMUX_COPY_ALL + 1;
+
+/// Map editable numeric rows to the fields in the settings schema.
+fn row_scalar(row: usize) -> Option<Scalar> {
+    match row {
+        0..EDITOR_ROW => Scalar::ALL.get(row).copied(),
+        COPY_SIZE => Some(Scalar::RemoteCopyLimit),
+        TMUX_TIMEOUT => Some(Scalar::TmuxTimeout),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
@@ -44,23 +59,28 @@ pub(crate) enum Section {
     Recovery,
     Highlighting,
     Editor,
+    Clipboard,
     Keyboard,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Recovery,
         Self::Highlighting,
         Self::Editor,
+        Self::Clipboard,
         Self::Keyboard,
     ];
 
     pub(crate) const fn label(self, compact: bool) -> &'static str {
         match (self, compact) {
-            (Self::Recovery, _) => "Recovery",
+            (Self::Recovery, true) => "Rec",
+            (Self::Recovery, false) => "Recovery",
             (Self::Highlighting, true) => "Limits",
             (Self::Highlighting, false) => "Highlighting Limits",
             (Self::Editor, _) => "Editor",
+            (Self::Clipboard, true) => "Clip",
+            (Self::Clipboard, false) => "Clipboard",
             (Self::Keyboard, true) => "Keys",
             (Self::Keyboard, false) => "Keyboard Shortcuts",
         }
@@ -247,7 +267,31 @@ impl Draft {
                 self.revision.values.default_line_ending().label()
             );
         }
-        let scalar = Scalar::ALL[index];
+        let values = self.revision.values;
+        match index {
+            COPY_UNIT => return format!("Limit unit · {}", values.copy_unit().label()),
+            TIMEOUT_UNIT => return format!("Timeout unit · {}", values.timeout_unit().label()),
+            TMUX_COPY_ALL => {
+                return format!(
+                    "Copy to all tmux clients · {}",
+                    if values.tmux_copy_all.unwrap_or_default() {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+            }
+            _ => {}
+        }
+        let scalar = row_scalar(index).expect("numeric setting row");
+        let unit = match scalar {
+            Scalar::RemoteCopyLimit => values.copy_unit().label(),
+            Scalar::TmuxTimeout => values.timeout_unit().label(),
+            _ => "",
+        };
+        if !unit.is_empty() {
+            return format!("{} {} {unit}", scalar.label(), values.get(scalar));
+        }
         let source = if self.revision.values.override_value(scalar).is_some() {
             "override"
         } else {
@@ -258,6 +302,36 @@ impl Draft {
             scalar.label(),
             self.revision.values.get(scalar)
         )
+    }
+
+    /// Activate a clipboard unit or sharing row and keep invalid pairs out of the draft.
+    fn change_clipboard_option(&mut self) {
+        let mut values = self.revision.values;
+        let next = |unit, units: &[ClipboardUnit]| {
+            let index = units
+                .iter()
+                .position(|candidate| *candidate == unit)
+                .unwrap();
+            units[(index + 1) % units.len()]
+        };
+        match self.selected {
+            COPY_UNIT => {
+                values.remote_copy_unit = Some(next(values.copy_unit(), &ClipboardUnit::SIZE))
+            }
+            TIMEOUT_UNIT => {
+                values.tmux_timeout_unit = Some(next(values.timeout_unit(), &ClipboardUnit::TIME))
+            }
+            TMUX_COPY_ALL => values.tmux_copy_all = Some(!values.tmux_copy_all.unwrap_or_default()),
+            _ => unreachable!("clipboard choice row"),
+        }
+        self.feedback = match values.validate_clipboard() {
+            Ok(()) => {
+                self.revision.values = values;
+                (self.selected == TMUX_COPY_ALL && values.tmux_copy_all == Some(true))
+                    .then(|| "Shares copied text with other attached computers".into())
+            }
+            Err(error) => Some(error),
+        };
     }
 
     /// Current draft height for the Find match list in either mode.
@@ -359,7 +433,8 @@ impl Draft {
         match self.selected {
             0 => Section::Recovery,
             1..EDITOR_ROW => Section::Highlighting,
-            EDITOR_ROW..GENERAL_ROWS => Section::Editor,
+            EDITOR_ROW..COPY_SIZE => Section::Editor,
+            COPY_SIZE..GENERAL_ROWS => Section::Clipboard,
             _ => Section::Keyboard,
         }
     }
@@ -368,7 +443,8 @@ impl Draft {
         match section {
             Section::Recovery => 0..1,
             Section::Highlighting => 1..EDITOR_ROW,
-            Section::Editor => EDITOR_ROW..GENERAL_ROWS,
+            Section::Editor => EDITOR_ROW..COPY_SIZE,
+            Section::Clipboard => COPY_SIZE..GENERAL_ROWS,
             Section::Keyboard => GENERAL_ROWS..self.count(),
         }
     }
@@ -670,7 +746,10 @@ impl Draft {
                     .validate(self.field.parse().ok())
                     .map_err(|_| format!("Enter a whole number from 1 to {}", scalar.maximum()))?;
                 if value != self.revision.values.get(scalar) {
-                    self.revision.values.set(scalar, Some(value));
+                    let mut values = self.revision.values;
+                    values.set(scalar, Some(value));
+                    values.validate_clipboard()?;
+                    self.revision.values = values;
                 }
                 Ok(Page::List)
             }
@@ -1222,7 +1301,12 @@ impl AppState {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
-                } else if let Some(scalar) = Scalar::ALL.get(draft.selected).copied() {
+                } else if matches!(draft.selected, COPY_UNIT | TIMEOUT_UNIT | TMUX_COPY_ALL) {
+                    if writable {
+                        draft.change_clipboard_option();
+                    }
+                    self.switch_settings(Page::List);
+                } else if let Some(scalar) = row_scalar(draft.selected) {
                     if writable {
                         draft.field = draft.revision.values.get(scalar).to_string();
                         draft.feedback = None;
@@ -1346,6 +1430,7 @@ impl AppState {
                 _ => {}
             }
             draft.revision.map.revalidate()?;
+            draft.revision.values.validate_clipboard()?;
             let base = draft
                 .base
                 .clone()

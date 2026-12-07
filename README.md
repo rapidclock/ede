@@ -177,10 +177,11 @@ Ctrl+V reads the current desktop clipboard on that route. Empty or unreadable
 clipboard data leaves the document intact.
 
 SSH, tmux, other remote transports, and unidentified sessions use OSC 52 for
-system copies and ede's retained selection for Ctrl+V. Requests over 8,192 UTF-8
-bytes are skipped, and the full selection remains available in ede. A sent
-request means ede handed it to the tty or tmux. The client terminal decides
-whether to deliver it.
+system copies and ede's retained selection for Ctrl+V. The remote copy limit is
+10 MB by default. In **Settings → Clipboard**, choose a positive whole number
+and KB, MB, or GB. The units are decimal and the limit counts UTF-8 bytes before
+encoding. Over-limit selections stay available for Paste in ede. A sent request
+means ede handed it to the tty or tmux. Your terminal can impose its own limit.
 The Ubuntu desktop route uses X11 CLIPBOARD through Xorg or through the GNOME
 Wayland session's Xwayland clipboard bridge.
 
@@ -208,13 +209,29 @@ also select private operation. A missing setting, legacy `"system"` or
 
 For iTerm2, check its clipboard write permission. In the default tmux
 `set-clipboard external` mode, ede asks tmux 3.4 or later to copy through the
-single writable terminal client with its pane active. `set-clipboard on` uses
-normal OSC 52 forwarding.
+single writable client with its pane active. If several clients match, detach
+the extras or enable **Copy to all tmux clients** under **Settings → Clipboard**.
+This setting can send copied or cut text to other computers with that pane
+active. It excludes read-only, control-mode, independent-focus, suspended, and
+other-user clients. **tmux clipboard timeout** defaults to 2 seconds and covers discovery
+and all handoffs for one copy. **Timeout unit** accepts seconds or milliseconds.
+`set-clipboard on` uses normal OSC 52 forwarding.
 `set-clipboard off` keeps the copy in ede. When the terminal path cannot accept OSC 52,
 use ede's internal clipboard, terminal-native selection with mouse capture
 paused, or tmux copy mode. See the
 [iTerm2 clipboard settings](https://iterm2.com/documentation-preferences-general.html)
 and [tmux clipboard documentation](https://github.com/tmux/tmux/wiki/Clipboard).
+
+The Clipboard settings can also be set in `config.toml`:
+
+```toml
+[clipboard]
+remote_copy_limit = 10
+remote_copy_unit = "MB"
+tmux_timeout = 2
+tmux_timeout_unit = "s"
+tmux_copy_all = false
+```
 
 When clipboard writes are unavailable in Apple Terminal, you can copy text
 visible on screen using terminal-native selection. Press **F2** and toggle mouse

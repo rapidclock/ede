@@ -1,7 +1,6 @@
 //! Ordered retention and guarded desktop handoff for one editor session.
 use super::*;
 use crate::clipboard::Access;
-use std::io::Read;
 
 /// Document identity and exact selection authorized for a delayed edit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,16 +102,14 @@ impl Coordinator {
         result
     }
 
-    fn prepare_clipboard(
-        &self,
-        spool: Arc<Spool>,
-        epoch: u64,
-        cut: bool,
-    ) -> Result<(), &'static str> {
-        use base64::Engine;
-
-        if spool.len > SYSTEM_CLIPBOARD_LIMIT {
-            return Err("system limit 8 KiB");
+    fn prepare_clipboard(&self, spool: Arc<Spool>, epoch: u64, cut: bool) -> Result<(), String> {
+        let settings = self.clipboard_settings;
+        if spool.len > settings.copy_limit() {
+            return Err(format!(
+                "Over {} {} limit | Raise in Settings",
+                settings.get(crate::settings::Scalar::RemoteCopyLimit),
+                settings.copy_unit().label()
+            ));
         }
         let generation = self.active_sequence;
         let current = || {
@@ -125,16 +122,6 @@ impl Coordinator {
         if current() != generation {
             return Ok(());
         }
-        let mut bytes = vec![0; spool.len as usize];
-        spool
-            .reader()
-            .read_exact(&mut bytes)
-            .map_err(|_| "system request prep failed")?;
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let frame = format!("\x1b]52;c;{data}\x1b\\").into_bytes();
-        if current() != generation {
-            return Ok(());
-        }
         *self
             .view_cancel
             .clipboard
@@ -143,8 +130,8 @@ impl Coordinator {
             epoch,
             cut,
             sequence: self.active_sequence,
-            frame,
             spool,
+            settings,
             generation,
             authority: self.view_cancel.clipboard_generation.clone(),
         });
@@ -269,6 +256,7 @@ mod tests {
         clipboard::{Backend, TestBackend},
         editor::tests::{contents, coordinator},
     };
+    use std::io::Read;
 
     #[derive(Debug)]
     struct Gate {

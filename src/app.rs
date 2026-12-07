@@ -117,7 +117,7 @@ struct ClipboardFeedback {
     sequence: u64,
     tab: Option<TabId>,
     source: String,
-    message: &'static str,
+    message: String,
 }
 /// Shell state contains only bounded prepared data; document bytes remain with storage.
 pub(crate) struct AppState {
@@ -485,7 +485,9 @@ impl AppState {
         let message = self
             .clipboard_feedback
             .as_ref()
-            .map_or(screen.message.as_str(), |feedback| feedback.message);
+            .map_or(screen.message.as_str(), |feedback| {
+                feedback.message.as_str()
+            });
         self.notify(StatusMessage::new(Severity::Info, message));
         self.sync_search_selection(&screen.search.rows);
         self.screen = screen;
@@ -1026,6 +1028,7 @@ impl AppState {
     /// Reconcile the completed file operation, then enqueue its editor values before later input.
     pub(crate) fn poll_settings(&mut self, editor: Option<&mut crate::editor::Editor>) {
         let clipboard_mode = self.clipboard_mode();
+        let old_clipboard = self.settings.applied.values;
         if let Some(update) = self.settings.poll(&self.config_location) {
             self.settings_updated(update);
             self.dirty = true;
@@ -1046,7 +1049,12 @@ impl AppState {
             self.settings_save_state = save_state;
             self.dirty = true;
         }
-        if clipboard_mode != self.clipboard_mode() {
+        let new_clipboard = self.settings.applied.values;
+        if clipboard_mode != self.clipboard_mode()
+            || old_clipboard.tmux_copy_all != new_clipboard.tmux_copy_all
+            || old_clipboard.copy_limit() != new_clipboard.copy_limit()
+            || old_clipboard.tmux_timeout() != new_clipboard.tmux_timeout()
+        {
             self.revoke_clipboard();
         }
     }
@@ -1120,7 +1128,7 @@ impl AppState {
     }
 
     /// Retain the delivery outcome when the coordinator republishes the same action.
-    pub(crate) fn report_clipboard(&mut self, sequence: u64, message: &'static str) {
+    pub(crate) fn report_clipboard(&mut self, sequence: u64, message: impl Into<String>) {
         let source = &self.screen.message;
         if Some(sequence) != self.screen.clipboard_sequence
             || !matches!(source.as_str(), COPIED_INTERNALLY | CUT_INTERNALLY)
@@ -1128,13 +1136,14 @@ impl AppState {
         {
             return;
         }
+        let message = message.into();
         self.clipboard_feedback = Some(ClipboardFeedback {
             sequence,
             tab: self.screen.tab,
             source: source.clone(),
-            message,
+            message: message.clone(),
         });
-        self.notify(StatusMessage::new(Severity::Info, message));
+        self.notify(StatusMessage::new(Severity::Info, &message));
     }
 
     /// Clipboard delivery has room for the complete outcome even at 40 columns.
