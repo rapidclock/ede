@@ -107,7 +107,7 @@ pub(crate) enum ClipboardUnit {
 
 impl ClipboardUnit {
     pub const SIZE: [Self; 3] = [Self::Kb, Self::Mb, Self::Gb];
-    pub const TIME: [Self; 2] = [Self::Second, Self::Millisecond];
+    pub const TIME: [Self; 2] = [Self::Millisecond, Self::Second];
 
     pub const fn label(self) -> &'static str {
         match self {

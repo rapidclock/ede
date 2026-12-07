@@ -45,6 +45,7 @@ enum Confirmation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
     List,
+    UnitPicker(ClipboardUnit),
     Binding,
     Edit(Operation),
     Capture(Operation),
@@ -269,8 +270,8 @@ impl Draft {
         }
         let values = self.revision.values;
         match index {
-            COPY_UNIT => return format!("Limit unit · {}", values.copy_unit().label()),
-            TIMEOUT_UNIT => return format!("Timeout unit · {}", values.timeout_unit().label()),
+            COPY_UNIT => return format!("Limit unit  [{} ▾]", values.copy_unit().label()),
+            TIMEOUT_UNIT => return format!("Timeout unit  [{} ▾]", values.timeout_unit().label()),
             TMUX_COPY_ALL => {
                 return format!(
                     "Copy to all tmux clients · {}",
@@ -304,34 +305,53 @@ impl Draft {
         )
     }
 
-    /// Activate a clipboard unit or sharing row and keep invalid pairs out of the draft.
-    fn change_clipboard_option(&mut self) {
-        let mut values = self.revision.values;
-        let next = |unit, units: &[ClipboardUnit]| {
-            let index = units
-                .iter()
-                .position(|candidate| *candidate == unit)
-                .unwrap();
-            units[(index + 1) % units.len()]
+    /// Return the anchor row and all options when a unit dropdown is open.
+    pub(crate) fn unit_picker(&self) -> Option<(usize, &'static str, &'static [ClipboardUnit])> {
+        if !matches!(self.page, Page::UnitPicker(_)) {
+            return None;
+        }
+        let (title, units) = match self.selected {
+            COPY_UNIT => ("Limit unit", &ClipboardUnit::SIZE[..]),
+            TIMEOUT_UNIT => ("Timeout unit", &ClipboardUnit::TIME[..]),
+            _ => return None,
         };
+        Some((self.selected, title, units))
+    }
+
+    /// Apply the chosen unit if the resulting size or duration fits.
+    fn apply_clipboard_unit(&mut self, unit: ClipboardUnit) {
+        let mut values = self.revision.values;
         match self.selected {
             COPY_UNIT => {
-                values.remote_copy_unit = Some(next(values.copy_unit(), &ClipboardUnit::SIZE))
+                values.remote_copy_unit = if unit == self.original.values.copy_unit() {
+                    self.original.values.remote_copy_unit
+                } else {
+                    Some(unit)
+                };
             }
             TIMEOUT_UNIT => {
-                values.tmux_timeout_unit = Some(next(values.timeout_unit(), &ClipboardUnit::TIME))
+                values.tmux_timeout_unit = if unit == self.original.values.timeout_unit() {
+                    self.original.values.tmux_timeout_unit
+                } else {
+                    Some(unit)
+                };
             }
-            TMUX_COPY_ALL => values.tmux_copy_all = Some(!values.tmux_copy_all.unwrap_or_default()),
-            _ => unreachable!("clipboard choice row"),
+            _ => unreachable!("clipboard unit row"),
         }
         self.feedback = match values.validate_clipboard() {
             Ok(()) => {
                 self.revision.values = values;
-                (self.selected == TMUX_COPY_ALL && values.tmux_copy_all == Some(true))
-                    .then(|| "Shares copied text with other attached computers".into())
+                None
             }
             Err(error) => Some(error),
         };
+    }
+
+    /// Toggle sharing in the draft and explain the effect when enabling it.
+    fn toggle_tmux_sharing(&mut self) {
+        let enabled = !self.revision.values.tmux_copy_all.unwrap_or_default();
+        self.revision.values.tmux_copy_all = Some(enabled);
+        self.feedback = enabled.then(|| "Shares copied text with other attached computers".into());
     }
 
     /// Current draft height for the Find match list in either mode.
@@ -450,7 +470,7 @@ impl Draft {
     }
 
     pub(crate) fn show_sections(&self) -> bool {
-        self.page == Page::List || self.inline_scalar().is_some()
+        matches!(self.page, Page::List | Page::UnitPicker(_)) || self.inline_scalar().is_some()
     }
 
     pub(crate) fn show_utilities(&self) -> bool {
@@ -603,7 +623,7 @@ impl Draft {
 
     pub(crate) fn lines(&self, settings: &settings::Service) -> Vec<(u16, String)> {
         match self.page {
-            Page::List => Vec::new(),
+            Page::List | Page::UnitPicker(_) => Vec::new(),
             Page::Binding => {
                 let row = &self.revision.map.rows[self.index()];
                 let value = row.keys().get(self.chord).map_or_else(
@@ -770,6 +790,7 @@ impl Draft {
         use Button as B;
         match self.page {
             Page::List => Control::SettingsRow(self.selected),
+            Page::UnitPicker(unit) => Control::SettingsUnit(unit),
             Page::Edit(_) => Control::SettingsField,
             Page::Confirm(_) => Control::SettingsButton(B::KeepEditing),
             Page::Preview(..) => Control::SettingsButton(B::DiscardCapture),
@@ -925,6 +946,10 @@ impl AppState {
     ) -> Option<Intent> {
         use Button as B;
         let draft = self.settings_ui.as_ref()?;
+        if let Page::UnitPicker(current) = draft.page {
+            self.settings_unit_command(command, current, layout);
+            return None;
+        }
         if command == Command::Cancel {
             if layout.overlay.is_some() && !self.cancel_receiving_paste() {
                 self.settings_back(layout);
@@ -1106,6 +1131,69 @@ impl AppState {
         }
     }
 
+    /// The open dropdown owns keyboard input until a selection or dismissal.
+    fn settings_unit_command(
+        &mut self,
+        command: Command,
+        current: ClipboardUnit,
+        layout: &LayoutSnapshot,
+    ) {
+        let Some((_, _, units)) = self
+            .settings_ui
+            .as_ref()
+            .and_then(|draft| draft.unit_picker())
+        else {
+            return;
+        };
+        match command {
+            Command::Cancel => {
+                self.dismiss_settings_unit_picker();
+            }
+            Command::Activate | Command::Newline | Command::AcceptSetting => {
+                self.choose_settings_unit(current, layout);
+            }
+            Command::Move(movement, _) if layout.overlay.is_some() => {
+                let index = units.iter().position(|unit| *unit == current).unwrap();
+                let next = match movement {
+                    Movement::Up => index.saturating_sub(1),
+                    Movement::Down => (index + 1).min(units.len() - 1),
+                    Movement::Home | Movement::Start => 0,
+                    Movement::End | Movement::Finish => units.len() - 1,
+                    _ => return,
+                };
+                self.switch_settings(Page::UnitPicker(units[next]));
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply a visible dropdown option and return focus to its anchor.
+    pub(super) fn choose_settings_unit(&mut self, unit: ClipboardUnit, layout: &LayoutSnapshot) {
+        if let Some(draft) = self.settings_ui.as_mut()
+            && draft
+                .unit_picker()
+                .is_some_and(|(_, _, units)| units.contains(&unit))
+            && layout.contains(Control::SettingsUnit(unit))
+        {
+            draft.apply_clipboard_unit(unit);
+            self.switch_settings(Page::List);
+        }
+    }
+
+    /// Close just the dropdown when input dismisses it.
+    pub(super) fn dismiss_settings_unit_picker(&mut self) -> bool {
+        if self
+            .settings_ui
+            .as_ref()
+            .is_some_and(|draft| draft.unit_picker().is_some())
+        {
+            self.switch_settings(Page::List);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Select a shortcut group without changing any bindings in the working draft.
     pub(super) fn settings_group(&mut self, group: Context) {
         let Some(draft) = self.settings_ui.as_deref_mut() else {
@@ -1235,7 +1323,9 @@ impl AppState {
         match draft.page {
             Page::List if !draft.dirty() => self.close_settings(),
             Page::List => self.settings_button(Button::Exit, layout),
-            Page::Binding | Page::Edit(Operation::Scalar(_)) => self.switch_settings(Page::List),
+            Page::Binding | Page::UnitPicker(_) | Page::Edit(Operation::Scalar(_)) => {
+                self.switch_settings(Page::List)
+            }
             Page::Edit(_) => self.switch_settings(Page::Binding),
             Page::Capture(operation) | Page::Preview(operation, _) => {
                 self.switch_settings(Page::Edit(operation))
@@ -1301,9 +1391,19 @@ impl AppState {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
-                } else if matches!(draft.selected, COPY_UNIT | TIMEOUT_UNIT | TMUX_COPY_ALL) {
+                } else if matches!(draft.selected, COPY_UNIT | TIMEOUT_UNIT) {
                     if writable {
-                        draft.change_clipboard_option();
+                        let values = draft.revision.values;
+                        let unit = if draft.selected == COPY_UNIT {
+                            values.copy_unit()
+                        } else {
+                            values.timeout_unit()
+                        };
+                        self.switch_settings(Page::UnitPicker(unit));
+                    }
+                } else if draft.selected == TMUX_COPY_ALL {
+                    if writable {
+                        draft.toggle_tmux_sharing();
                     }
                     self.switch_settings(Page::List);
                 } else if let Some(scalar) = row_scalar(draft.selected) {

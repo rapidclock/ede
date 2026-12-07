@@ -5,7 +5,7 @@ use crate::{
     command::Command,
     editor::{After, TabId, TabSummary},
     picker::{self, Mode},
-    settings::Context,
+    settings::{ClipboardUnit, Context},
     syntax::{Choice, Foreground, Status as SyntaxStatus, ViewKey},
     text::safe,
 };
@@ -30,6 +30,7 @@ pub(crate) enum Control {
     SettingsButton(settings_ui::Button),
     SettingsField,
     SettingsRow(usize),
+    SettingsUnit(ClipboardUnit),
     SettingsSection(settings_ui::Section),
     SettingsGroup(Context),
     SettingsGroupStep(bool),
@@ -95,6 +96,7 @@ impl Control {
             Self::SettingsButton(_)
             | Self::SettingsField
             | Self::SettingsRow(_)
+            | Self::SettingsUnit(_)
             | Self::SettingsSection(_)
             | Self::SettingsGroup(_)
             | Self::SettingsGroupStep(_)
@@ -133,6 +135,7 @@ impl Control {
         match self {
             Self::SettingsButton(button) => button.label(),
             Self::SettingsField | Self::SettingsRow(_) | Self::SettingsSection(_) => "",
+            Self::SettingsUnit(unit) => unit.label(),
             Self::SettingsGroup(group) => settings_ui::group_label(group),
             Self::SettingsGroupStep(false) => "‹",
             Self::SettingsGroupStep(true) => "›",
@@ -225,6 +228,7 @@ pub(crate) struct LayoutSnapshot {
     pub signature: Signature,
     targets: Vec<Target>,
     list_rows: u16,
+    settings_unit_popup: Option<Rect>,
     search_window: Option<Rect>,
     search_bar: Option<Rect>,
     search_list: Option<Rect>,
@@ -283,6 +287,7 @@ impl LayoutSnapshot {
             },
             targets: Vec::new(),
             list_rows: 0,
+            settings_unit_popup: None,
             search_window: None,
             search_bar: None,
             search_list: None,
@@ -547,6 +552,32 @@ impl LayoutSnapshot {
                             Control::SettingsButton(settings_ui::Button::Diagnostic),
                             Rect::new(overlay.right() - 10, overlay.bottom() - 1, 9, 1),
                         );
+                    }
+                    if let Some((row, title, units)) = draft.unit_picker()
+                        && let Some(anchor) = result.target_area(Control::SettingsRow(row))
+                    {
+                        let height = units.len() as u16 + 2;
+                        let below = anchor.bottom();
+                        let y = if below + height < overlay.bottom() {
+                            below
+                        } else {
+                            anchor.y.saturating_sub(height).max(overlay.y + 1)
+                        };
+                        let popup = Rect::new(anchor.x + title.width() as u16 + 3, y, 8, height);
+                        result.settings_unit_popup = Some(popup);
+                        // An outside click dismisses the dropdown without activating controls behind it.
+                        result.add(Control::PaneOutside, overlay);
+                        for (index, &unit) in units.iter().enumerate() {
+                            result.add(
+                                Control::SettingsUnit(unit),
+                                Rect::new(
+                                    popup.x + 1,
+                                    popup.y + 1 + index as u16,
+                                    popup.width - 2,
+                                    1,
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -2120,6 +2151,23 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 frame.render_widget(Paragraph::new(label).style(style), target.area);
             }
             _ => {}
+        }
+    }
+    if let Some(popup) = layout.settings_unit_popup {
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Block::bordered(), popup);
+        for target in &layout.targets {
+            if let Control::SettingsUnit(unit) = target.control {
+                let style = if app.focus == Some(target.control) {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                frame.render_widget(
+                    Paragraph::new(format!(" [{}]", unit.label())).style(style),
+                    target.area,
+                );
+            }
         }
     }
 }

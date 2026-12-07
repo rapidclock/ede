@@ -869,6 +869,13 @@ fn clipboard_settings_validate_save_and_reload() {
     process.send(b"\x1b[15~");
     process.click_label("[Clip]", 1);
     process.expect("Remote copy limit 10 MB");
+    process.click_label("Limit unit", 1);
+    process.expect("[KB]");
+    process.expect("[MB]");
+    process.expect("[GB]");
+    process.send(b"\x1b[B\x1b");
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit 10 MB");
     process.resize(80, 24);
     process.click_label("Remote copy limit", 1);
     process.send(b"\x7f\x7f-1\r");
@@ -878,10 +885,26 @@ fn clipboard_settings_validate_save_and_reload() {
     process.send(b"\x7f\x7f32\r");
     process.expect("Remote copy limit 32 MB");
     process.click_label("Limit unit", 1);
+    process.click_label("Remote copy limit", 1);
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit 32 MB");
+    process.send(b"\r");
+    let (row, column) = process.label_position("[GB]");
+    let (outside_row, outside_column) = process.label_position("Remote copy limit");
+    process.send(
+        format!("\x1b[<0;{column};{row}M\x1b[<0;{outside_column};{outside_row}m\r").as_bytes(),
+    );
+    process.expect_absent("[GB]");
+    process.expect("Remote copy limit 32 MB");
+    process.send(b"\r");
+    process.click_label("[GB]", 1);
     process.expect("Remote copy limit 32 GB");
     process.click_label("tmux clipboard timeout", 1);
     process.send(b"\x7f500\r");
     process.click_label("Timeout unit", 1);
+    process.expect("[ms]");
+    process.expect("[s]");
+    process.send(b"\x1b[A\r");
     process.expect("tmux clipboard timeout 500 ms");
     process.click_label("Copy to all tmux clients", 1);
     process.expect("Copy to all tmux clients · On");
@@ -1664,11 +1687,10 @@ impl PtyChild {
         self.output.clear();
     }
 
-    /// Send complete SGR button presses over a visible ASCII label.
-    fn click_label(&mut self, label: &str, count: usize) {
+    /// Locate a visible label in one-based terminal coordinates.
+    fn label_position(&mut self, label: &str) -> (usize, usize) {
         self.expect(label);
-        let (row, column) = self
-            .parser
+        self.parser
             .screen()
             .rows(0, 80)
             .enumerate()
@@ -1678,7 +1700,12 @@ impl PtyChild {
                     (row + 1, column + 1)
                 })
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Send complete SGR button presses over a visible label.
+    fn click_label(&mut self, label: &str, count: usize) {
+        let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
         self.send(click.repeat(count).as_bytes());
     }

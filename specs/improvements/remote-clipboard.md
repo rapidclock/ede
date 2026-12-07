@@ -30,7 +30,9 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
    cancellation and privacy checks. Distinguish ambiguous clients, timeout
    and command failure without exposing text or client identifiers.
    Report a sent request without promising client delivery.
-2. In Settings expose a numeric remote copy limit and a KB/MB/GB selector.
+2. In Settings expose a numeric remote copy limit and a dropdown listing
+   KB, MB and GB. Open with a click or Enter, select with mouse or arrows
+   and Enter, and dismiss with Escape or an outside click.
    Default to 10 MB for existing and new configurations without a value.
    Save applies immediately and persists both fields across restart.
    Cancel leaves the applied limit unchanged.
@@ -86,8 +88,9 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
    invalid input. Defaults apply only to omitted settings.
 
 8. Make the tmux timeout configurable in Settings and TOML. Default to
-   2 seconds with a choice of ms or s. Use one deadline for client discovery
-   and all handoffs in a single request. Changes apply when saved.
+   2 seconds with the same dropdown for ms and s. Use one deadline for
+   client discovery and all handoffs in a single request. Changes apply
+   when saved.
 
 ## Implementation decisions
 
@@ -112,6 +115,10 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
   values after restart. Config parser tests covered negatives, zero,
   fractions, unit and type errors, and overflow. The schema test failed
   on the baseline because the new setting was unknown.
+- 2 and 8. The updated PTY test failed against the cycle controls because
+  the unit options were absent. It passed with dropdowns and checked the
+  complete size menu at 40×8, mouse selection, keyboard opening and
+  selection, Escape, and dismissal without applying a choice.
 - 3 and 4. PTY tests passed at the exact 32,000-byte limit with a paced
   reader and over the configured limit with multibyte text and exact
   retained paste. Encoder and renderer tests passed for bounded chunks,

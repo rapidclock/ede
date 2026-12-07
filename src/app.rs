@@ -2002,6 +2002,7 @@ impl AppState {
                             | Control::SearchList
                             | Control::Search(search::MINIMIZE | search::CLOSE | search::RESTORE)
                             | Control::SettingsFindRowsStep(_)
+                            | Control::SettingsUnit(_)
                     )
                 }) {
                     if let Control::Search(index @ (0 | 1)) = control {
@@ -2135,6 +2136,8 @@ impl AppState {
                             self.settings_step_find_rows(increase, layout);
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
+                        } else if let Control::SettingsUnit(unit) = capture.control {
+                            self.choose_settings_unit(unit, layout);
                         } else if let Some(Modal::Menu(menu)) = &mut self.modal {
                             match capture.control {
                                 Control::MenuCategory(category) => {
@@ -2216,7 +2219,9 @@ impl AppState {
     /// Close only the pane that owned the gesture, following its ordinary exit path.
     fn dismiss_outside(&mut self, layout: &LayoutSnapshot) -> Option<Intent> {
         if matches!(self.modal, Some(Modal::Settings)) {
-            self.settings_button(settings_ui::Button::Exit, layout);
+            if !self.dismiss_settings_unit_picker() {
+                self.settings_button(settings_ui::Button::Exit, layout);
+            }
             None
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
