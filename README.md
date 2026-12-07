@@ -178,10 +178,11 @@ clipboard data leaves the document intact.
 
 SSH, tmux, other remote transports, and unidentified sessions use OSC 52 for
 system copies and ede's retained selection for Ctrl+V. The remote copy limit is
-10 MB by default. In **Settings → Clipboard**, choose a positive whole number
-and KB, MB, or GB. The units are decimal and the limit counts UTF-8 bytes before
-encoding. Over-limit selections stay available for Paste in ede. A sent request
-means ede handed it to the tty or tmux. Your terminal can impose its own limit.
+10 MB by default. In **Settings → Clipboard**, enter a positive whole number
+and pick KB, MB, or GB from the dropdown beside it. The units are decimal and
+the limit counts UTF-8 bytes before encoding. Over-limit selections stay
+available for Paste in ede. A sent request means ede handed it to the tty or
+tmux. Your terminal can impose its own limit.
 The Ubuntu desktop route uses X11 CLIPBOARD through Xorg or through the GNOME
 Wayland session's Xwayland clipboard bridge.
 
@@ -214,7 +215,7 @@ the extras or enable **Copy to all tmux clients** under **Settings → Clipboard
 This setting can send copied or cut text to other computers with that pane
 active. It excludes read-only, control-mode, independent-focus, suspended, and
 other-user clients. **tmux clipboard timeout** defaults to 2 seconds and covers discovery
-and all handoffs for one copy. **Timeout unit** accepts seconds or milliseconds.
+and all handoffs for one copy. Its unit dropdown accepts seconds or milliseconds.
 `set-clipboard on` uses normal OSC 52 forwarding.
 `set-clipboard off` keeps the copy in ede. When the terminal path cannot accept OSC 52,
 use ede's internal clipboard, terminal-native selection with mouse capture

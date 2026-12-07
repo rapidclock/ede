@@ -30,8 +30,9 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
    cancellation and privacy checks. Distinguish ambiguous clients, timeout
    and command failure without exposing text or client identifiers.
    Report a sent request without promising client delivery.
-2. In Settings expose a numeric remote copy limit and a dropdown listing
-   KB, MB and GB. Open with a click or Enter, select with mouse or arrows
+2. In Settings display the remote copy limit as one row with a numeric
+   field directly followed by a dropdown listing KB, MB and GB.
+   Open with a click or Enter, select with mouse or arrows
    and Enter, and dismiss with Escape or an outside click.
    Default to 10 MB for existing and new configurations without a value.
    Save applies immediately and persists both fields across restart.
@@ -88,7 +89,8 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
    invalid input. Defaults apply only to omitted settings.
 
 8. Make the tmux timeout configurable in Settings and TOML. Default to
-   2 seconds with the same dropdown for ms and s. Use one deadline for
+   2 seconds. Use one row with the numeric field and the ms/s dropdown.
+   Use one deadline for
    client discovery and all handoffs in a single request. Changes apply
    when saved.
 
@@ -119,6 +121,10 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
   the unit options were absent. It passed with dropdowns and checked the
   complete size menu at 40×8, mouse selection, keyboard opening and
   selection, Escape, and dismissal without applying a choice.
+- 2 and 8. The same-row PTY assertions failed against the separate unit
+  rows and passed with both composite rows at 40×8. The test also verifies
+  that the unit picker accepts valid pending numeric input and preserves
+  invalid input for correction.
 - 3 and 4. PTY tests passed at the exact 32,000-byte limit with a paced
   reader and over the configured limit with multibyte text and exact
   retained paste. Encoder and renderer tests passed for bounded chunks,
@@ -132,4 +138,4 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
   no-OSC assertion to fail.
 - Formatting, Clippy with warnings denied and the full default workspace
   test suite passed. Reviewed against main 0.1.3 at `958afe3`. The branch
-  uses `0.1.4-dev.1` until final version approval.
+  uses `0.1.4-dev.2` until final version approval.

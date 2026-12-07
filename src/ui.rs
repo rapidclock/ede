@@ -30,6 +30,7 @@ pub(crate) enum Control {
     SettingsButton(settings_ui::Button),
     SettingsField,
     SettingsRow(usize),
+    SettingsUnitButton(usize),
     SettingsUnit(ClipboardUnit),
     SettingsSection(settings_ui::Section),
     SettingsGroup(Context),
@@ -96,6 +97,7 @@ impl Control {
             Self::SettingsButton(_)
             | Self::SettingsField
             | Self::SettingsRow(_)
+            | Self::SettingsUnitButton(_)
             | Self::SettingsUnit(_)
             | Self::SettingsSection(_)
             | Self::SettingsGroup(_)
@@ -134,7 +136,10 @@ impl Control {
     fn label(self) -> &'static str {
         match self {
             Self::SettingsButton(button) => button.label(),
-            Self::SettingsField | Self::SettingsRow(_) | Self::SettingsSection(_) => "",
+            Self::SettingsField
+            | Self::SettingsRow(_)
+            | Self::SettingsUnitButton(_)
+            | Self::SettingsSection(_) => "",
             Self::SettingsUnit(unit) => unit.label(),
             Self::SettingsGroup(group) => settings_ui::group_label(group),
             Self::SettingsGroupStep(false) => "‹",
@@ -503,7 +508,22 @@ impl LayoutSnapshot {
                                     );
                                 }
                             }
-                            if let Some((index, scalar)) = inline
+                            if let Some((scalar, value, _)) = draft.clipboard_quantity(row) {
+                                let gutter = scalar.label().width() as u16 + 2;
+                                let number_width = (value.to_string().len().max(4) as u16 + 2)
+                                    .min(rows.width - gutter - 8);
+                                let number_x = rows.x + gutter;
+                                if inline.is_some_and(|(index, _)| row == index) {
+                                    result.add(
+                                        Control::SettingsField,
+                                        Rect::new(number_x + 1, y, number_width - 2, 1),
+                                    );
+                                }
+                                result.add(
+                                    Control::SettingsUnitButton(row),
+                                    Rect::new(number_x + number_width + 1, y, 7, 1),
+                                );
+                            } else if let Some((index, scalar)) = inline
                                 && row == index
                             {
                                 let gutter = scalar.label().width() as u16 + 2;
@@ -553,8 +573,8 @@ impl LayoutSnapshot {
                             Rect::new(overlay.right() - 10, overlay.bottom() - 1, 9, 1),
                         );
                     }
-                    if let Some((row, title, units)) = draft.unit_picker()
-                        && let Some(anchor) = result.target_area(Control::SettingsRow(row))
+                    if let Some((row, units)) = draft.unit_picker()
+                        && let Some(anchor) = result.target_area(Control::SettingsUnitButton(row))
                     {
                         let height = units.len() as u16 + 2;
                         let below = anchor.bottom();
@@ -563,7 +583,7 @@ impl LayoutSnapshot {
                         } else {
                             anchor.y.saturating_sub(height).max(overlay.y + 1)
                         };
-                        let popup = Rect::new(anchor.x + title.width() as u16 + 3, y, 8, height);
+                        let popup = Rect::new(anchor.x.min(overlay.right() - 9), y, 8, height);
                         result.settings_unit_popup = Some(popup);
                         // An outside click dismisses the dropdown without activating controls behind it.
                         result.add(Control::PaneOutside, overlay);
@@ -972,12 +992,14 @@ impl LayoutSnapshot {
         section: settings_ui::Section,
         group: Option<Context>,
         row: Control,
+        selected: usize,
     ) -> Option<Control> {
         self.next_when(current, backwards, |control| match control {
             Control::SettingsSection(active) => active == section,
             Control::SettingsGroup(active) => Some(active) == group,
             Control::SettingsGroupStep(_) | Control::SettingsFindRowsStep(_) => false,
             Control::SettingsField | Control::SettingsRow(_) => control == row,
+            Control::SettingsUnitButton(index) => index == selected,
             _ => true,
         })
     }
@@ -2140,15 +2162,42 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 frame.render_widget(Paragraph::new(value).style(style), shortcut);
             }
             Control::SettingsRow(index) => {
-                let label = match draft.inline_scalar() {
-                    Some((row, scalar)) if row == index => format!(">{} ", scalar.label()),
-                    _ => format!(
-                        "{}{}",
-                        if focus { '>' } else { ' ' },
-                        draft.row_label(index)
-                    ),
+                let label = if let Some((scalar, number, _)) = draft.clipboard_quantity(index)
+                    && let Some(button) = layout.target_area(Control::SettingsUnitButton(index))
+                {
+                    let gutter = scalar.label().width() as u16 + 2;
+                    let width = button.x - target.area.x - gutter - 3;
+                    let editing = draft.inline_scalar().is_some_and(|(row, _)| row == index);
+                    let number = if editing {
+                        String::new()
+                    } else {
+                        tail_cells(&number.to_string(), width)
+                    };
+                    format!(
+                        "{}{} [{number:<width$}]",
+                        if focus || editing { '>' } else { ' ' },
+                        scalar.label(),
+                        width = usize::from(width),
+                    )
+                } else {
+                    match draft.inline_scalar() {
+                        Some((row, scalar)) if row == index => format!(">{} ", scalar.label()),
+                        _ => format!(
+                            "{}{}",
+                            if focus { '>' } else { ' ' },
+                            draft.row_label(index)
+                        ),
+                    }
                 };
                 frame.render_widget(Paragraph::new(label).style(style), target.area);
+            }
+            Control::SettingsUnitButton(row) => {
+                if let Some((_, _, unit)) = draft.clipboard_quantity(row) {
+                    frame.render_widget(
+                        Paragraph::new(format!("[{} ▾]", unit.label())).style(style),
+                        target.area,
+                    );
+                }
             }
             _ => {}
         }

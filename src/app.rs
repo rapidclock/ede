@@ -2002,6 +2002,7 @@ impl AppState {
                             | Control::SearchList
                             | Control::Search(search::MINIMIZE | search::CLOSE | search::RESTORE)
                             | Control::SettingsFindRowsStep(_)
+                            | Control::SettingsUnitButton(_)
                             | Control::SettingsUnit(_)
                     )
                 }) {
@@ -2136,6 +2137,8 @@ impl AppState {
                             self.settings_step_find_rows(increase, layout);
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
+                        } else if let Control::SettingsUnitButton(row) = capture.control {
+                            self.open_settings_unit_picker(row, layout);
                         } else if let Control::SettingsUnit(unit) = capture.control {
                             self.choose_settings_unit(unit, layout);
                         } else if let Some(Modal::Menu(menu)) = &mut self.modal {

@@ -12,10 +12,8 @@ use shortcuts::{Category, command_label};
 const EDITOR_ROW: usize = Scalar::FindMatchRows as usize;
 pub(crate) const FIND_MATCH_ROWS: usize = EDITOR_ROW + 1;
 const COPY_SIZE: usize = FIND_MATCH_ROWS + 1;
-const COPY_UNIT: usize = COPY_SIZE + 1;
-const TMUX_TIMEOUT: usize = COPY_UNIT + 1;
-const TIMEOUT_UNIT: usize = TMUX_TIMEOUT + 1;
-const TMUX_COPY_ALL: usize = TIMEOUT_UNIT + 1;
+const TMUX_TIMEOUT: usize = COPY_SIZE + 1;
+const TMUX_COPY_ALL: usize = TMUX_TIMEOUT + 1;
 const GENERAL_ROWS: usize = TMUX_COPY_ALL + 1;
 
 /// Map editable numeric rows to the fields in the settings schema.
@@ -268,31 +266,17 @@ impl Draft {
                 self.revision.values.default_line_ending().label()
             );
         }
-        let values = self.revision.values;
-        match index {
-            COPY_UNIT => return format!("Limit unit  [{} ▾]", values.copy_unit().label()),
-            TIMEOUT_UNIT => return format!("Timeout unit  [{} ▾]", values.timeout_unit().label()),
-            TMUX_COPY_ALL => {
-                return format!(
-                    "Copy to all tmux clients · {}",
-                    if values.tmux_copy_all.unwrap_or_default() {
-                        "On"
-                    } else {
-                        "Off"
-                    }
-                );
-            }
-            _ => {}
+        if index == TMUX_COPY_ALL {
+            return format!(
+                "Copy to all tmux clients · {}",
+                if self.revision.values.tmux_copy_all.unwrap_or_default() {
+                    "On"
+                } else {
+                    "Off"
+                }
+            );
         }
         let scalar = row_scalar(index).expect("numeric setting row");
-        let unit = match scalar {
-            Scalar::RemoteCopyLimit => values.copy_unit().label(),
-            Scalar::TmuxTimeout => values.timeout_unit().label(),
-            _ => "",
-        };
-        if !unit.is_empty() {
-            return format!("{} {} {unit}", scalar.label(), values.get(scalar));
-        }
         let source = if self.revision.values.override_value(scalar).is_some() {
             "override"
         } else {
@@ -305,31 +289,42 @@ impl Draft {
         )
     }
 
+    /// Describe the two controls belonging to one clipboard quantity.
+    pub(crate) fn clipboard_quantity(&self, row: usize) -> Option<(Scalar, u64, ClipboardUnit)> {
+        let values = self.revision.values;
+        let (scalar, unit) = match row {
+            COPY_SIZE => (Scalar::RemoteCopyLimit, values.copy_unit()),
+            TMUX_TIMEOUT => (Scalar::TmuxTimeout, values.timeout_unit()),
+            _ => return None,
+        };
+        Some((scalar, values.get(scalar), unit))
+    }
+
     /// Return the anchor row and all options when a unit dropdown is open.
-    pub(crate) fn unit_picker(&self) -> Option<(usize, &'static str, &'static [ClipboardUnit])> {
+    pub(crate) fn unit_picker(&self) -> Option<(usize, &'static [ClipboardUnit])> {
         if !matches!(self.page, Page::UnitPicker(_)) {
             return None;
         }
-        let (title, units) = match self.selected {
-            COPY_UNIT => ("Limit unit", &ClipboardUnit::SIZE[..]),
-            TIMEOUT_UNIT => ("Timeout unit", &ClipboardUnit::TIME[..]),
+        let units = match self.selected {
+            COPY_SIZE => &ClipboardUnit::SIZE[..],
+            TMUX_TIMEOUT => &ClipboardUnit::TIME[..],
             _ => return None,
         };
-        Some((self.selected, title, units))
+        Some((self.selected, units))
     }
 
     /// Apply the chosen unit if the resulting size or duration fits.
     fn apply_clipboard_unit(&mut self, unit: ClipboardUnit) {
         let mut values = self.revision.values;
         match self.selected {
-            COPY_UNIT => {
+            COPY_SIZE => {
                 values.remote_copy_unit = if unit == self.original.values.copy_unit() {
                     self.original.values.remote_copy_unit
                 } else {
                     Some(unit)
                 };
             }
-            TIMEOUT_UNIT => {
+            TMUX_TIMEOUT => {
                 values.tmux_timeout_unit = if unit == self.original.values.timeout_unit() {
                     self.original.values.tmux_timeout_unit
                 } else {
@@ -965,12 +960,27 @@ impl AppState {
                     draft.section(),
                     draft.shortcut_group(),
                     draft.focus(),
+                    draft.selected,
                 );
                 self.dirty = true;
                 return None;
             }
             Command::Move(movement, _) => {
                 let compact = area.width < crate::ui::SETTINGS_SPLIT_WIDTH;
+                let unit = Control::SettingsUnitButton(draft.selected);
+                let row = Control::SettingsRow(draft.selected);
+                if draft.page == Page::List && layout.contains(unit) {
+                    let next = match (self.focus, movement) {
+                        (Some(current), Movement::Right) if current == row => Some(unit),
+                        (Some(current), Movement::Left) if current == unit => Some(row),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        self.focus = Some(next);
+                        self.dirty = true;
+                        return None;
+                    }
+                }
                 if self.focus == Some(Control::SettingsRow(FIND_MATCH_ROWS))
                     && matches!(movement, Movement::Left | Movement::Right)
                 {
@@ -1065,6 +1075,10 @@ impl AppState {
                     self.settings_row(row, layout);
                     return None;
                 }
+                Some(Control::SettingsUnitButton(row)) => {
+                    self.open_settings_unit_picker(row, layout);
+                    return None;
+                }
                 Some(Control::SettingsSection(section))
                     if layout.contains(Control::SettingsSection(section)) =>
                 {
@@ -1138,7 +1152,7 @@ impl AppState {
         current: ClipboardUnit,
         layout: &LayoutSnapshot,
     ) {
-        let Some((_, _, units)) = self
+        let Some((_, units)) = self
             .settings_ui
             .as_ref()
             .and_then(|draft| draft.unit_picker())
@@ -1167,27 +1181,57 @@ impl AppState {
         }
     }
 
+    /// Open the unit control on a quantity row, validating any in-progress numeric edit.
+    pub(super) fn open_settings_unit_picker(&mut self, row: usize, layout: &LayoutSnapshot) {
+        let Some(draft) = self.settings_ui.as_mut() else {
+            return;
+        };
+        if self.config_location.user_directory().is_none()
+            || !layout.contains(Control::SettingsUnitButton(row))
+            || !matches!(draft.page, Page::List | Page::Edit(Operation::Scalar(_)))
+        {
+            return;
+        }
+        if draft.inline_scalar().is_some() {
+            self.focus = Some(Control::SettingsField);
+            self.dirty = true;
+            if self.field_paste.is_some() {
+                return;
+            }
+            if let Err(error) = draft.accept_field() {
+                draft.feedback = Some(error);
+                return;
+            }
+        }
+        if let Some((_, _, unit)) = draft.clipboard_quantity(row) {
+            draft.selected = row;
+            draft.feedback = None;
+            self.switch_settings(Page::UnitPicker(unit));
+        }
+    }
+
     /// Apply a visible dropdown option and return focus to its anchor.
     pub(super) fn choose_settings_unit(&mut self, unit: ClipboardUnit, layout: &LayoutSnapshot) {
         if let Some(draft) = self.settings_ui.as_mut()
             && draft
                 .unit_picker()
-                .is_some_and(|(_, _, units)| units.contains(&unit))
+                .is_some_and(|(_, units)| units.contains(&unit))
             && layout.contains(Control::SettingsUnit(unit))
         {
             draft.apply_clipboard_unit(unit);
-            self.switch_settings(Page::List);
+            self.dismiss_settings_unit_picker();
         }
     }
 
     /// Close just the dropdown when input dismisses it.
     pub(super) fn dismiss_settings_unit_picker(&mut self) -> bool {
-        if self
+        if let Some((row, _)) = self
             .settings_ui
             .as_ref()
-            .is_some_and(|draft| draft.unit_picker().is_some())
+            .and_then(|draft| draft.unit_picker())
         {
             self.switch_settings(Page::List);
+            self.focus = Some(Control::SettingsUnitButton(row));
             true
         } else {
             false
@@ -1391,16 +1435,6 @@ impl AppState {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
-                } else if matches!(draft.selected, COPY_UNIT | TIMEOUT_UNIT) {
-                    if writable {
-                        let values = draft.revision.values;
-                        let unit = if draft.selected == COPY_UNIT {
-                            values.copy_unit()
-                        } else {
-                            values.timeout_unit()
-                        };
-                        self.switch_settings(Page::UnitPicker(unit));
-                    }
                 } else if draft.selected == TMUX_COPY_ALL {
                     if writable {
                         draft.toggle_tmux_sharing();
