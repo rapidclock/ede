@@ -137,5 +137,5 @@ trying tmux or preparing OSC 52. This work supersedes the fixed limit in
   policy, independent-focus or same-pane check caused the corresponding
   no-OSC assertion to fail.
 - Formatting, Clippy with warnings denied and the full default workspace
-  test suite passed. Reviewed against main 0.1.3 at `958afe3`. The branch
-  uses `0.1.4-dev.2` until final version approval.
+  test suite passed. Reviewed against main 0.1.3 at `958afe3`. The user
+  approved finalizing the manifest and lockfile at `0.1.4`.
