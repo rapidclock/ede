@@ -29,6 +29,14 @@ pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod settings_ui;
 
+/// Share the one-based display and unavailable state between footer and details.
+fn format_cursor_position(coordinates: Option<(u64, u64)>) -> String {
+    coordinates.map_or_else(
+        || "Ln …, Col …".into(),
+        |(line, column)| format!("Ln {}, Col {}", line + 1, column + 1),
+    )
+}
+
 /// Effects performed by the runtime, never by drawing or hit-testing.
 #[derive(Clone, Debug)]
 pub(crate) enum Intent {
@@ -249,6 +257,11 @@ impl AppState {
         !self.screen.loading && self.switching.is_none() && self.screen.document.is_some()
     }
 
+    /// Format the active tab's logical cursor for the bottom status row.
+    pub(crate) fn cursor_position(&self) -> String {
+        format_cursor_position(self.screen.cursor_coordinates())
+    }
+
     /// Read metadata for the dialog's stable tab ID, including a parked tab.
     pub(crate) fn tab_details(&self) -> String {
         let id = match self.modal {
@@ -270,6 +283,13 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        let cursor = if active {
+            self.cursor_position()
+        } else {
+            format_cursor_position(summary.and_then(|tab| tab.parked_cursor))
+        };
+        label.push('\n');
+        label.push_str(&cursor);
         if let Some(tab) = summary {
             if tab.scratch {
                 label.push_str(&format!("\nScratch — {}", tab.retention));
@@ -2843,6 +2863,7 @@ mod tests {
             language_auto: true,
             line_ending: crate::editor::LineEndingStatus::Hidden,
             stream: None,
+            parked_cursor: None,
         }]);
         app.modal = Some(Modal::Tabs(Some(selected)));
         let area = Rect::new(0, 0, 80, 24);
@@ -3143,6 +3164,7 @@ mod settings_guard_tests {
         };
         assert!(row(1).contains("first text while settings load"));
         assert!(row(23).contains("Use defaults for this session"));
+        assert!(row(23).contains("Preparing document"));
         assert!(app.input(Input::Command(Command::Quit), &layout).is_none());
         assert!(
             app.input(Input::Text("must stay out".into()), &layout)

@@ -40,6 +40,17 @@ pub(super) struct LiveTab {
     draw_after: std::time::Instant,
     protected_path: Option<PathBuf>,
     pub syntax_due: std::time::Instant,
+    /// Continue mapping appended text without rescanning an inactive stream's last line.
+    pub(super) parked_checkpoints: Checkpoints,
+}
+
+impl LiveTab {
+    /// Map a parked caret against the latest committed stream extent.
+    pub(super) fn parked_cursor(&mut self, caret: u64) -> Option<(u64, u64)> {
+        Text::new(self.snapshot.as_ref()?, &Cancellation::default())
+            .coordinates(caret, &mut self.parked_checkpoints)
+            .ok()
+    }
 }
 
 /// Publication may already have committed when cancellation arrives. Replay a
@@ -193,6 +204,7 @@ impl Coordinator {
             draw_after: std::time::Instant::now(),
             protected_path: None,
             syntax_due: std::time::Instant::now(),
+            parked_checkpoints: Checkpoints::default(),
         });
         if focus {
             self.switch_tab(id)?;
@@ -316,6 +328,7 @@ impl Coordinator {
         let len = snapshot.len();
         status.retained = len + u64::from(snapshot.format().bom) * 3;
         let position = &mut state.screen.position;
+        let previous_caret = position.caret;
         if status.following {
             position.move_to(len, false);
         } else if let Some((_, previous_len)) = old
@@ -331,6 +344,10 @@ impl Coordinator {
                 position.anchor = text.ceil(previous_len).unwrap_or(len);
             }
         }
+        let revision = snapshot.revision();
+        if !active && let Some((previous, bytes)) = old {
+            live.parked_checkpoints.edited(previous, revision, bytes);
+        }
         state.screen.document = Some(snapshot.document());
         state.screen.loading = false;
         state.info = Some(DocumentInfo {
@@ -344,8 +361,14 @@ impl Coordinator {
             compaction_pending: false,
             file_observation: None,
         });
-        let revision = snapshot.revision();
         live.snapshot = Some(snapshot);
+        if !active
+            && (state.parked_cursor.is_none()
+                || old.is_none_or(|(_, previous_len)| previous_caret >= previous_len)
+                || position.caret != previous_caret)
+        {
+            state.parked_cursor = live.parked_cursor(position.caret);
+        }
         if active && let Some((previous, bytes)) = old {
             self.cache.edited(previous, revision, bytes);
         }
@@ -497,6 +520,46 @@ impl TabState {
 mod tests {
     use super::*;
     use std::{fs::File, io::Write, time::Instant};
+
+    #[test]
+    fn parked_stream_cursor_tracks_resume_and_appends() {
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let companion = owner.tab.screen.tab.unwrap();
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let stream = owner.tab.screen.tab.unwrap();
+        let mut append = |owner: &mut Coordinator, bytes, len| {
+            writer.write_all(bytes).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while owner
+                .state(stream)
+                .unwrap()
+                .info
+                .as_ref()
+                .is_none_or(|info| info.len != len)
+            {
+                owner.poll_streams().unwrap();
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        append(&mut owner, b"first\nsecond".as_slice(), 12);
+        owner
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        owner.switch_tab(companion).unwrap();
+        owner.action(Action::ToggleFollow(stream)).unwrap();
+        assert_eq!(owner.state(stream).unwrap().parked_cursor, Some((1, 6)));
+        append(&mut owner, b"\nlast".as_slice(), 17);
+        assert_eq!(owner.state(stream).unwrap().parked_cursor, Some((2, 4)));
+        assert_eq!(owner.tab.screen.tab, Some(companion));
+        owner.switch_tab(stream).unwrap();
+        assert_eq!(owner.tab.screen.cursor_coordinates(), Some((2, 4)));
+    }
 
     #[test]
     fn eof_cannot_inherit_stream_discard_or_queued_replacement_authority() {

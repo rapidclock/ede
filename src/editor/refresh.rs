@@ -29,6 +29,7 @@ struct Observation {
 struct RefreshView {
     before: Position,
     position: Position,
+    cursor: Option<(u64, u64)>,
     top: u64,
     left: u64,
     preferred: Option<u64>,
@@ -148,6 +149,9 @@ fn map_view(
             caret: text.at_grapheme(caret.0.min(snapshot.line_count() - 1), caret.1)?,
             anchor: text.at_grapheme(anchor.0.min(snapshot.line_count() - 1), anchor.1)?,
         };
+        view.cursor = text
+            .coordinates(view.position.caret, &mut Checkpoints::default())
+            .ok();
         view.top = view.top.min(snapshot.line_count() - 1);
     }
     prepared.guard_admission(admitted, view.publication);
@@ -212,6 +216,7 @@ impl Coordinator {
         Ok(RefreshView {
             before: state.screen.position,
             position: state.screen.position,
+            cursor: state.screen.cursor_coordinates().or(state.parked_cursor),
             top: state.top,
             left: state.left,
             preferred: state.preferred,
@@ -566,6 +571,7 @@ impl Coordinator {
         let state = self.state_mut(tab).ok_or(Error::Closed)?;
         state.apply_info(report.info);
         state.screen.position = view.position;
+        state.parked_cursor = view.cursor;
         state.top = view.top;
         state.left = view.left;
         state.preferred = view.preferred;

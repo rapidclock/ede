@@ -405,6 +405,12 @@ pub(crate) struct Screen {
     pub clipboard_sequence: Option<u64>,
     pub pointer_press: Option<u64>,
 }
+impl Screen {
+    /// Zero-based logical line and display column from the active viewport.
+    pub(crate) fn cursor_coordinates(&self) -> Option<(u64, u64)> {
+        self.view.as_ref().map(|view| (view.line, view.column))
+    }
+}
 impl Default for Screen {
     /// Pending startup is visibly distinct from a ready empty buffer.
     fn default() -> Self {
@@ -1226,6 +1232,18 @@ impl Coordinator {
         }
         self.snapshot_of(self.document()?)
     }
+
+    /// Resolve a caret after a parked edit or when navigation superseded its layout.
+    fn cursor_without_view(&mut self) -> Option<(u64, u64)> {
+        if self.tab.pending_edit.is_some() || self.cancel.is_cancelled() {
+            return None;
+        }
+        let snapshot = self.snapshot().ok()?;
+        Text::new(&snapshot, &self.cancel)
+            .coordinates(self.tab.screen.position.caret, &mut self.cache)
+            .ok()
+    }
+
     /// Render a fresh revision/geometry-tagged view; no snapshot is retained afterward.
     fn layout(&mut self, reveal: bool) -> Result<(), Error> {
         self.prepare_layout(reveal, None)
@@ -1717,6 +1735,7 @@ impl Coordinator {
             Action::RetryFinish(tab) => self.retry_stream_finish(tab)?,
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
             Action::ToggleFollow(tab) => {
+                let active = self.tab.screen.tab == Some(tab);
                 if let Some(state) = self.state_mut(tab)
                     && let Some(status) = &mut state.screen.stream
                 {
@@ -1727,9 +1746,15 @@ impl Coordinator {
                             .screen
                             .position
                             .move_to(state.info.as_ref().map_or(0, |info| info.len), false);
+                        if !active {
+                            state.parked_cursor = state
+                                .live
+                                .as_mut()
+                                .and_then(|live| live.parked_cursor(state.screen.position.caret));
+                        }
                     }
                     state.describe_stream();
-                    if self.tab.screen.tab == Some(tab) && self.tab.screen.document.is_some() {
+                    if active && self.tab.screen.document.is_some() {
                         self.layout(false)?;
                     }
                 }
@@ -4014,6 +4039,14 @@ mod search_tests {
         assert_eq!(worker.search.status.outcomes.len(), 64);
         assert_eq!(worker.search.status.rows.count, 64);
         assert!(!worker.search.status.rows.feedback_incomplete);
+        worker.summarize();
+        let active = worker.tab.screen.tab.unwrap();
+        assert!(
+            worker
+                .summaries
+                .iter()
+                .all(|tab| { tab.id == active || tab.parked_cursor == Some((0, 9)) })
+        );
         request.operation = search::Operation::Next;
         request.query.literal = request.replacement.clone();
         for _ in 0..20 {
@@ -4192,6 +4225,9 @@ mod search_tests {
         worker.action(Action::Search(search.clone())).unwrap();
         settle(&mut worker);
         assert_eq!(worker.search.status.current.as_ref().unwrap().tab, c);
+        worker.summarize();
+        let parked = worker.summaries.iter().find(|tab| tab.id == b).unwrap();
+        assert_eq!(parked.parked_cursor, Some((0, 5)));
         worker.action(Action::Search(search.clone())).unwrap();
         settle(&mut worker);
         assert_eq!(worker.search.status.current.as_ref().unwrap().tab, a);

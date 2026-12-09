@@ -420,8 +420,10 @@ impl Coordinator {
                 .floor_scalar(ByteOffset(entry.view.anchor.min(snapshot.len())))?
                 .0,
         )?;
+        let cursor = text.coordinates(caret, &mut Checkpoints::default()).ok();
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         state.screen.position = Position { caret, anchor };
+        state.parked_cursor = cursor;
         state.top = entry.view.top.min(snapshot.line_count().saturating_sub(1));
         state.left = entry.view.left;
         state.preferred = entry.view.preferred;

@@ -38,13 +38,13 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
     .unwrap();
     for (shortcut, title) in [(b"\x06", "Find"), (b"\x08", "Find & Replace")] {
         let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-        process.expect_status("Ln 1 Col 1");
+        process.expect_status("Ln 1, Col 1");
         process.send(shortcut);
         process.expect("[−]  [×]");
         process.send(b"apple\r");
         process.expect("1 of 3 matches");
         process.send(b"\x1b[B");
-        process.expect_status("Ln 2 Col 1");
+        process.expect_status("Ln 2, Col 1");
 
         process.click_label("[−]", 1);
         process.expect("[+]  [×]┐");
@@ -52,12 +52,12 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.expect_status("3 matches");
         process.expect_absent("Find:");
         process.send(b"\x1b[B");
-        process.expect_status("Ln 3 Col 1");
+        process.expect_status("Ln 3, Col 1");
         process.send(b"\x1b[27u");
         process.expect("[+]  [×]┐");
         process.send(b"\x06");
         process.expect("> 2:1 apple tree");
-        process.expect_status("Ln 3 Col 1");
+        process.expect_status("Ln 3, Col 1");
         assert_eq!(
             process.parser.screen().contents().contains("Replace:"),
             shortcut == b"\x08"
@@ -69,7 +69,7 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.resize(40, 8);
         process.expect("[+]  [×]┐");
         process.send(b"\x1b[1;5F");
-        process.expect_status("Ln 9 Col 10");
+        process.expect_status("Ln 9, Col 10");
         process.expect_body("last line", TIMEOUT);
         assert!(process.parser.screen().cursor_position().0 < 6);
         process.click_label("[+]", 1);
@@ -120,7 +120,8 @@ fn search_minimized_marks_changed_revision_and_current_tab_stale() {
         None,
     );
     process.expect_body("apple left", TIMEOUT);
-    process.expect_status("Ready | Ln 1 Col 1");
+    process.expect_status("Ready");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x06apple\r");
     process.expect("1 of 1 match");
     process.click_label("[−]", 1);
@@ -155,22 +156,22 @@ fn search_submission_selects_first_and_tabs_between_sections() {
     std::fs::write(&file, "green apple\napple tree\napple baked").unwrap();
     for shortcut in [b"\x06", b"\x08"] {
         let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-        process.expect_status("Ln 1 Col 1");
+        process.expect_status("Ln 1, Col 1");
         process.send(b"\x1b[B\x1b[B");
-        process.expect_status("Ln 3 Col 1");
+        process.expect_status("Ln 3, Col 1");
         process.send(shortcut);
         process.expect(">Find:");
         process.send(b"apple\r");
         process.expect("1 of 3 matches");
-        process.expect_status("Ln 1 Col 7");
+        process.expect_status("Ln 1, Col 7");
         process.send(b"\x1b[B");
-        process.expect_status("Ln 2 Col 1");
+        process.expect_status("Ln 2, Col 1");
         process.send(b"\t");
         process.expect(">Find: apple");
         process.send(b"\t\x1b[B");
-        process.expect_status("Ln 3 Col 1");
+        process.expect_status("Ln 3, Col 1");
         process.send(b"\x1b[B\x1b[A");
-        process.expect_status("Ln 2 Col 1");
+        process.expect_status("Ln 2, Col 1");
         process.send(b"\x1b[Z");
         process.expect(">Find: apple");
         process.send(b"z\r");
@@ -190,7 +191,7 @@ fn search_details_use_separate_lines_and_a_soft_divider() {
     let file = root.path().join("fruit.txt");
     std::fs::write(&file, "green apple\napple tree\n").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x06apple");
     process.expect(">Find: apple");
     process.click_label("[Find]", 1);
@@ -225,7 +226,7 @@ fn search_window_browses_occurrences_without_tab() {
     let file = root.path().join("fruit.txt");
     std::fs::write(&file, "green apple\napple tree\nbaked apple\n").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x06");
     process.expect("Options");
     process.click_label("Options", 1);
@@ -235,9 +236,9 @@ fn search_window_browses_occurrences_without_tab() {
     process.send(b"\x1b[Aapple\r");
     process.expect("1 of 3 matches");
     process.click_label("2:1", 1);
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.send(b"\x1b[B");
-    process.expect_status("Ln 3 Col 7");
+    process.expect_status("Ln 3, Col 7");
     process.expect("3 of 3 matches");
     process.send(b"\x1b");
     process.expect_absent("Options");
@@ -253,7 +254,7 @@ fn search_options_use_vertical_arrows() {
     std::fs::write(&file, "apple\n").unwrap();
     for (open, to_options) in [(b'\x06', 1), (b'\x08', 3)] {
         let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-        process.expect_status("Ln 1 Col 1");
+        process.expect_status("Ln 1, Col 1");
         process.send(&[open]);
         process.expect("Options");
         process.send(&b"\x1b[B".repeat(to_options));
@@ -319,7 +320,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         }
     };
     let mut process = open();
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x06apple\r");
     check_list(&mut process, 3, true);
     process.send(b"\x1b[15~");
@@ -350,7 +351,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     assert!(process.wait().success());
 
     let mut restarted = open();
-    restarted.expect_status("Ln 1 Col 1");
+    restarted.expect_status("Ln 1, Col 1");
     restarted.send(b"\x06apple\r");
     check_list(&mut restarted, 10, true);
     restarted.send(b"\x1b[15~");
@@ -373,9 +374,9 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         + 1;
     restarted.send(format!("\x1b[<65;35;{row}M").as_bytes());
     restarted.expect("2:1 apple");
-    restarted.expect_status("Ln 1 Col 1");
+    restarted.expect_status("Ln 1, Col 1");
     restarted.click_label("2:1 apple", 1);
-    restarted.expect_status("Ln 2 Col 1");
+    restarted.expect_status("Ln 2, Col 1");
     restarted.send(b"\x1b");
     restarted.expect_absent("Options");
     restarted.send(b"\x11");
@@ -389,13 +390,13 @@ fn search_window_pages_and_replaces_a_deep_match() {
     let file = root.path().join("fruit.txt");
     std::fs::write(&file, "apple\n".repeat(60)).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x08apple\r");
     process.expect("1 of 60 matches");
     process.click_label("2:1", 1);
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.send(b"\x1b[F");
-    process.expect_status("Ln 60 Col 1");
+    process.expect_status("Ln 60, Col 1");
     process.expect("60 of 60 matches");
     let row = process
         .parser
@@ -406,12 +407,12 @@ fn search_window_pages_and_replaces_a_deep_match() {
         + 1;
     process.send(format!("\x1b[<64;35;{row}M").as_bytes());
     process.expect("56:1");
-    process.expect_status("Ln 60 Col 1");
+    process.expect_status("Ln 60, Col 1");
     process.click_label("57:1", 1);
-    process.expect_status("Ln 57 Col 1");
+    process.expect_status("Ln 57, Col 1");
     process.click_label("[Replace Next]", 1);
     process.expect("Removed · 57:1");
-    process.expect_status("Ln 58 Col 1");
+    process.expect_status("Ln 58, Col 1");
     process.expect("57 of 59 matches");
     process.send(b"\x1b");
     process.expect_absent("Options");
@@ -439,9 +440,10 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.expect_body("apple left", TIMEOUT);
     process.send(b"\x1b[19~");
     process.expect_body("prefix", TIMEOUT);
-    process.expect_status("Ready | Ln 1 Col 1");
+    process.expect_status("Ready");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x1b[B");
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.send(b"\x1b[200~apple \x1b[201~");
     process.expect_body("apple right", TIMEOUT);
     process.send(b"\x06");
@@ -453,7 +455,7 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.expect_body("apple left", TIMEOUT);
     process.click_label("2:1 right.txt", 1);
     process.expect_body("apple right", TIMEOUT);
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.expect("2 of 2 matches");
     process.send(b"\x1b");
     process.expect_absent("Options");
@@ -471,31 +473,31 @@ fn search_window_compact_results_survive_resize() {
     let file = root.path().join("fruit.txt");
     std::fs::write(&file, "apple\napple\napple\n").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.resize(40, 8);
     process.send(b"\x06apple\r");
     process.expect("1 of 3 matches");
     process.expect("[Form]");
     process.send(b"\x1b[B");
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.expect("2 of 3 matches");
     process.resize(80, 24);
     process.expect("Match Whole Word off");
     process.send(b"\t");
     process.expect(">Find:");
     process.click_label("3:1 apple", 1);
-    process.expect_status("Ln 3 Col 1");
+    process.expect_status("Ln 3, Col 1");
     process.resize(40, 8);
     process.expect("[Form]");
     process.expect("3:1 apple");
     process.send(b"\x1b[A");
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     process.resize(80, 24);
     process.expect("Match Whole Word off");
     process.send(b"\x1b[B");
-    process.expect_status("Ln 3 Col 1");
+    process.expect_status("Ln 3, Col 1");
     process.send(b"\x1b[A");
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     let last = process
         .parser
         .screen()
@@ -521,10 +523,10 @@ fn search_jump_reveals_match_above_anchored_window() {
     let body = format!("{}{}orchard poirée\n", "plain\n".repeat(40), " ".repeat(60));
     std::fs::write(&file, body).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send("\x06poirée\r".as_bytes());
     process.expect("1 of 1 match");
-    process.expect_status("Ln 41 Col 69");
+    process.expect_status("Ln 41, Col 69");
     let deadline = Instant::now() + TIMEOUT;
     loop {
         process.drain();
@@ -799,14 +801,14 @@ fn search_outside_click_preserves_caret_until_second_click() {
     let path = root.path().join("search.txt");
     std::fs::write(&path, "first\nsecond\n").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x06");
     process.expect("Find:");
     process.send(b"\x1b[<0;3;3M\x1b[<0;3;3m");
     process.expect_absent("Find:");
-    process.expect_status("Ln 1 Col 1");
+    process.expect_status("Ln 1, Col 1");
     process.send(b"\x1b[<0;3;3M\x1b[<0;3;3m");
-    process.expect_status("Ln 2 Col 3");
+    process.expect_status("Ln 2, Col 3");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -996,6 +998,15 @@ fn settings_footer_saves_pending_value() {
 /// The first close control targets the inactive tab and leaves the active view in place.
 #[test]
 fn tab_strip_closes_inactive_tab_by_id() {
+    let has_tab_divider = |process: &PtyChild| {
+        process
+            .parser
+            .screen()
+            .rows(0, 80)
+            .next()
+            .unwrap()
+            .contains('│')
+    };
     let root = tempfile::tempdir().unwrap();
     let one = root.path().join("one.txt");
     let two = root.path().join("two.txt");
@@ -1009,9 +1020,9 @@ fn tab_strip_closes_inactive_tab_by_id() {
         None,
     );
     process.expect("one.txt ×");
-    process.expect("│");
     process.expect_body("first document", TIMEOUT);
     process.expect_status("Ready");
+    assert!(has_tab_divider(&process));
     process.expect_absent("Use defaults for this session");
     process.send(b"edited ");
     process.expect_body("edited first document", TIMEOUT);
@@ -1040,7 +1051,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect("Close —");
     process.send(b"\t\r");
     process.expect_absent("one.txt");
-    process.expect_absent("│");
+    assert!(!has_tab_divider(&process));
     process.expect_body("second document", TIMEOUT);
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"edited first document");
@@ -1330,6 +1341,62 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
 
     assert_eq!(std::fs::read(&saved).unwrap(), b"source text\n");
     assert_eq!(std::fs::read(&busy).unwrap(), b"existing\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The status row follows the active caret while Details reads the selected tab.
+#[test]
+fn status_bar_tracks_cursor_and_inactive_tab_details() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("one.txt");
+    let second = directory.path().join("two.txt");
+    std::fs::write(&path, "one\n\tabc\n").unwrap();
+    std::fs::write(&second, "second document").unwrap();
+    let mut process =
+        PtyChild::editor_with_options(Some("xterm-256color"), [&path, &second], None, None, None);
+
+    let check_footer = |process: &mut PtyChild, width, position: &str| {
+        let suffix = format!("│ {position}");
+        process.expect_status(&suffix);
+        let screen = process.parser.screen();
+        assert!(screen.rows(0, width).last().unwrap().ends_with(&suffix));
+        for x in 0..width {
+            let cell = screen.cell(23, x).unwrap();
+            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15), "column {x}");
+            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0), "column {x}");
+        }
+    };
+
+    process.expect_status("Ready");
+    check_footer(&mut process, 80, "Ln 1, Col 1");
+    process.send(b"\x1b[B\x1b[C");
+    check_footer(&mut process, 80, "Ln 2, Col 5");
+    process.resize(40, 24);
+    process.send(b"\x1b[C");
+    check_footer(&mut process, 40, "Ln 2, Col 6");
+    run_action(&mut process, "Tabs", 2);
+    process.expect("Tab Details");
+    process.expect_body("Ln 2, Col 6", TIMEOUT);
+    process.send(b"\x1b");
+    process.expect_absent("Tab Details");
+
+    process.send(b"\x1b[19~");
+    process.expect_body("second document", TIMEOUT);
+    check_footer(&mut process, 40, "Ln 1, Col 1");
+    process.click_label("[Tabs]", 1);
+    process.send(b"\x1b[A");
+    process.click_label("[Details]", 1);
+    process.expect_body("Ln 2, Col 6", TIMEOUT);
+    check_footer(&mut process, 40, "Ln 1, Col 1");
+    std::fs::write(&path, "one\nz\n").unwrap();
+    process.expect_body("Ln 2, Col 2", TIMEOUT);
+    process.send(b"\x1b");
+    process.expect(">Details<");
+    process.click_label("[Switch]", 1);
+    process.expect_absent("Tabs — Enter to switch");
+    check_footer(&mut process, 40, "Ln 2, Col 2");
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -2032,11 +2099,11 @@ fn live_find_advances_after_append() {
     process.expect("Find:");
     process.send(b"item\r");
     process.expect("1 matches");
-    process.expect_status("Ln 1 Col 8");
+    process.expect_status("Ln 1, Col 8");
     writer.write_all(b"stream item two\n").unwrap();
     process.expect("Results stale");
     process.click_label("[Next]", 1);
-    process.expect_status("Ln 2 Col 8");
+    process.expect_status("Ln 2, Col 8");
     drop(writer);
     process.expect_status("Editable scratch");
     process.send(b"\x1b");
@@ -5194,7 +5261,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     // Exercise the client's actual SGR mouse forwarding, including a release
     // position later than the last drag event, through the isolated tmux server.
     process.send(b"\x1b[1;5H");
-    process.expect("Ln 1 Col 1");
+    process.expect("Ln 1, Col 1");
     process.send(b"\x1b[<0;1;2M\x1b[<32;2;2M\x1b[<0;3;2m\x03\x1b[1;5F\r\x16\x13");
     process.expect("Saved");
     let expected = b"Xfirst\nsecond\nXfirst\nsecondI-external\n\x11TAIL\nXf";
@@ -5267,7 +5334,7 @@ fn wheel_then_click_rejects_obsolete_cell_map() {
     process.expect("Ready");
     process.expect("row0");
     process.send(b"\x1b[B");
-    process.expect_status("Ln 2 Col 1");
+    process.expect_status("Ln 2, Col 1");
     // Scroll three rows down; click the top content row before a fresh screen is available.
     process.send(b"\x1b[<65;1;2M\x1b[<0;1;2M\x1b[<0;1;2m");
     process.send(b"!\x13");
@@ -5294,7 +5361,7 @@ fn identical_replacement_moves_caret_without_history_entry() {
     assert_eq!(std::fs::read(&path).unwrap(), b"ab");
     process.send(b"\x1a\x1a");
     process.expect_body("a", TIMEOUT);
-    process.expect_status("Ln 1 Col 2");
+    process.expect_status("Ln 1, Col 2");
     process.send(b"\x19");
     process.expect_body("ab", TIMEOUT);
     process.send(b"\x11");
