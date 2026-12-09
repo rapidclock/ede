@@ -227,6 +227,7 @@ struct ViewState {
 struct Mapping {
     before: ViewState,
     position: Position,
+    cursor: Option<(u64, u64)>,
     top: u64,
     left: u64,
 }
@@ -1389,6 +1390,9 @@ impl State {
                                     caret: text.ceil(offsets[0].min(snapshot.len()))?,
                                     anchor: text.ceil(offsets[1].min(snapshot.len()))?,
                                 };
+                                let cursor = text
+                                    .coordinates(position.caret, &mut Checkpoints::default())
+                                    .ok();
                                 let top = snapshot
                                     .line_of_offset(ByteOffset(offsets[2].min(snapshot.len())))?;
                                 let left = text.clamp_left(
@@ -1403,6 +1407,7 @@ impl State {
                                     Mapping {
                                         before,
                                         position,
+                                        cursor,
                                         top,
                                         left,
                                     },
@@ -1455,6 +1460,7 @@ impl State {
                         target.apply_info(report.info.clone());
                         if report.changed {
                             target.screen.position = mapping.position;
+                            target.parked_cursor = mapping.cursor;
                             target.top = mapping.top;
                             target.left = mapping.left;
                             target.preferred = mapping.before.preferred;

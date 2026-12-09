@@ -34,6 +34,8 @@ pub(crate) struct TabSummary {
     pub language_auto: bool,
     pub line_ending: LineEndingStatus,
     pub stream: Option<super::StreamStatus>,
+    /// Zero-based logical line and display column for an inactive tab.
+    pub parked_cursor: Option<(u64, u64)>,
 }
 
 /// The active or a parked document's editor state. Only the active tab has a layout.
@@ -46,6 +48,8 @@ pub(super) struct TabState {
     pub(super) capability: crate::search::Capability,
     pub(super) input: Arc<InputEpoch>,
     pub screen: Screen,
+    /// Keep the caret coordinates after dropping the inactive tab's viewport.
+    pub(super) parked_cursor: Option<(u64, u64)>,
     pub info: Option<DocumentInfo>,
     line_ending: Option<(DocumentId, document::Revision, LineEndingStatus)>,
     pub uncertain: Option<JobId>,
@@ -282,9 +286,17 @@ impl Coordinator {
         }
         std::mem::swap(&mut self.tab, &mut parked);
         let cache = std::mem::take(&mut self.cache);
+        let caret = self.tab.screen.position.caret;
+        let revision = self.tab.info.as_ref().map(|info| info.revision);
         self.parked_action = true;
         let result = self.action(action);
         self.parked_action = false;
+        if self.tab.pending_edit.is_some()
+            || self.tab.screen.position.caret != caret
+            || self.tab.info.as_ref().map(|info| info.revision) != revision
+        {
+            self.tab.parked_cursor = self.cursor_without_view();
+        }
         self.cache = cache;
         std::mem::swap(&mut self.tab, &mut parked);
         self.tabs[index].state = Some(parked);
@@ -340,6 +352,7 @@ impl Coordinator {
                 language_auto: state.screen.syntax_language == syntax::Choice::Auto,
                 line_ending: state.line_ending_status(self.default_line_ending),
                 stream: state.screen.stream.clone(),
+                parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
             }
         });
         if !summaries.clone().eq(self.summaries.iter().cloned()) {
@@ -489,6 +502,11 @@ impl Coordinator {
         else {
             return false;
         };
+        let cursor = self
+            .tab
+            .screen
+            .cursor_coordinates()
+            .or_else(|| self.cursor_without_view());
         let mut old = std::mem::replace(&mut self.tab, next);
         *self
             .view_cancel
@@ -500,6 +518,7 @@ impl Coordinator {
         {
             retention.active = Some(scratch.id);
         }
+        old.parked_cursor = cursor;
         old.screen.view = None;
         old.screen.syntax_projection = None;
         old.screen.syntax_config = Arc::default();
@@ -507,7 +526,13 @@ impl Coordinator {
         old.screen.tabs = Arc::default();
         old.screen.reserved_paths = Arc::default();
         old.screen.pointer_press = None;
-        self.cache = Checkpoints::default();
+        let cache = std::mem::take(&mut self.cache);
+        if let Some(live) = &mut old.live {
+            live.parked_checkpoints = cache;
+        }
+        if let Some(live) = &mut self.tab.live {
+            self.cache = std::mem::take(&mut live.parked_checkpoints);
+        }
         if let Some(entry) = self.tabs.iter_mut().find(|t| Some(t.id) == old.screen.tab) {
             entry.state = Some(old);
         }
@@ -731,6 +756,7 @@ impl Coordinator {
                 state.screen.preview = None;
                 state.screen.message = "Ready".into();
                 state.info = Some(info);
+                state.parked_cursor = Some((0, 0));
                 let restored = self.restore_view(id)?;
                 if self.tab.screen.tab == Some(id) {
                     self.layout(!restored)?;

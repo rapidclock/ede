@@ -11,6 +11,7 @@ use crate::{
 };
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span as StyledSpan},
@@ -1153,6 +1154,18 @@ fn tab_label_width(tab: &TabSummary) -> u16 {
 
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
 pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
+    render_workspace(frame, app, layout);
+    let area = layout.area;
+    if area.height != 0 {
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        frame
+            .buffer_mut()
+            .set_style(row, Style::new().fg(Color::White).bg(Color::Black));
+    }
+}
+
+/// Paint workspace surfaces and controls before applying the full status row colors.
+fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
     if area.width < 40 || area.height < 8 {
         let context = app.key_context();
@@ -1337,80 +1350,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             frame.set_cursor_position((area.x + x, area.y + 1 + y));
         }
     }
-    let coordinates = app.screen.view.as_ref().map_or_else(
-        || "Ln … Col …".into(),
-        |v| format!("Ln {} Col {}", v.line + 1, v.column + 1),
-    );
-    let severity = match app.status.severity {
-        crate::status::Severity::Info => "",
-        crate::status::Severity::Warning => "Warning: ",
-        crate::status::Severity::Error => "Error: ",
-    };
-    let footer_width = area.width
-        - if layout.contains(Control::ToggleFollow) {
-            16
-        } else {
-            0
-        };
-    let footer = app.receiving_paste_status().unwrap_or_else(|| {
-        if app.guard_waiting() {
-            let cancel = app
-                .settings
-                .applied
-                .map
-                .portable_hint(Context::Dialog, Command::Cancel);
-            return format!("Waiting for tab state or save | {cancel} cancels");
-        }
-        if app.modal.is_none() && !app.help && app.reports_clipboard() {
-            return app.status.text().to_owned();
-        }
-        let syntax = match (
-            matches!(app.screen.syntax_status, SyntaxStatus::Fallback(_)),
-            app.screen.syntax_notice.is_some(),
-        ) {
-            (true, true) => "Plain syntax | Config error | ",
-            (true, false) => "Plain syntax | ",
-            (false, true) => "Syntax config error | ",
-            (false, false) => "",
-        };
-        let config = if app.config_location.safe() {
-            "Safe config | "
-        } else if app.settings_save_state == Some(crate::settings::SaveState::Finishing) {
-            "Finishing save | "
-        } else if app.settings.diagnostic.is_some() {
-            "Settings error | "
-        } else if app.settings_saved {
-            "Settings saved | "
-        } else if app.settings.user_config {
-            "User config | "
-        } else {
-            ""
-        };
-        let mut footer = format!(
-            "{config}{syntax}{}{} | {}{}",
-            severity,
-            app.status.text(),
-            coordinates,
-            if app.pending { " | working" } else { "" },
-        );
-        if layout.search_bar.is_some() {
-            if let Some(message) = search::minimized_status(app)
-                && footer.width() + 3 + message.width() <= usize::from(footer_width)
-            {
-                footer.push_str(" | ");
-                footer.push_str(&message);
-            }
-        } else if !app.search.open && !app.search.minimized && !app.screen.search.message.is_empty()
-        {
-            footer.push_str(" | ");
-            footer.push_str(&app.screen.search.message);
-        }
-        footer
-    });
-    frame.render_widget(
-        Paragraph::new(footer),
-        Rect::new(area.x, area.bottom() - 1, footer_width, 1),
-    );
+    render_status_bar(frame, app, layout);
     if let Some(window) = layout.search_bounds() {
         search::render(frame, app, layout, window);
     } else if let Some(bar) = layout.search_bar {
@@ -1926,6 +1866,101 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
 }
+/// Give feedback the full width up to the follow control before placing the cursor.
+fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
+    let area = layout.area;
+    let follow = layout.target_area(Control::ToggleFollow);
+    let start = layout
+        .target_area(Control::UseDefaults)
+        .map_or(area.x, |control| control.right());
+    let end = follow.map_or(area.right(), |control| control.x);
+    let width = end - start;
+    let row = Rect::new(start, area.bottom() - 1, width, 1);
+    let messages = footer_messages(app, layout, width);
+    let cursor = format!("│ {}", app.cursor_position());
+    let cursor_width = cursor.width() as u16;
+    let cursor_end = width - u16::from(follow.is_some());
+    let cursor_fits =
+        footer_text_width(&messages) + 1 + usize::from(cursor_width) <= usize::from(cursor_end);
+    frame.render_widget(Paragraph::new(messages), row);
+    if cursor_fits {
+        frame.render_widget(
+            Paragraph::new(cursor),
+            Rect::new(row.x + cursor_end - cursor_width, row.y, cursor_width, 1),
+        );
+    }
+}
+
+/// Measure the terminal cells Paragraph uses, including when adjacent graphemes ligate.
+fn footer_text_width(text: &str) -> usize {
+    StyledSpan::raw(text)
+        .styled_graphemes(Style::new())
+        .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+        .sum()
+}
+
+/// Compose the current feedback in its existing order, with dedicated states taking over.
+fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> String {
+    if let Some(paste) = app.receiving_paste_status() {
+        return paste;
+    }
+    if app.guard_waiting() {
+        let cancel = app
+            .settings
+            .applied
+            .map
+            .portable_hint(Context::Dialog, Command::Cancel);
+        return format!("Waiting for tab state or save | {cancel} cancels");
+    }
+    if app.modal.is_none() && !app.help && app.reports_clipboard() {
+        return app.status.text().to_owned();
+    }
+    let severity = match app.status.severity {
+        crate::status::Severity::Info => "",
+        crate::status::Severity::Warning => "Warning: ",
+        crate::status::Severity::Error => "Error: ",
+    };
+    let syntax = match (
+        matches!(app.screen.syntax_status, SyntaxStatus::Fallback(_)),
+        app.screen.syntax_notice.is_some(),
+    ) {
+        (true, true) => "Plain syntax | Config error | ",
+        (true, false) => "Plain syntax | ",
+        (false, true) => "Syntax config error | ",
+        (false, false) => "",
+    };
+    let config = if app.config_location.safe() {
+        "Safe config | "
+    } else if app.settings_save_state == Some(crate::settings::SaveState::Finishing) {
+        "Finishing save | "
+    } else if app.settings.diagnostic.is_some() {
+        "Settings error | "
+    } else if app.settings_saved {
+        "Settings saved | "
+    } else if app.settings.user_config {
+        "User config | "
+    } else {
+        ""
+    };
+    let mut messages = format!(
+        "{config}{syntax}{severity}{}{}",
+        app.status.text(),
+        if app.pending { " | working" } else { "" },
+    );
+    if layout.search_bar.is_some() {
+        if let Some(message) = search::minimized_status(app)
+            && footer_text_width(&messages) + 3 + footer_text_width(&message) <= usize::from(width)
+        {
+            messages.push_str(" | ");
+            messages.push_str(&message);
+        }
+    } else if !app.search.open && !app.search.minimized && !app.screen.search.message.is_empty() {
+        messages.push_str(" | ");
+        messages.push_str(&app.screen.search.message);
+    }
+    messages
+}
+
 /// Render the two navigation columns and a full-width caption for the selected command.
 fn render_actions(
     frame: &mut Frame<'_>,
@@ -2419,6 +2454,136 @@ mod tests {
     use super::*;
     use crate::editor::After;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn status_bar_preserves_visible_feedback_and_controls() {
+        use crate::{
+            document::Cancellation,
+            editor::StreamStatus,
+            input::Input,
+            status::{Severity, StatusMessage},
+        };
+        use std::sync::Arc;
+
+        fn set_status(app: &mut AppState, severity: Severity, message: &str) {
+            app.notify(StatusMessage::new(severity, message));
+        }
+
+        let mut failures = Vec::new();
+        for width in [40, 80] {
+            let area = Rect::new(0, 0, width, 24);
+            let mut app = AppState::new();
+            app.screen.tab = Some(TabId(1));
+            let paste_hint = format!("Receiving paste | kill -USR1 {}", std::process::id());
+            let unicode_warning = format!("Warning: {}", "لا".repeat(16));
+            for (state, prefix, cursor_at) in [
+                ("short", "Ready", 40),
+                (
+                    "warning",
+                    "Warning: A very long warning keeps its whole visible prefix even in a narrow terminal.",
+                    81,
+                ),
+                ("unicode warning", unicode_warning.as_str(), 80),
+                (
+                    "notices",
+                    "User config | Syntax config error | Error: Read | working | Cancelled",
+                    81,
+                ),
+                ("working", "User config | Ready | working", 80),
+                ("minimized", "Ready | Searching…", 40),
+                ("clipboard", "Desktop clipboard unavailable", 80),
+                (
+                    "guard",
+                    "Waiting for tab state or save | Escape cancels",
+                    80,
+                ),
+                ("paste", paste_hint.as_str(), 80),
+                ("cancelling", "Cancelling paste", 40),
+                ("follow", "Ready", 40),
+            ] {
+                match state {
+                    "short" => set_status(&mut app, Severity::Info, "Ready"),
+                    "warning" | "unicode warning" => set_status(
+                        &mut app,
+                        Severity::Warning,
+                        prefix.trim_start_matches("Warning: "),
+                    ),
+                    "notices" => {
+                        app.settings.user_config = true;
+                        app.screen.syntax_notice = Some(Arc::from("invalid query"));
+                        app.pending = true;
+                        Arc::make_mut(&mut app.screen.search).message = "Cancelled".into();
+                        set_status(&mut app, Severity::Error, "Read");
+                    }
+                    "working" => {
+                        app.screen.syntax_notice = None;
+                        Arc::make_mut(&mut app.screen.search).message.clear();
+                        set_status(&mut app, Severity::Info, "Ready");
+                    }
+                    "minimized" => {
+                        app.settings.user_config = false;
+                        app.pending = false;
+                        app.search.minimized = true;
+                        Arc::make_mut(&mut app.screen.search).busy = true;
+                    }
+                    "clipboard" => {
+                        app.search.minimized = false;
+                        app.pending = true;
+                        set_status(&mut app, Severity::Info, prefix);
+                    }
+                    "guard" => app.expect_guard(1),
+                    "paste" => {
+                        let layout = LayoutSnapshot::for_app(area, &app, 1);
+                        app.input(Input::PasteStarted(Cancellation::default()), &layout);
+                    }
+                    "cancelling" => assert!(app.cancel_receiving_paste()),
+                    "follow" => {
+                        app = AppState::new();
+                        app.screen.tab = Some(TabId(1));
+                        app.screen.stream = Some(StreamStatus::default());
+                        app.focus = Some(Control::ToggleFollow);
+                        set_status(&mut app, Severity::Info, "Ready");
+                    }
+                    _ => unreachable!(),
+                }
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                terminal.draw(|frame| render(frame, &app, &layout)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let row: String = (0..width).map(|x| buffer[(x, 23)].symbol()).collect();
+                eprintln!("{width} {state}: {row:?}");
+                let prefix: String = prefix.chars().take(width as usize).collect();
+                if !row.starts_with(&prefix) {
+                    failures.push(format!("{width} {state}: expected {prefix:?} in {row:?}"));
+                }
+                let cursor = row
+                    .split_once("Pause View")
+                    .map_or(row.as_str(), |(head, _)| head);
+                if width >= cursor_at && !cursor.trim_end().ends_with("│ Ln …, Col …") {
+                    failures.push(format!("{width} {state}: missing right-aligned position"));
+                } else if width < cursor_at && cursor.contains('│') {
+                    failures.push(format!("{width} {state}: position must yield to messages"));
+                }
+                if (0..width).any(|x| {
+                    let cell = &buffer[(x, 23)];
+                    cell.fg != Color::White || cell.bg != Color::Black
+                }) {
+                    failures.push(format!("{width} {state}: incomplete footer colors"));
+                }
+                if state == "follow" {
+                    assert_eq!(
+                        layout.hit(width - 1, 23),
+                        (width == 80).then_some(Control::ToggleFollow)
+                    );
+                    assert_eq!(row.contains("Pause View"), width == 80);
+                    if width == 80 {
+                        assert!(buffer[(64, 23)].modifier.contains(Modifier::BOLD));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     #[test]
     fn help_explains_unavailable_configuration_directory() {

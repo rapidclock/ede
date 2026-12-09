@@ -1150,6 +1150,7 @@ mod tests {
                 language_auto: true,
                 line_ending: crate::editor::LineEndingStatus::Hidden,
                 stream: None,
+                parked_cursor: None,
             }]);
             app.search.open = true;
             app.search.replace = true;
