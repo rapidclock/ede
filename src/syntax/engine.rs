@@ -12,6 +12,7 @@ use super::{
     projection::{GlyphRun, MAX_RANGES, Styled},
 };
 
+mod delimited;
 mod markdown;
 
 /// Markdown has two grammars. Its custom query uses the block grammar.
@@ -124,8 +125,11 @@ impl Analysis {
                         check(deadline)?;
                         for capture in found.captures() {
                             let name = names[capture.index as usize];
-                            let category = if custom || matches!(layer.grammar, "markdown" | INLINE)
-                            {
+                            let category = if custom
+                                || matches!(
+                                    layer.grammar,
+                                    "markdown" | INLINE | "rst" | "csv" | "tsv"
+                                ) {
                                 Category::named(name)
                             } else {
                                 builtin_category(name)
@@ -667,7 +671,7 @@ fn builtin_category(name: &str) -> Option<Category> {
     })
 }
 
-/// Published generated grammars and their bundled plus ede-specific initial queries.
+/// Bundled generated grammars and their default highlighting queries.
 fn grammar(id: &str) -> (Grammar, &'static str) {
     match id {
         "markdown" => (
@@ -722,6 +726,12 @@ fn grammar(id: &str) -> (Grammar, &'static str) {
             tree_sitter_css::LANGUAGE.into(),
             tree_sitter_css::HIGHLIGHTS_QUERY,
         ),
+        "rst" => (
+            tree_sitter_rst::LANGUAGE.into(),
+            include_str!("queries/rst.scm"),
+        ),
+        "csv" => (delimited::CSV.into(), include_str!("queries/delimited.scm")),
+        "tsv" => (delimited::TSV.into(), include_str!("queries/delimited.scm")),
         _ => unreachable!("registered grammar"),
     }
 }
