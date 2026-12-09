@@ -12,6 +12,10 @@ const CODE_DELIMITER: u8 = 24;
 const EMPHASIS: u8 = 26;
 const STRIKETHROUGH: u8 = 28;
 const LINK: u8 = 29;
+const SEPARATOR: u8 = 34;
+const RST: u8 = 13;
+const CSV: u8 = 14;
+const TSV: u8 = 15;
 
 /// Build a worker request from original logical bytes and one scalar-aligned viewport.
 fn request(language: u8, text: &str, rules: &[(u8, &str)]) -> Vec<u8> {
@@ -137,6 +141,9 @@ fn installed_worker_highlights_all_bundled_languages() {
         (10, "<root a=\"é\">&amp;<![CDATA[<]]></root>", "&amp;", 8),
         (11, "<p class='hi'><!-- comment --></p>", "class", 13),
         (12, ".foo { color: #ffaabb; width: 2px; }", "color", 5),
+        (RST, "Résumé\n======\n", "Résumé", HEADING_1),
+        (CSV, "name,42", "42", 2),
+        (TSV, "name\t42", "42", 2),
     ] {
         let reply = Reply::parse(run_worker(request(id, source, &[])));
         assert_eq!(
@@ -153,6 +160,90 @@ fn installed_worker_highlights_all_bundled_languages() {
             "C allocations bypassed the arena for grammar {id}"
         );
     }
+}
+
+/// A2: reStructuredText styles source markup while preserving plain prose.
+#[test]
+fn restructuredtext_highlights_structural_and_inline_markup() {
+    let source = concat!(
+        "Résumé\n======\n\n",
+        "Plain *emphasis*, **strong**, ``literal`` and project_.\n\n",
+        ".. a comment\n\n",
+        ".. note::\n\n   Directive body.\n",
+    );
+    let reply = Reply::parse(run_worker(request(RST, source, &[])));
+    for (token, expected) in [
+        ("Résumé", Some(HEADING_1)),
+        ("Plain", None),
+        ("emphasis", Some(EMPHASIS)),
+        ("strong", Some(27)),
+        ("literal", Some(14)),
+        ("project_", Some(LINK)),
+        ("a comment", Some(0)),
+        ("note", Some(3)),
+    ] {
+        assert_eq!(reply.at(source, token), expected, "{token}: {reply:?}");
+    }
+}
+
+/// A3: both delimiters distinguish quoted separators from record separators.
+#[test]
+fn delimited_highlighting_handles_quoted_and_empty_fields() {
+    for (id, delimiter, other_delimiter) in [(CSV, ',', '\t'), (TSV, '\t', ',')] {
+        let source = format!(
+            "{delimiter}header{delimiter}{delimiter}\r\n\r\nplain{other_delimiter}text{delimiter}\"café{delimiter}inside\"\"quote\r\ncontinued\"{delimiter}-1.25e+3{delimiter}true\r\n\"simple\"{delimiter}7"
+        );
+        let reply = Reply::parse(run_worker(request(id, &source, &[])));
+        for (token, expected) in [
+            (format!("{delimiter}header"), Some(SEPARATOR)),
+            (format!("{delimiter}inside"), Some(1)),
+            (format!("{other_delimiter}text"), None),
+            ("header".into(), None),
+            ("\"\"quote".into(), Some(1)),
+            ("continued".into(), Some(1)),
+            (format!("{delimiter}-1"), Some(SEPARATOR)),
+            ("-1.25e+3".into(), Some(2)),
+            ("true".into(), Some(8)),
+            ("simple".into(), Some(1)),
+            ("7".into(), Some(2)),
+        ] {
+            assert_eq!(reply.at(&source, &token), expected, "{token:?}: {reply:?}");
+        }
+    }
+}
+
+/// A3: literal quotes in plain TSV fields leave subsequent fields highlighted.
+#[test]
+fn tsv_unquoted_fields_can_include_literal_quotes() {
+    let source = "item\tquantity\n4\" pipe\t42\nunit\ttrue\n\"note\t7";
+    let reply = Reply::parse(run_worker(request(TSV, source, &[])));
+    for (token, category) in [
+        ("4\" pipe", None),
+        ("\t42", Some(SEPARATOR)),
+        ("42", Some(2)),
+        ("true", Some(8)),
+        ("\"note", None),
+        ("7", Some(2)),
+    ] {
+        assert_eq!(reply.at(source, token), category, "{token:?}: {reply:?}");
+    }
+}
+
+/// A1: bundled Markdown aliases use the new parsers and their custom queries.
+#[test]
+fn markdown_fences_use_new_languages_and_custom_queries() {
+    let source = concat!(
+        "```REST\nHeading\n=======\n```\n\n",
+        "```csv\nleft,42\n```\n\n",
+        "```tsv\nright\ttrue\n```\n",
+    );
+    let rules = &[(CSV, "(unquoted_field) @property")];
+    let reply = Reply::parse(run_worker(request(1, source, rules)));
+    assert_eq!(reply.at(source, "Heading"), Some(HEADING_1));
+    assert_eq!(reply.at(source, ",42"), Some(SEPARATOR));
+    assert_eq!(reply.at(source, "42"), Some(5));
+    assert_eq!(reply.at(source, "\ttrue"), Some(SEPARATOR));
+    assert_eq!(reply.at(source, "true"), Some(8));
 }
 
 /// H02/H09: nested original-byte offsets, unknown HTML type, and custom capture order.
@@ -263,7 +354,7 @@ fn markdown_inline_query_and_string_interpolations() {
     let reply = Reply::parse(run_worker(request(
         1,
         source,
-        &[(13, "(emphasis) @keyword")],
+        &[(16, "(emphasis) @keyword")],
     )));
     assert_eq!(reply.at(source, "*remark*"), Some(3));
     assert_eq!(reply.at(source, "`literal`"), Some(CODE_DELIMITER));

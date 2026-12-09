@@ -5399,6 +5399,70 @@ fn syntax_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Co
     }
 }
 
+/// A1–A3: opening files applies the bundled language and colors through the terminal.
+#[test]
+fn new_syntax_formats_are_detected_and_selectable() {
+    let directory = tempfile::tempdir().unwrap();
+    for (filename, language, source, row, column, color, picker_up) in [
+        (
+            "guide.RST",
+            "reStructuredText",
+            "Section\n=======\n",
+            1,
+            0,
+            13,
+            2,
+        ),
+        (
+            "guide.ReSt",
+            "reStructuredText",
+            "Section\n=======\n",
+            1,
+            0,
+            13,
+            2,
+        ),
+        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 1),
+        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 0),
+    ] {
+        let path = directory.path().join(filename);
+        std::fs::write(&path, source).unwrap();
+        let mut process = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            [&path],
+            None,
+            Some(directory.path()),
+            None,
+        );
+        process.expect_body(
+            source.lines().next().unwrap().split('\t').next().unwrap(),
+            TIMEOUT,
+        );
+        run_action(&mut process, "Tabs", 2);
+        let auto = format!("Language: {language} (Auto)");
+        process.expect(&auto);
+        process.send(b"\x1b");
+        process.expect_absent(&auto);
+        syntax_color(&mut process, row, column, vt100::Color::Idx(color));
+
+        run_action(&mut process, "Highlighting", 0);
+        process.expect(&format!("Auto ({language})"));
+        process.send(b"\x1b[F"); // End selects the final bundled language.
+        for _ in 0..picker_up {
+            process.send(b"\x1b[A");
+        }
+        process.send(b"\r");
+        run_action(&mut process, "Tabs", 2);
+        let manual = format!("Language: {language} (Manual)");
+        process.expect(&manual);
+        process.send(b"\x1b");
+        process.expect_absent(&manual);
+        process.send(b"\x11");
+        assert!(process.wait().success());
+        process.assert_restored();
+    }
+}
+
 /// K06: Safe startup keeps bundled syntax, reports the config path and rejects reload.
 #[test]
 fn safe_config_uses_bundled_theme_and_queries() {

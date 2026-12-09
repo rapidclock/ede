@@ -68,6 +68,9 @@ const LANGUAGES: &[Language] = &[
     Language::new("xml", "XML", &["xml"]),
     Language::new("html", "HTML", &["html", "htm"]),
     Language::new("css", "CSS", &["css"]),
+    Language::new("rst", "reStructuredText", &["rst", "rest"]),
+    Language::new("csv", "CSV", &["csv"]),
+    Language::new("tsv", "TSV", &["tsv"]),
 ];
 
 /// Auto follows the committed filename. Manual choices last until the tab closes.

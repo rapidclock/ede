@@ -2590,7 +2590,7 @@ mod tests {
             );
             if kind == MouseEventKind::Up(MouseButton::Left) {
                 assert!(
-                    matches!(intent, Some(Intent::Editor(Action::SetLanguage(TabId(1), choice))) if choice.name(None, &app.screen.syntax_config) == "CSS")
+                    matches!(intent, Some(Intent::Editor(Action::SetLanguage(TabId(1), choice))) if choice.name(None, &app.screen.syntax_config) == "TSV")
                 );
             } else {
                 assert!(intent.is_none());

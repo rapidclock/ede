@@ -604,6 +604,11 @@ also distinguishes emphasis, strong emphasis, strikethrough, link labels and
 targets, table headings and separators, and raw HTML. Reference links and
 images use link colors when the current Markdown document defines their label.
 
+reStructuredText (`.rst`, `.rest`) highlights section titles, emphasis,
+literals, comments, directives, and references. CSV (`.csv`) and TSV
+(`.tsv`) distinguish separators, quoted fields, numbers, and Boolean values.
+Separators inside quoted fields use the quoted field's color.
+
 Custom themes can set each category directly. An explicit `markup` override
 also supplies heading, emphasis, link, task box, and table heading colors that
 have no override of their own. Ordered lists inherit an explicitly configured
@@ -612,10 +617,10 @@ supplies unspecified list markers, quote markers, code delimiters, and
 separators. Explicit `code` supplies an unspecified `fence_language`.
 
 Language IDs are `markdown`, `toml`, `yaml`, `json`, `javascript`, `typescript`,
-`python`, `rust`, `ini`, `xml`, `html`, and `css`. Association targets can also
-be `plain`. Exact basenames take precedence over custom extensions and bundled
-extensions. Extensions and fence aliases fold ASCII case. The fence aliases
-`text` and `plain` always use neutral code styling.
+`python`, `rust`, `ini`, `xml`, `html`, `css`, `rst`, `csv`, and `tsv`.
+Association targets can also be `plain`. Exact basenames take precedence over
+custom extensions and bundled extensions. Extensions and fence aliases fold
+ASCII case. The fence aliases `text` and `plain` always use neutral code styling.
 
 Place custom Tree-sitter captures in `queries/<language-id>/highlights.scm`.
 Use `queries/markdown/inline-highlights.scm` for Markdown inline syntax. For
