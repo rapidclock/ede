@@ -2,7 +2,7 @@
 
 **Branch** — `enhance/status-bar`, based on `main` at `bf5feac`.
 **Release** — The user confirmed a patch increment from 0.1.5 to 0.1.6.
-Use 0.1.6-dev.1 for review and finalize after explicit approval.
+The user approved finalizing 0.1.6 after review of 0.1.6-dev.1.
 
 ## Current behavior and scope
 
@@ -85,6 +85,10 @@ same coordinates as the document viewport.
   Rust 1.100.0, with 424 passed and 16 ignored. Linux and the opt-in tests
   were outside local validation. `cargo fmt --check` and
   `cargo clippy --locked --all-targets -- -D warnings` passed.
-- Rechecked the fetched `main` at `bf5feac` and confirmed 0.1.5 as the
-  baseline. Next step after human review and approval is to finalize 0.1.6
-  in the manifest and lockfile and re-run the locked checks.
+- After approval, rechecked the fetched `main` at `bf5feac` and confirmed
+  0.1.5 as the baseline. The manifest and lockfile now both report 0.1.6.
+  On macOS arm64 with Rust 1.100.0, the locked suite again passed with
+  424 passed and 16 ignored. Formatting and all-target Clippy passed.
+  The locked publish dry run packaged and verified 0.1.6. Cargo reported
+  no yank warnings, and the packaged lockfile retained all three Serde
+  packages at 1.0.230.
