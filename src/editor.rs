@@ -1271,6 +1271,8 @@ impl Coordinator {
             *active = cancel.clone();
         }
         let snapshot = self.snapshot()?;
+        self.tab
+            .detect_line_ending(&snapshot, self.default_line_ending, &self.cancel);
         let following = self
             .tab
             .screen

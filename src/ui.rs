@@ -3,7 +3,7 @@ use crate::text::Span;
 use crate::{
     app::{AppState, Modal, menu, settings_ui},
     command::Command,
-    editor::{After, TabId, TabSummary},
+    editor::{After, LineEndingStatus, TabId, TabSummary},
     picker::{self, Mode},
     settings::{ClipboardUnit, Context},
     syntax::{Choice, Foreground, Status as SyntaxStatus, ViewKey},
@@ -1866,7 +1866,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
 }
-/// Give feedback the full width up to the follow control before placing the cursor.
+/// Give feedback the full width up to the follow control before placing document fields.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
     let follow = layout.target_area(Control::ToggleFollow);
@@ -1877,18 +1877,50 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     let width = end - start;
     let row = Rect::new(start, area.bottom() - 1, width, 1);
     let messages = footer_messages(app, layout, width);
-    let cursor = format!("│ {}", app.cursor_position());
-    let cursor_width = cursor.width() as u16;
-    let cursor_end = width - u16::from(follow.is_some());
-    let cursor_fits =
-        footer_text_width(&messages) + 1 + usize::from(cursor_width) <= usize::from(cursor_end);
+    let fields_end = width - u16::from(follow.is_some());
+    let available = usize::from(fields_end).saturating_sub(footer_text_width(&messages) + 1);
     frame.render_widget(Paragraph::new(messages), row);
-    if cursor_fits {
+    let fields = app.active_document_fields();
+    let suffix = footer_document_fields(&fields, available);
+    if !suffix.is_empty() {
+        let width = footer_text_width(&suffix) as u16;
         frame.render_widget(
-            Paragraph::new(cursor),
-            Rect::new(row.x + cursor_end - cursor_width, row.y, cursor_width, 1),
+            Paragraph::new(suffix),
+            Rect::new(row.x + fields_end - width, row.y, width, 1),
         );
     }
+}
+
+/// Reserve fields in priority order and write fitted fields in display order.
+fn footer_document_fields(fields: &crate::app::DocumentFields, mut available: usize) -> String {
+    let ending = match fields.line_ending {
+        LineEndingStatus::Known(ending) => Some(ending.label()),
+        _ => None,
+    };
+    let mut visible = [None; 5];
+    for (index, divider, value) in [
+        (0, "│ ", Some(fields.cursor.as_str())),
+        (3, " │ ", ending),
+        (4, " │ ", fields.file_type),
+        (1, " │ ", fields.lines.as_deref()),
+        (2, " · ", fields.size.as_deref()),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        let width = footer_text_width(divider) + footer_text_width(value);
+        if width > available {
+            break;
+        }
+        available -= width;
+        visible[index] = Some((divider, value));
+    }
+    let mut suffix = String::new();
+    for (divider, value) in visible.into_iter().flatten() {
+        suffix.push_str(divider);
+        suffix.push_str(value);
+    }
+    suffix
 }
 
 /// Measure the terminal cells Paragraph uses, including when adjacent graphemes ligate.
@@ -2454,6 +2486,40 @@ mod tests {
     use super::*;
     use crate::editor::After;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn document_fields_disappear_in_priority_order() {
+        let mut fields = crate::app::DocumentFields {
+            cursor: "Ln 12, Col 8".into(),
+            lines: Some("248 lines".into()),
+            size: Some("6.2 KiB".into()),
+            line_ending: LineEndingStatus::Known(crate::document::Newline::Lf),
+            file_type: Some("Rust"),
+        };
+        let thresholds = [
+            "",
+            "│ Ln 12, Col 8",
+            "│ Ln 12, Col 8 │ LF",
+            "│ Ln 12, Col 8 │ LF │ Rust",
+            "│ Ln 12, Col 8 │ 248 lines │ LF │ Rust",
+            "│ Ln 12, Col 8 │ 248 lines · 6.2 KiB │ LF │ Rust",
+        ];
+        for available in 0..=80 {
+            let expected = thresholds
+                .iter()
+                .rfind(|text| footer_text_width(text) <= available);
+            assert_eq!(
+                &footer_document_fields(&fields, available),
+                expected.unwrap(),
+                "{available}"
+            );
+        }
+        fields.line_ending = LineEndingStatus::Detecting;
+        assert_eq!(
+            footer_document_fields(&fields, 80),
+            "│ Ln 12, Col 8 │ 248 lines · 6.2 KiB │ Rust"
+        );
+    }
 
     #[test]
     fn status_bar_preserves_visible_feedback_and_controls() {

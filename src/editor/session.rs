@@ -6,13 +6,31 @@ use super::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct TabId(pub(crate) u64);
 
-/// Effective insertion line ending advertised by Tab Details.
+/// Effective insertion line ending advertised by the footer and Tab Details.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LineEndingStatus {
     Hidden,
     Detecting,
     Known(document::Newline),
     Unavailable,
+}
+
+impl LineEndingStatus {
+    /// Resolve the first LF or CRLF for a revision known to contain multiple lines.
+    fn detect(snapshot: &Snapshot, cancel: &Cancellation) -> Self {
+        snapshot
+            .first_line_ending(cancel)
+            .ok()
+            .flatten()
+            .map_or(Self::Unavailable, Self::Known)
+    }
+}
+
+/// Counts for a committed buffer revision, including any unsaved edits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DocumentCounts {
+    pub lines: u64,
+    pub bytes: u64,
 }
 
 /// Bounded data shared with the terminal for tab rendering and hit-testing.
@@ -33,6 +51,7 @@ pub(crate) struct TabSummary {
     pub language: Option<&'static syntax::Language>,
     pub language_auto: bool,
     pub line_ending: LineEndingStatus,
+    pub counts: Option<DocumentCounts>,
     pub stream: Option<super::StreamStatus>,
     /// Zero-based logical line and display column for an inactive tab.
     pub parked_cursor: Option<(u64, u64)>,
@@ -229,17 +248,13 @@ impl Coordinator {
             return;
         };
         let revision = info.revision;
-        let ending = self
+        let status = self
             .snapshot_of(document)
-            .and_then(|snapshot| {
-                if snapshot.revision() != revision {
-                    return Err(Error::StaleRevision);
-                }
-                snapshot.first_line_ending(&self.cancel)
-            })
             .ok()
-            .flatten()
-            .map_or(LineEndingStatus::Unavailable, LineEndingStatus::Known);
+            .filter(|snapshot| snapshot.revision() == revision)
+            .map_or(LineEndingStatus::Unavailable, |snapshot| {
+                LineEndingStatus::detect(&snapshot, &self.cancel)
+            });
         if let Some(state) = self.state_mut(id)
             && state.screen.document == Some(document)
             && state
@@ -247,7 +262,7 @@ impl Coordinator {
                 .as_ref()
                 .is_some_and(|info| info.revision == revision)
         {
-            state.line_ending = Some((document, revision, ending));
+            state.line_ending = Some((document, revision, status));
         }
     }
 
@@ -351,6 +366,10 @@ impl Coordinator {
                     .effective(state.screen.path.as_deref(), &self.tab.screen.syntax_config),
                 language_auto: state.screen.syntax_language == syntax::Choice::Auto,
                 line_ending: state.line_ending_status(self.default_line_ending),
+                counts: state.info.as_ref().map(|info| DocumentCounts {
+                    lines: info.lines,
+                    bytes: info.len,
+                }),
                 stream: state.screen.stream.clone(),
                 parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
             }
@@ -1252,6 +1271,34 @@ impl Coordinator {
 }
 
 impl TabState {
+    /// Resolve the insertion ending from the snapshot used to build a viewport.
+    pub(super) fn detect_line_ending(
+        &mut self,
+        snapshot: &Snapshot,
+        default: document::Newline,
+        cancel: &Cancellation,
+    ) {
+        let document = snapshot.document();
+        let revision = snapshot.revision();
+        if self.line_ending_status(default) != LineEndingStatus::Detecting
+            || self.screen.document != Some(document)
+            || self
+                .info
+                .as_ref()
+                .is_none_or(|info| info.revision != revision)
+            || cancel.is_cancelled()
+        {
+            return;
+        }
+        let status = match snapshot.first_line_ending(cancel) {
+            Ok(Some(ending)) => LineEndingStatus::Known(ending),
+            // A later layout can retry once the shared buffer budget frees up.
+            Err(Error::ResourceLimit(_) | Error::Cancelled) => return,
+            Ok(None) | Err(_) => LineEndingStatus::Unavailable,
+        };
+        self.line_ending = Some((document, revision, status));
+    }
+
     /// Only an editable document with a first LF needs an indexed lookup.
     fn line_ending_status(&self, default: document::Newline) -> LineEndingStatus {
         let Some((document, info)) = self.screen.document.zip(self.info.as_ref()) else {

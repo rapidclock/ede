@@ -428,11 +428,13 @@ fn search_window_jumps_to_another_unsaved_tab() {
     let root = tempfile::tempdir().unwrap();
     let left = root.path().join("left.txt");
     let right = root.path().join("right.txt");
+    let third = root.path().join("third.txt");
     std::fs::write(&left, "apple left\n").unwrap();
     std::fs::write(&right, "prefix\nright\n").unwrap();
+    std::fs::write(&third, "apple third\r\n").unwrap();
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
-        [left.as_os_str(), right.as_os_str()],
+        [left.as_os_str(), right.as_os_str(), third.as_os_str()],
         None,
         Some(root.path()),
         None,
@@ -451,12 +453,14 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.click_label("[Current tab]", 1);
     process.click_label("Find:", 1);
     process.send(b"apple\r");
-    process.expect("1 of 2 matches");
+    process.expect("1 of 3 matches");
     process.expect_body("apple left", TIMEOUT);
+    process.click_label("1:1 third.txt", 1);
+    process.expect_status("2 lines · 13 B │ CRLF │ Plain Text");
     process.click_label("2:1 right.txt", 1);
     process.expect_body("apple right", TIMEOUT);
     process.expect_status("Ln 2, Col 1");
-    process.expect("2 of 2 matches");
+    process.expect("2 of 3 matches");
     process.send(b"\x1b");
     process.expect_absent("Options");
     process.send(b"\x1a");
@@ -1361,7 +1365,7 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
         let suffix = format!("│ {position}");
         process.expect_status(&suffix);
         let screen = process.parser.screen();
-        assert!(screen.rows(0, width).last().unwrap().ends_with(&suffix));
+        assert!(screen.rows(0, width).last().unwrap().contains(&suffix));
         for x in 0..width {
             let cell = screen.cell(23, x).unwrap();
             assert_eq!(cell.fgcolor(), vt100::Color::Idx(15), "column {x}");
@@ -1400,6 +1404,106 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+/// Both views use live buffer metadata, including the selected parked tab.
+#[test]
+fn document_information_tracks_edits_and_parked_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("mixed.notes");
+    let empty = directory.path().join("empty.txt");
+    let config = directory.path().join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("highlighting.toml"),
+        "[files.extensions]\nnotes = 'rust'\n",
+    )
+    .unwrap();
+    std::fs::write(&file, format!("é\r\nnext\n{}", "a".repeat(1014))).unwrap();
+    std::fs::write(&empty, "").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&file, &empty],
+        None,
+        Some(directory.path()),
+        None,
+    );
+
+    process.expect_status("Ln 1, Col 1 │ 3 lines · 1,023 B │ CRLF │ Rust");
+    process.send(b"x");
+    process.expect_status("Ln 1, Col 2 │ 3 lines · 1.0 KiB │ CRLF │ Rust");
+    process.send(b"\r");
+    process.expect_status("Ln 2, Col 1 │ 4 lines · 1.0 KiB │ CRLF │ Rust");
+    run_action(&mut process, "Tabs", 2);
+    process.expect_body("4 lines · 1.0 KiB", TIMEOUT);
+    process.expect_body("Line ending: CRLF", TIMEOUT);
+    process.send(b"\x1b");
+    process.expect_absent("Tab Details");
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert!(
+        std::fs::read(&file)
+            .unwrap()
+            .starts_with("x\r\né\r\n".as_bytes())
+    );
+    process.send(b"\x1a");
+    process.expect_status("3 lines · 1.0 KiB │ CRLF │ Rust");
+    process.send(b"\x1a");
+    process.expect_status("3 lines · 1,023 B │ CRLF │ Rust");
+    run_action(&mut process, "Tabs", 2);
+    process.expect_body("3 lines · 1,023 B", TIMEOUT);
+    process.expect_body("Line ending: CRLF", TIMEOUT);
+    process.expect_body("Language: Rust (Auto)", TIMEOUT);
+    process.send(b"\x1b");
+    process.expect_absent("Tab Details");
+
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    process.send(b"\x1b[19~");
+    process.expect_status("Ln 1, Col 1 │ 1 line · 0 B │ LF │ Plain Text");
+    process.send("é".as_bytes());
+    process.expect_status("Ln 1, Col 2 │ 1 line · 2 B │ LF │ Plain Text");
+    process.send(b"\r");
+    process.expect_status("Ln 2, Col 1 │ 2 lines · 3 B │ LF │ Plain Text");
+    process.send(b"\x1a");
+    process.expect_status("Ln 1, Col 2 │ 1 line · 2 B │ LF │ Plain Text");
+    process.send(b"\x1a");
+    process.expect_status("Ln 1, Col 1 │ 1 line · 0 B │ LF │ Plain Text");
+    process.click_label("[Tabs]", 1);
+    process.send(b"\x1b[A");
+    process.click_label("[Details]", 1);
+    process.expect_body("Ln 1, Col 1", TIMEOUT);
+    process.expect_body("3 lines · 1,023 B", TIMEOUT);
+    process.expect_body("Line ending: CRLF", TIMEOUT);
+    process.expect_body("Language: Rust (Auto)", TIMEOUT);
+    process.expect_status("1 line · 0 B │ LF │ Plain Text");
+
+    process.resize(40, 8);
+    let mut visible = [false; 4];
+    for offset in 0..20 {
+        process.drain();
+        let contents = process.parser.screen().contents();
+        for (found, field) in visible.iter_mut().zip([
+            "Ln 1, Col 1",
+            "3 lines · 1,023 B",
+            "Line ending: CRLF",
+            "Language: Rust (Auto)",
+        ]) {
+            *found |= contents.lines().take(7).any(|row| row.contains(field));
+        }
+        if visible.iter().all(|found| *found) {
+            break;
+        }
+        process.send(b"\x1b[B");
+        thread::sleep(Duration::from_millis(25));
+        assert!(offset < 19, "unreachable fields: {visible:?}");
+    }
+    process.send(b"\x1b");
+    process.expect_absent("Tab Details");
+    process.send(b"\x1b");
+    process.expect_absent("Tabs — Enter to switch");
+    process.send(b"\x11");
+    assert!(process.wait().success());
 }
 
 /// Details tracks the first line ending of a parked file across external refreshes.
