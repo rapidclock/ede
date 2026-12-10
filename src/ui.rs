@@ -24,6 +24,9 @@ mod search;
 
 /// Blank terminal cells between adjacent workspace buttons.
 const WORKSPACE_BUTTON_GAP: u16 = 2;
+/// The status bar occupies one rule row and one text row.
+const STATUS_BAR_ROWS: u16 = 2;
+const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
 
 /// Stable visible control; text byte positions live in the prepared document view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -278,7 +281,14 @@ impl LayoutSnapshot {
         self.targets
             .iter()
             .find(|t| t.control == Control::Content)
-            .map_or(self.area.height.saturating_sub(2), |t| t.area.height)
+            .map_or(self.area.height.saturating_sub(1 + STATUS_BAR_ROWS), |t| {
+                t.area.height
+            })
+    }
+
+    /// Start of the status bar in a supported terminal geometry.
+    fn status_bar_top(&self) -> u16 {
+        self.area.bottom() - STATUS_BAR_ROWS
     }
     /// Base geometry retained for shell/scheduler tests.
     pub fn new(area: Rect, help: bool, generation: u64) -> Self {
@@ -320,7 +330,7 @@ impl LayoutSnapshot {
             result.targets.swap(0, 1); // Keep Menu before Quit in keyboard focus order.
             result.add(
                 Control::Content,
-                Rect::new(area.x, area.y + 1, area.width, area.height - 2),
+                Rect::new(area.x, area.y + 1, area.width, result.content_height()),
             );
         }
         result
@@ -1158,9 +1168,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     let area = layout.area;
     if area.height != 0 {
         let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        frame
-            .buffer_mut()
-            .set_style(row, Style::new().fg(Color::White).bg(Color::Black));
+        frame.buffer_mut().set_style(row, STATUS_BAR_STYLE);
     }
 }
 
@@ -1225,7 +1233,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             .join("\n");
         frame.render_widget(
             Paragraph::new(visible),
-            Rect::new(area.x, area.y + 1, area.width, area.height - 2),
+            Rect::new(area.x, area.y + 1, area.width, layout.content_height()),
         );
     } else if let Some(view) = &app.screen.view {
         let selection = app.screen.position.selection();
@@ -1869,6 +1877,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
 /// Give feedback the full width up to the follow control before placing document fields.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
+    frame.render_widget(
+        Block::new().borders(Borders::TOP).style(STATUS_BAR_STYLE),
+        Rect::new(area.x, layout.status_bar_top(), area.width, 1),
+    );
     let follow = layout.target_area(Control::ToggleFollow);
     let start = layout
         .target_area(Control::UseDefaults)

@@ -41,6 +41,12 @@ shared document information. Preserve controls and feedback behavior from 0.1.6.
   and each footer hiding threshold. Compare feedback with 0.1.6 in matching
   states and confirm hidden fields remain available in Details. Record the
   revision, OS, terminal, observations, and any pending checks below.
+- A6. Separate the document from the footer with a thin horizontal rule in
+  its own terminal row, directly above the status text. Keep the 40×8
+  minimum and the status row's full width. The document viewport and pointer
+  targets end above the rule. Find and Find & Replace still expose their
+  existing controls and results at minimum size. Modal dialogs may cover
+  the rule where they need the row for their borders or controls.
 
 ## Validation record
 
@@ -100,3 +106,5 @@ omitted the unresolved document fields.
 GitHub `main` was rechecked at `27bd8ed` with version 0.1.6. The branch uses
 0.1.7-dev.1 in both the manifest and lockfile. Final review and explicit
 approval of the final 0.1.7 version are pending.
+
+A6 divider validation is pending.

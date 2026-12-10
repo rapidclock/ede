@@ -1033,7 +1033,7 @@ mod tests {
         for index in app.search.controls(false) {
             assert_eq!(app.focus, Some(Control::Search(index)));
             let geometry = layout(&app);
-            assert_eq!(geometry.content_height(), 6);
+            assert_eq!(geometry.content_height(), 5);
             assert_eq!(geometry.search_bounds().unwrap().height, 3);
             let point = (0..8)
                 .flat_map(|y| (0..40).map(move |x| (x, y)))

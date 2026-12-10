@@ -308,7 +308,8 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
             "result list should be spaced above the form"
         );
         assert!(screen[last].find(&format!("{rows}:1 apple")).unwrap() >= 20);
-        assert!(screen[22].ends_with('┘'));
+        assert!(screen[21].ends_with('┘'));
+        assert_eq!(screen[22], "─".repeat(80));
         assert!(
             !screen
                 .iter()
@@ -541,7 +542,8 @@ fn search_jump_reveals_match_above_anchored_window() {
                     .is_some_and(|end| end.contains("orchard poirée"))
             })
         {
-            assert!(screen[22].ends_with('┘'));
+            assert!(screen[21].ends_with('┘'));
+            assert_eq!(screen[22], "─".repeat(80));
             break;
         }
         assert!(
@@ -1122,6 +1124,7 @@ fn markdown_source_renders_syntax_colors() {
     )
     .unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.resize(80, 25);
     process.expect("# Heading");
     for (index, color) in [13, 14, 12, 10, 11, 9].into_iter().enumerate() {
         syntax_color(&mut process, index as u16 + 1, 0, vt100::Color::Idx(color));
@@ -1404,6 +1407,45 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+/// The divider owns its row even when editing fills the terminal viewport.
+#[test]
+fn status_bar_divider_reserves_its_own_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("divider.txt");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nlast document row").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+
+    let check_divider = |process: &PtyChild, width: u16, height: u16| {
+        let screen = process.parser.screen();
+        assert_eq!(
+            screen.rows(0, width).nth(usize::from(height - 2)).unwrap(),
+            "─".repeat(usize::from(width))
+        );
+        for x in 0..width {
+            let cell = screen.cell(height - 2, x).unwrap();
+            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
+            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+        }
+    };
+
+    process.expect_status("Ln 1, Col 1");
+    check_divider(&process, 80, 24);
+    process.resize(40, 8);
+    process.expect_status("│ Ln 1, Col 1 │ LF │ Plain Text");
+    process.send(b"\x1b[1;5F");
+    process.expect_status("Ln 7, Col 18");
+    process.expect_body("last document row", TIMEOUT);
+    assert_eq!(process.parser.screen().cursor_position().0, 5);
+    check_divider(&process, 40, 8);
+
+    process.send(b"\x1b[<0;1;7M\x1b[<0;1;7m");
+    process.send(b"\x1b[D");
+    process.expect_status("Ln 7, Col 17");
+    check_divider(&process, 40, 8);
+    process.send(b"\x11");
+    assert!(process.wait().success());
 }
 
 /// Both views use live buffer metadata, including the selected parked tab.
