@@ -104,8 +104,7 @@ With no document, the footer displayed the existing cursor placeholder and
 omitted the unresolved document fields.
 
 GitHub `main` was rechecked at `27bd8ed` with version 0.1.6 before the approved
-release bump. The manifest and lockfile both report 0.1.7. Release checks are
-pending.
+release bump. See [Final version](#final-version) for release checks.
 
 ### Status bar divider
 
@@ -135,3 +134,12 @@ pending.
 - The locked suite on `b95b8f5` passed with 427 passed on macOS and 430 passed
   on Ubuntu. The same 16 and 17 tests, respectively, were ignored. Formatting,
   all-target Clippy, and `git diff --check` passed on macOS.
+
+### Final version
+
+- On `8636676`, the manifest, lockfile, and `ede --version` all report 0.1.7.
+  The locked suite passed with 427 passed and 16 ignored on macOS 27.2.1
+  and 430 passed and 17 ignored on Ubuntu 26.10, both arm64 with Rust 1.100.0.
+  Formatting and all-target Clippy passed on macOS.
+- `cargo publish --dry-run --locked` packaged and verified 0.1.7. The packaged
+  lockfile reports 0.1.7. Cargo emitted only the expected dry-run warning.
