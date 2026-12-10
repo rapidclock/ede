@@ -1039,6 +1039,12 @@ impl Coordinator {
             (self.search_cover != 0)
                 .then_some((self.search_cover, found.range.end.saturating_sub(1))),
         );
+        let default = self.default_line_ending;
+        if result.is_ok()
+            && let Some(target) = self.state_mut(found.tab)
+        {
+            target.detect_line_ending(&snapshot, default, &authority);
+        }
         drop(snapshot);
         match result {
             Ok(view) if !authority.is_cancelled() => {

@@ -1149,6 +1149,7 @@ mod tests {
                 language: None,
                 language_auto: true,
                 line_ending: crate::editor::LineEndingStatus::Hidden,
+                counts: None,
                 stream: None,
                 parked_cursor: None,
             }]);

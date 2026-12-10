@@ -4,8 +4,8 @@ use crate::{
     command::{Command, Movement},
     document::{Cancellation, JobId},
     editor::{
-        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, Event, PointerGesture, SaveResult,
-        Screen, TabId,
+        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, Event, LineEndingStatus, PointerGesture,
+        SaveResult, Screen, TabId, TabSummary,
     },
     input::Input,
     picker,
@@ -35,6 +35,40 @@ fn format_cursor_position(coordinates: Option<(u64, u64)>) -> String {
         || "Ln …, Col …".into(),
         |(line, column)| format!("Ln {}, Col {}", line + 1, column + 1),
     )
+}
+
+/// Format the logical buffer size using binary thresholds and one decimal place.
+fn format_buffer_size(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 {
+        return format!("{},{:03} B", bytes / 1000, bytes % 1000);
+    }
+    let (divisor, unit) = [
+        (10, "KiB"),
+        (20, "MiB"),
+        (30, "GiB"),
+        (40, "TiB"),
+        (50, "PiB"),
+        (60, "EiB"),
+    ]
+    .into_iter()
+    .rev()
+    .map(|(shift, unit)| (1_u64 << shift, unit))
+    .find(|&(divisor, _)| bytes >= divisor)
+    .expect("size is at least one KiB");
+    let tenths = (u128::from(bytes) * 10 + u128::from(divisor / 2)) / u128::from(divisor);
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
+}
+
+/// Shared display values for the current or inspected tab.
+pub(crate) struct DocumentFields {
+    pub cursor: String,
+    pub lines: Option<String>,
+    pub size: Option<String>,
+    pub line_ending: LineEndingStatus,
+    pub file_type: Option<&'static str>,
 }
 
 /// Effects performed by the runtime, never by drawing or hit-testing.
@@ -257,9 +291,62 @@ impl AppState {
         !self.screen.loading && self.switching.is_none() && self.screen.document.is_some()
     }
 
-    /// Format the active tab's logical cursor for the bottom status row.
-    pub(crate) fn cursor_position(&self) -> String {
-        format_cursor_position(self.screen.cursor_coordinates())
+    /// Format the active tab's metadata for the bottom status row.
+    pub(crate) fn active_document_fields(&self) -> DocumentFields {
+        let summary = self
+            .screen
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.screen.tab);
+        self.document_fields(true, summary, self.details_language(true, summary).0)
+    }
+
+    /// Derive document fields solely from the published screen and tab summary.
+    fn document_fields(
+        &self,
+        active: bool,
+        summary: Option<&TabSummary>,
+        language: Option<&crate::syntax::Language>,
+    ) -> DocumentFields {
+        let coordinates = if active {
+            self.screen.cursor_coordinates()
+        } else {
+            summary.and_then(|tab| tab.parked_cursor)
+        };
+        let counts = summary.and_then(|tab| tab.counts);
+        let document_ready = if active {
+            self.screen.document.is_some()
+        } else {
+            counts.is_some()
+        };
+        DocumentFields {
+            cursor: format_cursor_position(coordinates),
+            lines: counts.map(|counts| {
+                let unit = if counts.lines == 1 { "line" } else { "lines" };
+                format!("{} {unit}", counts.lines)
+            }),
+            size: counts.map(|counts| format_buffer_size(counts.bytes)),
+            line_ending: summary.map_or(LineEndingStatus::Hidden, |tab| tab.line_ending),
+            file_type: document_ready
+                .then(|| language.map_or("Plain Text", |language| language.label)),
+        }
+    }
+
+    /// Resolve the language and Auto/Manual choice in the same way as highlighting.
+    fn details_language(
+        &self,
+        active: bool,
+        summary: Option<&TabSummary>,
+    ) -> (Option<&'static crate::syntax::Language>, bool) {
+        if let Some(tab) = summary {
+            return (tab.language, tab.language_auto);
+        }
+        debug_assert!(active, "parked tabs have summaries");
+        let choice = self.screen.syntax_language;
+        (
+            choice.effective(self.screen.path.as_deref(), &self.screen.syntax_config),
+            choice == Choice::Auto,
+        )
     }
 
     /// Read metadata for the dialog's stable tab ID, including a parked tab.
@@ -283,13 +370,15 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
-        let cursor = if active {
-            self.cursor_position()
-        } else {
-            format_cursor_position(summary.and_then(|tab| tab.parked_cursor))
-        };
+        let (language, auto) = self.details_language(active, summary);
+        let fields = self.document_fields(active, summary, language);
         label.push('\n');
-        label.push_str(&cursor);
+        label.push_str(&fields.cursor);
+        if let (Some(lines), Some(size)) = (fields.lines, fields.size) {
+            label.push_str(&format!("\n{lines} · {size}"));
+        } else {
+            label.push_str("\nLine count and size: Unavailable");
+        }
         if let Some(tab) = summary {
             if tab.scratch {
                 label.push_str(&format!("\nScratch — {}", tab.retention));
@@ -306,16 +395,10 @@ impl AppState {
                 });
             }
         }
-        let (stream, language, auto) = match summary.filter(|_| !active) {
-            Some(tab) => (tab.stream.as_ref(), tab.language, tab.language_auto),
-            None => {
-                let choice = self.screen.syntax_language;
-                (
-                    self.screen.stream.as_ref(),
-                    choice.effective(self.screen.path.as_deref(), &self.screen.syntax_config),
-                    choice == Choice::Auto,
-                )
-            }
+        let stream = if active {
+            self.screen.stream.as_ref()
+        } else {
+            summary.and_then(|tab| tab.stream.as_ref())
         };
         if let Some(stream) = stream {
             let following = if stream.following {
@@ -335,14 +418,17 @@ impl AppState {
             }
         }
         let mode = if auto { "Auto" } else { "Manual" };
-        let name = language.map_or("Plain Text", |language| language.label);
-        label.push_str(&format!("\nLanguage: {name} ({mode})"));
-        if let Some(ending) = summary.and_then(|tab| match tab.line_ending {
-            crate::editor::LineEndingStatus::Hidden => None,
-            crate::editor::LineEndingStatus::Detecting => Some("Detecting…"),
-            crate::editor::LineEndingStatus::Known(ending) => Some(ending.label()),
-            crate::editor::LineEndingStatus::Unavailable => Some("Unavailable"),
-        }) {
+        if let Some(name) = fields.file_type {
+            label.push_str(&format!("\nLanguage: {name} ({mode})"));
+        } else {
+            label.push_str("\nLanguage: Unavailable");
+        }
+        if fields.line_ending != LineEndingStatus::Hidden || stream.is_none() {
+            let ending = match fields.line_ending {
+                LineEndingStatus::Known(ending) => ending.label(),
+                LineEndingStatus::Detecting => "Detecting…",
+                LineEndingStatus::Hidden | LineEndingStatus::Unavailable => "Unavailable",
+            };
             label.push_str(&format!("\nLine ending: {ending}"));
         }
         let syntax = if active {
@@ -2631,6 +2717,7 @@ mod tests {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         let mut app = AppState::new();
+        app.screen.document = Some(crate::document::DocumentId(1));
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
         for (name, expected) in [
             (Some(&b"link.RS"[..]), "Rust"),
@@ -2862,6 +2949,7 @@ mod tests {
             language: None,
             language_auto: true,
             line_ending: crate::editor::LineEndingStatus::Hidden,
+            counts: None,
             stream: None,
             parked_cursor: None,
         }]);

@@ -54,8 +54,8 @@ impl LayoutSnapshot {
         let rows = app.search.current_rows(&app.screen.search.rows);
         let limit = app.settings.applied.values.get(Scalar::FindMatchRows);
         let desired_results = rows.map_or(0, |rows| rows.count.min(limit) as u16);
-        // Keep three document rows visible, even at the minimum terminal size.
-        let body_limit = self.content_height() - 5;
+        // Leave two document rows above the window and allow for both borders.
+        let body_limit = self.content_height() - 4;
         let compact = form_rows + u16::from(desired_results > 0) > body_limit;
         let list_only = compact && app.search.list_open && desired_results > 0;
         let shown_form = if list_only {
@@ -75,7 +75,7 @@ impl LayoutSnapshot {
         let height = 2 + shown_form + shown_results + list_gap + options_gap + navigation_gap;
         let window = Rect::new(
             self.area.right() - width,
-            self.area.bottom() - 1 - height,
+            self.status_bar_top() - height,
             width,
             height,
         );
@@ -131,7 +131,12 @@ impl LayoutSnapshot {
     /// Keep the expanded window's width and reserve one editor row for its title.
     pub(super) fn add_search_bar(&mut self, app: &AppState) {
         let width = self.area.width.min(MAX_WINDOW_WIDTH);
-        let bar = Rect::new(self.area.right() - width, self.area.bottom() - 2, width, 1);
+        let bar = Rect::new(
+            self.area.right() - width,
+            self.status_bar_top() - 1,
+            width,
+            1,
+        );
         if let Some(content) = self
             .targets
             .iter_mut()
@@ -642,7 +647,7 @@ mod tests {
                 std::sync::Arc::make_mut(&mut app.screen.search).busy = true;
                 let collapsed = LayoutSnapshot::for_app(area, &app, 2);
                 let bar = collapsed.search_bar.unwrap();
-                assert_eq!(bar, Rect::new(window.x, area.bottom() - 2, window.width, 1));
+                assert_eq!(bar, Rect::new(window.x, area.bottom() - 3, window.width, 1));
                 assert_eq!(column(&expanded, MINIMIZE), column(&collapsed, RESTORE));
                 assert_eq!(column(&expanded, CLOSE), column(&collapsed, CLOSE));
                 terminal
