@@ -3866,7 +3866,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     let other = directory.path().join("existing.txt");
     let saved = directory.path().join("saved.txt");
     std::fs::write(&other, "untouched").unwrap();
-    let mut process = mouse_copy_editor(&directory, &other);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&other));
     process.expect_status("Ready");
     process.send(b"\x0e");
     process.expect("Untitled 1");
@@ -4858,6 +4858,8 @@ fn mouse_clicks_copy_words_and_logical_lines() {
     for separator in [column - 1, column + "my-file_name".len() + 2] {
         mouse_clicks(&mut process, separator, row, 0, 2);
         expect_mouse_copy(&mut process, "");
+        process.click_label("other", 2);
+        expect_mouse_copy(&mut process, "other");
     }
     let (_, column) = process.label_position("界");
     for cell in column..=column + 2 {
@@ -4885,7 +4887,7 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     let other = directory.path().join("other.txt");
     std::fs::write(&first, "alpha bravo").unwrap();
     std::fs::write(&other, "cider delta").unwrap();
-    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&other));
+    let mut process = mouse_copy_editor(&directory, &other);
     process.expect_status("Ln 1, Col 1");
     process.send(b"\x0f");
     process.click_label("first.txt", 2);
@@ -4894,10 +4896,14 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     process.send(b"\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
-    process.send(b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<32;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
+    process.click_label("alpha", 2);
+    expect_mouse_copy(&mut process, "alpha");
+    process.send(b"\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<32;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
 
+    process.click_label("alpha", 2);
+    expect_mouse_copy(&mut process, "alpha");
     process.click_label("alpha", 1);
     process.click_label("other.txt", 1);
     process.expect_body("cider delta", TIMEOUT);
