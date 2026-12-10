@@ -2,7 +2,7 @@
 
 **Branch** — `enhance/document-information`, based on `main` at `27bd8ed`.
 **Release** — The user approved a patch increment from 0.1.6 to 0.1.7.
-Use 0.1.7-dev.1 for review. Finalize the version after explicit approval.
+The user approved finalizing 0.1.7 after reviewing 0.1.7-dev.1.
 
 ## Current behavior and scope
 
@@ -103,9 +103,9 @@ The wide candidate footer showed `32.0 MiB` during the large-buffer checks.
 With no document, the footer displayed the existing cursor placeholder and
 omitted the unresolved document fields.
 
-GitHub `main` was rechecked at `27bd8ed` with version 0.1.6. The branch uses
-0.1.7-dev.1 in both the manifest and lockfile. Final review and explicit
-approval of the final 0.1.7 version are pending.
+GitHub `main` was rechecked at `27bd8ed` with version 0.1.6 before the approved
+release bump. The manifest and lockfile both report 0.1.7. Release checks are
+pending.
 
 ### Status bar divider
 
