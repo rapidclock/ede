@@ -4919,6 +4919,17 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
 /// Wheel paging must preserve the original anchor through successive Shift-clicks.
 #[test]
 fn mouse_shift_click_copies_offscreen_ranges_in_both_directions() {
+    check_mouse_copy_of_offscreen_ranges(4);
+}
+
+/// Alt-click serves as the endpoint when the terminal reserves Shift-click.
+#[test]
+fn mouse_alt_click_copies_offscreen_ranges_in_both_directions() {
+    check_mouse_copy_of_offscreen_ranges(8);
+}
+
+/// Verify the initial range and the endpoint adjustment for each modifier.
+fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pages.txt");
     let lines: Vec<_> = (0..120)
@@ -4935,9 +4946,9 @@ fn mouse_shift_click_copies_offscreen_ranges_in_both_directions() {
     let (row, column) = process.label_position("093");
     process.expect_absent("row 003");
     process.expect_status("Ln 4, Col 5");
-    mouse_clicks(&mut process, column + 2, row, 4, 1);
+    mouse_clicks(&mut process, column + 2, row, button, 1);
     expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
-    mouse_clicks(&mut process, column + 1, row + 1, 4, 1);
+    mouse_clicks(&mut process, column + 1, row + 1, button, 1);
     expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(94, 5)]);
 
     mouse_clicks(&mut process, column + 2, row, 0, 1);
@@ -4946,9 +4957,9 @@ fn mouse_shift_click_copies_offscreen_ranges_in_both_directions() {
     let (row, column) = process.label_position("003");
     process.expect_absent("row 093");
     process.expect_status("Ln 94, Col 7");
-    mouse_clicks(&mut process, column, row, 4, 1);
+    mouse_clicks(&mut process, column, row, button, 1);
     expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
-    mouse_clicks(&mut process, column + 1, row - 1, 4, 1);
+    mouse_clicks(&mut process, column + 1, row - 1, button, 1);
     expect_mouse_copy(&mut process, &content[offset(2, 5)..offset(93, 6)]);
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -5189,6 +5200,12 @@ fn tmux_mouse_copy_reaches_attached_client() {
     let previous = buffers();
 
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
+    // Verify that tmux forwards the alternate endpoint gesture to the editor.
+    client.reset_output();
+    client.send(b"\x1b[<0;3;2M\x1b[<0;3;2m\x1b[<8;5;3M\x1b[<8;5;3m\x03");
+    client.expect_raw(&format!(";{payload}\x07"));
+    client.expect_status("Terminal copy sent | unconfirmed");
+
     for mode in ["external", "on"] {
         server.run(&["set-option", "-s", "set-clipboard", mode]);
         client.reset_output();

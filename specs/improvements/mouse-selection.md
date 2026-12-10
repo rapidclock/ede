@@ -2,7 +2,8 @@
 
 **Branch** — `enhance/mouse-selection`, based on `main` at `a63e40b`.
 **Release** — The user selected a patch increment from 0.1.7 to 0.1.8.
-Develop on 0.1.8-dev.1. Finalize after review and explicit user approval.
+Initial review used 0.1.8-dev.1. Use 0.1.8-dev.2 for the alternate endpoint
+gesture. Finalize after review and explicit user approval.
 
 ## Current behavior and scope
 
@@ -32,9 +33,12 @@ existing wheel and Shift-click interaction across multiple screens.
   Shift-click extension, editor drag selection, tab dragging, and
   picker activation.
 - A4. A click anchors the selection. Wheel-scroll several screens and
-  Shift-click the other endpoint. A further Shift-click moves that
-  endpoint while retaining the original anchor. Check both directions
-  and the exact copied text, including off-screen lines.
+  Shift-click the other endpoint when the terminal forwards that gesture.
+  Ptyxis and Windows Terminal reserve Shift-click for terminal selection.
+  Accept Alt-click in editor text as a second way to extend the range.
+  A further modified click moves the endpoint while retaining the original
+  anchor. Check both directions and the exact copied text, including
+  off-screen lines, for both modifiers.
 - A5. Run deterministic normal-input regression checks and live terminal
   checks for A1–A4. Build the same revision on macOS and Ubuntu 26.10
   in the local UTM guest. Use the terminal's mouse input and copy and
@@ -77,6 +81,18 @@ The graphical gesture and scratch-paste acceptance checks remain pending.
 | macOS 27.2.1 (26B131), arm64 | Apple Terminal 2.15, tmux 3.8, `xterm-256color` | Ede displayed the fixtures. The computer-use tool blocked mouse input in Apple Terminal and iTerm2. A1–A4 live checks pending. |
 | Ubuntu 26.10, arm64, local UTM guest | Ptyxis 50.1, VTE 0.84.1, tmux 3.7b, `xterm-256color` | Ede displayed the fixtures and accepted keyboard input. Mouse targeting through UTM repeatedly returned `noWindowsAvailable`, and the required copy and paste results could not be verified. A1–A4 live checks pending. |
 
+### Terminal modifier override
+
+- The user reproduced A4 failing in Ubuntu and Windows Terminal running
+  WSL. In the Ubuntu screenshot, the terminal painted a range over the
+  rest of the viewport beside the separate editor selection. VTE 0.84.1
+  consumes Shift-left-click while mouse reporting is active, and Windows
+  Terminal documents the same override. PTY tests that inject Shift-click
+  check editor handling after delivery. [VTE source](https://github.com/GNOME/vte/blob/0.84.1/src/vte.cc#L6877-L6897)
+  · [Windows Terminal documentation](https://learn.microsoft.com/en-us/windows/terminal/tips-and-tricks)
+- Alt-click is the alternate endpoint gesture. Exact clipboard regressions
+  and graphical verification pending.
+
 Complete the live gesture and scratch-paste checks during final review.
 GitHub `main` was rechecked at `a63e40b` with version 0.1.7.
-The branch remains at 0.1.8-dev.1 pending explicit approval to finalize 0.1.8.
+The branch remains at 0.1.8-dev.2 pending explicit approval to finalize 0.1.8.

@@ -2218,10 +2218,13 @@ impl AppState {
                     self.dirty = true;
                 }
                 if hit == Some(Control::Content) {
+                    // Ptyxis and Windows Terminal reserve Shift-click for terminal selection.
+                    let extend = mouse.modifiers.contains(KeyModifiers::SHIFT)
+                        || mouse.modifiers == KeyModifiers::ALT;
                     let intent = self.hit(
                         mouse.column,
                         mouse.row,
-                        mouse.modifiers.contains(KeyModifiers::SHIFT),
+                        extend,
                         layout,
                         PointerGesture::Press(self.pointer_press),
                     );
