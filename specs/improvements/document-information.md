@@ -42,8 +42,8 @@ shared document information. Preserve controls and feedback behavior from 0.1.6.
   states and confirm hidden fields remain available in Details. Record the
   revision, OS, terminal, observations, and any pending checks below.
 - A6. Separate the document from the footer with a thin horizontal rule in
-  its own terminal row, directly above the status text. Keep the 40×8
-  minimum and the status row's full width. The document viewport and pointer
+  its own terminal row, along the lower edge closest to the status text. Keep
+  the 40×8 minimum and the status row's full width. The document viewport and pointer
   targets end above the rule. Find and Find & Replace still expose their
   existing controls and results at minimum size. Modal dialogs may cover
   the rule where they need the row for their borders or controls.
@@ -125,3 +125,5 @@ approval of the final 0.1.7 version are pending.
 - The locked suite on the divider revision passed with 427 passed and 16
   ignored on macOS and 430 passed and 17 ignored on Ubuntu. Formatting,
   all-target Clippy, and `git diff --check` passed on macOS.
+- The lower-edge rule requested after reviewing the divider screenshot is
+  pending validation.

@@ -14,6 +14,7 @@ use ratatui::{
     buffer::CellWidth,
     layout::Rect,
     style::{Color, Modifier, Style},
+    symbols::border,
     text::{Line, Span as StyledSpan},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -1878,7 +1879,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
     frame.render_widget(
-        Block::new().borders(Borders::TOP).style(STATUS_BAR_STYLE),
+        Block::new()
+            .borders(Borders::BOTTOM)
+            .border_set(border::Set {
+                // Draw at the bottom of the cell to keep the rule close to the status text.
+                horizontal_bottom: "▁",
+                ..border::PLAIN
+            })
+            .style(STATUS_BAR_STYLE),
         Rect::new(area.x, layout.status_bar_top(), area.width, 1),
     );
     let follow = layout.target_area(Control::ToggleFollow);

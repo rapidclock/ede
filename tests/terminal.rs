@@ -309,7 +309,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         );
         assert!(screen[last].find(&format!("{rows}:1 apple")).unwrap() >= 20);
         assert!(screen[21].ends_with('┘'));
-        assert_eq!(screen[22], "─".repeat(80));
+        assert_eq!(screen[22], "▁".repeat(80));
         assert!(
             !screen
                 .iter()
@@ -543,7 +543,7 @@ fn search_jump_reveals_match_above_anchored_window() {
             })
         {
             assert!(screen[21].ends_with('┘'));
-            assert_eq!(screen[22], "─".repeat(80));
+            assert_eq!(screen[22], "▁".repeat(80));
             break;
         }
         assert!(
@@ -1421,7 +1421,7 @@ fn status_bar_divider_reserves_its_own_row() {
         let screen = process.parser.screen();
         assert_eq!(
             screen.rows(0, width).nth(usize::from(height - 2)).unwrap(),
-            "─".repeat(usize::from(width))
+            "▁".repeat(usize::from(width))
         );
         for x in 0..width {
             let cell = screen.cell(height - 2, x).unwrap();
