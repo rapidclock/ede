@@ -107,4 +107,21 @@ GitHub `main` was rechecked at `27bd8ed` with version 0.1.6. The branch uses
 0.1.7-dev.1 in both the manifest and lockfile. Final review and explicit
 approval of the final 0.1.7 version are pending.
 
-A6 divider validation is pending.
+### Status bar divider
+
+- A6. The focused PTY check failed on `70b3483` because the divider row
+  was blank. It passed on `880ff53`, including full-width white-on-black
+  rendering at 80×24 and 40×8, a visible caret above the rule, and an
+  inert click on the rule. The search checks confirmed that both floating
+  windows stay above the rule and retain their controls and result rows.
+  Independent review found no remaining issues.
+- Built and live-tested `880ff53590910d7c2c53dee4302de78e5546b99f` on both
+  platforms and terminals listed above with Rust 1.100.0. At 96, 81, 71,
+  61, 54, 47, and 40 columns, the rule spanned the terminal and the status
+  text row matched the pre-divider build. At 40×8, scrolling, editing, Undo,
+  and clicking the rule left the divider in place. Find and Find & Replace
+  opened above the rule, Find kept its results through minimize and restore,
+  and Tab Details remained scrollable.
+- The locked suite on the divider revision passed with 427 passed and 16
+  ignored on macOS and 430 passed and 17 ignored on Ubuntu. Formatting,
+  all-target Clippy, and `git diff --check` passed on macOS.
