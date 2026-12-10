@@ -43,10 +43,40 @@ existing wheel and Shift-click interaction across multiple screens.
 
 ## Validation record
 
-- A1–A3. Deterministic click sequences and exact selected-text checks
-  through application input pending. Terminal input and clipboard
-  verification pending.
-- A4. Forward and backward wheel/Shift-click checks, including endpoint
-  adjustment and exact clipboard contents, pending on the baseline.
-- A5. Live macOS and Ubuntu 26.10 terminal checks pending.
-- Independent review, formatting, Clippy, and locked tests pending.
+- A1–A3. The new PTY word check failed on `a63e40b` with “No selection.”
+  The candidate copied exact bytes for each cell of `my-file_name`,
+  adjacent words, separator clicks, both cells of a wide grapheme, a
+  decomposed accent, LF and CRLF lines, a blank line, and an
+  unterminated final line. Further checks passed for a different cell,
+  drag interruption, tab changes, the 400 ms boundary and timeout with
+  an explicit clock, and the existing drag, tab, and picker behavior.
+- A4. The PTY check passed on both the baseline and the candidate.
+  It wheeled 90 rows from the caret in each direction and verified the
+  exact copied CRLF bytes after the initial Shift-click and the endpoint
+  adjustment. The original anchor was off-screen in both directions.
+- Independent review against `a63e40b` found that a queued wheel event
+  could cancel a completed selection while superseding its redraw.
+  A deterministic worker regression reproduced an empty range before the
+  fix and confirmed the selected range survived the wheel event afterward.
+  Removing the accepted-press check for multi-click selection in an isolated
+  copy compiled and failed the intended range assertion (`20..24` instead
+  of `5..5`). Review of `248f84d` found no remaining issues.
+- Rust 1.100.0, arm64. The locked suite passed with 432 passed and 16 ignored
+  on macOS and 435 passed and 17 ignored on Ubuntu. On Ubuntu, the existing
+  Find settings stepper test failed on the first full run and passed in
+  isolation and on the full rerun. Formatting, all-target Clippy with warnings
+  denied, and `git diff --check` passed on macOS.
+
+### Live terminals
+
+Built `248f84db7e40c64400b3121487f02e2ab9a72896` on both systems.
+The graphical gesture and scratch-paste acceptance checks remain pending.
+
+| Platform | Terminal | Observation |
+| --- | --- | --- |
+| macOS 27.2.1 (26B131), arm64 | Apple Terminal 2.15, tmux 3.8, `xterm-256color` | Ede displayed the fixtures. The computer-use tool blocked mouse input in Apple Terminal and iTerm2. A1–A4 live checks pending. |
+| Ubuntu 26.10, arm64, local UTM guest | Ptyxis 50.1, VTE 0.84.1, tmux 3.7b, `xterm-256color` | Ede displayed the fixtures and accepted keyboard input. Mouse targeting through UTM repeatedly returned `noWindowsAvailable`, and the required copy and paste results could not be verified. A1–A4 live checks pending. |
+
+Complete the live gesture and scratch-paste checks during final review.
+GitHub `main` was rechecked at `a63e40b` with version 0.1.7.
+The branch remains at 0.1.8-dev.1 pending explicit approval to finalize 0.1.8.
