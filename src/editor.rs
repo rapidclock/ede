@@ -293,11 +293,19 @@ pub(crate) enum Action {
         column: u64,
     },
 }
-/// A drag can extend only a press that established a caret in a valid viewport.
+/// Follow-up gestures require a press that established a caret in a valid viewport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PointerGesture {
     Press(u64),
     Drag(u64),
+    Select(u64, ClickSelection),
+}
+
+/// The logical unit selected by a completed editor multi-click.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClickSelection {
+    Word,
+    Line,
 }
 impl Action {
     /// Input that can move the original caret or change which document owns it.
@@ -1903,8 +1911,11 @@ impl Coordinator {
                 left,
                 gesture,
             } => {
-                if matches!(gesture, PointerGesture::Drag(id) if self.tab.screen.pointer_press != Some(id))
-                {
+                if matches!(
+                    gesture,
+                    PointerGesture::Drag(id) | PointerGesture::Select(id, _)
+                        if self.tab.screen.pointer_press != Some(id)
+                ) {
                     return Ok(());
                 }
                 if self.tab.screen.document == Some(document)
@@ -1920,8 +1931,26 @@ impl Coordinator {
                     if let PointerGesture::Press(id) = gesture {
                         self.tab.screen.pointer_press = Some(id);
                     }
+                    if let PointerGesture::Select(_, unit) = gesture {
+                        let snapshot = self.snapshot()?;
+                        let cancel = self
+                            .cancel
+                            .for_epoch(self.view_cancel.layout.clone(), self.layout_epoch);
+                        let line = snapshot.line_of_offset(ByteOffset(caret))?;
+                        let mut text = Text::new(&snapshot, &cancel);
+                        let (start, end) = text.line_bounds(line)?;
+                        let range = match unit {
+                            ClickSelection::Word => text.word_at(caret, start..end)?,
+                            ClickSelection::Line => start..end,
+                        };
+                        self.tab.screen.position = Position {
+                            anchor: range.start,
+                            caret: range.end,
+                        };
+                    } else {
+                        self.tab.screen.position.move_to(caret, extend);
+                    }
                     self.tab.pause_follow();
-                    self.tab.screen.position.move_to(caret, extend);
                     self.tab.preferred = None;
                     self.layout(false)?;
                 } else {

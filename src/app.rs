@@ -4,10 +4,10 @@ use crate::{
     command::{Command, Movement},
     document::{Cancellation, JobId},
     editor::{
-        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, Event, LineEndingStatus, PointerGesture,
-        SaveResult, Screen, TabId, TabSummary,
+        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, LineEndingStatus,
+        PointerGesture, SaveResult, Screen, TabId, TabSummary,
     },
-    input::Input,
+    input::{CLICK_INTERVAL, Input},
     picker,
     settings::{self, ClipboardMode, Context},
     status::{Severity, StatusMessage},
@@ -131,6 +131,67 @@ struct Capture {
     press: u64,
     x: u16,
     y: u16,
+    click: bool,
+}
+
+/// Completed unmodified editor clicks at one terminal cell.
+#[derive(Default)]
+struct EditorClicks(Option<(u16, u16, Instant, u8)>);
+
+impl EditorClicks {
+    /// A different cell interrupts a sequence, even if the pointer moves back.
+    fn moved(&mut self, x: u16, y: u16) {
+        if self
+            .0
+            .is_some_and(|(old_x, old_y, ..)| (old_x, old_y) != (x, y))
+        {
+            self.0 = None;
+        }
+    }
+
+    /// A third click ends the sequence so a fourth starts with normal caret placement.
+    fn complete(&mut self, x: u16, y: u16, now: Instant) -> Option<ClickSelection> {
+        self.moved(x, y);
+        let count = self
+            .0
+            .filter(|(_, _, at, _)| now.duration_since(*at) <= CLICK_INTERVAL)
+            .map_or(1, |(_, _, _, count)| count + 1);
+        self.0 = (count < 3).then_some((x, y, now, count));
+        match count {
+            2 => Some(ClickSelection::Word),
+            3 => Some(ClickSelection::Line),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+
+    /// Each click is compared with the preceding completed click using an explicit clock.
+    #[test]
+    fn editor_click_sequence_restarts_after_movement_or_timeout() {
+        let mut clicks = EditorClicks::default();
+        let start = Instant::now();
+        assert_eq!(clicks.complete(8, 3, start), None);
+        assert_eq!(clicks.complete(9, 3, start), None);
+        assert_eq!(
+            clicks.complete(9, 3, start + CLICK_INTERVAL),
+            Some(ClickSelection::Word)
+        );
+        assert_eq!(
+            clicks.complete(9, 3, start + CLICK_INTERVAL * 2),
+            Some(ClickSelection::Line)
+        );
+        let next = start + CLICK_INTERVAL * 2;
+        assert_eq!(clicks.complete(9, 3, next), None);
+        let late = next + CLICK_INTERVAL + Duration::from_millis(1);
+        assert_eq!(clicks.complete(9, 3, late), None);
+        assert_eq!(clicks.complete(9, 3, late), Some(ClickSelection::Word));
+        clicks.moved(8, 3);
+        assert_eq!(clicks.complete(9, 3, late), None);
+    }
 }
 /// Bounded field keystrokes that arrived after a paste awaiting its worker read.
 enum FieldEdit {
@@ -190,6 +251,7 @@ pub(crate) struct AppState {
     pub pending: bool,
     opener: Option<Control>,
     capture: Option<Capture>,
+    editor_clicks: EditorClicks,
     pointer_press: u64,
     paste: Option<(Cancellation, PasteTarget)>,
     launch_directory: PathBuf,
@@ -247,6 +309,7 @@ impl AppState {
             pending: false,
             opener: None,
             capture: None,
+            editor_clicks: EditorClicks::default(),
             pointer_press: 0,
             paste: None,
             launch_directory: PathBuf::new(),
@@ -546,6 +609,18 @@ impl AppState {
     }
     /// Install the latest prepared viewport; an Arc shares drawing and pointer geometry.
     pub fn update(&mut self, mut screen: Screen, pending: bool) {
+        let viewport = |screen: &Screen| {
+            screen
+                .view
+                .as_ref()
+                .map(|view| (view.revision, view.generation, view.top, view.left))
+        };
+        if self.screen.document != screen.document
+            || self.screen.tab != screen.tab
+            || viewport(&self.screen) != viewport(&screen)
+        {
+            self.reset_editor_clicks();
+        }
         if screen.settings_generation != self.settings_generation {
             screen.syntax_projection = None;
             screen.syntax_status = crate::syntax::Status::Preparing;
@@ -925,10 +1000,11 @@ impl AppState {
     }
 
     fn input_inner(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
-        if !matches!(input, Input::Pointer(_))
-            && let Some(Modal::Open(picker)) = &mut self.modal
-        {
-            picker.reset_click();
+        if !matches!(input, Input::Pointer(_)) {
+            self.reset_editor_clicks();
+            if let Some(Modal::Open(picker)) = &mut self.modal {
+                picker.reset_click();
+            }
         }
         if self.settings.starting {
             match input {
@@ -1958,6 +2034,14 @@ impl AppState {
         Some(Intent::Editor(Action::Guard(After::Close(tab))))
     }
 
+    /// Invalidate completed clicks and any held click without interrupting a drag.
+    fn reset_editor_clicks(&mut self) {
+        self.editor_clicks.0 = None;
+        if let Some(capture) = &mut self.capture {
+            capture.click = false;
+        }
+    }
+
     /// Press captures the text/control surface; dragging cannot activate other controls.
     fn pointer(&mut self, mouse: MouseEvent, layout: &LayoutSnapshot) -> Option<Intent> {
         if !self.mouse_capture {
@@ -1976,6 +2060,19 @@ impl AppState {
                 .hit(mouse.column, mouse.row)
                 .filter(|control| *control != Control::TabDivider)
         };
+        let editor_click = hit == Some(Control::Content)
+            && mouse.modifiers.is_empty()
+            && self.ready()
+            && self.guard_request.is_none();
+        match mouse.kind {
+            MouseEventKind::Moved => self.editor_clicks.moved(mouse.column, mouse.row),
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if editor_click =>
+            {
+                self.editor_clicks.moved(mouse.column, mouse.row);
+            }
+            _ => self.reset_editor_clicks(),
+        }
         if let Some(Modal::Open(picker)) = &mut self.modal {
             match (mouse.kind, hit) {
                 (MouseEventKind::Down(MouseButton::Left), Some(Control::PickerRow(row))) => {
@@ -2098,6 +2195,7 @@ impl AppState {
                     press: self.pointer_press,
                     x: mouse.column,
                     y: mouse.row,
+                    click: editor_click,
                 });
                 if let Some(control) = hit.filter(|control| {
                     !matches!(
@@ -2129,6 +2227,7 @@ impl AppState {
                     );
                     if intent.is_none() {
                         self.capture = None;
+                        self.reset_editor_clicks();
                     }
                     return intent;
                 }
@@ -2181,6 +2280,20 @@ impl AppState {
                                 true,
                                 layout,
                                 PointerGesture::Drag(capture.press),
+                            );
+                        }
+                        if capture.click
+                            && editor_click
+                            && let Some(selection) =
+                                self.editor_clicks
+                                    .complete(mouse.column, mouse.row, Instant::now())
+                        {
+                            return self.hit(
+                                mouse.column,
+                                mouse.row,
+                                false,
+                                layout,
+                                PointerGesture::Select(capture.press, selection),
                             );
                         }
                     } else if hit == Some(capture.control) {
@@ -2364,10 +2477,13 @@ impl AppState {
         let y = y
             .saturating_sub(layout.area.y + 1)
             .min(layout.content_height().saturating_sub(1));
-        let caret = view.rows.get(y as usize).map_or_else(
-            || view.rows.last().map_or(0, |row| row.end),
-            |row| row.hit(view.left + x as u64),
-        );
+        let column = view.left + u64::from(x);
+        let caret = match view.rows.get(usize::from(y)) {
+            Some(row) if matches!(gesture, PointerGesture::Select(..)) => row.grapheme_at(column),
+            Some(row) => row.hit(column),
+            None if matches!(gesture, PointerGesture::Select(..)) => return None,
+            None => view.rows.last().map_or(0, |row| row.end),
+        };
         Some(Intent::Editor(Action::Hit {
             caret,
             extend,
@@ -3054,6 +3170,7 @@ mod tests {
                 press: 1,
                 x: 20,
                 y: 25,
+                click: false,
             });
             assert!(matches!(
                 app.tick(Duration::from_millis(50), &layout),
@@ -3076,6 +3193,7 @@ mod tests {
             press: 1,
             x: 0,
             y: 1,
+            click: false,
         });
         assert!(app.tick(Duration::from_millis(50), &layout).is_none());
     }

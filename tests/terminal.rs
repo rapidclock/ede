@@ -3866,7 +3866,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     let other = directory.path().join("existing.txt");
     let saved = directory.path().join("saved.txt");
     std::fs::write(&other, "untouched").unwrap();
-    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&other));
+    let mut process = mouse_copy_editor(&directory, &other);
     process.expect_status("Ready");
     process.send(b"\x0e");
     process.expect("Untitled 1");
@@ -4833,6 +4833,158 @@ fn text_mouse_drag_copy_paste_round_trip() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+/// Double and triple clicks round-trip exact bytes through the normal copy command.
+#[test]
+fn mouse_clicks_copy_words_and_logical_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mouse.txt");
+    let first = "  (my-file_name), other  ";
+    let second = "\t界e\u{301} next  ";
+    let last = "  final  ";
+    std::fs::write(&path, format!("{first}\n{second}\r\n\n{last}")).unwrap();
+    let mut process = mouse_copy_editor(&directory, &path);
+    process.expect_status("Ln 1, Col 1");
+    let (row, column) = process.label_position("my-file_name");
+    for cell in column..column + "my-file_name".len() {
+        mouse_clicks(&mut process, cell, row, 0, 2);
+        expect_mouse_copy(&mut process, "my-file_name");
+    }
+    mouse_clicks(&mut process, column, row, 0, 3);
+    expect_mouse_copy(&mut process, first);
+    process.click_label("other", 2);
+    expect_mouse_copy(&mut process, "other");
+    for separator in [column - 1, column + "my-file_name".len() + 2] {
+        mouse_clicks(&mut process, separator, row, 0, 2);
+        expect_mouse_copy(&mut process, "");
+    }
+    let (_, column) = process.label_position("界");
+    for cell in column..=column + 2 {
+        mouse_clicks(&mut process, cell, row + 1, 0, 2);
+        expect_mouse_copy(&mut process, "界e\u{301}");
+    }
+    process.click_label("next", 2);
+    expect_mouse_copy(&mut process, "next");
+    process.click_label("next", 3);
+    expect_mouse_copy(&mut process, second);
+    mouse_clicks(&mut process, 1, row + 2, 0, 3);
+    expect_mouse_copy(&mut process, "");
+    process.click_label("final", 3);
+    expect_mouse_copy(&mut process, last);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A different cell, a drag, or a tab switch must interrupt completed clicks.
+#[test]
+fn mouse_click_sequence_is_local_to_the_cell_and_document() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.txt");
+    let other = directory.path().join("other.txt");
+    std::fs::write(&first, "alpha bravo").unwrap();
+    std::fs::write(&other, "cider delta").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&other));
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x0f");
+    process.click_label("first.txt", 2);
+    process.expect_body("alpha bravo", TIMEOUT);
+
+    process.send(b"\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
+    process.expect_status("No selection");
+    process.expect_status("Ln 1, Col 2");
+    process.send(b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<32;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
+    process.expect_status("No selection");
+    process.expect_status("Ln 1, Col 2");
+
+    process.click_label("alpha", 1);
+    process.click_label("other.txt", 1);
+    process.expect_body("cider delta", TIMEOUT);
+    process.click_label("cider", 1);
+    expect_mouse_copy(&mut process, "");
+    process.click_label("cider", 2);
+    expect_mouse_copy(&mut process, "cider");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Wheel paging must preserve the original anchor through successive Shift-clicks.
+#[test]
+fn mouse_shift_click_copies_offscreen_ranges_in_both_directions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pages.txt");
+    let lines: Vec<_> = (0..120)
+        .map(|row| format!("row {row:03} abc\r\n"))
+        .collect();
+    let content = lines.concat();
+    let offset = |row: usize, column: usize| row * lines[0].len() + column;
+    std::fs::write(&path, &content).unwrap();
+    let mut process = mouse_copy_editor(&directory, &path);
+    process.expect_status("Ln 1, Col 1");
+    process.click_label("003", 1);
+    process.expect_status("Ln 4, Col 5");
+    process.send(b"\x1b[<65;1;2M".repeat(30).as_slice());
+    let (row, column) = process.label_position("093");
+    process.expect_absent("row 003");
+    process.expect_status("Ln 4, Col 5");
+    mouse_clicks(&mut process, column + 2, row, 4, 1);
+    expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
+    mouse_clicks(&mut process, column + 1, row + 1, 4, 1);
+    expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(94, 5)]);
+
+    mouse_clicks(&mut process, column + 2, row, 0, 1);
+    process.expect_status("Ln 94, Col 7");
+    process.send(b"\x1b[<64;1;2M".repeat(30).as_slice());
+    let (row, column) = process.label_position("003");
+    process.expect_absent("row 093");
+    process.expect_status("Ln 94, Col 7");
+    mouse_clicks(&mut process, column, row, 4, 1);
+    expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
+    mouse_clicks(&mut process, column + 1, row - 1, 4, 1);
+    expect_mouse_copy(&mut process, &content[offset(2, 5)..offset(93, 6)]);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Enable clipboard frames in an isolated PTY so the exact copied bytes are observable.
+fn mouse_copy_editor(directory: &tempfile::TempDir, path: &std::path::Path) -> PtyChild {
+    let config = directory.path().join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n",
+    )
+    .unwrap();
+    PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [path],
+        None,
+        Some(directory.path()),
+        None,
+    )
+}
+
+/// Send complete clicks together to avoid depending on delays between test actions.
+fn mouse_clicks(process: &mut PtyChild, column: usize, row: usize, button: u8, count: usize) {
+    let click = format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m");
+    process.send(click.repeat(count).as_bytes());
+}
+
+/// Compare the whole clipboard frame, including whitespace and line-ending bytes.
+fn expect_mouse_copy(process: &mut PtyChild, expected: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    process.reset_output();
+    process.send(b"\x03");
+    if expected.is_empty() {
+        process.expect_status("No selection");
+    } else {
+        process.expect_raw(&format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(expected)));
+        process.expect_status("Terminal copy sent | unconfirmed");
+    }
 }
 
 /// Save As refuses an existing destination and offers a new path without dropping the buffer.

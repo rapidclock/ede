@@ -3,7 +3,7 @@
 mod field;
 mod path;
 
-use crate::{document::Cancellation, text::safe};
+use crate::{document::Cancellation, input::CLICK_INTERVAL, text::safe};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -12,13 +12,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub(crate) use field::{Field, FieldEdit};
 
 const PAGE_SIZE: usize = 128;
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Direct native filename, sorted with directories before all other entries.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -465,7 +464,7 @@ impl Dialog {
             first.row == row
                 && first.y == y
                 && first.revision == self.revision
-                && now.duration_since(first.at) <= DOUBLE_CLICK
+                && now.duration_since(first.at) <= CLICK_INTERVAL
         }) {
             return true;
         }
@@ -559,7 +558,7 @@ mod tests {
         dialog.accept(page(), true);
         let start = Instant::now();
         assert!(!dialog.click(0, 3, start));
-        let late = start + DOUBLE_CLICK + Duration::from_millis(1);
+        let late = start + CLICK_INTERVAL + std::time::Duration::from_millis(1);
         assert!(!dialog.click(0, 3, late));
         dialog.press(1, 4);
         assert!(!dialog.click(0, 3, late));
