@@ -249,32 +249,42 @@ fn markdown_fences_use_new_languages_and_custom_queries() {
 /// H02/H09: nested original-byte offsets, unknown HTML type, and custom capture order.
 #[test]
 fn nested_markdown_html_and_user_query_priorities() {
-    let source = concat!(
+    let markdown = concat!(
         "---\r\nname: é\r\n---\r\n\r\n",
         "~~old~~ and `~~code~~`\n\n",
+        "```rust\nfn local() {}\n",
+    );
+    let reply = Reply::parse(run_worker(request(1, markdown, &[])));
+    for (token, category) in [
+        ("name", 5),
+        ("~~old~~", STRIKETHROUGH),
+        ("`~~code~~`", CODE_DELIMITER),
+        ("~~code~~", 14),
+        ("fn local", 3),
+    ] {
+        assert_eq!(
+            reply.at(markdown, token),
+            Some(category),
+            "{token}: {reply:?}"
+        );
+    }
+
+    // Keep the cold grammar loads for front matter and Rust out of the nested
+    // HTML request's deadline. A multibyte CRLF prefix still shifts byte offsets.
+    let source = concat!(
+        "Résumé\r\n\r\n",
         ">   ~~~HTML extra\n",
         ">   <script type=\"MODULE\">const js = 42;</script>\n",
         ">   <style type=' Text/CSS '>p { color: red; }</style>\n",
         ">   <script type=\"application/json\">{ \"n\": 11 }</script>\n",
         ">   ~~~\n",
-        "\n```rust\nfn local() {}\n",
     );
     let rules = [(
         5,
         "((number) @type (#eq? @type \"42\"))\n((number) @keyword (#eq? @keyword \"42\"))",
     )];
     let reply = Reply::parse(run_worker(request(1, source, &rules)));
-    for (token, category) in [
-        ("name", 5),
-        ("~~old~~", STRIKETHROUGH),
-        ("`~~code~~`", CODE_DELIMITER),
-        ("~~code~~", 14),
-        ("const js", 3),
-        ("42", 3),
-        ("color", 5),
-        ("{ \"n\"", 14),
-        ("fn local", 3),
-    ] {
+    for (token, category) in [("const js", 3), ("42", 3), ("color", 5), ("{ \"n\"", 14)] {
         assert_eq!(
             reply.at(source, token),
             Some(category),

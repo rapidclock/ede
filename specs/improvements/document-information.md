@@ -143,3 +143,19 @@ release bump. See [Final version](#final-version) for release checks.
   Formatting and all-target Clippy passed on macOS.
 - `cargo publish --dry-run --locked` packaged and verified 0.1.7. The packaged
   lockfile reports 0.1.7. Cargo emitted only the expected dry-run warning.
+
+### GitHub CI follow-up
+
+- The macOS job on `f9a3ab3` received the syntax worker's timeout response
+  for a Markdown fixture combining front matter, inline markup, nested HTML,
+  JavaScript, CSS, and Rust. Split the assertions across smaller requests
+  while retaining the nested offsets, custom query order, and existing
+  worker deadline.
+- The Ubuntu job passed the locked suite and all earlier benchmarks, then
+  reached the 20-minute job limit during the final 1 GiB interactive case.
+  Give Ubuntu 30 minutes while keeping all benchmark cases and memory caps.
+- The complete macOS workflow commands passed locally with the CI descriptor
+  limit of 256. The highlighting suite also passed six additional runs.
+  The 1 GiB benchmark uses the GitHub runner because the local guest lacked
+  disk space on its disk-backed filesystem. See [PR checks](https://github.com/rapidclock/ede/pull/26/checks)
+  for the GitHub runner results.

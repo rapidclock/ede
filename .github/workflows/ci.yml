@@ -21,7 +21,8 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft
             && '["macos-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Linux also builds release artifacts and runs the 1 GiB benchmark cases.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 30 || 20 }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
