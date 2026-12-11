@@ -1,0 +1,589 @@
+use super::*;
+use crate::{
+    document::{Document, Edit, OpenOptions, TextRange},
+    recovery::Store,
+};
+
+fn options(directory: &Path) -> Options {
+    Options {
+        root: directory.join("state"),
+        reserve_bytes: 0,
+        ..Options::default()
+    }
+}
+
+fn checkpoint(store: &mut Store, text: &str, order: u64, active: bool) -> Entry {
+    let mut document = Document::new(OpenOptions::default()).unwrap();
+    let cancel = Cancellation::default();
+    document
+        .apply(
+            document.revision(),
+            [Edit {
+                range: TextRange::new(0, 0).unwrap(),
+                text,
+            }],
+            &cancel,
+        )
+        .unwrap();
+    store
+        .checkpoint(
+            Id::fresh().unwrap(),
+            Some(document.snapshot().unwrap()),
+            View {
+                caret: order,
+                order,
+                active,
+                ..View::default()
+            },
+            &cancel,
+        )
+        .unwrap()
+}
+
+#[test]
+fn migrates_once_without_rewriting_legacy_objects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut first = Store::open(options.clone()).unwrap();
+    let unicode = checkpoint(&mut first, "ñ界\r\n", 0, true);
+    let unicode_path = first.object_path(&unicode);
+    let mut newest = Store::open(options.clone()).unwrap();
+    let empty = checkpoint(&mut newest, "", 0, true);
+    let empty_path = newest.object_path(&empty);
+    drop(first);
+    drop(newest);
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[..8], MAGIC);
+    assert_eq!(fs::read(&unicode_path).unwrap(), "ñ界\r\n".as_bytes());
+    assert_eq!(fs::read(&empty_path).unwrap(), b"");
+    upgrade(&options).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(Store::open(options).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn refuses_upgrade_with_a_live_legacy_owner_without_rows() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let owner = Store::open(options.clone()).unwrap();
+    let path = options.root.join("catalog");
+    let bytes = fs::read(&path).unwrap();
+    let error = upgrade(&options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    drop(owner);
+    upgrade(&options).unwrap();
+    assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
+}
+
+#[test]
+fn upgrade_cannot_pass_an_owner_between_registration_and_catalog_read() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let registered = Store::register(options.clone()).unwrap();
+    let path = options.root.join("catalog");
+    assert!(!path.exists());
+    let error = upgrade(&options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!path.exists());
+    drop(registered);
+    upgrade(&options).unwrap();
+    assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
+}
+
+use super::registry::{Change, ChangeStatus, Registry};
+use crate::document::FaultInjector;
+use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Debug)]
+struct InterruptPublication {
+    before_rename: bool,
+    renamed: AtomicBool,
+}
+
+impl FaultInjector for InterruptPublication {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point == IoPoint::Publish {
+            if self.before_rename {
+                return Err(io::Error::other("stopped before catalog rename"));
+            }
+            self.renamed.store(true, Ordering::Release);
+        }
+        if point == IoPoint::DirectorySync && self.renamed.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("stopped after catalog rename"));
+        }
+        Ok(())
+    }
+}
+
+fn committed(status: ChangeStatus) -> u64 {
+    match status {
+        ChangeStatus::Committed(generation) => generation,
+        ChangeStatus::Uncertain { request, error } => panic!("request {request:?}: {error}"),
+    }
+}
+
+/// The complete old catalog survives a failed rename; a retry after rename keeps one copy.
+#[test]
+fn interrupted_upgrade_restores_exactly_once() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut options = options(fixture.path());
+    let mut old = Store::open(options.clone()).unwrap();
+    let entry = checkpoint(&mut old, "durable 界", 0, true);
+    let object = old.object_path(&entry);
+    drop(old);
+    let path = options.root.join("catalog");
+    let original = fs::read(&path).unwrap();
+
+    for before_rename in [true, false] {
+        options.faults = Some(Arc::new(InterruptPublication {
+            before_rename,
+            renamed: AtomicBool::new(false),
+        }));
+        assert!(upgrade(&options).is_err());
+        let bytes = fs::read(&path).unwrap();
+        if before_rename {
+            assert_eq!(bytes, original);
+        } else {
+            assert_eq!(&bytes[..8], MAGIC);
+        }
+        assert_eq!(fs::read(&object).unwrap(), "durable 界".as_bytes());
+    }
+
+    options.faults = None;
+    upgrade(&options).unwrap();
+    let rows: Vec<_> = Reader::open(&path)
+        .unwrap()
+        .collect::<io::Result<_>>()
+        .unwrap();
+    assert!(
+        matches!(&rows[..], [Record::Session(Session { focus: Some(focus), .. }), Record::Tab(tab)] if *focus == entry.id && tab.id == entry.id)
+    );
+}
+
+/// Imported pages preserve view metadata, ordinary capacity, and failed-object references.
+#[test]
+fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut old = Store::open(options.clone()).unwrap();
+    let count = PAGE_ENTRIES + 3;
+    let document = Document::new(OpenOptions::default()).unwrap();
+    let cancel = Cancellation::default();
+    let mut ids = Vec::new();
+    for order in 0..count as u64 {
+        let id = Id::fresh().unwrap();
+        let entry = old
+            .checkpoint(
+                id,
+                Some(document.snapshot().unwrap()),
+                View {
+                    order,
+                    top: order,
+                    active: order == 1,
+                    ..View::default()
+                },
+                &cancel,
+            )
+            .unwrap();
+        if order == 0 {
+            fs::remove_file(old.object_path(&entry)).unwrap();
+        }
+        ids.push(id);
+    }
+    let retired = ids.pop().unwrap();
+    old.discard(retired, &cancel).unwrap();
+    drop(old);
+    upgrade(&options).unwrap();
+    let mut rows = Reader::open(&options.root.join("catalog")).unwrap();
+    let Record::Session(default) = rows.next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    assert_eq!(default.focus, Some(ids[1]));
+    for (order, id) in ids.into_iter().enumerate() {
+        let Record::Tab(tab) = rows.next().unwrap().unwrap() else {
+            panic!("missing imported tab at {order}");
+        };
+        assert_eq!(tab.id, id);
+        assert_eq!(tab.session, default.id);
+        assert_eq!(tab.order, order as u64);
+        assert_eq!(tab.view.unwrap().view.top, order as u64);
+        let TabKind::Scratch {
+            recovery,
+            diagnostic,
+            ..
+        } = tab.kind
+        else {
+            panic!("legacy tab was converted");
+        };
+        assert_eq!(recovery, order == 0 || order > crate::TAB_LIMIT);
+        assert_eq!(diagnostic.is_empty(), order != 0);
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn catalog_round_trips_native_path_and_view_binding() {
+    use std::os::unix::ffi::OsStringExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let mut rows = Reader::open(&path).unwrap();
+    let Record::Session(default) = rows.next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    let named = Record::Tab(Tab {
+        id: Id::fresh().unwrap(),
+        session: default.id,
+        order: 0,
+        membership: 2,
+        kind: TabKind::Named {
+            path: std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into(),
+            diagnostic: String::new(),
+        },
+        view: Some(SavedView {
+            binding: Binding::Named(NamedVersion {
+                device: 1,
+                inode: 19,
+                len: 2048,
+                modified: (-10, 999_999_999),
+                changed: (100, 3),
+            }),
+            view: View {
+                caret: 1024,
+                anchor: 2050,
+                top: 8,
+                left: 5,
+                preferred: Some(u64::MAX),
+                ..View::default()
+            },
+        }),
+    });
+    publish(
+        &options,
+        2,
+        [Ok(Record::Session(default)), Ok(named.clone())],
+    )
+    .unwrap()
+    .confirmed()
+    .unwrap();
+    assert_eq!(Reader::open(&path).unwrap().nth(1).unwrap().unwrap(), named);
+}
+
+#[test]
+fn invalid_catalog_references_and_unknown_data_are_never_published() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let original = fs::read(&path).unwrap();
+    let Record::Session(mut default) = Reader::open(&path).unwrap().next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    default.focus = Some(Id::fresh().unwrap());
+    assert!(publish(&options, 2, [Ok(Record::Session(default))]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let mut corrupt = original;
+    corrupt[28] = 0x7f;
+    fs::write(&path, &corrupt).unwrap();
+    assert!(upgrade(&options).is_err());
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+}
+
+#[test]
+fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut registry = Registry::open(options.clone()).unwrap();
+                    start.wait();
+                    registry
+                        .change(
+                            Id::fresh().unwrap(),
+                            Change::Create {
+                                name: String::new(),
+                            },
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut results: Vec<_> = children
+            .into_iter()
+            .map(|job| committed(job.join().unwrap()))
+            .collect();
+        results.sort_unstable();
+        assert_eq!(results, [2, 3]);
+    });
+    let registry = Registry::open(options).unwrap();
+    let rows = registry.page(None).unwrap();
+    assert_eq!(
+        rows.iter().map(Session::label).collect::<Vec<_>>(),
+        ["default", "Session 1", "Session 2"]
+    );
+    assert_ne!(rows[1].id, rows[2].id);
+    assert_eq!(registry.page(Some(rows[1].cursor())).unwrap(), rows[2..]);
+}
+
+#[test]
+fn names_are_trimmed_reserved_and_unique_and_renames_keep_ordinals() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open(options(fixture.path())).unwrap();
+    let make = |name: &str| Change::Create { name: name.into() };
+    registry
+        .change(Id::fresh().unwrap(), make("  Straße  "))
+        .unwrap();
+    for name in ["STRASSE", "deFAULT", "sEsSiOn 03", "a\u{7}b"] {
+        assert!(
+            registry.change(Id::fresh().unwrap(), make(name)).is_err(),
+            "{name:?}"
+        );
+    }
+    let rows = registry.page(None).unwrap();
+    let [default, first] = &rows[..] else {
+        panic!("unexpected session count");
+    };
+    assert_eq!(first.label(), "Straße");
+    let rename = |row: &Session, name: &str| Change::Rename {
+        id: row.id,
+        expected_name: row.name.clone(),
+        name: name.into(),
+    };
+    assert!(
+        registry
+            .change(Id::fresh().unwrap(), rename(default, "try"))
+            .is_err()
+    );
+    registry
+        .change(Id::fresh().unwrap(), rename(first, ""))
+        .unwrap();
+    assert!(
+        registry
+            .change(Id::fresh().unwrap(), rename(first, "stale"))
+            .is_err()
+    );
+    registry.change(Id::fresh().unwrap(), make("")).unwrap();
+    let renamed = registry.page(None).unwrap();
+    assert_eq!(renamed[1].id, first.id);
+    assert_eq!(renamed[1].label(), "Session 1");
+    assert_eq!(renamed[2].label(), "Session 2");
+}
+
+#[test]
+fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
+    #[derive(Debug, Default)]
+    struct PauseSync(AtomicBool);
+
+    impl FaultInjector for PauseSync {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            if point == IoPoint::Publish {
+                self.0.store(true, Ordering::Release);
+            }
+            if point == IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+                return Err(io::Error::other("directory sync blocked"));
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut peer = Registry::open(options.clone()).unwrap();
+    let pause = Arc::new(PauseSync::default());
+    let mut owner = Registry::open(Options {
+        faults: Some(pause.clone()),
+        ..options
+    })
+    .unwrap();
+    let request = Id::fresh().unwrap();
+    let make = || Change::Create {
+        name: String::new(),
+    };
+    for _ in 0..2 {
+        let result = owner.change(request, make()).unwrap();
+        assert!(
+            matches!(result, ChangeStatus::Uncertain { request: id, error }
+            if id == request && error.to_string() == "directory sync blocked")
+        );
+    }
+    assert!(owner.change(Id::fresh().unwrap(), make()).is_err());
+    let peer_generation = committed(peer.change(Id::fresh().unwrap(), make()).unwrap());
+    assert_eq!(peer_generation, 3);
+    pause.0.store(false, Ordering::Release);
+    assert_eq!(committed(owner.change(request, make()).unwrap()), 2);
+    assert_eq!(
+        peer.page(None)
+            .unwrap()
+            .iter()
+            .map(Session::label)
+            .collect::<Vec<_>>(),
+        ["default", "Session 1", "Session 2"]
+    );
+}
+
+/// Point EDE_LEGACY_EXECUTABLE at an unmodified build of 0.1.8 before running.
+#[test]
+#[ignore = "requires an unmodified Ede 0.1.8 executable"]
+fn legacy_executable_refuses_upgraded_profile() {
+    use nix::pty::{Winsize, openpty};
+    use std::{
+        ffi::OsStr,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn launch(executable: &OsStr, profile: &Path) -> (Running, File) {
+        let size = Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let terminal = openpty(&size, None).unwrap();
+        let slave = File::from(terminal.slave);
+        let child = Command::new(executable)
+            .arg("--safe-config")
+            .env("TERM", "xterm-256color")
+            .env("EDE_STATE_DIR", profile)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (Running(child), File::from(terminal.master))
+    }
+
+    let executable = std::env::var_os("EDE_LEGACY_EXECUTABLE").expect("set EDE_LEGACY_EXECUTABLE");
+    assert_eq!(
+        Command::new(&executable)
+            .arg("--version")
+            .output()
+            .unwrap()
+            .stdout,
+        b"ede 0.1.8\n"
+    );
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let (mut running, _terminal) = launch(&executable, &options.root);
+    let expiry = Instant::now() + Duration::from_secs(5);
+    while !options.root.join("catalog").exists() {
+        assert!(
+            running.0.try_wait().unwrap().is_none() && Instant::now() < expiry,
+            "legacy editor failed to start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        upgrade(&options).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(running);
+
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let bytes = fs::read(&path).unwrap();
+    let (mut rejected, _terminal) = launch(&executable, &options.root);
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = rejected.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < expiry, "legacy editor did not reject V2");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!status.success());
+    let mut error = String::new();
+    rejected
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(
+        error.contains("Unsupported or corrupt recovery catalog"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    upgrade(&options).unwrap();
+}
+
+#[test]
+fn migration_skips_missing_newest_focus_for_an_older_eligible_focus() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut older = Store::open(options.clone()).unwrap();
+    let mut newer = Store::open(options.clone()).unwrap();
+    let oldest = checkpoint(&mut older, "first", 0, false);
+    let eligible = checkpoint(&mut older, "keep focus", 1, true);
+    let missing = checkpoint(&mut newer, "missing", 0, true);
+    fs::remove_file(newer.object_path(&missing)).unwrap();
+    drop(older);
+    drop(newer);
+    upgrade(&options).unwrap();
+    let rows: Vec<_> = Reader::open(&options.root.join("catalog"))
+        .unwrap()
+        .collect::<io::Result<_>>()
+        .unwrap();
+    assert!(
+        matches!(
+            &rows[..],
+            [Record::Session(Session { focus: Some(focus), .. }), Record::Tab(a), Record::Tab(b), Record::Tab(c)]
+                if *focus == eligible.id && a.id == missing.id && b.id == oldest.id && c.id == eligible.id
+        ),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn ordinal_overflow_preserves_the_catalog() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    let default = registry.page(None).unwrap().remove(0);
+    let last = Session {
+        id: Id::fresh().unwrap(),
+        ordinal: u64::MAX,
+        created: 2,
+        name: Some("Last".into()),
+        membership: 2,
+        focus: None,
+    };
+    publish(
+        &options,
+        2,
+        [Ok(Record::Session(default)), Ok(Record::Session(last))],
+    )
+    .unwrap()
+    .confirmed()
+    .unwrap();
+    let path = options.root.join("catalog");
+    let before = fs::read(&path).unwrap();
+    let result = registry.change(
+        Id::fresh().unwrap(),
+        Change::Create {
+            name: String::new(),
+        },
+    );
+    assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
