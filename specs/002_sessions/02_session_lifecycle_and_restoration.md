@@ -325,7 +325,7 @@ coordinator and worker integration for all tab kinds and work claims.
 | --- | --- |
 | L1 | Registry tests cover naming and clearing names, Unicode case-insensitive uniqueness, reserved names, stale rename, and default protection. The Sessions pane and its input paths are pending. |
 | L2 | Two independently opened registry handles allocate distinct IDs and consecutive ordinals from a synchronized start. A saturated ordinal leaves the catalog byte-for-byte intact. CLI routing and stream admission are pending. |
-| L3 | Legacy fixtures preserve empty and Unicode scratch bytes, view coordinates, order, focus, and object references. Tests cover overflow, missing objects, discarded entries, and retry on either side of catalog rename. An unmodified Ede 0.1.8 built from `f94760d` blocks upgrade while live and rejects an upgraded fixture on macOS. A separate test holds the legacy lease at the registration boundary before a catalog exists. Exact-binary control at that boundary and full text validation during attachment are pending. |
+| L3 | Legacy fixtures preserve empty and Unicode scratch bytes, view coordinates, order, focus, and object references. Tests cover overflow, missing objects, discarded entries, and retry on either side of catalog rename. An unmodified Ede 0.1.8 built from `f94760d` blocks upgrade while live and rejects an upgraded fixture on macOS and Ubuntu. The registration boundary was exercised in the focused test suite and in the unmodified executable on Ubuntu. Full text validation during attachment is pending. |
 | L4 | The codec round-trips a non-UTF-8 named path and its version-bound view. Session attachment, switching and parking, guarded Quit, and relaunch through the editor are pending. |
 | L5 | Repeated directory sync failures preserve the original request ID. A peer commit retains the live instance's receipt and the original request resolves once. The independent reviewer confirmed in isolated copies that bypassing the legacy lease check and deleting a live peer's receipt each fails its intended assertion. Tab membership and claim transactions, scratch descriptor pinning, and save reservations are pending. |
 
@@ -337,6 +337,21 @@ tests passed with host TTY access. The separate 0.1.8 compatibility test
 passed when run explicitly. The candidate executable reported
 `ede 0.2.0-stage2.dev.1`. Independent review rechecked the focus, ordering,
 and uncertain publication fixes.
+
+On Ubuntu 26.10 arm64 in UTM with Rust 1.100.0, the exact draft source
+revision `9fd537c` passed `cargo fmt --check`, locked offline Clippy for all
+targets with warnings denied, and the locked offline test suite. The suite
+reported 454 passing and 18 ignored by default, including 110 passing terminal
+tests. The explicit legacy compatibility test passed against an unmodified
+Ede 0.1.8 rebuilt from `f94760d`. The candidate executable reported
+`ede 0.2.0-stage2.dev.1`.
+
+With GDB 17.2 on Ubuntu, an isolated test paused unmodified Ede 0.1.8 at
+`src/recovery.rs:179` in `Store::open`, after releasing the bootstrap lock and
+before reacquiring it to read the catalog. The test verified it could acquire
+the registry lock and that no catalog existed. V2 upgrade returned
+`WouldBlock` and left the catalog absent. After the legacy process exited,
+retry published V2. The test used a disposable profile and test harness.
 
 The next step is to connect a profile worker and the coordinator with stable
 tab IDs and revisions, then add restart and terminal checks through the normal
