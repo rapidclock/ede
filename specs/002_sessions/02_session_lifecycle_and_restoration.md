@@ -353,6 +353,10 @@ the registry lock and that no catalog existed. V2 upgrade returned
 `WouldBlock` and left the catalog absent. After the legacy process exited,
 retry published V2. The test used a disposable profile and test harness.
 
+The draft macOS retry exposed a partial terminal draw in
+`find_match_rows_settings_stepper_controls_both_windows`. The test now waits
+for the search form and lower border before asserting the result geometry.
+
 The next step is to connect a profile worker and the coordinator with stable
 tab IDs and revisions, then add restart and terminal checks through the normal
 entry points. Native macOS and Ubuntu acceptance is pending. Finalize
