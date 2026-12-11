@@ -14,7 +14,6 @@ use ratatui::{
     buffer::CellWidth,
     layout::Rect,
     style::{Color, Modifier, Style},
-    symbols::border,
     text::{Line, Span as StyledSpan},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -25,8 +24,10 @@ mod search;
 
 /// Blank terminal cells between adjacent workspace buttons.
 const WORKSPACE_BUTTON_GAP: u16 = 2;
-/// The status bar occupies one rule row and one text row.
-const STATUS_BAR_ROWS: u16 = 2;
+/// Display and focus order for the right-hand header cluster.
+const WORKSPACE_BUTTONS: [Control; 3] = [Control::Tabs, Control::Menu, Control::Quit];
+/// Leave room for a heading and close target before using normal button spacing.
+const MIN_TAB_STRIP_WIDTH: u16 = 12;
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
 
 /// Stable visible control; text byte positions live in the prepared document view.
@@ -51,7 +52,6 @@ pub(crate) enum Control {
     WelcomeNew,
     Menu,
     PaneOutside,
-    WorkspaceSettings,
     Quit,
     Tabs,
     Tab(TabId),
@@ -126,7 +126,6 @@ impl Control {
             Self::WelcomeNew => Some(Command::New),
             Self::ToggleFollow => Some(Command::ToggleFollow),
             Self::Menu => Some(Command::Menu),
-            Self::WorkspaceSettings => Some(Command::Settings),
             Self::SaveErrorAs => Some(Command::SaveAs),
             Self::Tabs => Some(Command::Tabs),
             Self::Quit | Self::HelpQuit => Some(Command::Quit),
@@ -177,7 +176,6 @@ impl Control {
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
             Self::PaneOutside => "",
-            Self::WorkspaceSettings => "Settings",
             Self::TabListClose => "Close Selected Tab",
             Self::TabListBack => "Back",
             Self::TabListSwitch => "Switch",
@@ -277,19 +275,46 @@ impl LayoutSnapshot {
             .is_some_and(|list| list.contains((x, y).into()))
     }
 
-    /// Actual editor text viewport height, including cells underneath a floating window.
-    pub(crate) fn content_height(&self) -> u16 {
-        self.targets
-            .iter()
-            .find(|t| t.control == Control::Content)
-            .map_or(self.area.height.saturating_sub(1 + STATUS_BAR_ROWS), |t| {
-                t.area.height
-            })
+    /// Document viewport, including cells underneath an expanded search window.
+    pub(crate) fn content(&self) -> Rect {
+        let top = self.upper_rule().bottom();
+        let bottom = self.lower_rule().y - u16::from(self.search_bar.is_some());
+        Rect::new(
+            self.area.x,
+            top,
+            self.area.width,
+            bottom.saturating_sub(top),
+        )
     }
 
-    /// Start of the status bar in a supported terminal geometry.
-    fn status_bar_top(&self) -> u16 {
-        self.area.bottom() - STATUS_BAR_ROWS
+    /// Terminal row immediately above the document.
+    fn upper_rule(&self) -> Rect {
+        Rect::new(
+            self.area.x,
+            self.area.y.saturating_add(1),
+            self.area.width,
+            1,
+        )
+    }
+
+    /// Terminal row immediately above the status text.
+    fn lower_rule(&self) -> Rect {
+        Rect::new(
+            self.area.x,
+            self.area.y + self.area.height.saturating_sub(2),
+            self.area.width,
+            1,
+        )
+    }
+
+    /// Full-width status text row.
+    fn status_row(&self) -> Rect {
+        Rect::new(
+            self.area.x,
+            self.area.y + self.area.height.saturating_sub(1),
+            self.area.width,
+            self.area.height.min(1),
+        )
     }
     /// Base geometry retained for shell/scheduler tests.
     pub fn new(area: Rect, help: bool, generation: u64) -> Self {
@@ -321,18 +346,8 @@ impl LayoutSnapshot {
             result.add(Control::HelpSuspend, Rect::new(overlay.x + 9, y, 11, 1));
             result.add(Control::HelpClose, Rect::new(overlay.x + 22, y, 9, 1));
         } else {
-            let mut right = area.right();
-            for control in [Control::Quit, Control::Menu, Control::WorkspaceSettings] {
-                let width = control.label().width() as u16 + 2;
-                let x = right - width;
-                result.add(control, Rect::new(x, area.y, width, 1));
-                right = x - WORKSPACE_BUTTON_GAP;
-            }
-            result.targets.swap(0, 1); // Keep Menu before Quit in keyboard focus order.
-            result.add(
-                Control::Content,
-                Rect::new(area.x, area.y + 1, area.width, result.content_height()),
-            );
+            result.add_workspace_buttons();
+            result.add(Control::Content, result.content());
         }
         result
     }
@@ -426,20 +441,27 @@ impl LayoutSnapshot {
         }
         if app.modal.is_none() {
             if !app.help {
+                result
+                    .targets
+                    .retain(|target| target.control != Control::Content);
                 result.add_tab_strip(app);
                 if result.signature.welcome {
-                    result
-                        .targets
-                        .retain(|target| target.control != Control::Content);
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
                         .into_iter()
                         .enumerate()
                     {
                         result.add(
                             control,
-                            Rect::new(area.x + 2, area.y + 2 + offset as u16, area.width - 4, 1),
+                            Rect::new(
+                                area.x + 2,
+                                result.content().y + offset as u16,
+                                area.width - 4,
+                                1,
+                            ),
                         );
                     }
+                } else {
+                    result.add(Control::Content, result.content());
                 }
                 if app.screen.stream.is_some() && area.width >= 64 {
                     result.add(
@@ -883,25 +905,42 @@ impl LayoutSnapshot {
         }
     }
 
+    /// Right-align the visible buttons, adding their targets in display order.
+    fn add_workspace_buttons(&mut self) {
+        let widths = WORKSPACE_BUTTONS.map(|control| control.label().width() as u16 + 2);
+        let buttons: u16 = widths.iter().sum();
+        let gaps = (widths.len() - 1) as u16;
+        let gap = if buttons + gaps * WORKSPACE_BUTTON_GAP + MIN_TAB_STRIP_WIDTH <= self.area.width
+        {
+            WORKSPACE_BUTTON_GAP
+        } else {
+            1
+        };
+        let mut right = self.area.right();
+        let start = self.targets.len();
+        for (control, width) in WORKSPACE_BUTTONS.into_iter().zip(widths).rev() {
+            let x = right - width;
+            self.add(control, Rect::new(x, self.area.y, width, 1));
+            right = x.saturating_sub(gap);
+        }
+        self.targets[start..].reverse();
+    }
+
     /// Allocate a compact first-row strip around the active tab.
     fn add_tab_strip(&mut self, app: &AppState) {
         let area = self.area;
         let tabs = &app.screen.tabs;
-        let settings_x = self
-            .targets
-            .iter()
-            .find(|target| target.control == Control::WorkspaceSettings)
-            .expect("workspace Settings geometry")
-            .area
+        let strip_right = self
+            .target_area(WORKSPACE_BUTTONS[0])
+            .expect("workspace button geometry")
             .x;
-        let button_width = Control::Tabs.label().width() as u16 + 2;
-        let button_x = settings_x - WORKSPACE_BUTTON_GAP - button_width;
-        self.add(Control::Tabs, Rect::new(button_x, area.y, button_width, 1));
         let Some(active) = tabs.iter().position(|t| Some(t.id) == app.screen.tab) else {
             return;
         };
-        let width = button_x - area.x;
-        let count = (usize::from(width) / 12).max(1).min(tabs.len());
+        let width = strip_right - area.x;
+        let count = usize::from(width / MIN_TAB_STRIP_WIDTH)
+            .max(1)
+            .min(tabs.len());
         let start = active.saturating_sub(count - 1).min(tabs.len() - count);
         let mut x = area.x;
         let mut available = width - (count as u16 - 1);
@@ -1166,11 +1205,9 @@ fn tab_label_width(tab: &TabSummary) -> u16 {
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
 pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     render_workspace(frame, app, layout);
-    let area = layout.area;
-    if area.height != 0 {
-        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        frame.buffer_mut().set_style(row, STATUS_BAR_STYLE);
-    }
+    frame
+        .buffer_mut()
+        .set_style(layout.status_row(), STATUS_BAR_STYLE);
 }
 
 /// Paint workspace surfaces and controls before applying the full status row colors.
@@ -1204,38 +1241,45 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         frame.render_widget(Paragraph::new(message), area);
         return;
     }
-    if app.screen.tab.is_none() {
+    let content = layout.content();
+    for row in [layout.upper_rule(), layout.lower_rule()] {
+        frame.render_widget(
+            Block::new().borders(Borders::TOP).style(STATUS_BAR_STYLE),
+            row,
+        );
+    }
+    if app.screen.tab.is_none()
+        && let Some(button) = layout.target_area(WORKSPACE_BUTTONS[0])
+    {
         frame.render_widget(
             Paragraph::new(if app.screen.loading {
                 "Preparing document"
             } else {
                 "No open tabs"
             }),
-            Rect::new(
-                area.x,
-                area.y,
-                area.width
-                    .saturating_sub(if area.width < 52 { 34 } else { 40 }),
-                1,
-            ),
+            Rect::new(area.x, area.y, button.x - area.x, 1),
         );
     }
     if app.switching.is_some() {
         frame.render_widget(
             Paragraph::new("Preparing tab view"),
-            Rect::new(area.x, area.y + 1, area.width, 1),
+            Rect::new(content.x, content.y, content.width, 1),
         );
     } else if let Some(preview) = &app.screen.preview {
         let visible = preview
             .lines()
-            .take(layout.content_height() as usize)
-            .map(|line| safe(&line.chars().take(area.width as usize).collect::<String>()))
+            .take(usize::from(content.height))
+            .map(|line| {
+                safe(
+                    &line
+                        .chars()
+                        .take(usize::from(content.width))
+                        .collect::<String>(),
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        frame.render_widget(
-            Paragraph::new(visible),
-            Rect::new(area.x, area.y + 1, area.width, layout.content_height()),
-        );
+        frame.render_widget(Paragraph::new(visible), content);
     } else if let Some(view) = &app.screen.view {
         let selection = app.screen.position.selection();
         let syntax = app
@@ -1251,30 +1295,25 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         for (y, row) in view
             .rows
             .iter()
-            .take(layout.content_height() as usize)
+            .take(usize::from(content.height))
             .enumerate()
         {
             for glyph in &row.spans {
                 let start = glyph.column.max(view.left);
-                let end = (glyph.column + glyph.width).min(view.left + area.width as u64);
+                let end = (glyph.column + glyph.width).min(view.left + u64::from(content.width));
                 if end <= start {
                     continue;
                 }
-                let x = area.x + (start - view.left) as u16;
+                let x = content.x + (start - view.left) as u16;
                 let width = (end - start) as u16;
+                let cells = Rect::new(x, content.y + y as u16, width, 1);
                 if glyph.unit.is_some() {
-                    render_run(
-                        frame,
-                        glyph,
-                        &selection,
-                        start,
-                        Rect::new(x, area.y + 1 + y as u16, width, 1),
-                    );
+                    render_run(frame, glyph, &selection, start, cells);
                 } else {
                     let selected =
                         glyph.bytes.start < selection.end && glyph.bytes.end > selection.start;
                     let clipped = glyph.column < view.left
-                        || glyph.column + glyph.width > view.left + area.width as u64;
+                        || glyph.column + glyph.width > view.left + u64::from(content.width);
                     let text = if clipped {
                         "·".repeat(width as usize)
                     } else {
@@ -1282,7 +1321,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     };
                     frame.render_widget(
                         Paragraph::new(text).style(selection_style(selected)),
-                        Rect::new(x, area.y + 1 + y as u16, width, 1),
+                        cells,
                     );
                 }
                 if let Some(syntax) = syntax {
@@ -1293,7 +1332,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         &syntax.ranges,
                         app.screen.syntax_palette,
                         start,
-                        Rect::new(x, area.y + 1 + y as u16, width, 1),
+                        cells,
                     );
                 }
             }
@@ -1318,7 +1357,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             for (y, row) in view
                 .rows
                 .iter()
-                .take(layout.content_height() as usize)
+                .take(usize::from(content.height))
                 .enumerate()
             {
                 for span in &row.spans {
@@ -1327,7 +1366,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     }
                     let columns = columns_for_range(span, range);
                     for column in columns.start.max(view.left)
-                        ..columns.end.min(view.left + u64::from(area.width))
+                        ..columns.end.min(view.left + u64::from(content.width))
                     {
                         let style = Style::default()
                             .bg(if selected {
@@ -1336,10 +1375,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                                 Color::Yellow
                             })
                             .fg(Color::Black);
-                        if let Some(cell) = frame
-                            .buffer_mut()
-                            .cell_mut((area.x + (column - view.left) as u16, area.y + 1 + y as u16))
-                        {
+                        if let Some(cell) = frame.buffer_mut().cell_mut((
+                            content.x + (column - view.left) as u16,
+                            content.y + y as u16,
+                        )) {
                             cell.set_style(style);
                         }
                     }
@@ -1353,10 +1392,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             && view.generation == layout.document_generation
             && app.focus == Some(Control::Content)
             && let Some((x, y)) = view.cursor
-            && x < area.width
-            && y < layout.content_height()
+            && x < content.width
+            && y < content.height
+            && let cursor = (content.x + x, content.y + y)
+            && layout
+                .search_bounds()
+                .is_none_or(|window| !window.contains(cursor.into()))
         {
-            frame.set_cursor_position((area.x + x, area.y + 1 + y));
+            frame.set_cursor_position(cursor);
         }
     }
     render_status_bar(frame, app, layout);
@@ -1864,7 +1907,6 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         };
         let color = match target.control {
             Control::Tabs => Some(Color::Cyan),
-            Control::WorkspaceSettings => Some(Color::Yellow),
             Control::Menu => Some(Color::Magenta),
             Control::Quit | Control::TabListClose => Some(Color::Red),
             Control::TabListSwitch => Some(Color::Green),
@@ -1877,25 +1919,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
 }
 /// Give feedback the full width up to the follow control before placing document fields.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
-    let area = layout.area;
-    frame.render_widget(
-        Block::new()
-            .borders(Borders::BOTTOM)
-            .border_set(border::Set {
-                // Draw at the bottom of the cell to keep the rule close to the status text.
-                horizontal_bottom: "▁",
-                ..border::PLAIN
-            })
-            .style(STATUS_BAR_STYLE),
-        Rect::new(area.x, layout.status_bar_top(), area.width, 1),
-    );
+    let status = layout.status_row();
     let follow = layout.target_area(Control::ToggleFollow);
     let start = layout
         .target_area(Control::UseDefaults)
-        .map_or(area.x, |control| control.right());
-    let end = follow.map_or(area.right(), |control| control.x);
+        .map_or(status.x, |control| control.right());
+    let end = follow.map_or(status.right(), |control| control.x);
     let width = end - start;
-    let row = Rect::new(start, area.bottom() - 1, width, 1);
+    let row = Rect::new(start, status.y, width, 1);
     let messages = footer_messages(app, layout, width);
     let fields_end = width - u16::from(follow.is_some());
     let available = usize::from(fields_end).saturating_sub(footer_text_width(&messages) + 1);
@@ -2718,7 +2749,7 @@ mod tests {
                     top: 0,
                     left: 0,
                     width: 80,
-                    height: 22,
+                    height: 20,
                     reveal: false,
                     generation: 1,
                 },
@@ -2736,7 +2767,7 @@ mod tests {
         terminal.draw(|frame| render(frame, &app, &layout)).unwrap();
         for x in 0..6 {
             assert_eq!(
-                terminal.backend().buffer()[(x, 1)].bg,
+                terminal.backend().buffer()[(x, 2)].bg,
                 if (2..4).contains(&x) {
                     Color::Blue
                 } else {

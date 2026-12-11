@@ -309,7 +309,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         );
         assert!(screen[last].find(&format!("{rows}:1 apple")).unwrap() >= 20);
         assert!(screen[21].ends_with('┘'));
-        assert_eq!(screen[22], "▁".repeat(80));
+        assert_eq!(screen[22], "─".repeat(80));
         assert!(
             !screen
                 .iter()
@@ -520,6 +520,43 @@ fn search_window_compact_results_survive_resize() {
     assert!(process.wait().success());
 }
 
+/// A compact replacement form keeps its focused field and exposes the results.
+#[test]
+fn replace_window_pages_controls_and_results_at_minimum_size() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("fruit.txt");
+    std::fs::write(&file, "apple\napple\napple\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+    process.expect_status("Ln 1, Col 1");
+    process.resize(40, 8);
+    process.send(b"\x08apple\x1b[Bpear");
+    process.expect(">Replace: pear");
+    process.resize(80, 24);
+    process.expect("Match Whole Word off");
+    process.expect(">Replace: pear");
+    process.resize(40, 8);
+    process.expect_absent("Match Whole Word off");
+    process.expect(">Replace: pear");
+    process.send(b"\x1b[A\r");
+    process.expect("[Form]");
+    process.click_label("[Form]", 1);
+    process.expect(">Find: apple");
+    process.send(b"\x1b[B");
+    process.expect(">Replace: pear");
+    process.send(b"\r");
+    process.expect("1 processed; 1 changed documents");
+    process.send(b"\x1b");
+    process.expect_absent(">Replace: pear");
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "pear\napple\napple\n"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
 /// A right-side occurrence stays visible above the fixed lower-right overlay.
 #[test]
 fn search_jump_reveals_match_above_anchored_window() {
@@ -543,7 +580,7 @@ fn search_jump_reveals_match_above_anchored_window() {
             })
         {
             assert!(screen[21].ends_with('┘'));
-            assert_eq!(screen[22], "▁".repeat(80));
+            assert_eq!(screen[22], "─".repeat(80));
             break;
         }
         assert!(
@@ -810,18 +847,41 @@ fn search_outside_click_preserves_caret_until_second_click() {
     process.expect_status("Ln 1, Col 1");
     process.send(b"\x06");
     process.expect("Find:");
-    process.send(b"\x1b[<0;3;3M\x1b[<0;3;3m");
+    let (row, column) = process.label_position("second");
+    mouse_clicks(&mut process, column + 2, row, 0, 1);
     process.expect_absent("Find:");
     process.expect_status("Ln 1, Col 1");
-    process.send(b"\x1b[<0;3;3M\x1b[<0;3;3m");
+    mouse_clicks(&mut process, column + 2, row, 0, 1);
     process.expect_status("Ln 2, Col 3");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
 
-/// Outside clicks consume the gesture and the direct Settings control works at 40×8.
+/// The editor caret disappears behind an expanded Find window and reappears after resize.
 #[test]
-fn actions_outside_click_and_direct_settings_at_minimum_size() {
+fn compact_find_does_not_draw_the_document_caret_over_its_title() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("search.txt");
+    std::fs::write(&path, "first\nsecond\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ln 1, Col 1");
+    process.resize(40, 8);
+    process.send(b"\x06");
+    process.expect(">Find:");
+    process.send(b"\x1b[17~\x1b[B"); // Focus the editor, then move down.
+    process.expect_status("Ln 2, Col 1");
+    assert!(process.parser.screen().hide_cursor());
+    process.resize(80, 24);
+    process.expect("Match Whole Word off");
+    assert!(!process.parser.screen().hide_cursor());
+    assert_eq!(process.parser.screen().cursor_position(), (3, 0));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
+/// Settings is reachable through Actions with mouse, keyboard, and its shortcut.
+#[test]
+fn actions_settings_preserves_menu_focus_at_minimum_size() {
     let root = tempfile::tempdir().unwrap();
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
@@ -831,7 +891,8 @@ fn actions_outside_click_and_direct_settings_at_minimum_size() {
         None,
     );
     process.resize(40, 8);
-    process.expect("[Settings]");
+    process.expect("[Menu]  [Quit]");
+    process.expect_absent("[Settings]");
     process.send(b"\x1bOQ");
     process.expect("Actions (wheel/arrows)");
     process.send(b"\x1b[<0;3;2M\x1b[<0;3;2m"); // Top-left popup border.
@@ -845,10 +906,22 @@ fn actions_outside_click_and_direct_settings_at_minimum_size() {
     process.send(b"\x1b[<0;17;1M\x1b[<0;17;1m");
     process.expect_absent("Actions (wheel/arrows)");
     process.expect_absent("Checkpoint interval");
-    process.click_label("[Settings]", 1);
+    process.click_label("[Menu]", 1);
+    process.expect("Actions (wheel/arrows)");
+    process.send(&b"\x1b[<65;5;3M".repeat(6));
+    process.expect("Reload Settings");
+    mouse_clicks(&mut process, 18, 3, 0, 1); // The Settings command column.
+    process.expect("Checkpoint interval");
+    mouse_clicks(&mut process, 40, 8, 0, 1);
+    process.expect_absent("Checkpoint interval");
+    process.expect(">Menu<");
+    process.send(b"\r");
+    process.send(&b"\x1b[B".repeat(6));
+    process.send(b"\x1b[C\r");
     process.expect("Checkpoint interval");
     process.send(b"\x1b");
     process.expect_absent("Checkpoint interval");
+    process.expect(">Menu<");
     process.send(b"\x1b[15~");
     process.expect("Checkpoint interval");
     process.send(b"\x1b");
@@ -1124,19 +1197,19 @@ fn markdown_source_renders_syntax_colors() {
     )
     .unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
-    process.resize(80, 25);
+    process.resize(80, 26);
     process.expect("# Heading");
     for (index, color) in [13, 14, 12, 10, 11, 9].into_iter().enumerate() {
-        syntax_color(&mut process, index as u16 + 1, 0, vt100::Color::Idx(color));
+        syntax_color(&mut process, index as u16 + 2, 0, vt100::Color::Idx(color));
         syntax_color(
             &mut process,
-            index as u16 + 1,
+            index as u16 + 2,
             index as u16 + 2,
             vt100::Color::Idx(color),
         );
     }
     for (row, color) in [(8, 13), (9, 13), (11, 14), (12, 14)] {
-        syntax_color(&mut process, row, 0, vt100::Color::Idx(color));
+        syntax_color(&mut process, row + 1, 0, vt100::Color::Idx(color));
     }
     for (row, marker_len, color) in [
         (14, 1, 11),
@@ -1146,19 +1219,19 @@ fn markdown_source_renders_syntax_colors() {
         (20, 2, 14),
     ] {
         for column in 0..marker_len {
-            syntax_color(&mut process, row, column, vt100::Color::Idx(color));
+            syntax_color(&mut process, row + 1, column, vt100::Color::Idx(color));
         }
-        syntax_color(&mut process, row, marker_len + 1, vt100::Color::Default);
+        syntax_color(&mut process, row + 1, marker_len + 1, vt100::Color::Default);
     }
     process.expect("Ordinary prose");
-    syntax_color(&mut process, 22, 0, vt100::Color::Default);
+    syntax_color(&mut process, 23, 0, vt100::Color::Default);
     run_action(&mut process, "Highlighting", 0);
     process.expect("Auto (Markdown)");
     process.send(b"\x1b[B\r");
     process.expect_absent("Auto (Markdown)");
     process.expect("# Heading");
-    syntax_color(&mut process, 1, 2, vt100::Color::Default);
-    syntax_color(&mut process, 14, 0, vt100::Color::Default);
+    syntax_color(&mut process, 2, 2, vt100::Color::Default);
+    syntax_color(&mut process, 15, 0, vt100::Color::Default);
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -1284,12 +1357,12 @@ fn markdown_mixed_source_uses_distinct_styles() {
             .unwrap();
         syntax_color(
             &mut process,
-            row as u16 + 1,
+            row as u16 + 2,
             (column + offset) as u16,
             color,
         );
     }
-    syntax_color(&mut process, 19, 2, Idx(12)); // Closing fence in the quote.
+    syntax_color(&mut process, 20, 2, Idx(12)); // Closing fence in the quote.
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -1409,43 +1482,86 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.assert_restored();
 }
 
-/// The divider owns its row even when editing fills the terminal viewport.
+/// Both dividers reserve their rows and preserve the editor's caret and selection.
 #[test]
-fn status_bar_divider_reserves_its_own_row() {
+fn workspace_dividers_reserve_their_rows() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("divider.txt");
     std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nlast document row").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
 
-    let check_divider = |process: &PtyChild, width: u16, height: u16| {
+    let check_dividers = |process: &PtyChild, width: u16, height: u16| {
         let screen = process.parser.screen();
-        assert_eq!(
-            screen.rows(0, width).nth(usize::from(height - 2)).unwrap(),
-            "▁".repeat(usize::from(width))
-        );
-        for x in 0..width {
-            let cell = screen.cell(height - 2, x).unwrap();
-            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
-            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+        for row in [1, height - 2] {
+            assert_eq!(
+                screen.rows(0, width).nth(usize::from(row)).unwrap(),
+                "─".repeat(usize::from(width))
+            );
+            for x in 0..width {
+                let cell = screen.cell(row, x).unwrap();
+                assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
+                assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+            }
         }
     };
 
     process.expect_status("Ln 1, Col 1");
-    check_divider(&process, 80, 24);
+    check_dividers(&process, 80, 24);
     process.resize(40, 8);
     process.expect_status("│ Ln 1, Col 1 │ LF │ Plain Text");
+    assert_eq!(process.parser.screen().cursor_position(), (2, 0));
+    mouse_clicks(&mut process, 2, 3, 0, 1);
+    process.expect_status("Ln 1, Col 2");
     process.send(b"\x1b[1;5F");
     process.expect_status("Ln 7, Col 18");
     process.expect_body("last document row", TIMEOUT);
     assert_eq!(process.parser.screen().cursor_position().0, 5);
-    check_divider(&process, 40, 8);
+    check_dividers(&process, 40, 8);
 
-    process.send(b"\x1b[<0;1;7M\x1b[<0;1;7m");
-    process.send(b"\x1b[D");
+    process.send(b"\x1b[1;2D"); // Select the last character.
     process.expect_status("Ln 7, Col 17");
-    check_divider(&process, 40, 8);
+    mouse_clicks(&mut process, 1, 2, 0, 1);
+    mouse_clicks(&mut process, 1, 7, 0, 1);
+    process.send(b"x\x13");
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one\ntwo\nthree\nfour\nfive\nsix\nlast document rox"
+    );
+    check_dividers(&process, 40, 8);
     process.send(b"\x11");
     assert!(process.wait().success());
+}
+
+/// An editor drag autoscrolls at each divider and selects text through the last visible row.
+#[test]
+fn workspace_drag_autoscrolls_past_both_dividers() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("drag.txt");
+    let contents: String = (1..=15).map(|n| format!("line {n:02}\n")).collect();
+    std::fs::write(&file, &contents).unwrap();
+    let mut process = mouse_copy_editor(&root, &[&file]);
+    process.expect_status("Ln 1, Col 1");
+    process.resize(40, 8);
+    process.expect_status("│ Ln 1, Col 1 │ LF");
+    process.click_label("line 04", 1);
+    process.expect_status("Ln 4, Col 1");
+    process.send(b"\x1b[<0;1;6M\x1b[<32;4;7M");
+    process.expect_body("line 05", TIMEOUT);
+    process.reset_output();
+    process.send(b"\x1b[<0;4;7m\x03");
+    process.expect_raw("\x1b]52;c;");
+
+    process.send(b"\x1b[1;5F");
+    process.expect_body("line 13", TIMEOUT);
+    process.send(b"\x1b[<0;1;3M\x1b[<32;4;2M");
+    process.expect_body("line 12", TIMEOUT);
+    process.reset_output();
+    process.send(b"\x1b[<0;4;2m\x03");
+    process.expect_raw("\x1b]52;c;");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), contents);
 }
 
 /// Both views use live buffer metadata, including the selected parked tab.
@@ -1818,8 +1934,8 @@ impl PtyChild {
                 .parser
                 .screen()
                 .rows(0, 80)
-                .skip(1)
-                .take(height.saturating_sub(2) as usize)
+                .skip(2)
+                .take(height.saturating_sub(4) as usize)
                 .any(|row| row.contains(text))
             {
                 return;
@@ -2600,17 +2716,17 @@ fn general_highlighting_limits_recheck_offscreen_crlf_lines() {
     process.expect_status("Plain syntax");
     write_limits(32, content.len());
     run_action(&mut process, "Settings", 1);
-    syntax_color(&mut process, 1, 0, vt100::Color::Idx(14));
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     write_limits(0, content.len());
     run_action(&mut process, "Settings", 1);
     process.expect_status("Settings error");
-    syntax_color(&mut process, 1, 0, vt100::Color::Idx(14));
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     std::fs::write(
         root.join("highlighting.toml"),
         "default_theme = 'Aqua'\n[themes.Aqua]\nbase = 'dark'\n[themes.Aqua.colors]\nkeyword = '#1188DD'\n",
     ).unwrap();
     run_action(&mut process, "Highlighting", 2);
-    syntax_color(&mut process, 1, 0, vt100::Color::Rgb(0x11, 0x88, 0xdd));
+    syntax_color(&mut process, 2, 0, vt100::Color::Rgb(0x11, 0x88, 0xdd));
     process.expect_status("Settings error");
     write_limits(32, content.len() - 1);
     run_action(&mut process, "Settings", 1);
@@ -2791,10 +2907,16 @@ fn real_shortcuts_paste_and_cleanup() {
 /// Workspace controls have distinct colors, noninteractive gaps, and visible keyboard focus.
 #[test]
 fn workspace_header_buttons_are_spaced_colored_and_reachable() {
-    let header = "[Tabs]  [Settings]  [Menu]  [Quit]";
+    let root = tempfile::tempdir().unwrap();
+    let path = root
+        .path()
+        .join("a long heading for an active workspace tab.txt");
+    std::fs::write(&path, "body").unwrap();
+    let header = "[Tabs]  [Menu]  [Quit]";
     let quit = header.find("[Quit]").unwrap();
     for (width, height) in [(80, 24), (40, 8)] {
-        let mut process = PtyChild::editor();
+        let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+        process.expect_status("Ready");
         if width != 80 {
             process.resize(width, height);
             process.expect_status("Ready");
@@ -2809,12 +2931,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
             "active tab lost its close button: {row}"
         );
         assert!(process.parser.screen().cell(0, 0).unwrap().inverse());
-        for (label, color) in [
-            ("[Tabs]", 6),
-            ("[Settings]", 3),
-            ("[Menu]", 5),
-            ("[Quit]", 1),
-        ] {
+        for (label, color) in [("[Tabs]", 6), ("[Menu]", 5), ("[Quit]", 1)] {
             let x = start + header.find(label).unwrap() as u16;
             assert_eq!(
                 process.parser.screen().cell(0, x).unwrap().fgcolor(),
@@ -2839,9 +2956,6 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         process.click_label("[Tabs]", 1);
         process.expect("Tabs — Enter to switch");
         process.send(b"\x1b");
-        process.click_label("[Settings]", 1);
-        process.expect("Checkpoint interval");
-        process.send(b"\x1b");
         process.click_label("[Menu]", 1);
         process.expect("Actions (wheel/arrows)");
         process.send(b"\x1b[F\x1b[C\r"); // Last category, first command.
@@ -2860,6 +2974,60 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         assert!(process.wait().success());
         process.assert_restored();
     }
+}
+
+/// Resizing cancels a held header press even if it is released on the same control.
+#[test]
+fn workspace_header_rejects_stale_release_after_resize() {
+    let mut process = PtyChild::editor();
+    process.expect_status("Ready");
+    let (_, menu) = process.label_position("[Menu]");
+    process.send(format!("\x1b[<0;{menu};1M").as_bytes());
+    process.expect(">Menu<");
+    process.resize(40, 8);
+    let (_, menu) = process.label_position(">Menu<");
+    process.send(format!("\x1b[<0;{menu};1m").as_bytes());
+    process.send(b"\r"); // Opens Actions once if the stale release was ignored.
+    process.expect("Actions (wheel/arrows)");
+    process.send(b"\x1b");
+    process.expect(">Menu<");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
+/// At 40×8, Tab Details survives resize and Close Selected Tab protects dirty text.
+#[test]
+fn compact_tab_details_and_guarded_close_survive_resize() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("original.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+    process.expect_status("Ready");
+    process.resize(40, 8);
+    process.send(b"edited ");
+    process.expect_body("edited original", TIMEOUT);
+    process.click_label("[Tabs]", 1);
+    process.click_label("[Details]", 1);
+    process.expect("Tab Details");
+    process.resize(80, 24);
+    process.expect("Line ending");
+    process.resize(40, 8);
+    process.expect("Tab Details");
+    process.send(b"\x1b");
+    process.expect(">Details<");
+    process.click_label("[Close Selected Tab]", 1);
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.send(b"\r");
+    process.expect("Tabs — Enter to switch");
+    process.click_label("[Switch]", 1);
+    process.expect_body("edited original", TIMEOUT);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "edited original");
+    process.send(b"\x11");
+    assert!(process.wait().success());
 }
 
 /// Help is modal and mouse transitions use the rendered target rectangles after resize.
@@ -4816,7 +4984,7 @@ fn text_mouse_drag_copy_paste_round_trip() {
     std::fs::write(&path, original).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("Ready");
-    process.send(b"\x1b[<0;3;2M\x1b[<32;4;3M\x1b[<0;5;3m\x03\x1b[1;5F\r\x16\x13");
+    process.send(b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03\x1b[1;5F\r\x16\x13");
     let expected = format!("{original}\nc界def\n0123");
     let deadline = Instant::now() + TIMEOUT;
     while std::fs::read(&path).unwrap() != expected.as_bytes() {
@@ -4893,12 +5061,12 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     process.expect("other.txt ×");
     process.expect_status("Ready");
 
-    process.send(b"\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
+    process.send(b"\x1b[<0;1;3M\x1b[<0;1;3m\x1b[<0;2;3M\x1b[<0;2;3m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
     process.click_label("alpha", 2);
     expect_mouse_copy(&mut process, "alpha");
-    process.send(b"\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<32;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
+    process.send(b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<0;2;3M\x1b[<32;3;3M\x1b[<32;2;3M\x1b[<0;2;3m\x1b[<0;2;3M\x1b[<0;2;3m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
 
@@ -4944,7 +5112,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     process.expect_status("Ln 1, Col 1");
     process.click_label("003", 1);
     process.expect_status("Ln 4, Col 5");
-    process.send(b"\x1b[<65;1;2M".repeat(30).as_slice());
+    process.send(b"\x1b[<65;1;3M".repeat(30).as_slice());
     let (row, column) = process.label_position("093");
     process.expect_absent("row 003");
     process.expect_status("Ln 4, Col 5");
@@ -4955,7 +5123,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
 
     mouse_clicks(&mut process, column + 2, row, 0, 1);
     process.expect_status("Ln 94, Col 7");
-    process.send(b"\x1b[<64;1;2M".repeat(30).as_slice());
+    process.send(b"\x1b[<64;1;3M".repeat(30).as_slice());
     let (row, column) = process.label_position("003");
     process.expect_absent("row 093");
     process.expect_status("Ln 94, Col 7");
@@ -5153,7 +5321,7 @@ impl Drop for TmuxServer {
     }
 }
 
-const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;3;2M\x1b[<32;4;3M\x1b[<0;5;3m\x03";
+const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03";
 const TMUX_DOCUMENT: &str = "abc界def\n0123456789\nlast";
 const TMUX_SELECTION: &str = "c界def\n0123";
 
@@ -5204,7 +5372,7 @@ fn tmux_mouse_copy_reaches_attached_client() {
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
     // Verify that tmux forwards the alternate endpoint gesture to the editor.
     client.reset_output();
-    client.send(b"\x1b[<0;3;2M\x1b[<0;3;2m\x1b[<8;5;3M\x1b[<8;5;3m\x03");
+    client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
 
@@ -5585,7 +5753,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     // position later than the last drag event, through the isolated tmux server.
     process.send(b"\x1b[1;5H");
     process.expect("Ln 1, Col 1");
-    process.send(b"\x1b[<0;1;2M\x1b[<32;2;2M\x1b[<0;3;2m\x03\x1b[1;5F\r\x16\x13");
+    process.send(b"\x1b[<0;1;3M\x1b[<32;2;3M\x1b[<0;3;3m\x03\x1b[1;5F\r\x16\x13");
     process.expect("Saved");
     let expected = b"Xfirst\nsecond\nXfirst\nsecondI-external\n\x11TAIL\nXf";
     let deadline = Instant::now() + TIMEOUT;
@@ -5659,7 +5827,7 @@ fn wheel_then_click_rejects_obsolete_cell_map() {
     process.send(b"\x1b[B");
     process.expect_status("Ln 2, Col 1");
     // Scroll three rows down; click the top content row before a fresh screen is available.
-    process.send(b"\x1b[<65;1;2M\x1b[<0;1;2M\x1b[<0;1;2m");
+    process.send(b"\x1b[<65;1;3M\x1b[<0;1;3M\x1b[<0;1;3m");
     process.send(b"!\x13");
     process.expect_status("Saved");
     let saved = std::fs::read_to_string(path).unwrap();
@@ -5833,7 +6001,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
         process.expect(&auto);
         process.send(b"\x1b");
         process.expect_absent(&auto);
-        syntax_color(&mut process, row, column, vt100::Color::Idx(color));
+        syntax_color(&mut process, row + 1, column, vt100::Color::Idx(color));
 
         run_action(&mut process, "Highlighting", 0);
         process.expect(&format!("Auto ({language})"));
@@ -5885,8 +6053,8 @@ fn safe_config_uses_bundled_theme_and_queries() {
     );
     process.expect_body("fn example()", TIMEOUT);
     process.expect_status("Safe config");
-    syntax_color(&mut process, 1, 0, vt100::Color::Idx(14));
-    syntax_color(&mut process, 1, 22, vt100::Color::Idx(11));
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
+    syntax_color(&mut process, 2, 22, vt100::Color::Idx(11));
     run_action(&mut process, "Settings", 2); // Disable mouse capture.
     process.send(b"\x1bOP");
     process.expect(r"cfg-\u{1b}/ede/config.toml");
@@ -5898,8 +6066,8 @@ fn safe_config_uses_bundled_theme_and_queries() {
     process.expect(">Retry Highlighting<");
     process.send(b"\x1b");
     process.expect_absent("Retry Highlighting");
-    syntax_color(&mut process, 1, 0, vt100::Color::Idx(14));
-    syntax_color(&mut process, 1, 22, vt100::Color::Idx(11));
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
+    syntax_color(&mut process, 2, 22, vt100::Color::Idx(11));
     process.send(b"X");
     process.expect_body("Xfn example()", TIMEOUT);
     process.send(b"\x11");
@@ -5942,16 +6110,16 @@ fn markdown_theme_can_override_headings_and_list_markers() {
         None,
     );
     process.expect("## Two");
-    syntax_color(&mut process, 1, 2, vt100::Color::Rgb(0x88, 0x44, 0x11));
-    syntax_color(&mut process, 2, 3, vt100::Color::Rgb(0x22, 0x55, 0x88));
-    syntax_color(&mut process, 4, 0, vt100::Color::Rgb(0x11, 0x66, 0x33));
-    syntax_color(&mut process, 5, 0, vt100::Color::Rgb(0x22, 0x55, 0x88));
-    syntax_color(&mut process, 7, 0, vt100::Color::Rgb(0x11, 0x66, 0x33));
+    syntax_color(&mut process, 2, 2, vt100::Color::Rgb(0x88, 0x44, 0x11));
+    syntax_color(&mut process, 3, 3, vt100::Color::Rgb(0x22, 0x55, 0x88));
+    syntax_color(&mut process, 5, 0, vt100::Color::Rgb(0x11, 0x66, 0x33));
+    syntax_color(&mut process, 6, 0, vt100::Color::Rgb(0x22, 0x55, 0x88));
+    syntax_color(&mut process, 8, 0, vt100::Color::Rgb(0x11, 0x66, 0x33));
     std::fs::write(&file, base.replace("#225588", "#334499")).unwrap();
     run_action(&mut process, "Highlighting", 2);
-    syntax_color(&mut process, 4, 0, vt100::Color::Rgb(0x66, 0x44, 0x88));
-    syntax_color(&mut process, 5, 0, vt100::Color::Rgb(0x33, 0x44, 0x99));
-    syntax_color(&mut process, 7, 0, vt100::Color::Rgb(0x66, 0x44, 0x88));
+    syntax_color(&mut process, 5, 0, vt100::Color::Rgb(0x66, 0x44, 0x88));
+    syntax_color(&mut process, 6, 0, vt100::Color::Rgb(0x33, 0x44, 0x99));
+    syntax_color(&mut process, 8, 0, vt100::Color::Rgb(0x66, 0x44, 0x88));
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -5991,18 +6159,18 @@ fn highlighting_configuration_reload_keeps_last_good_revision() {
         None,
     );
     process.expect("fn example()");
-    syntax_color(&mut process, 1, 0, vt100::Color::Rgb(0xaa, 0x12, 0x34));
-    syntax_color(&mut process, 1, 22, vt100::Color::Rgb(4, 0xab, 0x27));
+    syntax_color(&mut process, 2, 0, vt100::Color::Rgb(0xaa, 0x12, 0x34));
+    syntax_color(&mut process, 2, 22, vt100::Color::Rgb(4, 0xab, 0x27));
     std::fs::write(&file, theme("#556677")).unwrap();
     run_action(&mut process, "Highlighting", 2);
-    syntax_color(&mut process, 1, 0, vt100::Color::Rgb(0x55, 0x66, 0x77));
-    syntax_color(&mut process, 1, 22, vt100::Color::Rgb(4, 0xab, 0x27));
+    syntax_color(&mut process, 2, 0, vt100::Color::Rgb(0x55, 0x66, 0x77));
+    syntax_color(&mut process, 2, 22, vt100::Color::Rgb(4, 0xab, 0x27));
 
     std::fs::write(&rules, "(missing_node_kind) @keyword").unwrap();
     std::fs::write(&file, theme("#111111")).unwrap();
     run_action(&mut process, "Highlighting", 2);
     process.expect("Syntax config error");
-    syntax_color(&mut process, 1, 0, vt100::Color::Rgb(0x55, 0x66, 0x77));
+    syntax_color(&mut process, 2, 0, vt100::Color::Rgb(0x55, 0x66, 0x77));
     run_action(&mut process, "Tabs", 2);
     process.expect("queries/rust/highlights.scm");
     process.send(b"\x1b");
@@ -6011,7 +6179,7 @@ fn highlighting_configuration_reload_keeps_last_good_revision() {
     std::fs::remove_file(&file).unwrap();
     run_action(&mut process, "Highlighting", 2);
     process.expect_absent("Syntax config error");
-    syntax_color(&mut process, 1, 0, vt100::Color::Default);
+    syntax_color(&mut process, 2, 0, vt100::Color::Default);
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -6032,7 +6200,7 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
     process.expect("Plain syntax");
     process.expect("fn sample() {}");
-    syntax_color(&mut process, 1, 0, vt100::Color::Default);
+    syntax_color(&mut process, 2, 0, vt100::Color::Default);
     run_action(&mut process, "Tabs", 2);
     process.expect("a line exceeds 64 KiB");
     process.send(b"\x1b");
@@ -6043,7 +6211,7 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
     std::fs::write(&file, b"fn updated() {}\r\n").unwrap();
     process.expect("fn updated() {}");
     process.expect_absent("Plain syntax");
-    syntax_color(&mut process, 1, 0, vt100::Color::Idx(14));
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -6067,7 +6235,7 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             process.drain();
-            if process.parser.screen().cell(1, 2).unwrap().fgcolor() == vt100::Color::Idx(13) {
+            if process.parser.screen().cell(2, 2).unwrap().fgcolor() == vt100::Color::Idx(13) {
                 break;
             }
             if Instant::now() >= deadline {
@@ -6244,19 +6412,19 @@ fn syntax_color_yields_to_selection_and_current_match() {
     std::fs::write(&path, "# Note 界e\u{301}\tend\n").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("# Note 界e\u{301}");
-    syntax_color(&mut process, 1, 2, vt100::Color::Idx(13));
-    syntax_color(&mut process, 1, 7, vt100::Color::Idx(13));
+    syntax_color(&mut process, 2, 2, vt100::Color::Idx(13));
+    syntax_color(&mut process, 2, 7, vt100::Color::Idx(13));
     process.send(b"\x01");
-    syntax_color(&mut process, 1, 2, vt100::Color::Idx(15));
+    syntax_color(&mut process, 2, 2, vt100::Color::Idx(15));
     assert_eq!(
-        process.parser.screen().cell(1, 7).unwrap().bgcolor(),
+        process.parser.screen().cell(2, 7).unwrap().bgcolor(),
         vt100::Color::Idx(4)
     );
     process.send(b"\x06Note\r");
     process.expect("1 match");
-    syntax_color(&mut process, 1, 2, vt100::Color::Idx(0));
+    syntax_color(&mut process, 2, 2, vt100::Color::Idx(0));
     assert_eq!(
-        process.parser.screen().cell(1, 2).unwrap().bgcolor(),
+        process.parser.screen().cell(2, 2).unwrap().bgcolor(),
         vt100::Color::Idx(5)
     );
     process.send(b"\x1b");

@@ -358,11 +358,14 @@ fn event_loop_impl(
         // A timer can submit a pasted path and close its dialog. Reconcile that
         // change before drawing or reading another key, just like input effects.
         reconcile_layout(area, app, &mut layout);
+        let content = layout.content();
         let geometry = (
-            area.width,
-            layout.content_height(),
+            content.width,
+            content.height,
             layout.document_generation,
-            layout.search_bounds().map_or(0, |window| window.height),
+            layout
+                .search_bounds()
+                .map_or(0, |window| content.bottom() - window.y),
         );
         if requested_geometry != Some(geometry) {
             if let Some(bridge) = editor.as_deref_mut() {
@@ -488,7 +491,7 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         if layout.area == area
-            && layout.content_height() == next.content_height()
+            && layout.content() == next.content()
             && layout.overlay.is_some() == next.overlay.is_some()
         {
             next.document_generation = layout.document_generation;
