@@ -296,18 +296,22 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     };
     let config = root.path().join("ede/config.toml");
     let check_list = |process: &mut PtyChild, rows: usize, close: bool| {
-        process.expect(&format!("{rows}:1 apple"));
+        let last_result = format!("{rows}:1 apple");
+        process.expect(&last_result);
+        // PTY reads may expose the result list before the rest of the pane arrives.
+        process.expect("Find: apple");
+        process.expect("─┘");
         let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
         let form = screen.iter().position(|row| row.contains("Find:")).unwrap();
         let last = screen
             .iter()
-            .position(|row| row.contains(&format!("{rows}:1 apple")))
+            .position(|row| row.contains(&last_result))
             .unwrap();
         assert!(
             last + 1 < form,
             "result list should be spaced above the form"
         );
-        assert!(screen[last].find(&format!("{rows}:1 apple")).unwrap() >= 20);
+        assert!(screen[last].find(&last_result).unwrap() >= 20);
         assert!(screen[21].ends_with('┘'));
         assert_eq!(screen[22], "─".repeat(80));
         assert!(

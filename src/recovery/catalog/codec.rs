@@ -1,0 +1,418 @@
+//! Bounded framing for the session catalog. All fields use little-endian encoding.
+
+use super::{
+    Binding, NamedVersion, Receipt, Record, SavedView, Session, StreamSource, Tab, TabKind,
+};
+use crate::document::{Format, Newline};
+use crate::recovery::{Id, View, invalid, private_open};
+use std::{
+    fs::File,
+    io::{self, BufReader, Read, Write},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::Path,
+};
+
+pub(super) const MAGIC: &[u8; 8] = b"EDECAT02";
+const HEADER_BYTES: u64 = 24;
+const MAX_RECORD_BYTES: usize = 64 << 10;
+
+/// A reader retains the open catalog inode and allocates at most one record payload.
+pub(super) struct Reader {
+    input: BufReader<File>,
+    pub(super) generation: u64,
+    remaining: u64,
+    bytes_remaining: u64,
+}
+
+impl Reader {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let file = private_open(path, false)?;
+        let length = file.metadata()?.len();
+        let mut input = BufReader::with_capacity(64 << 10, file);
+        let mut header = [0; HEADER_BYTES as usize];
+        input.read_exact(&mut header)?;
+        if &header[..8] != MAGIC {
+            return Err(invalid("Unsupported session catalog"));
+        }
+        let generation = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let remaining = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let bytes_remaining = length - HEADER_BYTES;
+        if generation == 0 || remaining == 0 || remaining > bytes_remaining / 5 {
+            return Err(invalid("Invalid session catalog header"));
+        }
+        Ok(Self {
+            input,
+            generation,
+            remaining,
+            bytes_remaining,
+        })
+    }
+
+    fn record(&mut self) -> io::Result<Record> {
+        let length = read_u32(&mut self.input)? as usize;
+        if !(1..=MAX_RECORD_BYTES).contains(&length) || length as u64 + 4 > self.bytes_remaining {
+            return Err(invalid("Invalid session record length"));
+        }
+        self.bytes_remaining -= length as u64 + 4;
+        let mut buffer = vec![0; length];
+        self.input.read_exact(&mut buffer)?;
+        decode(&buffer)
+    }
+}
+
+impl Iterator for Reader {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return (std::mem::take(&mut self.bytes_remaining) != 0)
+                .then(|| Err(invalid("Trailing session catalog bytes")));
+        }
+        self.remaining -= 1;
+        let record = self.record();
+        if record.is_err() {
+            self.remaining = 0;
+            self.bytes_remaining = 0;
+        }
+        Some(record)
+    }
+}
+
+pub(super) fn write_header(output: &mut impl Write, generation: u64) -> io::Result<()> {
+    output.write_all(MAGIC)?;
+    output.write_all(&generation.to_le_bytes())?;
+    output.write_all(&0u64.to_le_bytes())
+}
+
+pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Result<()> {
+    let mut bytes = Encoder(Vec::new());
+    match record {
+        Record::Session(session) => {
+            bytes.byte(1);
+            bytes.id(session.id);
+            bytes.word(session.ordinal);
+            bytes.word(session.created);
+            bytes.optional(session.name, |bytes, name| bytes.string(name))?;
+            bytes.word(session.membership);
+            bytes.id(session.focus.unwrap_or_default());
+        }
+        Record::Tab(tab) => {
+            bytes.byte(2);
+            bytes.id(tab.id);
+            bytes.id(tab.session);
+            bytes.word(tab.order);
+            bytes.word(tab.membership);
+            match tab.kind {
+                TabKind::Named { path, diagnostic } => {
+                    bytes.byte(1);
+                    bytes.bytes(path.as_os_str().as_bytes())?;
+                    bytes.string(diagnostic)?;
+                }
+                TabKind::Scratch {
+                    content,
+                    creator,
+                    object,
+                    len,
+                    format,
+                    recovery,
+                    diagnostic,
+                } => {
+                    bytes.byte(2);
+                    bytes.word(content);
+                    bytes.id(creator);
+                    bytes.id(object);
+                    bytes.word(len);
+                    bytes.flag(format.bom);
+                    bytes.flag(format.newline == Newline::CrLf);
+                    bytes.flag(recovery);
+                    bytes.string(diagnostic)?;
+                }
+                TabKind::Stream {
+                    owner,
+                    source,
+                    label,
+                } => {
+                    bytes.byte(3);
+                    bytes.id(owner);
+                    bytes.byte(match source {
+                        StreamSource::Stdin => 1,
+                        StreamSource::Follow => 2,
+                    });
+                    bytes.string(label)?;
+                }
+            }
+            bytes.optional(tab.view, Encoder::view)?;
+        }
+        Record::Receipt(receipt) => {
+            bytes.byte(3);
+            bytes.id(receipt.instance);
+            bytes.id(receipt.request);
+            bytes.word(receipt.generation);
+        }
+    }
+    if bytes.0.len() > MAX_RECORD_BYTES {
+        return Err(invalid("Session record exceeds storage limit"));
+    }
+    output.write_all(&(bytes.0.len() as u32).to_le_bytes())?;
+    output.write_all(&bytes.0)
+}
+
+fn decode(mut data: &[u8]) -> io::Result<Record> {
+    let record = match data.byte()? {
+        1 => Record::Session(Session {
+            id: data.id()?,
+            ordinal: data.word()?,
+            created: data.word()?,
+            name: data.optional(Decoder::string)?,
+            membership: data.word()?,
+            focus: data.optional_id()?,
+        }),
+        2 => {
+            let id = data.id()?;
+            let session = data.id()?;
+            let order = data.word()?;
+            let membership = data.word()?;
+            let kind = match data.byte()? {
+                1 => TabKind::Named {
+                    path: std::ffi::OsString::from_vec(data.field()?.to_vec()).into(),
+                    diagnostic: data.string()?,
+                },
+                2 => TabKind::Scratch {
+                    content: data.word()?,
+                    creator: data.id()?,
+                    object: data.id()?,
+                    len: data.word()?,
+                    format: Format {
+                        bom: data.flag()?,
+                        newline: if data.flag()? {
+                            Newline::CrLf
+                        } else {
+                            Newline::Lf
+                        },
+                    },
+                    recovery: data.flag()?,
+                    diagnostic: data.string()?,
+                },
+                3 => TabKind::Stream {
+                    owner: data.id()?,
+                    source: match data.byte()? {
+                        1 => StreamSource::Stdin,
+                        2 => StreamSource::Follow,
+                        _ => return Err(invalid("Unknown session stream source")),
+                    },
+                    label: data.string()?,
+                },
+                _ => return Err(invalid("Unknown session tab kind")),
+            };
+            Record::Tab(Tab {
+                id,
+                session,
+                order,
+                membership,
+                kind,
+                view: data.optional(Decoder::view)?,
+            })
+        }
+        3 => Record::Receipt(Receipt {
+            instance: data.id()?,
+            request: data.id()?,
+            generation: data.word()?,
+        }),
+        _ => return Err(invalid("Unknown session record kind")),
+    };
+    if !data.is_empty() {
+        return Err(invalid("Trailing bytes in session record"));
+    }
+    Ok(record)
+}
+
+fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+    let mut value = [0; 4];
+    reader.read_exact(&mut value)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+struct Encoder(Vec<u8>);
+
+impl Encoder {
+    fn byte(&mut self, value: u8) {
+        self.0.push(value);
+    }
+
+    fn flag(&mut self, value: bool) {
+        self.byte(u8::from(value));
+    }
+
+    fn word(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn id(&mut self, value: Id) {
+        self.0.extend_from_slice(&value.0.to_le_bytes());
+    }
+
+    fn bytes(&mut self, value: &[u8]) -> io::Result<()> {
+        if value.len() > MAX_RECORD_BYTES {
+            return Err(invalid("Session metadata field exceeds storage limit"));
+        }
+        self.0
+            .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        self.0.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn string(&mut self, value: String) -> io::Result<()> {
+        self.bytes(value.as_bytes())
+    }
+
+    fn optional<T>(
+        &mut self,
+        value: Option<T>,
+        write: impl FnOnce(&mut Self, T) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.flag(value.is_some());
+        if let Some(value) = value {
+            write(self, value)?;
+        }
+        Ok(())
+    }
+
+    fn view(&mut self, saved: SavedView) -> io::Result<()> {
+        match saved.binding {
+            Binding::Scratch(content) => {
+                self.byte(1);
+                self.word(content);
+            }
+            Binding::Named(version) => {
+                self.byte(2);
+                self.word(version.device);
+                self.word(version.inode);
+                self.word(version.len);
+                for time in [version.modified, version.changed] {
+                    self.word(time.0 as u64);
+                    self.word(u64::from(time.1));
+                }
+            }
+        }
+        let View {
+            caret,
+            anchor,
+            top,
+            left,
+            preferred,
+            ..
+        } = saved.view;
+        for value in [caret, anchor, top, left] {
+            self.word(value);
+        }
+        self.optional(preferred, |bytes, column| {
+            bytes.word(column);
+            Ok(())
+        })
+    }
+}
+
+/// A decoder consumes a single bounded record and never reads into the next record.
+trait Decoder {
+    fn byte(&mut self) -> io::Result<u8>;
+    fn word(&mut self) -> io::Result<u64>;
+    fn optional_id(&mut self) -> io::Result<Option<Id>>;
+    fn field(&mut self) -> io::Result<&[u8]>;
+
+    fn flag(&mut self) -> io::Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("Invalid session metadata flag")),
+        }
+    }
+
+    fn id(&mut self) -> io::Result<Id> {
+        self.optional_id()?
+            .ok_or_else(|| invalid("Missing session metadata identity"))
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        std::str::from_utf8(self.field()?)
+            .map(str::to_owned)
+            .map_err(|_| invalid("Invalid session metadata text"))
+    }
+
+    fn optional<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        if self.flag()? {
+            read(self).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn timestamp(&mut self) -> io::Result<(i64, u32)> {
+        let seconds = self.word()? as i64;
+        let nanos = self.word()?;
+        if nanos >= 1_000_000_000 {
+            return Err(invalid("Invalid saved file timestamp"));
+        }
+        Ok((seconds, nanos as u32))
+    }
+
+    fn view(&mut self) -> io::Result<SavedView>
+    where
+        Self: Sized,
+    {
+        let binding = match self.byte()? {
+            1 => Binding::Scratch(self.word()?),
+            2 => Binding::Named(NamedVersion {
+                device: self.word()?,
+                inode: self.word()?,
+                len: self.word()?,
+                modified: self.timestamp()?,
+                changed: self.timestamp()?,
+            }),
+            _ => return Err(invalid("Unknown saved view binding")),
+        };
+        Ok(SavedView {
+            binding,
+            view: View {
+                caret: self.word()?,
+                anchor: self.word()?,
+                top: self.word()?,
+                left: self.word()?,
+                preferred: self.optional(Decoder::word)?,
+                ..View::default()
+            },
+        })
+    }
+}
+
+impl Decoder for &[u8] {
+    fn byte(&mut self) -> io::Result<u8> {
+        let mut bytes = [0];
+        self.read_exact(&mut bytes)?;
+        Ok(bytes[0])
+    }
+
+    fn word(&mut self) -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        self.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn optional_id(&mut self) -> io::Result<Option<Id>> {
+        let mut bytes = [0; 16];
+        self.read_exact(&mut bytes)?;
+        let value = u128::from_le_bytes(bytes);
+        Ok((value != 0).then_some(Id(value)))
+    }
+
+    fn field(&mut self) -> io::Result<&[u8]> {
+        let length = read_u32(self)? as usize;
+        let (value, remaining) = self
+            .split_at_checked(length)
+            .ok_or_else(|| invalid("Truncated session metadata field"))?;
+        *self = remaining;
+        Ok(value)
+    }
+}

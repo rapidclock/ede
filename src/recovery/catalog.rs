@@ -1,0 +1,459 @@
+//! Profile-wide session metadata and the atomic switch from legacy scratch recovery.
+
+use super::{
+    Catalog as LegacyCatalog, Entry, Id, MAGIC as LEGACY_MAGIC, Options, PAGE_ENTRIES, View,
+    invalid, lock_file, private_directory, private_open, try_lock, unlock,
+};
+use crate::document::{Cancellation, Format, IoPoint};
+use codec::{MAGIC, Reader};
+use std::{
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use unicase::UniCase;
+
+mod audit;
+mod codec;
+mod registry;
+
+/// Session identity and revisions are shared; focus is the initial value for a new attachment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Session {
+    id: Id,
+    ordinal: u64,
+    created: u64,
+    name: Option<String>,
+    membership: u64,
+    focus: Option<Id>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Tab {
+    id: Id,
+    session: Id,
+    order: u64,
+    membership: u64,
+    kind: TabKind,
+    view: Option<SavedView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TabKind {
+    Named {
+        path: PathBuf,
+        diagnostic: String,
+    },
+    Scratch {
+        content: u64,
+        creator: Id,
+        object: Id,
+        len: u64,
+        format: Format,
+        recovery: bool,
+        diagnostic: String,
+    },
+    Stream {
+        owner: Id,
+        source: StreamSource,
+        label: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamSource {
+    Stdin,
+    Follow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NamedVersion {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, u32),
+    changed: (i64, u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Binding {
+    Scratch(u64),
+    Named(NamedVersion),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SavedView {
+    binding: Binding,
+    view: View,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Receipt {
+    instance: Id,
+    request: Id,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Record {
+    Session(Session),
+    Tab(Tab),
+    Receipt(Receipt),
+}
+
+fn valid_custom_name(name: &str) -> bool {
+    let reserved_generated = name.split_once(' ').is_some_and(|(prefix, digits)| {
+        UniCase::new(prefix) == UniCase::new("Session")
+            && !digits.is_empty()
+            && digits.bytes().all(|digit| digit.is_ascii_digit())
+    });
+    !name.is_empty()
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+        && UniCase::new(name) != UniCase::new("default")
+        && !reserved_generated
+}
+
+fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
+    let mut file = match private_open(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    Ok(Some(magic))
+}
+
+/// The registry lock covers the lease scan and the catalog's single visibility point.
+fn upgrade(options: &Options) -> io::Result<()> {
+    let registry = open_registry(options)?;
+    let _guard = lock_file(&registry, &Cancellation::default())?;
+    upgrade_locked(options)
+}
+
+fn open_registry(options: &Options) -> io::Result<File> {
+    if !options.root.is_absolute() {
+        return Err(invalid("Sessions require an absolute profile directory"));
+    }
+    private_directory(&options.root)?;
+    private_directory(&options.root.join("owners"))?;
+    private_directory(&options.root.join("objects"))?;
+    private_open(&options.root.join("registry.lock"), true)
+}
+
+fn upgrade_locked(options: &Options) -> io::Result<()> {
+    let path = options.root.join("catalog");
+    match read_magic(&path)?.as_ref() {
+        Some(MAGIC) => {
+            audit::validate(&path)?;
+            synchronize(options)
+        }
+        Some(LEGACY_MAGIC) => {
+            exclude_legacy_writers(&options.root)?;
+            migrate(options, &path)
+        }
+        None => {
+            exclude_legacy_writers(&options.root)?;
+            let session = default_session(Id::fresh()?, None, 1);
+            publish(options, 1, [Ok(Record::Session(session))])?.confirmed()
+        }
+        _ => Err(invalid(
+            "Unsupported recovery catalog; existing data retained",
+        )),
+    }
+}
+
+fn exclude_legacy_writers(root: &Path) -> io::Result<()> {
+    // Legacy startup creates and locks this inode before releasing registry.lock.
+    // Inspect even leases with no matching catalog row.
+    for entry in fs::read_dir(root.join("owners"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .filter(|name| name.len() == 32)
+            .and_then(|name| u128::from_str_radix(name, 16).ok())
+            .is_none_or(|id| id == 0)
+        {
+            return Err(invalid("Invalid legacy owner lease name"));
+        }
+        let lease = private_open(&entry.path(), false)?;
+        if !try_lock(&lease)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Quit all older Ede instances before upgrading this profile",
+            ));
+        }
+        unlock(&lease);
+    }
+    Ok(())
+}
+
+fn default_session(id: Id, focus: Option<Id>, generation: u64) -> Session {
+    Session {
+        id,
+        ordinal: 0,
+        created: generation,
+        name: None,
+        membership: generation,
+        focus,
+    }
+}
+
+fn migrate(options: &Options, path: &Path) -> io::Result<()> {
+    let generation = next_generation(audit::validate_legacy(path)?)?;
+    let id = loop {
+        let id = Id::fresh()?;
+        if !LegacyCatalog::open(path)?.try_fold(false, |found, entry| {
+            Ok::<_, io::Error>(found || entry?.id == id)
+        })? {
+            break id;
+        }
+    };
+    // The legacy format chooses the newest group, then ascending order/ID.
+    // Keep the newest eligible focus; attachment falls back when none survives.
+    let mut focus = None;
+    let mut eligible = 0;
+    for entry in LegacyOrder::new(path) {
+        let entry = entry?;
+        if eligible == crate::TAB_LIMIT {
+            break;
+        }
+        if !legacy_diagnostic(options, &entry).is_empty() {
+            continue;
+        }
+        eligible += 1;
+        if entry.view.active {
+            focus = Some(entry.id);
+            break;
+        }
+    }
+    let mut ordinary = 0;
+    let records = LegacyOrder::new(path).zip(0u64..).map(|(entry, order)| {
+        let entry = entry?;
+        let diagnostic = legacy_diagnostic(options, &entry);
+        let recovery = ordinary == crate::TAB_LIMIT || !diagnostic.is_empty();
+        ordinary += usize::from(!recovery);
+        Ok(Record::Tab(Tab {
+            id: entry.id,
+            session: id,
+            order,
+            membership: generation,
+            kind: TabKind::Scratch {
+                content: generation,
+                creator: entry.creator,
+                object: entry.object,
+                len: entry.len,
+                format: entry.format,
+                recovery,
+                diagnostic,
+            },
+            view: Some(SavedView {
+                binding: Binding::Scratch(generation),
+                view: View {
+                    order: 0,
+                    active: false,
+                    ..entry.view
+                },
+            }),
+        }))
+    });
+    publish(
+        options,
+        generation,
+        std::iter::once(Ok(Record::Session(default_session(id, focus, generation)))).chain(records),
+    )?
+    .confirmed()
+}
+
+fn legacy_diagnostic(options: &Options, entry: &Entry) -> String {
+    let diagnostic = std::str::from_utf8(&entry.restore_error)
+        .expect("validated legacy diagnostic")
+        .trim_end_matches('\0');
+    if !diagnostic.is_empty() {
+        return diagnostic.to_owned();
+    }
+    let path = options.object_path(entry.creator, entry.object);
+    let metadata = (|| {
+        let mut object = private_open(&path, false)?;
+        let len = object.metadata()?.len();
+        if entry.len.checked_add(if entry.format.bom { 3 } else { 0 }) != Some(len) {
+            return Err(invalid("Scratch object length changed"));
+        }
+        if entry.format.bom {
+            let mut prefix = [0; 3];
+            object.read_exact(&mut prefix)?;
+            if prefix != [0xef, 0xbb, 0xbf] {
+                return Err(invalid("Scratch object BOM changed"));
+            }
+        }
+        Ok(())
+    })();
+    match metadata {
+        Ok(()) => String::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "Scratch object is missing".into(),
+        Err(error) => format!("Cannot open scratch object: {error}"),
+    }
+}
+
+fn next_generation(generation: u64) -> io::Result<u64> {
+    generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("Session catalog generation overflow"))
+}
+
+/// Read legacy rows in restoration order with a single bounded page of entries.
+struct LegacyOrder<'a> {
+    path: &'a Path,
+    group: Option<(u64, Id)>,
+    after: Option<(u64, Id)>,
+    page: std::vec::IntoIter<Entry>,
+    done: bool,
+}
+
+impl<'a> LegacyOrder<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            group: None,
+            after: None,
+            page: Vec::new().into_iter(),
+            done: false,
+        }
+    }
+
+    fn group(&self) -> io::Result<Option<(u64, Id)>> {
+        let mut selected = None;
+        for entry in LegacyCatalog::open(self.path)? {
+            let entry = entry?;
+            let key = (entry.group, entry.owner);
+            if !entry.retired
+                && self.group.is_none_or(|group| key < group)
+                && selected.is_none_or(|previous| previous < key)
+            {
+                selected = Some(key);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn page(&self) -> io::Result<Vec<Entry>> {
+        let mut page = Vec::with_capacity(PAGE_ENTRIES);
+        for entry in LegacyCatalog::open(self.path)? {
+            let entry = entry?;
+            let key = (entry.view.order, entry.id);
+            if entry.retired
+                || self.group != Some((entry.group, entry.owner))
+                || self.after.is_some_and(|after| key <= after)
+            {
+                continue;
+            }
+            let index = page.partition_point(|row: &Entry| (row.view.order, row.id) < key);
+            if index < PAGE_ENTRIES {
+                if page.len() == PAGE_ENTRIES {
+                    page.pop();
+                }
+                page.insert(index, entry);
+            }
+        }
+        Ok(page)
+    }
+
+    fn advance(&mut self) -> io::Result<Option<Entry>> {
+        if let Some(row) = self.page.next() {
+            return Ok(Some(row));
+        }
+        if self.group.is_some() && self.after.is_some() {
+            let mut page = self.page()?;
+            if let Some(last) = page.last() {
+                self.after = Some((last.view.order, last.id));
+                self.page = std::mem::take(&mut page).into_iter();
+                return Ok(self.page.next());
+            }
+        }
+        self.group = self.group()?;
+        self.after = None;
+        if self.group.is_none() {
+            return Ok(None);
+        }
+        let page = self.page()?;
+        self.after = page.last().map(|entry| (entry.view.order, entry.id));
+        self.page = page.into_iter();
+        Ok(self.page.next())
+    }
+}
+
+impl Iterator for LegacyOrder<'_> {
+    type Item = io::Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.advance() {
+            Ok(Some(entry)) => Some(Ok(entry)),
+            result => {
+                self.done = true;
+                result.transpose()
+            }
+        }
+    }
+}
+
+/// Publish one complete validated generation. Only the rename changes visibility.
+fn publish(
+    options: &Options,
+    generation: u64,
+    records: impl IntoIterator<Item = io::Result<Record>>,
+) -> io::Result<Publication> {
+    let mut staging = tempfile::Builder::new()
+        .prefix("sessions-catalog-stage-")
+        .tempfile_in(&options.root)?;
+    let mut count = 0u64;
+    {
+        let mut output = BufWriter::with_capacity(64 << 10, staging.as_file_mut());
+        codec::write_header(&mut output, generation)?;
+        for record in records {
+            options.reserve(output.get_ref(), 128 << 10)?;
+            codec::write_record(&mut output, record?)?;
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| invalid("Session catalog count overflow"))?;
+        }
+        output.flush()?;
+    }
+    staging.as_file_mut().seek(SeekFrom::Start(16))?;
+    staging.write_all(&count.to_le_bytes())?;
+    audit::validate(staging.path())?;
+    staging.as_file().sync_all()?;
+    options.check(IoPoint::Publish)?;
+    staging
+        .persist(options.root.join("catalog"))
+        .map_err(|error| error.error)?;
+    Ok(match synchronize(options) {
+        Ok(()) => Publication::Confirmed,
+        Err(error) => Publication::Uncertain(error),
+    })
+}
+
+fn synchronize(options: &Options) -> io::Result<()> {
+    options.check(IoPoint::DirectorySync)?;
+    File::open(&options.root)?.sync_all()
+}
+
+enum Publication {
+    Confirmed,
+    Uncertain(io::Error),
+}
+
+impl Publication {
+    fn confirmed(self) -> io::Result<()> {
+        match self {
+            Self::Confirmed => Ok(()),
+            Self::Uncertain(error) => Err(error),
+        }
+    }
+}
+#[cfg(test)]
+mod tests;
