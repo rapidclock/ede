@@ -80,5 +80,27 @@ Sessions is exercised again in [integrated acceptance S7](06_integrated_live_acc
 
 ## Validation record
 
-Pending. Record W1–W3 test results, macOS and Ubuntu visual checks, exact
-revision and terminal profiles, and limitations here.
+Implementation revision `9939709b54089ac6136c12443844b2e3a3a3597f`, version
+`0.2.0-stage1`. Both platforms used Rust 1.100.0.
+
+| Check | Result |
+| --- | --- |
+| W1 | PTY checks passed at 80×24 and 40×8 on both platforms. They verified full-width rule glyphs and colors, header order and gaps, the clipped active heading and its close target, the four document rows, and the status row. Both native terminals showed matching centered strokes with space on either side. |
+| W2 | PTY checks passed for mouse and keyboard entry through Menu, outside-click consumption, Menu focus restoration, and F5. The compact Tabs tests exercised Switch, Details, and the guarded Close path, including canceling a close with dirty text and then saving the preserved edit. F5 also opened Settings in native Ptyxis. |
+| W3 | PTY checks passed for editing at the edges of the viewport, rule clicks preserving a selection, drag autoscroll beyond both rules, a stale header release after resize, and resize with Find, Find & Replace, and Tab Details open. The compact Find check also verified that the editor caret stays off the pane when covered. Native Ptyxis displayed and searched for matches at 40×8. |
+
+- macOS 27.2.1 arm64 with Terminal, Basic profile and MesloLGS NF 14. The native
+  visual check used a Stage 1 build before the search-caret fix. The final
+  revision passed 438 tests with 16 ignored and passed both explicit tmux 3.8
+  mouse smoke tests. Native input automation in Terminal was unavailable, so
+  the interaction checks on macOS used a real PTY and the editor executable.
+- Ubuntu 26.10 arm64 in local UTM with Ptyxis 50.1, VTE 0.84.1, and
+  `TERM=xterm-256color`. The native check used isolated profiles with the
+  default font at 80×24 and Noto Mono 24 at 40×8 to clear GTK's minimum window
+  size. The final revision passed 441 tests with 17 ignored. The rerun used
+  RAM-backed storage after the guest reached its `/tmp` quota.
+- `cargo fmt --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`,
+  and `cargo test --locked --offline` passed. The independent review rechecked
+  the cursor occlusion and header bounds fixes and found no remaining issues
+  in the reviewed paths. Interactive mouse checks beyond visual inspection used
+  the PTY suite on both platforms.
