@@ -80,6 +80,21 @@ Sessions is exercised again in [integrated acceptance S7](06_integrated_live_acc
 
 ## Validation record
 
+The ready-for-review macOS job exposed a race in retained-stream export
+feedback. The worker can deliver the export event before the next screen
+update, which then replaces the outcome with stale stream status before a draw.
+This ordering reproduced on the Stage 1 base.
+[Failed macOS check](https://github.com/rapidclock/ede/actions/runs/48768499983/job/149926302743)
+
+The W3 regression `export_feedback_reaches_the_first_supported_frame` delivers
+the completion event before intervening stream and file-refresh updates. It
+also forces a draw below 40×8 before checking the first supported status row.
+It failed before the fix and passed after the UI retained the export report
+until drawing. The existing export PTY test verified the destination bytes.
+Formatting, Clippy, and the complete test suites passed on the macOS host and
+Ubuntu guest. Independent review verified that the export guard and the
+existing paste and guard status priorities were preserved.
+
 Implementation revision `9939709b54089ac6136c12443844b2e3a3a3597f`, version
 `0.2.0-stage1`. Both platforms used Rust 1.100.0.
 

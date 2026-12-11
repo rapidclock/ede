@@ -230,6 +230,7 @@ pub(crate) struct AppState {
     pub modal: Option<Modal>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
+    export_feedback: Option<StatusMessage>,
     pub dirty: bool,
     pub screen: Screen,
     pub(crate) syntax_epoch: u64,
@@ -288,6 +289,7 @@ impl AppState {
             modal: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
+            export_feedback: None,
             dirty: true,
             screen: Screen::default(),
             syntax_epoch: 0,
@@ -607,6 +609,17 @@ impl AppState {
             self.dirty = true;
         }
     }
+
+    /// Keep export completion pending until it can be painted in the status row.
+    pub(crate) fn present_export_feedback(&mut self) {
+        if self.paste.is_none()
+            && !self.guard_waiting()
+            && let Some(feedback) = self.export_feedback.take()
+        {
+            self.notify(feedback);
+        }
+    }
+
     /// Install the latest prepared viewport; an Arc shares drawing and pointer geometry.
     pub fn update(&mut self, mut screen: Screen, pending: bool) {
         let viewport = |screen: &Screen| {
@@ -683,7 +696,10 @@ impl AppState {
             return None;
         }
         match event {
-            Event::Exported(message) => self.message(&message),
+            Event::Exported(message) => {
+                self.export_feedback = Some(StatusMessage::new(Severity::Info, &message));
+                self.dirty = true;
+            }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
                 self.abort_guard();
