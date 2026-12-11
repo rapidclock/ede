@@ -873,8 +873,7 @@ fn compact_find_does_not_draw_the_document_caret_over_its_title() {
     assert!(process.parser.screen().hide_cursor());
     process.resize(80, 24);
     process.expect("Match Whole Word off");
-    assert!(!process.parser.screen().hide_cursor());
-    assert_eq!(process.parser.screen().cursor_position(), (3, 0));
+    process.expect_visible_cursor((3, 0));
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1509,13 +1508,13 @@ fn workspace_dividers_reserve_their_rows() {
     check_dividers(&process, 80, 24);
     process.resize(40, 8);
     process.expect_status("│ Ln 1, Col 1 │ LF │ Plain Text");
-    assert_eq!(process.parser.screen().cursor_position(), (2, 0));
+    process.expect_visible_cursor((2, 0));
     mouse_clicks(&mut process, 2, 3, 0, 1);
     process.expect_status("Ln 1, Col 2");
     process.send(b"\x1b[1;5F");
     process.expect_status("Ln 7, Col 18");
     process.expect_body("last document row", TIMEOUT);
-    assert_eq!(process.parser.screen().cursor_position().0, 5);
+    process.expect_visible_cursor((5, 17));
     check_dividers(&process, 40, 8);
 
     process.send(b"\x1b[1;2D"); // Select the last character.
@@ -1988,6 +1987,25 @@ impl PtyChild {
                 Instant::now() < deadline,
                 "missing status {text:?}: {}",
                 self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A resize can draw the new chrome before its document view becomes ready.
+    fn expect_visible_cursor(&mut self, position: (u16, u16)) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.drain();
+            let screen = self.parser.screen();
+            if !screen.hide_cursor() && screen.cursor_position() == position {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected a visible cursor at {position:?}, got {:?} (hidden: {})",
+                screen.cursor_position(),
+                screen.hide_cursor()
             );
             thread::sleep(Duration::from_millis(5));
         }
