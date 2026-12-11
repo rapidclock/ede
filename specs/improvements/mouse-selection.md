@@ -2,8 +2,8 @@
 
 **Branch** — `enhance/mouse-selection`, based on `main` at `a63e40b`.
 **Release** — The user selected a patch increment from 0.1.7 to 0.1.8.
-Initial review used 0.1.8-dev.1. Use 0.1.8-dev.2 for the alternate endpoint
-gesture. Finalize after review and explicit user approval.
+Initial review used 0.1.8-dev.1. The alternate endpoint gesture was
+developed on 0.1.8-dev.2. The user approved finalizing 0.1.8.
 
 ## Current behavior and scope
 
@@ -107,6 +107,8 @@ The graphical gesture and scratch-paste acceptance checks remain pending.
   Alt-click and scratch-paste verification in Ptyxis and Windows Terminal
   running WSL remains pending.
 
-Complete the live gesture and scratch-paste checks during final review.
+### Final version
+
 GitHub `main` was rechecked at `a63e40b` with version 0.1.7.
-The branch remains at 0.1.8-dev.2 pending explicit approval to finalize 0.1.8.
+The branch uses 0.1.8 in both `Cargo.toml` and `Cargo.lock`. The live
+gesture and scratch-paste checks remain pending as recorded above.
