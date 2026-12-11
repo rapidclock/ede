@@ -112,3 +112,8 @@ The graphical gesture and scratch-paste acceptance checks remain pending.
 GitHub `main` was rechecked at `a63e40b` with version 0.1.7.
 The branch uses 0.1.8 in both `Cargo.toml` and `Cargo.lock`. The live
 gesture and scratch-paste checks remain pending as recorded above.
+
+On `adfef47`, the normal locked suite passed with 433 passed and 16
+ignored on macOS and 436 passed and 17 ignored on Ubuntu 26.10. The
+locked publish dry run verified the 0.1.8 package on both systems.
+Formatting and all-target Clippy with warnings denied passed on macOS.
