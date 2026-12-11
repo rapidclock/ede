@@ -2987,8 +2987,9 @@ fn workspace_header_rejects_stale_release_after_resize() {
     process.resize(40, 8);
     let (_, menu) = process.label_position(">Menu<");
     process.send(format!("\x1b[<0;{menu};1m").as_bytes());
-    process.send(b"\r"); // Opens Actions once if the stale release was ignored.
-    process.expect("Actions (wheel/arrows)");
+    // F5 opens Settings from the workspace. An open Actions pane consumes it.
+    process.send(b"\x1b[15~");
+    process.expect("Checkpoint interval");
     process.send(b"\x1b");
     process.expect(">Menu<");
     process.send(b"\x11");
