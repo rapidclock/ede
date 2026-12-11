@@ -157,9 +157,17 @@ previews your input as you edit. Tab in the Path field completes the current
 component from matching names, including hidden entries. F6 and Shift+F6 move
 between controls. Press Enter to submit the path or selected row.
 
-Click to place the caret, Shift-click to extend, or drag to select. Dragging beyond
-the text area autoscrolls while the terminal continues reporting pointer events.
-The wheel scrolls the view without moving the caret. **Menu → Settings → Toggle mouse
+Click to place the caret or drag to select. Double-click a word to select it,
+including any internal hyphens and underscores. Triple-click to select the
+logical line, including indentation and trailing spaces up to the line ending.
+Dragging beyond the text area autoscrolls while the terminal continues reporting
+pointer events.
+
+To select across pages, click the first endpoint, scroll with the wheel, and
+Shift-click the other endpoint. Use Alt-click in Ptyxis and Windows Terminal,
+which reserve Shift-click for terminal selection. Repeat the modified click to
+adjust that endpoint while keeping the first one fixed. The wheel scrolls the
+view without moving the caret. **Menu → Settings → Toggle mouse
 capture** pauses capture for terminal-native selection; F2 gives a keyboard route
 to turn it back on. Native-selection modifiers depend on the terminal; use tmux's
 copy mode inside tmux.

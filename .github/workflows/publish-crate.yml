@@ -1,0 +1,136 @@
+name: Publish ede to crates.io
+
+# The release event runs from a tag. Dispatch from main so the publishing
+# workflow and its deployment environment both use the protected branch.
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: GitHub ID of the published release
+        required: true
+        type: string
+      release_sha:
+        description: Commit SHA of the release tag at publication
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-${{ inputs.release_id }}
+
+jobs:
+  resolve:
+    if: github.repository == 'rapidclock/ede' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Check out main and fetch release tags
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the published release target
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          if [[ ! "$RELEASE_ID" =~ ^[0-9]+$ || ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a numeric release ID and a full commit SHA."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "::error::The release commit must be on main."
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "ede") | .version')
+          tag="v$version"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+            jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .published_at != null'
+          if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$RELEASE_SHA" ]]; then
+            echo "::error::The release tag $tag must point to the released commit."
+            exit 1
+          fi
+          printf 'sha=%s\ntag=%s\n' "$RELEASE_SHA" "$tag" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run normal tests
+        shell: bash
+        run: |
+          ulimit -Sn 256
+          cargo test --workspace --locked
+
+      - name: Dry-run crates.io publish
+        if: runner.os == 'Linux'
+        run: cargo publish --locked --dry-run
+
+  publish:
+    needs: [resolve, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the verified release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the release is still published from main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The release tag moved during verification."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+            jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false and .published_at != null'
+
+      - name: Authenticate to crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # The dry run already verified the packaged crate on Linux.
+      - name: Publish the checked crate
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

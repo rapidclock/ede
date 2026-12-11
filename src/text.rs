@@ -56,24 +56,40 @@ pub(crate) struct Row {
     pub spans: Box<[Span]>,
 }
 impl Row {
+    /// Find the first retained span at the hit column.
+    fn span_at(&self, column: u64) -> Option<&Span> {
+        self.spans
+            .iter()
+            .find(|glyph| column < glyph.column + glyph.width)
+    }
+
     /// Nearest boundary with ties before a glyph; all occupied cells are atomic.
     pub fn hit(&self, column: u64) -> u64 {
-        for glyph in &self.spans {
-            if column < glyph.column + glyph.width {
-                if let Some((bytes, cells)) = glyph.unit {
-                    let delta = column.saturating_sub(glyph.column);
-                    let cells = u64::from(cells);
-                    let index = delta / cells + u64::from(delta % cells * 2 > cells);
-                    return glyph.bytes.start + index * u64::from(bytes);
-                }
-                return if column.saturating_sub(glyph.column) * 2 <= glyph.width {
-                    glyph.bytes.start
-                } else {
-                    glyph.bytes.end
-                };
-            }
+        let Some(glyph) = self.span_at(column) else {
+            return self.end;
+        };
+        let delta = column.saturating_sub(glyph.column);
+        if let Some((bytes, cells)) = glyph.unit {
+            let cells = u64::from(cells);
+            let index = delta / cells + u64::from(delta % cells * 2 > cells);
+            return glyph.bytes.start + index * u64::from(bytes);
         }
-        self.end
+        if delta * 2 <= glyph.width {
+            glyph.bytes.start
+        } else {
+            glyph.bytes.end
+        }
+    }
+
+    /// Resolve the grapheme under the cell, including the trailing cells of wide glyphs.
+    pub fn grapheme_at(&self, column: u64) -> u64 {
+        let Some(glyph) = self.span_at(column) else {
+            return self.end;
+        };
+        let index = glyph.unit.map_or(0, |(bytes, cells)| {
+            column.saturating_sub(glyph.column) / u64::from(cells) * u64::from(bytes)
+        });
+        glyph.bytes.start + index
     }
 }
 /// Immutable viewport result. Geometry and revision guard every pointer hit.
@@ -334,6 +350,56 @@ impl<'a> Text<'a> {
                 1
             };
         Ok((start, end))
+    }
+
+    /// Read the leading scalar at a grapheme boundary using the navigation window.
+    fn leading_scalar(&mut self, offset: u64) -> Result<char, Error> {
+        let offset = usize::try_from(offset).map_err(|_| Error::InvalidRange)?;
+        if offset < self.start || offset >= self.start + self.chunk.len() {
+            self.load(offset)?;
+        }
+        self.chunk[offset - self.start..]
+            .chars()
+            .next()
+            .ok_or(Error::CorruptStorage)
+    }
+
+    /// Select whole alphanumeric graphemes and any underscore or hyphen between them.
+    pub fn word_at(&mut self, offset: u64, line: Range<u64>) -> Result<Range<u64>, Error> {
+        if offset == line.end {
+            return Ok(offset..offset);
+        }
+        let target = self.leading_scalar(offset)?;
+        if !target.is_alphanumeric() && !matches!(target, '_' | '-') {
+            return Ok(offset..offset);
+        }
+        let mut start = offset;
+        let mut left = offset;
+        while left > line.start {
+            left = self.previous(left)?;
+            match self.leading_scalar(left)? {
+                ch if ch.is_alphanumeric() => start = left,
+                '_' | '-' => {}
+                _ => break,
+            }
+        }
+        let mut end = offset;
+        let mut right = offset;
+        while right < line.end {
+            match self.leading_scalar(right)? {
+                ch if ch.is_alphanumeric() => {
+                    right = self.next(right)?;
+                    end = right;
+                }
+                '_' | '-' => right = self.next(right)?,
+                _ => break,
+            }
+        }
+        if end > offset && (start < offset || target.is_alphanumeric()) {
+            Ok(start..end)
+        } else {
+            Ok(offset..offset)
+        }
     }
     /// Scan a logical line to a cell or byte target; only sparse checkpoints survive.
     fn scan(

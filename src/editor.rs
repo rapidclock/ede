@@ -293,11 +293,19 @@ pub(crate) enum Action {
         column: u64,
     },
 }
-/// A drag can extend only a press that established a caret in a valid viewport.
+/// Follow-up gestures require a press that established a caret in a valid viewport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PointerGesture {
     Press(u64),
     Drag(u64),
+    Select(u64, ClickSelection),
+}
+
+/// The logical unit selected by a completed editor multi-click.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClickSelection {
+    Word,
+    Line,
 }
 impl Action {
     /// Input that can move the original caret or change which document owns it.
@@ -1903,8 +1911,11 @@ impl Coordinator {
                 left,
                 gesture,
             } => {
-                if matches!(gesture, PointerGesture::Drag(id) if self.tab.screen.pointer_press != Some(id))
-                {
+                if matches!(
+                    gesture,
+                    PointerGesture::Drag(id) | PointerGesture::Select(id, _)
+                        if self.tab.screen.pointer_press != Some(id)
+                ) {
                     return Ok(());
                 }
                 if self.tab.screen.document == Some(document)
@@ -1920,8 +1931,28 @@ impl Coordinator {
                     if let PointerGesture::Press(id) = gesture {
                         self.tab.screen.pointer_press = Some(id);
                     }
+                    if let PointerGesture::Select(_, unit) = gesture {
+                        let snapshot = self.snapshot()?;
+                        // A queued wheel event may cancel paint, while this logical
+                        // selection still has to take effect before the view moves.
+                        let cancel = self
+                            .cancel
+                            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+                        let line = snapshot.line_of_offset(ByteOffset(caret))?;
+                        let mut text = Text::new(&snapshot, &cancel);
+                        let (start, end) = text.line_bounds(line)?;
+                        let range = match unit {
+                            ClickSelection::Word => text.word_at(caret, start..end)?,
+                            ClickSelection::Line => start..end,
+                        };
+                        self.tab.screen.position = Position {
+                            anchor: range.start,
+                            caret: range.end,
+                        };
+                    } else {
+                        self.tab.screen.position.move_to(caret, extend);
+                    }
                     self.tab.pause_follow();
-                    self.tab.screen.position.move_to(caret, extend);
                     self.tab.preferred = None;
                     self.layout(false)?;
                 } else {
@@ -2262,9 +2293,45 @@ mod tests {
                 anchor: 5
             }
         );
+        worker
+            .action(hit(21, 3, PointerGesture::Select(1, ClickSelection::Word)))
+            .unwrap();
+        assert_eq!(worker.tab.screen.position.selection(), 5..5);
         worker.action(hit(15, 3, PointerGesture::Press(2))).unwrap();
         worker.action(hit(21, 3, PointerGesture::Drag(2))).unwrap();
         assert_eq!(worker.tab.screen.position.selection(), 15..21);
+    }
+
+    /// A queued wheel event can supersede paint without cancelling the preceding selection.
+    #[test]
+    fn completed_click_selects_before_pending_scroll() {
+        let mut worker = coordinator(OpenOptions::default());
+        worker
+            .action(Action::Insert("  joined-word \nrow two\nrow three".into()))
+            .unwrap();
+        let document = worker.document().unwrap();
+        let revision = worker.tab.info.as_ref().unwrap().revision;
+        let hit = |gesture| Action::Hit {
+            caret: 5,
+            extend: false,
+            generation: 0,
+            document,
+            revision,
+            top: 0,
+            left: 0,
+            gesture,
+        };
+        worker.action(hit(PointerGesture::Press(1))).unwrap();
+
+        // Scroll admission advances this epoch before either queued action runs.
+        let next_layout = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        worker
+            .action(hit(PointerGesture::Select(1, ClickSelection::Word)))
+            .unwrap();
+        assert_eq!(worker.tab.screen.position.selection(), 2..13);
+        worker.layout_epoch = next_layout;
+        worker.action(Action::Scroll(3, 0)).unwrap();
+        assert_eq!(worker.tab.screen.position.selection(), 2..13);
     }
     /// Internal paste uses the current fallback for a new document and keeps the copied bytes.
     #[test]

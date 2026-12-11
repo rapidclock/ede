@@ -2,7 +2,10 @@
 
 use crate::{command::Command, document::Cancellation, spool::Spool};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+/// Maximum interval between completed clicks in the editor or picker.
+pub(crate) const CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Owned application input. Paste payloads are private disk files, never giant strings.
 #[derive(Clone, Debug)]

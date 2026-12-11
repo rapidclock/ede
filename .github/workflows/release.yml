@@ -1,0 +1,24 @@
+name: Start crates.io release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: github.repository == 'rapidclock/ede'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch the publishing workflow on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          jq -n --arg id "$RELEASE_ID" --arg sha "$GITHUB_SHA" \
+            '{ref: "main", inputs: {release_id: $id, release_sha: $sha}}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/publish-crate.yml/dispatches" --input -
