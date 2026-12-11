@@ -1056,6 +1056,7 @@ fn settings_footer_saves_pending_value() {
     process.click_label("[Exit]", 1);
     process.expect(">Keep Editing<");
     process.click_label("Save and Exit", 1);
+    process.expect("Checkpoint interval (s) x");
     process.expect("Enter a whole number from 1 to 3600");
     process.resize(20, 4);
     process.expect("Resize to 40x8");
