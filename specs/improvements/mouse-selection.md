@@ -90,8 +90,22 @@ The graphical gesture and scratch-paste acceptance checks remain pending.
   Terminal documents the same override. PTY tests that inject Shift-click
   check editor handling after delivery. [VTE source](https://github.com/GNOME/vte/blob/0.84.1/src/vte.cc#L6877-L6897)
   · [Windows Terminal documentation](https://learn.microsoft.com/en-us/windows/terminal/tips-and-tricks)
-- Alt-click is the alternate endpoint gesture. Exact clipboard regressions
-  and graphical verification pending.
+- Before the fix, the new Alt-click PTY test reported “No selection”
+  while the Shift-click test passed. On `06bfc60`, both modifiers copied
+  the exact range after scrolling 90 rows forward and backward, including
+  after a second modified click adjusted the endpoint. The separately
+  enabled attached-client test verified Alt-click forwarding and exact
+  copy through tmux 3.8 on macOS and 3.7b on Ubuntu.
+- The locked suite on `06bfc60` passed with 433 passed and 16 ignored on
+  macOS and 436 passed and 17 ignored on Ubuntu. The macOS rerun used two
+  startup files and waited for an active tab after an intermittent setup
+  failure in the click-sequence test. Formatting, all-target Clippy with
+  warnings denied, and `git diff --check` passed.
+- The 0.1.8-dev.2 implementation revision `e5d703f` ran in Ptyxis 50.1
+  in the Ubuntu 26.10 guest. The computer-use tool again returned
+  `noWindowsAvailable` for a mouse click on the fixture. Graphical
+  Alt-click and scratch-paste verification in Ptyxis and Windows Terminal
+  running WSL remains pending.
 
 Complete the live gesture and scratch-paste checks during final review.
 GitHub `main` was rechecked at `a63e40b` with version 0.1.7.
