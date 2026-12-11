@@ -4844,7 +4844,7 @@ fn mouse_clicks_copy_words_and_logical_lines() {
     let second = "\t界e\u{301} next  ";
     let last = "  final  ";
     std::fs::write(&path, format!("{first}\n{second}\r\n\n{last}")).unwrap();
-    let mut process = mouse_copy_editor(&directory, &path);
+    let mut process = mouse_copy_editor(&directory, &[&path]);
     process.expect_status("Ln 1, Col 1");
     let (row, column) = process.label_position("my-file_name");
     for cell in column..column + "my-file_name".len() {
@@ -4887,11 +4887,11 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     let other = directory.path().join("other.txt");
     std::fs::write(&first, "alpha bravo").unwrap();
     std::fs::write(&other, "cider delta").unwrap();
-    let mut process = mouse_copy_editor(&directory, &other);
-    process.expect_status("Ln 1, Col 1");
-    process.send(b"\x0f");
-    process.click_label("first.txt", 2);
+    let mut process = mouse_copy_editor(&directory, &[&first, &other]);
+    process.expect_active_tab("first.txt");
     process.expect_body("alpha bravo", TIMEOUT);
+    process.expect("other.txt ×");
+    process.expect_status("Ready");
 
     process.send(b"\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<0;2;2M\x1b[<0;2;2m\x03");
     process.expect_status("No selection");
@@ -4906,7 +4906,9 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     expect_mouse_copy(&mut process, "alpha");
     process.click_label("alpha", 1);
     process.click_label("other.txt", 1);
+    process.expect_active_tab("other.txt");
     process.expect_body("cider delta", TIMEOUT);
+    process.expect_status("Ready");
     process.click_label("cider", 1);
     expect_mouse_copy(&mut process, "");
     process.click_label("cider", 2);
@@ -4938,7 +4940,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     let content = lines.concat();
     let offset = |row: usize, column: usize| row * lines[0].len() + column;
     std::fs::write(&path, &content).unwrap();
-    let mut process = mouse_copy_editor(&directory, &path);
+    let mut process = mouse_copy_editor(&directory, &[&path]);
     process.expect_status("Ln 1, Col 1");
     process.click_label("003", 1);
     process.expect_status("Ln 4, Col 5");
@@ -4967,7 +4969,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
 }
 
 /// Enable clipboard frames in an isolated PTY so the exact copied bytes are observable.
-fn mouse_copy_editor(directory: &tempfile::TempDir, path: &std::path::Path) -> PtyChild {
+fn mouse_copy_editor(directory: &tempfile::TempDir, paths: &[&std::path::Path]) -> PtyChild {
     let config = directory.path().join("ede");
     std::fs::create_dir(&config).unwrap();
     std::fs::write(
@@ -4977,7 +4979,7 @@ fn mouse_copy_editor(directory: &tempfile::TempDir, path: &std::path::Path) -> P
     .unwrap();
     PtyChild::editor_with_options(
         Some("xterm-256color"),
-        [path],
+        paths,
         None,
         Some(directory.path()),
         None,
