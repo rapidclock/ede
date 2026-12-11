@@ -230,6 +230,7 @@ pub(crate) struct AppState {
     pub modal: Option<Modal>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
+    export_feedback: Option<StatusMessage>,
     pub dirty: bool,
     pub screen: Screen,
     pub(crate) syntax_epoch: u64,
@@ -288,6 +289,7 @@ impl AppState {
             modal: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
+            export_feedback: None,
             dirty: true,
             screen: Screen::default(),
             syntax_epoch: 0,
@@ -607,6 +609,17 @@ impl AppState {
             self.dirty = true;
         }
     }
+
+    /// Keep export completion pending until it can be painted in the status row.
+    pub(crate) fn present_export_feedback(&mut self) {
+        if self.paste.is_none()
+            && !self.guard_waiting()
+            && let Some(feedback) = self.export_feedback.take()
+        {
+            self.notify(feedback);
+        }
+    }
+
     /// Install the latest prepared viewport; an Arc shares drawing and pointer geometry.
     pub fn update(&mut self, mut screen: Screen, pending: bool) {
         let viewport = |screen: &Screen| {
@@ -683,7 +696,10 @@ impl AppState {
             return None;
         }
         match event {
-            Event::Exported(message) => self.message(&message),
+            Event::Exported(message) => {
+                self.export_feedback = Some(StatusMessage::new(Severity::Info, &message));
+                self.dirty = true;
+            }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
                 self.abort_guard();
@@ -2467,19 +2483,20 @@ impl AppState {
             return None;
         }
         let view = self.screen.view.as_ref()?;
+        let content = layout.content();
         if view.generation != layout.document_generation
-            || view.width != layout.area.width
-            || view.height != layout.content_height()
+            || view.width != content.width
+            || view.height != content.height
         {
             self.message("View pending; retry selection when ready");
             return None;
         }
         let x = x
-            .saturating_sub(layout.area.x)
-            .min(layout.area.width.saturating_sub(1));
+            .saturating_sub(content.x)
+            .min(content.width.saturating_sub(1));
         let y = y
-            .saturating_sub(layout.area.y + 1)
-            .min(layout.content_height().saturating_sub(1));
+            .saturating_sub(content.y)
+            .min(content.height.saturating_sub(1));
         let column = view.left + u64::from(x);
         let caret = match view.rows.get(usize::from(y)) {
             Some(row) if matches!(gesture, PointerGesture::Select(..)) => row.grapheme_at(column),
@@ -2535,16 +2552,17 @@ impl AppState {
         {
             return None;
         }
-        let vertical = if capture.y <= layout.area.y {
+        let content = layout.content();
+        let vertical = if capture.y < content.y {
             -1
-        } else if capture.y >= layout.area.y + 1 + layout.content_height() {
+        } else if capture.y >= content.bottom() {
             1
         } else {
             0
         };
-        let horizontal = if capture.x < layout.area.x {
+        let horizontal = if capture.x < content.x {
             -4
-        } else if capture.x >= layout.area.right() {
+        } else if capture.x >= content.right() {
             4
         } else {
             0
@@ -2907,7 +2925,7 @@ mod tests {
     #[test]
     fn outside_picker_dismissal_requires_current_capture() {
         let mut app = AppState::new();
-        app.focus = Some(Control::WorkspaceSettings);
+        app.focus = Some(Control::Menu);
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         assert!(matches!(
@@ -2941,7 +2959,7 @@ mod tests {
             Some(Intent::CancelPicker)
         ));
         assert!(app.modal.is_none());
-        assert_eq!(app.focus, Some(Control::WorkspaceSettings));
+        assert_eq!(app.focus, Some(Control::Menu));
     }
 
     /// Field paste is asynchronous, ordered with typing/submit, revocable, and cannot leak to text.
@@ -3195,7 +3213,7 @@ mod tests {
             generation: 1,
             press: 1,
             x: 0,
-            y: 1,
+            y: layout.content().y,
             click: false,
         });
         assert!(app.tick(Duration::from_millis(50), &layout).is_none());
@@ -3371,7 +3389,7 @@ mod settings_guard_tests {
                 .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                 .collect()
         };
-        assert!(row(1).contains("first text while settings load"));
+        assert!(row(2).contains("first text while settings load"));
         assert!(row(23).contains("Use defaults for this session"));
         assert!(row(23).contains("Preparing document"));
         assert!(app.input(Input::Command(Command::Quit), &layout).is_none());

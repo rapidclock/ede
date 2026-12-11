@@ -328,8 +328,8 @@ depend on terminal delivery. Legacy Ctrl+I is Tab, Ctrl+J and Ctrl+M are Enter,
 and byte 08 is Ctrl+H. A Backspace key must send DEL to work as Backspace on the
 legacy path. See [Cmd delivery](#cmd-delivery).
 
-Click **Settings** or press **F5**. **Menu → Settings → Settings** and keyboard focus
-also open it. Assigning F5 explicitly to another workspace command suppresses
+Press **F5** or open **Menu → Settings → Settings** with the mouse or keyboard.
+Assigning F5 explicitly to another workspace command suppresses
 the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 

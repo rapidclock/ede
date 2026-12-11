@@ -358,11 +358,14 @@ fn event_loop_impl(
         // A timer can submit a pasted path and close its dialog. Reconcile that
         // change before drawing or reading another key, just like input effects.
         reconcile_layout(area, app, &mut layout);
+        let content = layout.content();
         let geometry = (
-            area.width,
-            layout.content_height(),
+            content.width,
+            content.height,
             layout.document_generation,
-            layout.search_bounds().map_or(0, |window| window.height),
+            layout
+                .search_bounds()
+                .map_or(0, |window| content.bottom() - window.y),
         );
         if requested_geometry != Some(geometry) {
             if let Some(bridge) = editor.as_deref_mut() {
@@ -488,7 +491,7 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         if layout.area == area
-            && layout.content_height() == next.content_height()
+            && layout.content() == next.content()
             && layout.overlay.is_some() == next.overlay.is_some()
         {
             next.document_generation = layout.document_generation;
@@ -655,6 +658,9 @@ fn draw(
     rendered: &mut Option<u64>,
     last_draw: &mut Option<Duration>,
 ) -> io::Result<()> {
+    if layout.area.width >= 40 && layout.area.height >= 8 {
+        app.present_export_feedback();
+    }
     host.draw(app, layout)?;
     app.dirty = false;
     *rendered = Some(layout.generation);
@@ -1296,6 +1302,33 @@ mod tests {
         /// Nothing to clear on the fake renderer.
         fn clear(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Export feedback waits for a usable footer and survives intervening worker screens.
+    #[test]
+    fn export_feedback_reaches_the_first_supported_frame() {
+        for subsequent_status in ["Following | Incomplete capture", "Reloaded from disk"] {
+            let outcome = "Exported retained copy";
+            let mut host = Fake::new(vec![]);
+            let mut app = AppState::new();
+            let mut rendered = None;
+            let mut last_draw = None;
+            let small = LayoutSnapshot::new(Rect::new(0, 0, 39, 7), false, 1);
+            let ready = LayoutSnapshot::new(Rect::new(0, 0, 40, 8), false, 2);
+            let mut screen = app.screen.clone();
+            screen.message = subsequent_status.into();
+
+            app.event(crate::editor::Event::Exported(outcome.into()));
+            app.update(screen.clone(), false);
+            draw(&mut host, &mut app, &small, &mut rendered, &mut last_draw).unwrap();
+            app.update(screen.clone(), false);
+            draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), outcome);
+
+            app.update(screen, false);
+            draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), subsequent_status);
         }
     }
 
