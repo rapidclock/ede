@@ -188,3 +188,7 @@ fixture. It started the restore worker before corrupting the test object.
 The worker could read the valid bytes and produce no error. The test now
 writes the invalid bytes before starting restore. Its diagnostic path,
 recovery listing and successful retry assertions are unchanged.
+
+On `283b2f6`, [CI](https://github.com/rapidclock/ede/actions/runs/49007737049)
+passed on macOS and Ubuntu. The user approved finalizing Stage 4 as
+`0.2.0-stage4` for merge into `feat/sessions`.
