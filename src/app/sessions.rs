@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    editor::shared::SessionRow,
+    editor::shared::{MoveGate, MoveRequest, SessionRow},
     recovery::{Id, catalog::registry::Cursor},
 };
 
@@ -16,10 +16,90 @@ pub(crate) struct Dialog {
     pub(crate) previous: Vec<Option<Cursor>>,
     pub(crate) loading: bool,
     current: Option<Cursor>,
-    click: Option<(Id, u16, Instant)>,
+    pub(super) click: Option<(Id, u16, Instant)>,
+    pub(crate) moving: Option<Selection>,
+    pub(crate) pending: Option<Arc<MoveGate>>,
+    pub(crate) error: Option<String>,
+}
+
+/// Keep the original selection until success, even if a peer removes a row.
+#[derive(Clone, Debug)]
+pub(crate) struct Selection {
+    highlight: TabId,
+    tabs: Vec<TabId>,
 }
 
 impl AppState {
+    pub(super) fn open_move(&mut self, highlight: TabId) -> Option<Intent> {
+        self.screen.session.as_ref()?;
+        let tabs = self
+            .screen
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| {
+                if self.marked_tabs.is_empty() {
+                    *id == highlight
+                } else {
+                    self.marked_tabs.contains(id)
+                }
+            })
+            .collect();
+        self.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection { highlight, tabs }),
+            loading: true,
+            ..Default::default()
+        })));
+        self.focus = Some(Control::SessionList);
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::ListSessions(None)))
+    }
+
+    pub(super) fn cancel_move(&mut self) -> Option<Intent> {
+        let Some(Modal::Sessions(d)) = &self.modal else {
+            return None;
+        };
+        if d.pending.as_ref().is_some_and(|gate| !gate.dismiss()) {
+            return None;
+        }
+        let id = d.moving.as_ref()?.highlight;
+        let highlight = self
+            .screen
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.screen.tabs.first())
+            .map(|t| t.id);
+        self.modal = Some(Modal::Tabs(highlight));
+        self.focus = Some(Control::TabList);
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::DismissSessions))
+    }
+
+    pub(super) fn move_reply(&mut self, gate: &Arc<MoveGate>, result: Result<(), String>) {
+        let Some(Modal::Sessions(d)) = &mut self.modal else {
+            return;
+        };
+        if !d.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, gate)) {
+            return;
+        }
+        self.capture = None;
+        self.dirty = true;
+        if let Err(error) = result {
+            d.pending = None;
+            d.error = Some(error);
+            d.click = None;
+            self.focus = Some(Control::SessionList);
+        } else {
+            self.modal = None;
+            self.opener = None;
+            self.marked_tabs.clear();
+            self.focus = Some(Control::Content);
+        }
+    }
+
     pub(super) fn open_sessions(&mut self) -> Option<Intent> {
         self.screen.session.as_ref()?;
         self.opener = self.focus;
@@ -37,6 +117,14 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return;
         };
+        let rows = if dialog.moving.is_some() {
+            rows.iter()
+                .filter(|row| !self.screen.session.as_ref().is_some_and(|s| s.id == row.id))
+                .cloned()
+                .collect()
+        } else {
+            rows
+        };
         if !dialog.loading && dialog.rows == rows && dialog.next == next {
             return;
         }
@@ -49,10 +137,17 @@ impl AppState {
         } else {
             dialog.rows.get(dialog.highlight).map(|row| row.id)
         };
-        dialog.highlight = rows
-            .iter()
-            .position(|row| Some(row.id) == selected)
-            .unwrap_or_default();
+        let position = rows.iter().position(|row| Some(row.id) == selected);
+        if dialog.moving.is_some()
+            && !dialog.loading
+            && position.is_none()
+            && (selected.is_some() || dialog.error.is_some())
+        {
+            dialog.error = Some("Destination gone. Choose again.".into());
+            dialog.highlight = rows.len();
+        } else {
+            dialog.highlight = position.unwrap_or_default();
+        }
         dialog.rows = rows;
         dialog.next = next;
         dialog.loading = false;
@@ -66,7 +161,7 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return None;
         };
-        if dialog.loading {
+        if dialog.loading || dialog.pending.is_some() {
             return None;
         }
         dialog.highlight = dialog.rows.iter().position(|row| row.id == id)?;
@@ -81,6 +176,26 @@ impl AppState {
     }
 
     fn select_session(&mut self, id: Id) -> Option<Intent> {
+        if let Some(Modal::Sessions(d)) = &mut self.modal
+            && let Some(selection) = &d.moving
+        {
+            let row = d.rows.iter().find(|r| r.id == id)?;
+            let source = self.screen.session.as_ref()?;
+            let gate = Arc::new(MoveGate::default());
+            let request = MoveRequest {
+                source: (source.id, source.membership),
+                destination: (row.id, row.membership),
+                tabs: selection.tabs.clone(),
+                gate: gate.clone(),
+            };
+            d.pending = Some(gate);
+            d.error = None;
+            d.click = None;
+            self.capture = None;
+            self.dirty = true;
+            self.revoke_clipboard_target();
+            return Some(Intent::Editor(Action::MoveTabs(request)));
+        }
         self.modal = None;
         self.close_search();
         self.revoke_clipboard_target();
@@ -136,11 +251,12 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return None;
         };
-        if dialog.loading {
+        if dialog.loading || dialog.pending.is_some() {
             return None;
         }
         match command {
             Command::Move(movement, _) => {
+                dialog.error = None;
                 let rows = layout.list_rows() as isize;
                 let delta = match movement {
                     Movement::Up => -1,
@@ -160,7 +276,8 @@ impl AppState {
             Command::Activate | Command::Newline | Command::SelectRow => {
                 let row = dialog.rows.get(dialog.highlight).cloned();
                 match self.focus? {
-                    Control::SessionList | Control::SessionSwitch => {
+                    Control::TabListBack => return self.cancel_move(),
+                    Control::SessionList | Control::SessionSwitch | Control::MoveHere => {
                         return self.select_session(row?.id);
                     }
                     Control::SessionNew | Control::SessionRename => {
@@ -187,6 +304,7 @@ impl AppState {
                             dialog.current = dialog.previous.pop()?;
                         }
                         dialog.loading = true;
+                        dialog.error = None;
                         self.focus = Some(Control::SessionList);
                         self.dirty = true;
                         return Some(Intent::Editor(Action::ListSessions(dialog.current)));

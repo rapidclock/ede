@@ -12,6 +12,8 @@ use crate::recovery::{
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod movement;
+pub(crate) use movement::{MoveGate, MoveRequest};
 mod refresh_scratch;
 mod retained;
 mod save;
@@ -23,6 +25,7 @@ const POLL: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionRow {
     pub(crate) id: Id,
+    pub(crate) membership: u64,
     pub(crate) label: String,
     pub(crate) name: Option<String>,
     pub(crate) default: bool,
@@ -214,7 +217,12 @@ impl Coordinator {
         let Some(shared) = &mut self.shared else {
             return Ok(());
         };
-        let page = shared.profile.call(move |registry| registry.page(after))?;
+        let scope = shared.selected.as_ref().map(|s| s.id);
+        let (page, session) = shared.profile.call(move |registry| {
+            let session = registry.snapshot(scope, None)?.map(|v| v.session);
+            Ok((registry.page(after)?, session))
+        })?;
+        shared.selected = session;
         let next = (page.len() == crate::recovery::PAGE_ENTRIES)
             .then(|| page.last().expect("full page").cursor());
         let rows: Arc<_> = page.iter().map(session_row).collect();
@@ -286,6 +294,8 @@ impl Coordinator {
         let admission = (|| {
             // Preserve the old viewport and its work until capacity and authority both hold.
             if previous != Some(id) {
+                self.reconcile_departures(&view)?;
+                self.make_room_for_shared(&view)?;
                 for row in &view.tabs {
                     if self
                         .tabs
@@ -352,9 +362,15 @@ impl Coordinator {
                 .or_else(|| tabs.next())
                 .map(|tab| tab.id);
             let target = match saved_focus {
-                Some(None) => None,
-                Some(Some(id)) => self.state(id).map(|_| id).or(fallback),
-                None => fallback,
+                Some(Some(local))
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == local && tab.scope == Some(id)) =>
+                {
+                    Some(local)
+                }
+                _ => fallback,
             };
             if let Some(tab) = target {
                 self.switch_tab(tab)?;
@@ -428,6 +444,14 @@ impl Coordinator {
     }
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
+        if let Some(After::Close(id)) = after
+            && self
+                .tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.scope != self.session_scope())
+        {
+            return Err(Error::StaleRevision);
+        }
         let authority = if let Some(After::Close(id)) = after
             && let Some(tab) = self
                 .tabs
@@ -747,7 +771,8 @@ impl Coordinator {
         Ok(())
     }
 
-    fn reconcile_shared(&mut self, view: CatalogView) -> Result<(), Error> {
+    /// Retire closed rows and park relocated documents before reserving new slots.
+    fn reconcile_departures(&mut self, view: &CatalogView) -> Result<(), Error> {
         let session = view.session.id;
         let removed: Vec<_> = self
             .tabs
@@ -757,13 +782,66 @@ impl Coordinator {
                 (tab.scope == Some(session)
                     && !shared.claim
                     && !view.tabs.iter().any(|row| row.id == shared.row.id))
-                .then_some(tab.id)
+                .then_some((tab.id, shared.row.id))
             })
             .collect();
-        for id in removed {
-            self.remove_tab(id)?;
+        if !removed.is_empty() {
+            let ids: Vec<_> = removed.iter().map(|(_, id)| *id).collect();
+            let generation = view.generation;
+            let mut relocated = self
+                .shared
+                .as_ref()
+                .ok_or(Error::Closed)?
+                .profile
+                .call(move |r| r.relocated(generation, &ids))?;
+            let active = self.tab.screen.tab;
+            let local: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|t| t.scope == Some(session))
+                .map(|t| t.id)
+                .collect();
+            if active.is_some_and(|id| removed.iter().any(|(t, _)| *t == id)) {
+                let departing: Vec<_> = removed.iter().map(|(t, _)| *t).collect();
+                self.park_departing(&local, &departing);
+            }
+            for (id, stable) in removed {
+                if let Some(index) = relocated.iter().position(|t| t.id == stable) {
+                    let row = relocated.swap_remove(index);
+                    self.reconcile_existing(id, row)?;
+                } else {
+                    self.remove_tab(id)?;
+                }
+            }
             self.search.invalidate_documents();
         }
+        Ok(())
+    }
+
+    /// Private comparisons use local memory, but never exclude a shared member.
+    fn make_room_for_shared(&mut self, view: &CatalogView) -> Result<(), Error> {
+        let room = crate::TAB_LIMIT.saturating_sub(view.tabs.len());
+        let comparisons: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.scope == Some(view.session.id) && t.comparison_of.is_some())
+            .map(|t| t.id)
+            .collect();
+        for id in comparisons
+            .iter()
+            .take(comparisons.len().saturating_sub(room))
+        {
+            self.remove_tab(*id)?;
+            self.tab.screen.message =
+                "Closed the oldest saved-version comparison to open a shared tab".into();
+        }
+        Ok(())
+    }
+
+    fn reconcile_shared(&mut self, view: CatalogView) -> Result<(), Error> {
+        let session = view.session.id;
+        self.reconcile_departures(&view)?;
+        self.make_room_for_shared(&view)?;
         for row in view.tabs {
             let existing = self
                 .tabs
@@ -771,28 +849,8 @@ impl Coordinator {
                 .position(|tab| tab.shared.as_ref().is_some_and(|tab| tab.row.id == row.id));
             if let Some(index) = existing {
                 let id = self.tabs[index].id;
-                let current = self.tabs[index]
-                    .shared
-                    .as_ref()
-                    .expect("existing shared tab");
-                let content_changed = current.is_scratch() && current.content() != content_of(&row);
-                let membership_changed = current.row.membership != row.membership;
-                if !current.claim && (membership_changed || content_changed) {
-                    self.configure_shared_row(id, row, false)?;
-                }
+                self.reconcile_existing(id, row)?;
                 continue;
-            }
-            if self.tab_slots_used() == crate::TAB_LIMIT {
-                let evict = self
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.scope == Some(session) && tab.comparison_of.is_some())
-                    .map(|tab| tab.id);
-                if let Some(evict) = evict {
-                    self.remove_tab(evict)?;
-                    self.tab.screen.message =
-                        "Closed the oldest saved-version comparison to open a shared tab".into();
-                }
             }
             let path = match &row.kind {
                 TabKind::Named { path, .. } => Some(path.clone()),
@@ -801,9 +859,48 @@ impl Coordinator {
             let id = self.admit_tab(path)?;
             self.configure_shared_row(id, row, true)?;
         }
+        // Arrival order can differ from catalog order when a peer moves a parked tab.
+        let positions: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.scope == Some(session) && t.shared.is_some()).then_some(i))
+            .collect();
+        for (n, &i) in positions.iter().enumerate() {
+            let first = *positions[n..]
+                .iter()
+                .min_by_key(|&&j| self.tabs[j].shared.as_ref().unwrap().row.order)
+                .unwrap();
+            self.tabs.swap(i, first);
+        }
         if let Some(shared) = &mut self.shared {
             shared.generation = Some(view.generation);
             shared.selected = Some(view.session);
+        }
+        Ok(())
+    }
+
+    /// Keep the peer's private caret and history on a pure membership change.
+    fn reconcile_existing(&mut self, id: TabId, row: CatalogTab) -> Result<(), Error> {
+        let entry = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or(Error::Closed)?;
+        let current = entry.shared.as_mut().ok_or(Error::Closed)?;
+        if current.claim {
+            return Ok(());
+        }
+        let content_changed = current.is_scratch() && current.content() != content_of(&row);
+        let moved = current.row.membership != row.membership;
+        if moved || content_changed {
+            entry.scope = Some(row.session);
+            if current.loaded == Some(current.authority()) && current.row.kind == row.kind {
+                current.row = row;
+                current.loaded = Some(current.authority());
+            } else {
+                self.configure_shared_row(id, row, false)?;
+            }
         }
         Ok(())
     }
@@ -870,7 +967,16 @@ impl Coordinator {
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {
-                        self.reconcile_shared(view)?;
+                        match self.reconcile_shared(view) {
+                            Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                                self.shared
+                                    .as_mut()
+                                    .expect("observed profile")
+                                    .refresh_after_publication();
+                                return Ok(true);
+                            }
+                            result => result?,
+                        }
                         if let Some(after) =
                             self.shared.as_ref().and_then(|shared| shared.sessions_page)
                         {
@@ -984,6 +1090,7 @@ impl Coordinator {
 fn session_row(session: &Session) -> SessionRow {
     SessionRow {
         id: session.id,
+        membership: session.membership,
         label: session.label(),
         name: session.name.clone(),
         default: session.ordinal == 0,

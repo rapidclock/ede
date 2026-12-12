@@ -202,6 +202,27 @@ impl Registry {
         }))
     }
 
+    /// Distinguish a peer move from a close without loading every session into memory.
+    pub(crate) fn relocated(&self, generation: u64, ids: &[Id]) -> io::Result<Vec<Tab>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        if Reader::open(&path)?.generation != generation {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Session changed during refresh",
+            ));
+        }
+        let mut rows = Vec::new();
+        for row in Reader::open(&path)? {
+            if let Record::Tab(tab) = row?
+                && ids.contains(&tab.id)
+            {
+                rows.push(tab);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Return the session allocated by this generation, even after a later rename.
     pub(crate) fn created_at(&self, generation: u64) -> io::Result<Id> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
@@ -463,15 +484,18 @@ impl Registry {
             }
         };
         Ok(Update {
-            session: session.map(|session| SessionUpdate {
-                replaces: Some(session.id),
-                session,
-            }),
-            tab,
+            sessions: session
+                .into_iter()
+                .map(|session| SessionUpdate {
+                    replaces: Some(session.id),
+                    session,
+                })
+                .collect(),
+            tabs: tab.into_iter().collect(),
         })
     }
 
-    fn install_kind(
+    pub(super) fn install_kind(
         &self,
         kind: NewTab,
         generation: u64,

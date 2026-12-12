@@ -13,7 +13,7 @@ pub(super) enum CheckpointKind {
 /// A published object awaiting durability acknowledgement for this exact local revision.
 #[derive(Clone, Copy)]
 pub(super) struct PendingAcknowledgement {
-    tab: TabId,
+    pub(super) tab: TabId,
     authority: TabAuthority,
     mark: ContentMark,
     kind: CheckpointKind,

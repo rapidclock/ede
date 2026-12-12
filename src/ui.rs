@@ -72,6 +72,11 @@ pub(crate) enum Control {
     TabDivider,
     TabList,
     TabListRow(TabId),
+    TabMark(TabId),
+    TabAll,
+    TabClear,
+    TabMove,
+    MoveHere,
     TabListClose,
     TabListBack,
     TabListSwitch,
@@ -135,6 +140,7 @@ impl Control {
             Self::Content
             | Self::PathField
             | Self::Tab(_)
+            | Self::TabMark(_)
             | Self::TabListRow(_)
             | Self::SessionRow(_)
             | Self::PickerRow(_) => None,
@@ -177,6 +183,7 @@ impl Control {
             Self::Content
             | Self::PathField
             | Self::Tab(_)
+            | Self::TabMark(_)
             | Self::TabListRow(_)
             | Self::LanguageRow(_)
             | Self::PickerList
@@ -203,6 +210,10 @@ impl Control {
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
             Self::PaneOutside => "",
+            Self::TabAll => "Select All",
+            Self::TabClear => "Clear",
+            Self::TabMove => "Move",
+            Self::MoveHere => "Move Here",
             Self::TabListClose => "Close Selected Tab",
             Self::TabListBack => "Back",
             Self::TabListSwitch => "Switch",
@@ -407,9 +418,13 @@ impl LayoutSnapshot {
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
             Some(Modal::Tabs(tab)) => (7, tab.map_or(0, |tab| tab.0)),
-            Some(Modal::Sessions(dialog)) => {
-                (20, dialog.revision ^ ((dialog.highlight as u64) << 32))
-            }
+            Some(Modal::Sessions(dialog)) => (
+                20,
+                dialog.revision
+                    ^ ((dialog.highlight as u64) << 32)
+                    ^ (u64::from(dialog.pending.is_some()) << 62)
+                    ^ (u64::from(dialog.error.is_some()) << 63),
+            ),
             Some(Modal::SessionName { .. }) => (21, 0),
             Some(Modal::Recovery(dialog)) => (8, dialog.revision),
             Some(Modal::DiscardRecovery(dialog, _)) => (9, dialog.revision),
@@ -738,7 +753,9 @@ impl LayoutSnapshot {
                 result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
             }
             Some(Modal::Sessions(dialog)) => {
-                let rows = overlay.height.saturating_sub(3);
+                let moving = dialog.moving.is_some();
+                let notice = u16::from(dialog.error.is_some() || dialog.pending.is_some());
+                let rows = overlay.height.saturating_sub(3 + notice);
                 result.list_rows = rows;
                 result.add(
                     Control::SessionList,
@@ -747,7 +764,10 @@ impl LayoutSnapshot {
                 for (line, row) in dialog
                     .rows
                     .iter()
-                    .skip(list_start(dialog.highlight, rows))
+                    .skip(list_start(
+                        dialog.highlight.min(dialog.rows.len().saturating_sub(1)),
+                        rows,
+                    ))
                     .take(rows as usize)
                     .enumerate()
                 {
@@ -755,23 +775,38 @@ impl LayoutSnapshot {
                         Control::SessionRow(row.id),
                         Rect::new(
                             overlay.x + 1,
-                            overlay.y + 1 + line as u16,
+                            overlay.y + 1 + notice + line as u16,
                             overlay.width - 2,
                             1,
                         ),
                     );
                 }
                 for (control, start, width, available) in [
-                    (Control::SessionSwitch, 0, 8, !dialog.rows.is_empty()),
-                    (Control::SessionNew, 8, 5, true),
+                    (
+                        Control::MoveHere,
+                        0,
+                        11,
+                        moving
+                            && dialog.rows.get(dialog.highlight).is_some()
+                            && dialog.pending.is_none(),
+                    ),
+                    (Control::TabListBack, 12, 6, moving),
+                    (
+                        Control::SessionSwitch,
+                        0,
+                        8,
+                        !moving && !dialog.rows.is_empty(),
+                    ),
+                    (Control::SessionNew, 8, 5, !moving),
                     (
                         Control::SessionRename,
                         13,
                         8,
-                        dialog
-                            .rows
-                            .get(dialog.highlight)
-                            .is_some_and(|row| !row.default),
+                        !moving
+                            && dialog
+                                .rows
+                                .get(dialog.highlight)
+                                .is_some_and(|row| !row.default),
                     ),
                     (Control::SessionPrevious, 21, 6, !dialog.previous.is_empty()),
                     (Control::SessionNext, 27, 6, dialog.next.is_some()),
@@ -842,7 +877,7 @@ impl LayoutSnapshot {
                     .map(|control| control.label().width() as u16 + 3)
                     .sum();
                 let wrap = highlight.is_some() && buttons_width - 1 > overlay.width - 2;
-                let rows = overlay.height - 3 - u16::from(wrap);
+                let rows = overlay.height - 4 - u16::from(wrap);
                 result.list_rows = rows;
                 result.add(
                     Control::TabList,
@@ -857,11 +892,15 @@ impl LayoutSnapshot {
                     .enumerate()
                 {
                     result.add(
+                        Control::TabMark(tab.id),
+                        Rect::new(overlay.right() - 4, overlay.y + 1 + row as u16, 3, 1),
+                    );
+                    result.add(
                         Control::TabListRow(tab.id),
                         Rect::new(
                             overlay.x + 1,
                             overlay.y + 1 + row as u16,
-                            overlay.width - 2,
+                            overlay.width - 6,
                             1,
                         ),
                     );
@@ -878,6 +917,14 @@ impl LayoutSnapshot {
                         let width = control.label().width() as u16 + 2;
                         result.add(control, Rect::new(x, row, width, 1));
                         x += width + 1;
+                    }
+                    let row = y - 1 - u16::from(wrap);
+                    for (control, start, width) in [
+                        (Control::TabAll, 0, 12),
+                        (Control::TabClear, 13, 7),
+                        (Control::TabMove, 21, 6),
+                    ] {
+                        result.add(control, Rect::new(overlay.x + 1 + start, row, width, 1));
                     }
                 }
             }
@@ -1171,6 +1218,8 @@ impl LayoutSnapshot {
                 control,
                 Control::PickerRow(_)
                     | Control::TabListRow(_)
+                    | Control::TabMark(_)
+                    | Control::SessionRow(_)
                     | Control::RecoveryRow(_)
                     | Control::SearchSurface
                     | Control::Search(
@@ -1606,6 +1655,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Mode::Export => " Export Retained Copy (new path) ",
             },
             Some(Modal::Tabs(_)) => &tabs_title,
+            Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
             Some(Modal::Sessions(_)) => " Sessions ",
             Some(Modal::SessionName {
                 session: Some(_), ..
@@ -1630,7 +1680,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             None => " Help ",
         };
-        frame.render_widget(Block::default().title(title).borders(Borders::ALL), overlay);
+        let mut block = Block::default().title(title).borders(Borders::ALL);
+        if matches!(app.modal, Some(Modal::Tabs(_))) {
+            block = block.title_bottom(format!(" {} marked ", app.marked_tabs.len()));
+        }
+        frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
             render_actions(frame, app, layout, overlay, menu);
             return;
@@ -1674,6 +1728,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Sessions(dialog)) => {
                 if dialog.loading {
                     "Loading sessions…".into()
+                } else if let Some(error) = &dialog.error {
+                    safe(error)
+                } else if dialog.pending.is_some() {
+                    "Moving tabs…".into()
+                } else if dialog.moving.is_some() && dialog.rows.is_empty() {
+                    "No destination. Create a session.".into()
                 } else {
                     String::new()
                 }
@@ -2022,6 +2082,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 };
                 Some((text, focused))
             }
+            (Control::TabMark(id), _) => Some((
+                if app.marked_tabs.contains(&id) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                }
+                .to_owned(),
+                app.marked_tabs.contains(&id),
+            )),
             (Control::TabListRow(id), _) => {
                 app.screen.tabs.iter().find(|tab| tab.id == id).map(|tab| {
                     let highlighted =
