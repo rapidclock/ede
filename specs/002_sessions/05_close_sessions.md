@@ -223,8 +223,9 @@ approval before this stage is finalized.
 ## Validation record
 
 Branch `stage/sessions_close` started at `96e4707` on `feat/sessions`. The
-candidate reports `0.2.0-stage5.dev.1`. Finalizing `0.2.0-stage5` requires
-separate approval.
+candidate reported `0.2.0-stage5.dev.1`. With the human's approval the version
+was finalized as `0.2.0-stage5` (manifest and lockfile agree; `ede --version`
+prints `ede 0.2.0-stage5`).
 
 | Check | Evidence |
 | --- | --- |
@@ -247,5 +248,5 @@ waits for the new session name and for `working` to clear.
 Pending: live macOS Terminal and Ubuntu Ptyxis checks, a peer poll gated
 between catalog rename and directory sync, stream promotion during the plan, a
 local live or retained stream reaching commit unapproved (guarded first, so not
-reached by tests), an editor-level injected sync failure during close, and finalizing the
-version. All four amendments are approved.
+reached by tests), and an editor-level injected sync failure during close. All four amendments
+are approved.
