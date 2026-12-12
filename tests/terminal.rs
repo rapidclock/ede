@@ -494,6 +494,9 @@ fn search_window_compact_results_survive_resize() {
     process.expect("Match Whole Word off");
     process.send(b"\t");
     process.expect(">Find:");
+    // The compact page already contains matches 2 and 3. Wait for the expanded
+    // page before pressing, since a page change invalidates a held click.
+    process.expect("1:1 apple");
     process.click_label("3:1 apple", 1);
     process.expect_status("Ln 3, Col 1");
     process.resize(40, 8);
@@ -1882,6 +1885,7 @@ impl PtyChild {
     }
 
     /// Wait for actual displayed text; cursor positioning can split words in the raw stream.
+    #[track_caller]
     fn expect(&mut self, text: &str) {
         self.expect_with_timeout(text, TIMEOUT);
     }
@@ -1907,6 +1911,7 @@ impl PtyChild {
         }
     }
     /// Larger fixture preparation and long-line seeks have separately measured deadlines.
+    #[track_caller]
     fn expect_with_timeout(&mut self, text: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1923,6 +1928,7 @@ impl PtyChild {
         }
     }
     /// Wait until an overlay is actually dismissed before sending a dependent key.
+    #[track_caller]
     fn expect_absent(&mut self, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -1986,6 +1992,7 @@ impl PtyChild {
     }
 
     /// Assert feedback appears in the status row rather than matching the empty document label.
+    #[track_caller]
     fn expect_status(&mut self, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2010,6 +2017,7 @@ impl PtyChild {
     }
 
     /// A resize can draw the new chrome before its document view becomes ready.
+    #[track_caller]
     fn expect_visible_cursor(&mut self, position: (u16, u16)) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2029,6 +2037,7 @@ impl PtyChild {
     }
 
     /// Wait for the bracketed tab and its active terminal attributes.
+    #[track_caller]
     fn expect_active_tab(&mut self, label: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2060,6 +2069,7 @@ impl PtyChild {
     }
 
     /// Locate a visible label in one-based terminal coordinates.
+    #[track_caller]
     fn label_position(&mut self, label: &str) -> (usize, usize) {
         self.expect(label);
         self.parser
@@ -2076,6 +2086,7 @@ impl PtyChild {
     }
 
     /// Send complete SGR button presses over a visible label.
+    #[track_caller]
     fn click_label(&mut self, label: &str, count: usize) {
         let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");

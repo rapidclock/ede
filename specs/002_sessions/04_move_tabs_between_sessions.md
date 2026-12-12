@@ -171,3 +171,14 @@ both transferred rows. UTM repeated a key during fixture setup, so the scratch
 was reset to a single `x` before these checks.
 
 [PR #32](https://github.com/rapidclock/ede/pull/32) targets `feat/sessions`.
+
+The [draft check](https://github.com/rapidclock/ede/actions/runs/49005753250)
+passed on `fa2457a`. The [ready macOS job](https://github.com/rapidclock/ede/actions/runs/49006063658/job/150733820604)
+then timed out on line 2 of the compact Find resize test. In an isolated
+copy, holding the expanded results until after mouse-down and releasing
+them before mouse-up reproduced the failure. The old page already showed
+matches 2 and 3. Loading match 1 invalidated the held click. The test now
+waits for match 1 before clicking match 3. It passed with the delayed page
+and in 20 consecutive focused runs. The editor's stale-click protection
+and test timeouts are unchanged. Terminal wait helpers now report the
+calling test line so repeated assertions can be distinguished.
