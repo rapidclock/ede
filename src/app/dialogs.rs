@@ -574,6 +574,38 @@ impl AppState {
         None
     }
 
+    pub(super) fn toggle_mark(&mut self, id: TabId) {
+        if self.screen.tabs.iter().any(|t| t.id == id) {
+            if !self.marked_tabs.insert(id) {
+                self.marked_tabs.remove(&id);
+            }
+            self.focus = Some(Control::TabList);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn tab_label_click(
+        &mut self,
+        id: TabId,
+        line: u16,
+        layout: &LayoutSnapshot,
+    ) -> Option<Intent> {
+        let Some(Modal::Tabs(highlight)) = &mut self.modal else {
+            return None;
+        };
+        let now = Instant::now();
+        let double = self.tab_click.is_some_and(|(old, row, at)| {
+            old == id && row == line && now.duration_since(at) <= CLICK_INTERVAL
+        });
+        self.tab_click = (!double).then_some((id, line, now));
+        *highlight = Some(id);
+        self.focus = Some(Control::TabList);
+        self.dirty = true;
+        double
+            .then(|| self.tabs_command(Command::Activate, layout))
+            .flatten()
+    }
+
     pub(super) fn tabs_command(
         &mut self,
         command: Command,
@@ -634,6 +666,16 @@ impl AppState {
                     return None;
                 }
                 let action = match target {
+                    Control::TabAll | Control::TabClear => {
+                        self.marked_tabs.clear();
+                        if target == Control::TabAll {
+                            self.marked_tabs
+                                .extend(self.screen.tabs.iter().map(|tab| tab.id));
+                        }
+                        self.dirty = true;
+                        return None;
+                    }
+                    Control::TabMove => return self.open_move(id),
                     Control::TabList | Control::TabListSwitch => Action::Switch(id),
                     Control::TabListClose => Action::Guard(After::Close(id)),
                     Control::TabListDetails => {
@@ -666,6 +708,15 @@ impl AppState {
             }
             return true;
         }
+        if matches!(self.modal, Some(Modal::Sessions(_))) {
+            for _ in 0..3 {
+                self.sessions_command(
+                    Command::Move(if up { Movement::Up } else { Movement::Down }, false),
+                    layout,
+                );
+            }
+            return true;
+        }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             for _ in 0..3 {
                 self.tabs_command(
@@ -687,11 +738,6 @@ impl AppState {
                 dialog.highlight = row;
                 dialog.revision = dialog.revision.wrapping_add(1);
                 self.focus = Some(Control::RecoveryList);
-                self.dirty = true;
-            }
-            (Some(Modal::Tabs(selected)), Control::TabListRow(tab)) => {
-                *selected = Some(tab);
-                self.focus = Some(Control::TabList);
                 self.dirty = true;
             }
             _ => return false,

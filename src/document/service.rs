@@ -241,6 +241,8 @@ pub struct DocumentInfo {
     pub lines: u64,
     /// Supplied save destination, separate from its display label.
     pub path: Option<PathBuf>,
+    /// Semantic content identity, preserved by Undo and storage compaction.
+    pub content_id: u64,
     /// Current retained undo descriptor identifier.
     pub history: u64,
     /// Oldest retained undo descriptor identifier.
@@ -1218,17 +1220,7 @@ fn execute(
                 .ok_or(Error::Closed)?
                 .document;
             match request {
-                Request::Info(_) => Ok(Response::Info(DocumentInfo {
-                    revision: document.revision(),
-                    dirty: document.is_dirty(),
-                    len: document.current.root.entry.bytes,
-                    lines: document.current.root.entry.lines + 1,
-                    path: document.path().map(PathBuf::from),
-                    history: document.history.cursor,
-                    history_begin: document.history.begin,
-                    compaction_pending: document.requires_compaction()?,
-                    file_observation: document.file_observation(),
-                })),
+                Request::Info(_) => Ok(Response::Info(document.info()?)),
                 Request::Snapshot(_) => Ok(Response::Snapshot(document.snapshot()?)),
                 Request::BackgroundSnapshot(_) => {
                     Ok(Response::Snapshot(document.background_snapshot()?))

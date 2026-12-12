@@ -269,6 +269,7 @@ pub(crate) enum Action {
     },
     ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
     DismissSessions,
+    MoveTabs(shared::MoveRequest),
     SelectSession(crate::recovery::Id),
     NewSession(String),
     RenameSession(crate::recovery::Id, Option<String>, String),
@@ -344,6 +345,7 @@ impl Action {
                             | Self::New
                             | Self::Open(_)
                             | Self::OpenSavedVersion(_)
+                            | Self::MoveTabs(_)
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
                             | Self::FocusConflictTab(_)
@@ -363,6 +365,7 @@ impl Action {
                 request.query.literal.capacity() + request.replacement.capacity()
             }
             Self::Insert(text) => text.capacity(),
+            Self::MoveTabs(request) => request.tabs.capacity() * size_of::<TabId>(),
             Self::NewSession(name) => name.capacity(),
             Self::RenameSession(_, previous, name) => {
                 previous.as_ref().map_or(0, String::capacity) + name.capacity()
@@ -385,10 +388,12 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 /// UI-facing asynchronous control event, kept separate from the replaceable screen slot.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    MoveWaiting(Arc<shared::MoveGate>, String),
+    Moved(Arc<shared::MoveGate>, Result<(), String>),
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
-    QuitTabs(u64, Vec<TabId>),
+    QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
     NeedSaveAs(u64, TabId),
     NeedGuardSaveAs(u64, After, TabId),
@@ -1667,6 +1672,14 @@ impl Coordinator {
             }
             return Ok(());
         }
+        if let Action::MoveTabs(request) = &action {
+            let result = self.move_tabs(request);
+            self.event(Event::Moved(
+                request.gate.clone(),
+                result.map_err(|e| e.to_string()),
+            ));
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -1779,6 +1792,7 @@ impl Coordinator {
                     self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
+            Action::MoveTabs(_) => unreachable!("handled before edit reconciliation"),
             Action::ListSessions(after) => self.list_sessions(after)?,
             Action::DismissSessions => self.dismiss_sessions(),
             Action::SelectSession(id) => self.attach_session(Some(id))?,

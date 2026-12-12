@@ -587,3 +587,158 @@ fn ordinal_overflow_preserves_the_catalog() {
     assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+/// M3. Hold real peer authority after selection, then publish different bytes before retry.
+#[test]
+fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
+    use super::registry::{MoveBatch, MoveItem, NewTab, TabAuthority, TabChange, Work};
+    use crate::recovery::profile::{transact, transact_tab};
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut owner = Registry::open(options.clone()).unwrap();
+    let mut peer = Registry::open(options.clone()).unwrap();
+    let source = owner.page(None).unwrap()[0].id;
+    let generation = transact(
+        &mut owner,
+        Change::Create {
+            name: String::new(),
+        },
+    )
+    .unwrap();
+    let destination = owner.created_at(generation).unwrap();
+    let named = transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: source,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(fixture.path().join("file")),
+        },
+    )
+    .unwrap();
+    let object = owner
+        .writer()
+        .prepare(None, &Cancellation::default())
+        .unwrap();
+    let scratch = transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: source,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Scratch(object, View::default()),
+        },
+    )
+    .unwrap();
+    let at = TabAuthority::from(&scratch);
+    let batch = |base| {
+        Change::Move(MoveBatch {
+            source: (source, scratch.membership),
+            destination: (destination, generation),
+            items: vec![
+                MoveItem {
+                    at: TabAuthority::from(&named),
+                    base: None,
+                    checkpoint: None,
+                },
+                MoveItem {
+                    at,
+                    base: Some(base),
+                    checkpoint: None,
+                },
+            ],
+        })
+    };
+    let before = || fs::read(options.root.join("catalog")).unwrap();
+    let original = before();
+    let request = Id::fresh().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let gate = barrier.clone();
+        let owner = &mut owner;
+        let pending = scope.spawn(move || {
+            let selected = batch(scratch.membership);
+            gate.wait();
+            gate.wait();
+            owner.change(request, selected)
+        });
+        peer.claim(at, Some(scratch.membership), Work::Dirty)
+            .unwrap();
+        barrier.wait();
+        barrier.wait();
+        assert!(
+            pending.join().unwrap().is_err(),
+            "peer work must reject the entire move"
+        );
+    });
+    assert_eq!(before(), original);
+    let reservation = Id::fresh().unwrap();
+    peer.reserve_save_as(
+        at,
+        Some(scratch.membership),
+        reservation,
+        fixture.path().join("copy"),
+    )
+    .unwrap();
+    peer.release(at, Work::Dirty).unwrap();
+    assert!(
+        owner.change(request, batch(scratch.membership)).is_err(),
+        "Save As reservation must block a move"
+    );
+    peer.release(at, Work::Transition(reservation)).unwrap();
+    let checkpoint = peer
+        .writer()
+        .prepare(None, &Cancellation::default())
+        .unwrap();
+    let latest = transact(
+        &mut peer,
+        Change::Tab(TabChange::Checkpoint {
+            at,
+            base: scratch.membership,
+            object: Some(checkpoint),
+            view: View::default(),
+        }),
+    )
+    .unwrap();
+    let published = before();
+    assert!(
+        owner.change(request, batch(scratch.membership)).is_err(),
+        "stale checkpoint must reject the batch"
+    );
+    assert_eq!(before(), published);
+    for before_rename in [true, false] {
+        let mut interrupted = Registry::open(Options {
+            faults: Some(Arc::new(InterruptPublication {
+                before_rename,
+                renamed: AtomicBool::new(false),
+            })),
+            ..options.clone()
+        })
+        .unwrap();
+        let result = interrupted.change(request, batch(latest));
+        if before_rename {
+            assert!(result.is_err());
+            assert_eq!(before(), published);
+        } else {
+            assert!(matches!(result.unwrap(), ChangeStatus::Uncertain { .. }));
+            let committed = interrupted.resolve(request).unwrap();
+            assert_eq!(committed, latest + 1);
+            assert!(
+                matches!(interrupted.change(request,batch(latest)).unwrap(), ChangeStatus::Committed(value) if value==committed)
+            );
+        }
+    }
+    assert!(
+        peer.snapshot(Some(source), None)
+            .unwrap()
+            .unwrap()
+            .tabs
+            .is_empty()
+    );
+    let view = peer.snapshot(Some(destination), None).unwrap().unwrap();
+    assert_eq!(
+        view.tabs.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [named.id, scratch.id]
+    );
+    assert_eq!(view.session.focus, Some(named.id));
+    assert!(matches!(view.tabs[1].kind,TabKind::Scratch{content,..} if content==latest));
+    assert!(peer.claim(at, Some(latest), Work::Dirty).is_err());
+}

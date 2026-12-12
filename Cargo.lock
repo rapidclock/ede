@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "ede"
-version = "0.2.0-stage3"
+version = "0.2.0-stage4"
 dependencies = [
  "base64",
  "cc",

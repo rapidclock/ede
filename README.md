@@ -106,6 +106,19 @@ details for the active tab. Dividers separate tabs in the strip, where reverse
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
+In **Tabs**, press Space or click a checkbox to mark a tab. **Select All** and
+**Clear** include rows outside the visible list. Enter or a double-click on a
+label opens that tab. **Move** transfers the marked tabs, or just the highlighted
+tab if none are marked. Choose another session and press Enter, double-click
+its name, or click **Move Here**. Escape, **Back**, and an outside click return
+to the list with your marks intact.
+
+Moved tabs appear at the end of the destination in their original order.
+You stay in the source session. Switch sessions to resume editing with your
+selection and Undo history intact. Moving a file leaves unsaved changes in this
+window until you save. A full destination, duplicate path, live stream, private
+comparison, or unresolved work in another window can block the entire move.
+
 **Find** and **Find & Replace** open at the bottom right of the editor with
 matches above the form. **Settings → Editor → Find match rows** controls the
 list height in both windows, from 1 to 10 rows (default 3). Short terminals can

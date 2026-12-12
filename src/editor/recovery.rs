@@ -1899,17 +1899,21 @@ pub(super) mod tests {
             worker.retention.as_ref().unwrap().quitting.is_none()
         });
         shutdown(first);
+        // coordinator() submits the first restore before it returns. Corrupt the
+        // published object before that reader can observe the original bytes.
+        let options = recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..recovery::Options::default()
+        };
+        let (entry, path) = {
+            let store = recovery::Store::open(options.clone()).unwrap();
+            let entry = store.page(None).unwrap().remove(0);
+            let path = store.object_path(&entry);
+            std::fs::write(&path, b"\xffbad").unwrap();
+            (entry, path)
+        };
         let (mut worker, events) = coordinator(root.path(), None);
-        let (entry, path) = worker
-            .tab
-            .scratch
-            .as_ref()
-            .unwrap()
-            .restore
-            .as_ref()
-            .unwrap()
-            .clone();
-        std::fs::write(&path, b"\xffbad").unwrap();
         finish_opens(&mut worker);
         let diagnostics: Vec<_> = events.try_iter().collect();
         assert!(diagnostics.iter().any(|event| matches!(event, Event::OpenFailed(message) if message.contains(&*path.to_string_lossy()))), "failed restore lost object path: {diagnostics:?}");
@@ -1942,12 +1946,7 @@ pub(super) mod tests {
             worker.retention.as_ref().unwrap().quitting.is_none()
         });
         shutdown(worker);
-        let store = recovery::Store::open(recovery::Options {
-            root: root.path().join("state"),
-            reserve_bytes: 0,
-            ..recovery::Options::default()
-        })
-        .unwrap();
+        let store = recovery::Store::open(options).unwrap();
         let restored = store.page(None).unwrap();
         assert_eq!(
             restored

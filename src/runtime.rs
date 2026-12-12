@@ -619,6 +619,10 @@ fn effect(
                 if matches!(action, Action::CancelActiveOpen(Some(_))) {
                     editor.cancel();
                 }
+                let move_gate = match &action {
+                    Action::MoveTabs(request) => Some(request.gate.clone()),
+                    _ => None,
+                };
                 if editor.submit(action) {
                     if find {
                         app.expect_find_focus(editor.sequence());
@@ -641,7 +645,11 @@ fn effect(
                     let message = "Busy: input rejected; retry when ready";
                     // Keep rejection visible even when a pending worker immediately
                     // replaces the status row with its next ordinary completion.
-                    app.event(crate::editor::Event::Failure(message.into()));
+                    if let Some(gate) = move_gate {
+                        app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else {
+                        app.event(crate::editor::Event::Failure(message.into()));
+                    }
                     app.notify(StatusMessage::new(Severity::Warning, message));
                 }
             } else if matches!(action, Action::Guard(After::Quit)) {

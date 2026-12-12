@@ -124,7 +124,11 @@ pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<(
     Ok(())
 }
 
-fn transact_request(registry: &mut Registry, request: Id, change: Change) -> io::Result<u64> {
+pub(crate) fn transact_request(
+    registry: &mut Registry,
+    request: Id,
+    change: Change,
+) -> io::Result<u64> {
     if let Some(pending) = registry.pending() {
         if pending == request {
             return registry.resolve(request);

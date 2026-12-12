@@ -261,6 +261,8 @@ pub(crate) struct AppState {
     opener: Option<Control>,
     capture: Option<Capture>,
     editor_clicks: EditorClicks,
+    pub(crate) marked_tabs: std::collections::HashSet<TabId>,
+    tab_click: Option<(TabId, u16, Instant)>,
     pointer_press: u64,
     paste: Option<(Cancellation, PasteTarget)>,
     launch_directory: PathBuf,
@@ -272,7 +274,8 @@ pub(crate) struct AppState {
     conflict_copy: Option<NamedConflict>,
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
-    quit_remaining: Option<VecDeque<TabId>>,
+    quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
+    quit_target: Option<(TabId, Arc<str>)>,
     guard_busy: bool,
     pub switching: Option<u64>,
     guarded_path: Option<After>,
@@ -321,6 +324,8 @@ impl AppState {
             opener: None,
             capture: None,
             editor_clicks: EditorClicks::default(),
+            marked_tabs: Default::default(),
+            tab_click: None,
             pointer_press: 0,
             paste: None,
             launch_directory: PathBuf::new(),
@@ -333,6 +338,7 @@ impl AppState {
             guard_focus: None,
             guard_return: None,
             quit_remaining: None,
+            quit_target: None,
             guard_busy: false,
             switching: None,
             guarded_path: None,
@@ -696,6 +702,23 @@ impl AppState {
             });
         self.notify(StatusMessage::new(Severity::Info, message));
         self.sync_search_selection(&screen.search.rows);
+        if !self
+            .screen
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .eq(screen.tabs.iter().map(|t| t.id))
+        {
+            self.marked_tabs
+                .retain(|id| screen.tabs.iter().any(|t| t.id == *id));
+            self.tab_click = None;
+            if let Some(Modal::Sessions(dialog)) = &mut self.modal
+                && dialog.moving.is_some()
+            {
+                dialog.click = None;
+                self.capture = None;
+            }
+        }
         self.screen = screen;
         self.sync_find_focus();
         self.pending = pending;
@@ -709,6 +732,18 @@ impl AppState {
         }
         match event {
             Event::ProfileUnavailable(message) => self.message(&message),
+            Event::MoveWaiting(gate, error) => {
+                if let Some(Modal::Sessions(dialog)) = &mut self.modal
+                    && dialog
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(p, &gate))
+                {
+                    dialog.error = Some(error);
+                    self.dirty = true;
+                }
+            }
+            Event::Moved(gate, result) => self.move_reply(&gate, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
@@ -761,6 +796,13 @@ impl AppState {
                 }
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
+            Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) => {
+                if let Some(Modal::Sessions(d)) = &mut self.modal {
+                    d.loading = false;
+                    d.error = Some(message);
+                    self.dirty = true;
+                }
+            }
             Event::Failure(message) => {
                 let guarded = self.guard_request.is_some();
                 self.abort_guard();
@@ -946,7 +988,8 @@ impl AppState {
         }
     }
     fn next_quit_tab(&mut self) -> Option<Intent> {
-        let next = self.quit_remaining.as_mut()?.pop_front();
+        self.quit_target = self.quit_remaining.as_mut()?.pop_front();
+        let next = self.quit_target.as_ref().map(|(tab, _)| *tab);
         self.modal = None;
         self.dirty = true;
         Some(next.map_or(Intent::Quit, |tab| {
@@ -959,6 +1002,7 @@ impl AppState {
         self.guarded_path = None;
         self.save_dialog = None;
         self.quit_remaining = None;
+        self.quit_target = None;
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
@@ -1028,9 +1072,14 @@ impl AppState {
         self.screen
             .tabs
             .iter()
-            .find(|summary| Some(summary.id) == tab)?
-            .path_hint
-            .as_deref()
+            .find(|summary| Some(summary.id) == tab)
+            .and_then(|summary| summary.path_hint.as_deref())
+            .or_else(|| {
+                self.quit_target
+                    .as_ref()
+                    .filter(|(id, _)| Some(*id) == tab)
+                    .map(|(_, label)| label.as_ref())
+            })
     }
     /// Route one input to the owning modal, control, or text surface.
     pub fn receiving_paste_tab(&self) -> Option<TabId> {
@@ -1054,6 +1103,10 @@ impl AppState {
 
     fn input_inner(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         if !matches!(input, Input::Pointer(_)) {
+            self.tab_click = None;
+            if let Some(Modal::Sessions(dialog)) = &mut self.modal {
+                dialog.click = None;
+            }
             self.reset_editor_clicks();
             if let Some(Modal::Open(picker)) = &mut self.modal {
                 picker.reset_click();
@@ -1090,6 +1143,13 @@ impl AppState {
             Input::Key(key) => self.key(key, layout),
             Input::Command(command) => self.command(command, layout),
             Input::Text(text) => {
+                if text == " "
+                    && layout.overlay.is_some()
+                    && let Some(Modal::Tabs(Some(id))) = self.modal
+                {
+                    self.toggle_mark(id);
+                    return None;
+                }
                 if self.search_field_focused() {
                     self.edit_field(FieldEdit::Text(text));
                     return Some(self.search_field_changed());
@@ -1477,6 +1537,9 @@ impl AppState {
             self.field_submit = None;
             self.search_submit_field = None;
             self.save_dialog = None;
+            if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) {
+                return self.cancel_move();
+            }
             if self.return_to_parent() {
                 return None;
             }
@@ -1920,6 +1983,8 @@ impl AppState {
             }
             Command::Sessions => self.open_sessions(),
             Command::Tabs => {
+                self.marked_tabs.clear();
+                self.tab_click = None;
                 self.opener = self.focus;
                 self.help = false;
                 self.modal = Some(Modal::Tabs(
@@ -2161,6 +2226,34 @@ impl AppState {
                 .hit(mouse.column, mouse.row)
                 .filter(|control| *control != Control::TabDivider)
         };
+        if !matches!(mouse.kind, MouseEventKind::Moved) {
+            let left = matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            );
+            let valid = left
+                && match mouse.kind {
+                    MouseEventKind::Up(_) => self.capture.is_some_and(|c| {
+                        hit == Some(c.control) && c.generation == layout.generation
+                    }),
+                    _ => self.capture.is_none(),
+                };
+            if !valid
+                || self.tab_click.is_some_and(|(id, line, _)| {
+                    hit != Some(Control::TabListRow(id)) || mouse.row != line
+                })
+            {
+                self.tab_click = None;
+            }
+            if let Some(Modal::Sessions(dialog)) = &mut self.modal
+                && (!valid
+                    || dialog.click.is_some_and(|(id, line, _)| {
+                        hit != Some(Control::SessionRow(id)) || mouse.row != line
+                    }))
+            {
+                dialog.click = None;
+            }
+        }
         let editor_click = hit == Some(Control::Content)
             && mouse.modifiers.is_empty()
             && self.ready()
@@ -2341,6 +2434,9 @@ impl AppState {
                     matches!(
                         capture.control,
                         Control::PickerRow(_)
+                            | Control::TabListRow(_)
+                            | Control::TabMark(_)
+                            | Control::SessionRow(_)
                             | Control::MenuItem(_)
                             | Control::MenuCategory(_)
                             | Control::PaneOutside
@@ -2436,6 +2532,13 @@ impl AppState {
                                 usize::from(area.width),
                             );
                             return self.picker_edit(picker::FieldEdit::Click(offset));
+                        }
+                        if let Control::TabListRow(id) = capture.control {
+                            return self.tab_label_click(id, mouse.row, layout);
+                        }
+                        if let Control::TabMark(id) = capture.control {
+                            self.toggle_mark(id);
+                            return None;
                         }
                         if self.dialog_click(capture.control) {
                             return None;

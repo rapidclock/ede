@@ -494,6 +494,9 @@ fn search_window_compact_results_survive_resize() {
     process.expect("Match Whole Word off");
     process.send(b"\t");
     process.expect(">Find:");
+    // The compact page already contains matches 2 and 3. Wait for the expanded
+    // page before pressing, since a page change invalidates a held click.
+    process.expect("1:1 apple");
     process.click_label("3:1 apple", 1);
     process.expect_status("Ln 3, Col 1");
     process.resize(40, 8);
@@ -1882,6 +1885,7 @@ impl PtyChild {
     }
 
     /// Wait for actual displayed text; cursor positioning can split words in the raw stream.
+    #[track_caller]
     fn expect(&mut self, text: &str) {
         self.expect_with_timeout(text, TIMEOUT);
     }
@@ -1907,6 +1911,7 @@ impl PtyChild {
         }
     }
     /// Larger fixture preparation and long-line seeks have separately measured deadlines.
+    #[track_caller]
     fn expect_with_timeout(&mut self, text: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1923,6 +1928,7 @@ impl PtyChild {
         }
     }
     /// Wait until an overlay is actually dismissed before sending a dependent key.
+    #[track_caller]
     fn expect_absent(&mut self, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -1986,6 +1992,7 @@ impl PtyChild {
     }
 
     /// Assert feedback appears in the status row rather than matching the empty document label.
+    #[track_caller]
     fn expect_status(&mut self, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2010,6 +2017,7 @@ impl PtyChild {
     }
 
     /// A resize can draw the new chrome before its document view becomes ready.
+    #[track_caller]
     fn expect_visible_cursor(&mut self, position: (u16, u16)) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2029,6 +2037,7 @@ impl PtyChild {
     }
 
     /// Wait for the bracketed tab and its active terminal attributes.
+    #[track_caller]
     fn expect_active_tab(&mut self, label: &str) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -2060,6 +2069,7 @@ impl PtyChild {
     }
 
     /// Locate a visible label in one-based terminal coordinates.
+    #[track_caller]
     fn label_position(&mut self, label: &str) -> (usize, usize) {
         self.expect(label);
         self.parser
@@ -2076,6 +2086,7 @@ impl PtyChild {
     }
 
     /// Send complete SGR button presses over a visible label.
+    #[track_caller]
     fn click_label(&mut self, label: &str, count: usize) {
         let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
@@ -6774,4 +6785,312 @@ fn picker_mismatched_release_interrupts_double_click() {
     process.expect_absent("Open file");
     process.send(b"\x11");
     assert!(process.wait().success());
+}
+
+/// M1/M2: A compact chooser preserves marks and moves the actual edited document.
+#[test]
+fn move_tabs_compact_cancel_and_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.resize(40, 8);
+    editor.click_label("Sessions", 1);
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Planning\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"carry");
+    editor.expect_body("carry", TIMEOUT);
+    editor.click_label("[Tabs]", 1);
+    editor.expect("[Select All]");
+    editor.send(b" ");
+    editor.expect("1 marked");
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    editor.expect("default");
+    editor.send(b"\x1b");
+    editor.expect("1 marked");
+    editor.click_label("[Clear]", 1);
+    editor.expect("0 marked");
+    editor.click_label("[ ]", 1);
+    editor.expect("1 marked");
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    editor.click_label("default", 2);
+    editor.expect_status("No open tabs");
+    editor.choose_session("default");
+    editor.expect_body("carry", TIMEOUT);
+    editor.send(b"\x1a");
+    editor.expect_absent("carry");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+}
+
+/// M2. A peer parks its source view before a mixed move and observes only published bytes.
+#[test]
+fn move_tabs_mixed_peer_save_and_relaunch() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let file = directory.path().join("notes.txt");
+    let other = directory.path().join("stay.txt");
+    std::fs::write(&file, b"\xef\xbb\xbfbase\r\n").unwrap();
+    std::fs::write(&other, b"stays here").unwrap();
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut editor =
+        PtyChild::editor_with_state(Some("xterm-256color"), [&file, &other], Some(&profile));
+    editor.expect_body("base", TIMEOUT);
+    editor.expect_status("Ready");
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    peer.choose_session("Session 1");
+    peer.expect_body("base", TIMEOUT);
+    peer.expect_status("Ready");
+    peer.expect_absent("…");
+    peer.expect_absent("↓");
+    peer.expect_visible_cursor((2, 0));
+    peer.send(b"\x1b[C");
+    peer.expect_status("Col 2");
+    peer.expect_absent("↓");
+    peer.choose_session("default");
+    peer.expect_status("No open tabs");
+    editor.send(b"\x1b[200~local \x1b[201~");
+    editor.expect_body("local base", TIMEOUT);
+    editor.send(b"\x0e");
+    editor.expect_active_tab("Untitled 1");
+    editor.expect_status("Ready");
+    editor.send(b"scratch contents");
+    editor.expect_body("scratch contents", TIMEOUT);
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Select All]", 1);
+    editor.expect("3 marked");
+    editor.send(b"\x1b[A ");
+    editor.expect("2 marked");
+    editor.click_label("[Move]", 1);
+    editor.click_label("[Move Here]", 1);
+    editor.expect_body("stays here", TIMEOUT);
+    editor.expect_absent("notes.txt");
+    peer.expect("notes.txt");
+    peer.send(b"\x1b[19~");
+    peer.expect_body("base", TIMEOUT);
+    peer.expect_status("Col 2");
+    peer.expect_absent("local base");
+    peer.send(b"\x1b[19~");
+    peer.expect_body("scratch contents", TIMEOUT);
+    editor.choose_session("default");
+    editor.expect_body("local base", TIMEOUT);
+    assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfbase\r\n");
+    editor.send(b"\x1a");
+    editor.expect_body("base", TIMEOUT);
+    editor.expect_absent("local base");
+    editor.send(b"saved ");
+    editor.expect_body("saved base", TIMEOUT);
+    editor.send(b"\x13");
+    editor.expect_status("Saved");
+    assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfsaved base\r\n");
+    for window in [&mut editor, &mut peer] {
+        window.send(b"\x11");
+        assert!(window.wait().success());
+    }
+    let mut reopened = launch();
+    reopened.expect("notes.txt");
+    reopened.expect_status("Ready");
+    reopened.expect_absent("…");
+    reopened.expect_absent("↓");
+    reopened.click_label("notes.txt", 1);
+    reopened.expect_body("saved base", TIMEOUT);
+    reopened.send(b"\x1b[19~");
+    reopened.expect_body("scratch contents", TIMEOUT);
+    reopened.choose_session("Session 1");
+    reopened.expect_body("stays here", TIMEOUT);
+    reopened.expect_absent("notes.txt");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+}
+
+/// M1/M3. Off-screen marks and the original edits survive a whole-batch rejection.
+#[test]
+fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let file = directory.path().join("overlap.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let launch = || PtyChild::editor_with_state(Some("xterm-256color"), [&file], Some(&profile));
+    let mut first = launch();
+    first.expect_body("original", TIMEOUT);
+    let mut editor = launch();
+    editor.expect_body("original", TIMEOUT);
+    editor.expect_status("Ready");
+    editor.send(&[0x0e; 4]);
+    editor.expect_active_tab("Untitled 4");
+    editor.send(b"keep this");
+    editor.expect_body("keep this", TIMEOUT);
+    editor.resize(40, 8);
+    editor.click_label("[Tabs]", 1);
+    editor.expect("0 marked");
+    editor.send(b"\t\t\t\t\t\r");
+    editor.expect("5 marked");
+    editor.send(b"\t\r");
+    editor.expect("0 marked");
+    editor.click_label("[Select All]", 1);
+    editor.expect("5 marked");
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    editor.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
+    editor.expect("5 marked");
+    editor.resize(80, 24);
+    editor.expect("overlap.txt");
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    editor.click_label("[Back]", 1);
+    editor.expect("5 marked");
+    editor.send(b"\x1b[Z\r");
+    editor.expect("[Move Here]");
+    editor.send(b"\x1b[B\r");
+    editor.expect("Path already open in destination");
+    editor.click_label("[Back]", 1);
+    editor.expect("5 marked");
+    editor.send(b"\x1b");
+    editor.expect_body("keep this", TIMEOUT);
+    for window in [&mut editor, &mut first] {
+        window.send(b"\x11");
+        assert!(window.wait().success());
+    }
+}
+
+/// M2. The last moved dirty file remains guarded even when the active session is empty.
+#[test]
+fn move_tabs_quit_guards_only_parked_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("parked.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), [&file]);
+    editor.expect_body("original", TIMEOUT);
+    editor.expect_status("Ready");
+    editor.send(b"unsaved ");
+    editor.expect_body("unsaved original", TIMEOUT);
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    editor.send(b"\r");
+    editor.expect_status("No open tabs");
+    editor.send(b"\x11");
+    editor.expect_quit_confirmation("parked.txt");
+    editor.send(b"\r");
+    editor.expect_absent("Unsaved changes");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    editor.send(b"\x11");
+    editor.expect_quit_confirmation("parked.txt");
+    editor.click_label("[Save]", 1);
+    assert!(editor.wait().success());
+    assert_eq!(std::fs::read(&file).unwrap(), b"unsaved original");
+}
+
+/// M1. An incomplete intervening gesture breaks double-click continuity.
+#[test]
+fn move_tabs_stale_double_click_cannot_transfer() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let mut editor = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    editor.expect_status("No open tabs");
+    for name in [b"Blue\r".as_slice(), b"Red\r"] {
+        editor.click_label("Sessions", 1);
+        editor.click_label("[New]", 1);
+        editor.expect("New session");
+        editor.send(name);
+        editor.expect_absent("New session");
+        editor.expect_status("No open tabs");
+    }
+    editor.new_scratch();
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Move]", 1);
+    editor.expect("[Move Here]");
+    let (y, x) = editor.label_position("default");
+    let (other_y, other_x) = editor.label_position("Blue");
+    let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+    let mismatch = format!("\x1b[<0;{x};{y}M\x1b[<0;{other_x};{other_y}m");
+    editor.send(format!("{click}{mismatch}{click}\t").as_bytes());
+    editor.expect(">Move Here<");
+    editor.send(b"\x1b");
+    editor.expect("0 marked");
+    editor.send(b"\x1b");
+    editor.expect_absent("0 marked");
+    editor.expect_status("Ready");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+}
+
+/// M3. A live producer blocks the move until its contents become an editable scratch.
+#[test]
+fn move_tabs_requires_completed_stdin() {
+    let (mut editor, mut producer) = piped_editor_with_options(&["--safe-config", "--"], None);
+    producer.write_all(b"stdin body").unwrap();
+    editor.expect_body("stdin body", TIMEOUT);
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Move]", 1);
+    editor.click_label("[Move Here]", 1);
+    editor.expect("Cannot move a live stream");
+    editor.click_label("[Back]", 1);
+    editor.expect("0 marked");
+    editor.send(b"\x1b");
+    editor.expect_absent("0 marked");
+    drop(producer);
+    editor.expect_status("Editable scratch");
+    editor.click_label("Tabs", 1);
+    editor.click_label("[Move]", 1);
+    editor.click_label("[Move Here]", 1);
+    editor.expect_status("No open tabs");
+    editor.choose_session("default");
+    editor.expect_body("stdin body", TIMEOUT);
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+}
+
+/// M3. A private comparison stays in its window, even when included in a batch.
+#[test]
+fn move_tabs_private_comparison_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("test.txt");
+    std::fs::write(&file, b"base").unwrap();
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), [&file]);
+    editor.expect_status("Ready");
+    editor.send(b"private ");
+    editor.expect_body("private base", TIMEOUT);
+    std::fs::write(&file, b"published").unwrap();
+    editor.send(b"\x13");
+    editor.click_label("[Open Saved Version]", 1);
+    editor.expect_body("published", TIMEOUT);
+    editor.expect_status("Ready");
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Move]", 1);
+    editor.click_label("[Move Here]", 1);
+    editor.expect("Cannot move a private comparison");
+    editor.click_label("[Back]", 1);
+    editor.expect("0 marked");
+    editor.send(b"\x1b");
+    editor.expect_absent("0 marked");
+    editor.send(b"\x1b[18~");
+    editor.expect_body("private base", TIMEOUT);
+    editor.send(b"\x11");
+    editor.expect_quit_confirmation("test.txt");
+    editor.click_label("[Discard]", 1);
+    assert!(editor.wait().success());
 }

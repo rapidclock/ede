@@ -15,6 +15,8 @@ use std::{
 use unicase::UniCase;
 
 mod maintenance;
+mod movement;
+pub(crate) use movement::{MoveBatch, MoveItem};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -29,8 +31,8 @@ pub(crate) struct Registry {
     instance: Id,
     lease: File,
     uncertain: Option<Id>,
-    published_tab: Option<(Id, Tab)>,
-    obsolete_object: Option<(Id, Id)>,
+    published_tabs: Option<(Id, Vec<Tab>)>,
+    obsolete_objects: Vec<(Id, Id)>,
     protected_receipt: Option<Id>,
     state: work::State,
 }
@@ -50,6 +52,7 @@ pub(crate) enum Change {
         name: String,
     },
     Tab(TabChange),
+    Move(MoveBatch),
 }
 
 /// A post-rename failure keeps the original request and its local work alive.
@@ -102,8 +105,8 @@ impl Registry {
             instance,
             lease,
             uncertain: None,
-            published_tab: None,
-            obsolete_object: None,
+            published_tabs: None,
+            obsolete_objects: Vec::new(),
             protected_receipt: None,
             state: work::State::default(),
         })
@@ -167,23 +170,21 @@ impl Registry {
         let generation = next_generation(generation)?;
         let update = match change {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
+            Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             change => Update {
-                session: Some(prepare_session(&path, generation, change)?),
-                tab: None,
+                sessions: vec![prepare_session(&path, generation, change)?],
+                tabs: vec![],
             },
         };
-        let obsolete = if let Some(id) = update.tab.as_ref().and_then(|tab| tab.replaces) {
-            maintenance::object_for(&path, id)?.filter(|object| {
-                update
-                    .tab
-                    .as_ref()
-                    .and_then(|tab| tab.replacement.as_ref())
-                    .and_then(maintenance::object_of)
-                    != Some(*object)
-            })
-        } else {
-            None
-        };
+        let mut obsolete = Vec::new();
+        for tab in &update.tabs {
+            if let Some(id) = tab.replaces
+                && let Some(object) = maintenance::object_for(&path, id)?
+                && tab.replacement.as_ref().and_then(maintenance::object_of) != Some(object)
+            {
+                obsolete.push(object);
+            }
+        }
         let receipt = Receipt {
             instance: self.instance,
             request,
@@ -200,49 +201,35 @@ impl Registry {
             },
             Ok(Record::Session(old)) => Some(Ok(Record::Session(
                 update
-                    .session
-                    .as_ref()
-                    .filter(|session| session.replaces == Some(old.id))
-                    .map_or(old, |session| session.session.clone()),
+                    .sessions
+                    .iter()
+                    .find(|s| s.replaces == Some(old.id))
+                    .map_or(old, |s| s.session.clone()),
             ))),
-            Ok(Record::Tab(old))
-                if update
-                    .tab
-                    .as_ref()
-                    .is_some_and(|tab| tab.replaces == Some(old.id)) =>
-            {
-                update
-                    .tab
-                    .as_ref()
-                    .and_then(|tab| tab.replacement.clone())
-                    .map(|tab| Ok(Record::Tab(tab)))
-            }
+            Ok(Record::Tab(old)) if update.tabs.iter().any(|t| t.replaces == Some(old.id)) => None,
             row => Some(row),
         });
+        // Append replacements after their owning sessions, including moves to newer sessions.
         let created = update
-            .session
-            .as_ref()
-            .filter(|session| session.replaces.is_none())
-            .map(|session| Ok(Record::Session(session.session.clone())));
-        let added_tab = update
-            .tab
-            .as_ref()
-            .filter(|tab| tab.replaces.is_none())
-            .and_then(|tab| tab.replacement.clone())
-            .map(|tab| Ok(Record::Tab(tab)));
+            .sessions
+            .iter()
+            .filter(|s| s.replaces.is_none())
+            .map(|s| Ok(Record::Session(s.session.clone())));
+        let published: Vec<_> = update
+            .tabs
+            .iter()
+            .filter_map(|t| t.replacement.clone())
+            .collect();
         let rows = rows
             .chain(created)
-            .chain(added_tab)
+            .chain(published.iter().cloned().map(|t| Ok(Record::Tab(t))))
             .chain([Ok(Record::Receipt(receipt))]);
         let outcome = publish(&self.options, generation, rows)?;
-        self.published_tab = update
-            .tab
-            .and_then(|update| update.replacement)
-            .map(|tab| (request, tab));
-        self.obsolete_object = obsolete;
+        self.published_tabs = Some((request, published));
+        self.obsolete_objects = obsolete;
         match outcome {
             Publication::Confirmed => {
-                if let Some(object) = self.obsolete_object.take() {
+                for object in self.obsolete_objects.drain(..) {
                     let _ = maintenance::reclaim(&self.options, &path, object);
                 }
                 Ok(ChangeStatus::Committed(generation))
@@ -276,7 +263,7 @@ impl Registry {
             .ok_or_else(|| invalid("Session publication receipt is missing"))?;
         self.uncertain = None;
         self.protected_receipt = None;
-        if let Some(object) = self.obsolete_object.take() {
+        for object in self.obsolete_objects.drain(..) {
             let _ = maintenance::reclaim(&self.options, &path, object);
         }
         Ok(receipt.generation)
@@ -284,10 +271,17 @@ impl Registry {
 
     /// Take the exact row built by this publication, even if a peer has already advanced it.
     pub(crate) fn published_tab(&self, request: Id) -> io::Result<Tab> {
-        self.published_tab
+        self.published_rows(request)?
+            .first()
+            .cloned()
+            .ok_or_else(|| invalid("Missing acknowledged tab"))
+    }
+
+    pub(crate) fn published_rows(&self, request: Id) -> io::Result<&[Tab]> {
+        self.published_tabs
             .as_ref()
             .filter(|(published, _)| *published == request)
-            .map(|(_, tab)| tab.clone())
+            .map(|(_, tabs)| tabs.as_slice())
             .ok_or_else(|| invalid("Missing acknowledged tab publication"))
     }
 
@@ -334,8 +328,8 @@ struct SessionUpdate {
 }
 
 struct Update {
-    session: Option<SessionUpdate>,
-    tab: Option<TabUpdate>,
+    sessions: Vec<SessionUpdate>,
+    tabs: Vec<TabUpdate>,
 }
 
 struct TabUpdate {
@@ -351,7 +345,9 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             expected_name,
             name,
         } => (Some(id), expected_name, name),
-        Change::Tab(_) => unreachable!("tab mutations have their own preparation"),
+        Change::Tab(_) | Change::Move(_) => {
+            unreachable!("tab mutations have their own preparation")
+        }
     };
     let name = name.trim().to_owned();
     let name = if name.is_empty() {
