@@ -193,7 +193,14 @@ passed on macOS 27.2.1 arm64 and Ubuntu 26.10 arm64 in UTM with Rust 1.100.0
 on `4319d45`. The updated guard and list checks are exercised by the draft's
 normal workspace suite. [First draft macOS CI](https://github.com/rapidclock/ede/actions/runs/48923809543)
 The independent legacy executable check also passed against an unmodified
-Ede 0.1.8 binary on macOS.
+Ede 0.1.8 binary on both platforms.
+
+The first ready-for-review run exposed a terminal capacity test that clicked
+while tabs were still restoring. The test now waits for the peer to load the
+last tab, verifies automatic fallback when that tab closes, and then reuses
+the slot. An Ubuntu clipboard case exposed a missed initial OSC 52 write
+under scheduler load. Its backpressure timer now starts when the first
+nonblocking write needs to retry. [Initial ready-for-review CI](https://github.com/rapidclock/ede/actions/runs/48925736224)
 
 On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
 windows confirmed a shared tab, a clean peer's named-file refresh, exact

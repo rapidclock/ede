@@ -356,15 +356,19 @@ impl TerminalSession<UnixTerminal> {
         if let Some(outcome) = tmux::copy(transfer, &interrupted) {
             return outcome;
         }
-        let mut deadline = Instant::now() + Duration::from_millis(25);
+        let admission_wait = Duration::from_millis(25);
+        let mut deadline = None;
         let mut finish_by = None;
         let mut started = false;
         self.write_clipboard(
             |send| send_osc52(&transfer.spool, send),
             |remaining| {
-                while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                loop {
                     if terminating() || (!started && interrupted()) {
                         return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(io::ErrorKind::TimedOut.into());
                     }
                     let result = if started {
                         tty.write(remaining)
@@ -380,13 +384,21 @@ impl TerminalSession<UnixTerminal> {
                             started = true;
                             let now = Instant::now();
                             let finish_by = *finish_by.get_or_insert(now + Duration::from_secs(10));
-                            deadline = (now + Duration::from_secs(1)).min(finish_by);
+                            deadline = Some((now + Duration::from_secs(1)).min(finish_by));
                             return Ok(count);
                         }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            deadline.get_or_insert_with(|| Instant::now() + admission_wait);
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            // Give the first nonblocking write a chance even if encoding or
+                            // scheduling took longer than the tty backpressure budget.
+                            let until =
+                                *deadline.get_or_insert_with(|| Instant::now() + admission_wait);
                             let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
-                            let interval = wait.min(Duration::from_millis(25));
+                            let interval = until
+                                .saturating_duration_since(Instant::now())
+                                .min(admission_wait);
                             let timeout =
                                 PollTimeout::try_from(interval).unwrap_or(PollTimeout::ZERO);
                             match poll(&mut fd, timeout) {
@@ -397,7 +409,6 @@ impl TerminalSession<UnixTerminal> {
                         result => return result,
                     }
                 }
-                Err(io::Error::from(io::ErrorKind::TimedOut))
             },
         )
     }

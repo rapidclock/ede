@@ -3594,12 +3594,15 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     peer.send(b"\x0e");
     peer.expect("64 open tabs");
     peer.send(b"\x1b");
+    peer.expect_absent("Details");
+    peer.send(b"\x1b[18~");
+    peer.expect_active_tab("Untitled 64");
+    peer.expect_status("Ready");
     first.send(b"\x17");
     first.expect("Unsaved changes");
     first.send(b"\t\t\r");
     first.expect_active_tab("Untitled 63");
-    // Reattach to take a fresh snapshot after the peer's removal.
-    peer.choose_session("default");
+    peer.expect_active_tab("Untitled 63");
     peer.send(b"\x0e");
     peer.expect_status("Ready");
     peer.expect_active_tab("Untitled 65");
