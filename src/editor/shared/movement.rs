@@ -78,9 +78,9 @@ impl Coordinator {
                 checkpoint: None,
             };
             let changed = attached.is_scratch()
-                && !attached.acknowledged.is_some_and(|ack| {
-                    ack.document == mark.document && ack.history == mark.history
-                });
+                && !attached
+                    .acknowledged
+                    .is_some_and(|ack| ack.same_content(mark));
             let snapshot = if changed {
                 let snapshot = self.snapshot_of(mark.document)?;
                 if snapshot.revision() != mark.revision {
@@ -340,5 +340,71 @@ mod tests {
         assert_eq!(ids[62], last.id);
         local.switch_tab(tab).unwrap();
         assert_eq!(contents(&mut local), "mine");
+    }
+
+    /// Compact can reuse a descriptor index after Undo followed by a divergent edit.
+    #[test]
+    fn move_tabs_checkpoints_new_branch_after_compaction() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let mut peer = Registry::open(options).unwrap();
+        let switch = |peer: &Registry, local: &mut Coordinator, source: usize| {
+            let sessions = peer.page(None).unwrap();
+            let dest = 1 - source;
+            local
+                .move_tabs(&MoveRequest {
+                    source: (sessions[source].id, sessions[source].membership),
+                    destination: (sessions[dest].id, sessions[dest].membership),
+                    gate: Arc::default(),
+                    tabs: vec![id],
+                })
+                .unwrap();
+            local.attach_session(Some(sessions[dest].id)).unwrap();
+        };
+        local.action(Action::Insert("A".into())).unwrap();
+        local.action(Action::Insert("B".into())).unwrap();
+        switch(&peer, &mut local, 1);
+        local.action(Action::Command(Command::Undo)).unwrap();
+        local.action(Action::Insert("C".into())).unwrap();
+        let document = local.document().unwrap();
+        local.call(Request::Compact(document)).unwrap();
+        local.refresh().unwrap();
+        assert_eq!(contents(&mut local), "AC");
+        local.poll_checkpoints().unwrap();
+        let before = peer.snapshot(None, None).unwrap().unwrap().tabs.remove(0);
+        assert!(
+            peer.claim(
+                TabAuthority::from(&before),
+                None,
+                Work::Transition(Id::fresh().unwrap())
+            )
+            .is_err(),
+            "compaction must not release dirty authority"
+        );
+        switch(&peer, &mut local, 0);
+        let dest = peer.page(None).unwrap()[1].id;
+        let tab = peer
+            .snapshot(Some(dest), None)
+            .unwrap()
+            .unwrap()
+            .tabs
+            .remove(0);
+        let TabKind::Scratch { content, .. } = tab.kind else {
+            panic!()
+        };
+        let (f, _) = peer.pin_scratch(TabAuthority::from(&tab), content).unwrap();
+        assert_eq!(
+            std::io::read_to_string(f).unwrap(),
+            "AC",
+            "second move failed to checkpoint newest branch"
+        );
     }
 }

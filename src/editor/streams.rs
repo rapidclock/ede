@@ -373,6 +373,7 @@ impl Coordinator {
             len,
             lines: snapshot.line_count(),
             path: state.screen.path.clone(),
+            content_id: 0,
             history: 0,
             history_begin: 0,
             compaction_pending: false,

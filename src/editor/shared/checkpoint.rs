@@ -98,9 +98,9 @@ impl Coordinator {
                 }
                 let clean = if attached.is_scratch() {
                     let mark = self.shared_mark(tab.id)?;
-                    attached.acknowledged.is_some_and(|ack| {
-                        ack.document == mark.document && ack.history == mark.history
-                    })
+                    attached
+                        .acknowledged
+                        .is_some_and(|ack| ack.same_content(mark))
                 } else {
                     !state.screen.modified
                 };

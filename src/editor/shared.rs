@@ -44,9 +44,16 @@ pub(super) struct AttachedTab {
 #[derive(Clone, Copy)]
 struct ContentMark {
     document: DocumentId,
-    history: u64,
+    content_id: u64,
     revision: document::Revision,
     view: SavedView,
+}
+
+impl ContentMark {
+    /// A descriptor index can be reused when compaction renumbers an edited Undo branch.
+    fn same_content(self, other: Self) -> bool {
+        self.document == other.document && self.content_id == other.content_id
+    }
 }
 
 /// A prepared document can only install if the exact row is still current.
@@ -573,7 +580,7 @@ impl Coordinator {
         let info = state.info.as_ref()?;
         Some(ContentMark {
             document: state.screen.document?,
-            history: info.history,
+            content_id: info.content_id,
             revision: info.revision,
             view: SavedView {
                 caret: state.screen.position.caret,
