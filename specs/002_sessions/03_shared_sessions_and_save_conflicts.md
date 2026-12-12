@@ -207,6 +207,9 @@ platforms and [draft CI passed](https://github.com/rapidclock/ede/actions/runs/4
 The [macOS rerun](https://github.com/rapidclock/ede/actions/runs/48939880729/job/150521982143)
 showed a settings test clicking the old compact coordinates after resizing.
 It now waits for the full Clipboard sidebar label before locating the field.
+The [64-tab fixture](https://github.com/rapidclock/ede/actions/runs/48940402536)
+showed “Waiting to load” after five seconds on macOS. Restoring the last
+queued tab now has a separate 60-second deadline before checking its status.
 
 On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
 windows confirmed a shared tab, a clean peer's named-file refresh, exact

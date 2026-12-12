@@ -3599,6 +3599,8 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     peer.expect_absent("Details");
     peer.send(b"\x1b[18~");
     peer.expect_active_tab("Untitled 64");
+    // The last tab can still be queued behind 63 recovery reads on a busy runner.
+    peer.expect_with_timeout("Ready", Duration::from_secs(60));
     peer.expect_status("Ready");
     first.send(b"\x17");
     first.expect("Unsaved changes");
