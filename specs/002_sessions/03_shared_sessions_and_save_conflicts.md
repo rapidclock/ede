@@ -176,6 +176,11 @@ catalog and legacy upgrade on `feat/sessions`. The user approved completing
 the Stage 2 runtime prerequisites on this branch. The candidate binary
 reported `ede 0.2.0-stage3.dev.1` on both platforms. [PR #31](https://github.com/rapidclock/ede/pull/31)
 
+On `42e0c78`, [draft CI](https://github.com/rapidclock/ede/actions/runs/48940832384)
+and [ready-for-review CI](https://github.com/rapidclock/ede/actions/runs/48941143827)
+passed, including the Ubuntu constrained-memory checks. The user approved
+finalizing Stage 3 as `0.2.0-stage3` for merge into `feat/sessions`.
+
 | Check | Evidence |
 | --- | --- |
 | C1 | Two-process tests verified shared membership, the 64-tab limit and slot reuse, independent Quit, and relaunch. A two-window terminal test covers creating and renaming from the compact Sessions pane, live peer list updates, and returning to parked edits. |
