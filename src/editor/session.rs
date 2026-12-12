@@ -1,5 +1,6 @@
 //! Tab ownership and asynchronous file, save, and close coordination.
 
+use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
 mod conflicts;
 use conflicts::Reopen;
@@ -85,7 +86,7 @@ pub(super) struct TabState {
     pub(super) watch: Watch,
     pub(super) view_retry: Option<std::time::Instant>,
     reopen: Option<Reopen>,
-    pending_shared_save: Option<super::shared::PendingSave>,
+    pending_shared_save: Option<PendingSave>,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
@@ -122,7 +123,7 @@ pub(super) struct RunningSave {
     pub job: Job,
     request: u64,
     pub(super) intent: SaveIntent,
-    reservation: Option<super::shared::SaveReservation>,
+    reservation: Option<SaveReservation>,
 }
 
 pub(super) struct WaitingGuard {
@@ -1153,30 +1154,7 @@ impl Coordinator {
                 });
             let mut reservation = None;
             let result = self.snapshot_of(document).and_then(|snapshot| {
-                if let Some(pending) = self
-                    .state_mut(intent.tab)
-                    .and_then(|state| state.pending_shared_save.take())
-                {
-                    if let Some(path) = pending.confirmed_copy.as_ref() {
-                        if let Err(error) =
-                            self.confirm_shared_save_as(intent.tab, pending.reservation, path)
-                        {
-                            self.state_mut(intent.tab)
-                                .expect("pending source tab")
-                                .pending_shared_save = Some(pending);
-                            return Err(error);
-                        }
-                    } else if intent.destination.is_some() {
-                        self.release_shared_save(pending.reservation)?;
-                    } else {
-                        self.state_mut(intent.tab)
-                            .expect("pending source tab")
-                            .pending_shared_save = Some(pending);
-                        return Err(Error::SaveAsRequired(
-                            "an earlier Save As needs acknowledgement",
-                        ));
-                    }
-                }
+                self.settle_pending_save(intent.tab, intent.destination.is_some())?;
                 reservation = self.admit_shared_save(
                     intent.tab,
                     intent
@@ -1216,15 +1194,16 @@ impl Coordinator {
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
-                    if let Some(reservation) = reservation {
-                        self.release_shared_save(reservation)?;
-                    }
+                    let release = reservation.and_then(|reservation| {
+                        self.release_finished_save(intent.tab, reservation).err()
+                    });
                     self.saves.retain(|next| next.tab != intent.tab);
                     self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
                     self.report_save(
                         intent.tab,
                         SaveResult::Failed,
-                        format!("Save failed: {error}. Use Save As (F4)."),
+                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
+                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
                     );
                 }
             }
@@ -1246,6 +1225,50 @@ impl Coordinator {
             state.screen.message.clone_from(&message);
         }
         self.event(Event::Saved(id, result, message));
+    }
+
+    /// Keep the exact reservation until its cleanup or membership acknowledgement succeeds.
+    fn settle_pending_save(&mut self, id: TabId, acknowledge_uncertain: bool) -> Result<(), Error> {
+        let Some(pending) = self
+            .state_mut(id)
+            .and_then(|state| state.pending_shared_save.take())
+        else {
+            return Ok(());
+        };
+        let result = match &pending.settlement {
+            SaveSettlement::ConfirmedCopy(path) => {
+                self.confirm_shared_save_as(id, pending.reservation, path)
+            }
+            SaveSettlement::UncertainFile if !acknowledge_uncertain => Err(Error::SaveAsRequired(
+                "an earlier Save As needs acknowledgement",
+            )),
+            SaveSettlement::Release | SaveSettlement::UncertainFile => {
+                self.release_shared_save(pending.reservation)
+            }
+        };
+        if result.is_err()
+            && let Some(state) = self.state_mut(id)
+        {
+            state.pending_shared_save = Some(pending);
+        }
+        result
+    }
+
+    fn release_finished_save(
+        &mut self,
+        id: TabId,
+        reservation: SaveReservation,
+    ) -> Result<(), Error> {
+        let result = self.release_shared_save(reservation);
+        if result.is_err()
+            && let Some(state) = self.state_mut(id)
+        {
+            state.pending_shared_save = Some(PendingSave {
+                reservation,
+                settlement: SaveSettlement::Release,
+            });
+        }
+        result
     }
 
     /// Apply the exact saved point and pathname only to the originating document.
@@ -1343,18 +1366,21 @@ impl Coordinator {
                     );
                     if let Some(state) = self.state_mut(id) {
                         state.uncertain = Some(completion.job);
-                        state.pending_shared_save = Some(super::shared::PendingSave {
+                        state.pending_shared_save = Some(PendingSave {
                             reservation,
-                            confirmed_copy: Some(path),
+                            settlement: SaveSettlement::ConfirmedCopy(path),
                         });
                     }
                 }
             } else if result != SaveResult::Uncertain {
-                self.release_shared_save(reservation)?;
+                if let Err(error) = self.release_finished_save(id, reservation) {
+                    result = SaveResult::Failed;
+                    message.push_str(&format!(". Save As reservation release pending: {error}"));
+                }
             } else if let Some(state) = self.state_mut(id) {
-                state.pending_shared_save = Some(super::shared::PendingSave {
+                state.pending_shared_save = Some(PendingSave {
                     reservation,
-                    confirmed_copy: None,
+                    settlement: SaveSettlement::UncertainFile,
                 });
             }
         }
@@ -1398,6 +1424,7 @@ impl Coordinator {
 
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
+        self.capture_shared_close(Some(after))?;
         self.waiting_guard = None;
         self.stream_guard = None;
         let streams: Vec<_> = self
@@ -1538,22 +1565,9 @@ impl Coordinator {
         {
             self.event(Event::Uncertain(sequence, after, job));
         } else {
-            if let Some(pending) = self
-                .state_mut(id)
-                .and_then(|state| state.pending_shared_save.take())
-            {
-                let settled = if let Some(path) = pending.confirmed_copy.as_ref() {
-                    self.confirm_shared_save_as(id, pending.reservation, path)
-                } else {
-                    self.release_shared_save(pending.reservation)
-                };
-                if let Err(error) = settled {
-                    if let Some(state) = self.state_mut(id) {
-                        state.pending_shared_save = Some(pending);
-                    }
-                    self.event(Event::Failure(format!("Could not settle Save As: {error}")));
-                    return;
-                }
+            if let Err(error) = self.settle_pending_save(id, true) {
+                self.event(Event::Failure(format!("Could not settle Save As: {error}")));
+                return;
             }
             if matches!(after, After::Close(_))
                 && let Some(conflict) = self.shared_conflict_target(id)

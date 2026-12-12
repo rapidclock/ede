@@ -268,6 +268,7 @@ pub(crate) enum Action {
         previous: bool,
     },
     ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
+    DismissSessions,
     SelectSession(crate::recovery::Id),
     NewSession(String),
     RenameSession(crate::recovery::Id, Option<String>, String),
@@ -1779,6 +1780,7 @@ impl Coordinator {
                 }
             }
             Action::ListSessions(after) => self.list_sessions(after)?,
+            Action::DismissSessions => self.dismiss_sessions(),
             Action::SelectSession(id) => self.attach_session(Some(id))?,
             Action::NewSession(name) => self.create_session(name)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
@@ -1889,6 +1891,7 @@ impl Coordinator {
                 self.stream_guard = None;
                 self.waiting_guard = None;
                 self.cancel_shared_quit();
+                self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
@@ -2800,6 +2803,162 @@ mod tests {
             "peer's committed contents were overwritten; edit {edit:?}"
         );
         assert!(matches!(edit, Err(Error::Busy)));
+    }
+
+    /// The Close decision remains bound to the scratch version shown before the prompt.
+    #[test]
+    fn scratch_close_prompt_cannot_discard_a_later_peer_checkpoint() {
+        use crate::recovery::{
+            Options,
+            catalog::{
+                TabKind,
+                registry::{Change, Registry, TabAuthority, TabChange},
+            },
+            profile::transact,
+        };
+        use std::io::Read;
+
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(shared::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false).unwrap();
+        local.action(Action::New).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        local.action(Action::Guard(After::Close(tab))).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let row = peer.snapshot(None, None).unwrap().unwrap().tabs.remove(0);
+        let at = TabAuthority::from(&row);
+        let TabKind::Scratch { content: base, .. } = row.kind else {
+            panic!("expected a scratch")
+        };
+        let mut document = document::Document::new(OpenOptions::default()).unwrap();
+        let cancel = Cancellation::default();
+        document
+            .apply(
+                document.revision(),
+                [document::Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text: "new peer data",
+                }],
+                &cancel,
+            )
+            .unwrap();
+        let object = peer
+            .writer()
+            .prepare(Some(&document.snapshot().unwrap()), &cancel)
+            .unwrap();
+        let content = transact(
+            &mut peer,
+            Change::Tab(TabChange::Checkpoint {
+                at,
+                base,
+                object: Some(object),
+                view: Default::default(),
+            }),
+        )
+        .unwrap();
+
+        // Reconciliation may finish while the original confirmation is still on screen.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while local.tab.screen.message != "Refreshed from session" {
+            local.poll_shared().unwrap();
+            local.poll_opens().unwrap();
+            local.receive().unwrap();
+            assert!(Instant::now() < deadline, "peer refresh did not complete");
+            thread::sleep(Duration::from_millis(2));
+        }
+        local
+            .action(Action::Discard(After::Close(tab), None))
+            .unwrap();
+        let result = local.action(Action::RemoveTab(tab));
+        assert!(
+            matches!(result, Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::AlreadyExists),
+            "unexpected close result: {result:?}"
+        );
+        let mut bytes = String::new();
+        peer.pin_scratch(at, content)
+            .unwrap()
+            .0
+            .read_to_string(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, "new peer data");
+        assert_eq!(contents(&mut local), "new peer data");
+    }
+
+    /// A failed release keeps the exact Save As token available to its next retry.
+    #[test]
+    fn failed_save_as_release_does_not_strand_the_destination() {
+        use crate::recovery::{
+            Options,
+            catalog::registry::{Change, NewTab, Registry, TabChange},
+            profile::transact,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("state");
+        let options = Options {
+            root: profile.clone(),
+            ..Default::default()
+        };
+        let destination = directory.path().join("first.txt");
+        let gate = Arc::new(SaveGate::new(document::IoPoint::Publish, 1));
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
+        worker.attach_startup(false).unwrap();
+        worker.action(Action::New).unwrap();
+        worker.action(Action::Insert("kept".into())).unwrap();
+        worker
+            .action(Action::Save(Some(destination.clone())))
+            .unwrap();
+        gate.wait_until_blocked();
+
+        let instance = std::fs::read_dir(profile.join("instances"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let state = instance.join("state");
+        let backup = instance.join("original-state");
+        std::fs::rename(&state, &backup).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        gate.release();
+        saved(&mut worker);
+        assert!(
+            worker
+                .tab
+                .screen
+                .message
+                .contains("reservation release pending")
+        );
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::rename(&backup, &state).unwrap();
+
+        worker
+            .action(Action::Save(Some(directory.path().join("second.txt"))))
+            .unwrap();
+        saved(&mut worker);
+        assert_eq!(contents(&mut worker), "kept");
+        assert!(!destination.exists());
+        let mut peer = Registry::open(options).unwrap();
+        let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+        transact(
+            &mut peer,
+            Change::Tab(TabChange::Add {
+                session,
+                id: crate::recovery::Id::fresh().unwrap(),
+                kind: NewTab::Named(destination),
+            }),
+        )
+        .unwrap();
     }
 
     /// The named save owns the profile lock through acknowledgement of its published bytes.

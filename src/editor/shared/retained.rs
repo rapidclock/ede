@@ -45,7 +45,7 @@ impl Coordinator {
         Ok(())
     }
 
-    fn recovery_authority(&self, generation: u64, id: Id) -> Result<TabAuthority, Error> {
+    fn recovery_authority(&self, generation: u64, id: Id) -> Result<LoadAuthority, Error> {
         let (expected, session, rows) = self
             .shared
             .as_ref()
@@ -56,7 +56,7 @@ impl Coordinator {
         }
         rows.iter()
             .find(|row| row.id == id)
-            .map(TabAuthority::from)
+            .map(|tab| LoadAuthority(TabAuthority::from(tab), content_of(tab)))
             .ok_or(Error::StaleRevision)
     }
 
@@ -65,7 +65,7 @@ impl Coordinator {
         generation: u64,
         id: Id,
     ) -> Result<(), Error> {
-        let at = self.recovery_authority(generation, id)?;
+        let LoadAuthority(at, _) = self.recovery_authority(generation, id)?;
         let local = self.admit_tab(None)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         let result = shared.profile.call(move |registry| {
@@ -93,11 +93,11 @@ impl Coordinator {
         generation: u64,
         id: Id,
     ) -> Result<(), Error> {
-        let at = self.recovery_authority(generation, id)?;
+        let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        shared
-            .profile
-            .call(move |registry| transact(registry, Change::Tab(TabChange::Remove(at))))?;
+        shared.profile.call(move |registry| {
+            transact(registry, Change::Tab(TabChange::Remove { at, content }))
+        })?;
         shared.refresh_after_publication();
         self.list_shared_recovery(generation, None, false)
     }

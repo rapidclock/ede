@@ -11,7 +11,13 @@ pub(in crate::editor) struct SaveReservation {
 
 pub(in crate::editor) struct PendingSave {
     pub(in crate::editor) reservation: SaveReservation,
-    pub(in crate::editor) confirmed_copy: Option<PathBuf>,
+    pub(in crate::editor) settlement: SaveSettlement,
+}
+
+pub(in crate::editor) enum SaveSettlement {
+    Release,
+    UncertainFile,
+    ConfirmedCopy(PathBuf),
 }
 
 impl Coordinator {
@@ -118,6 +124,11 @@ impl Coordinator {
             attached.row = row;
             attached.claim = dirty;
             attached.loaded = Some(attached.authority());
+            if let Some((pending, authority)) = &mut shared.close_guard
+                && *pending == tab
+            {
+                *authority = attached.authority();
+            }
         }
         shared.refresh_after_publication();
         Ok(())

@@ -15,7 +15,7 @@ mod checkpoint;
 mod refresh_scratch;
 mod retained;
 mod save;
-pub(super) use save::{PendingSave, SaveReservation};
+pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
 
 const POLL: Duration = Duration::from_millis(250);
 
@@ -101,6 +101,8 @@ pub(super) struct Shared {
     checkpoint_ack: Option<checkpoint::PendingAcknowledgement>,
     recovery_page: Option<(u64, Id, Vec<CatalogTab>)>,
     scratch_refresh: Option<refresh_scratch::ScratchRefresh>,
+    close_guard: Option<(TabId, LoadAuthority)>,
+    sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
 }
 
 struct Checkpoint {
@@ -131,6 +133,8 @@ impl Shared {
             checkpoint_ack: None,
             recovery_page: None,
             scratch_refresh: None,
+            close_guard: None,
+            sessions_page: None,
         })
     }
 
@@ -214,9 +218,16 @@ impl Coordinator {
         let next = (page.len() == crate::recovery::PAGE_ENTRIES)
             .then(|| page.last().expect("full page").cursor());
         let rows: Arc<_> = page.iter().map(session_row).collect();
+        shared.sessions_page = Some(after);
         shared.due = Instant::now();
         self.event(Event::Sessions(rows, next));
         Ok(())
+    }
+
+    pub(super) fn dismiss_sessions(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.sessions_page = None;
+        }
     }
 
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
@@ -245,8 +256,9 @@ impl Coordinator {
                 },
             )
         })?;
-        shared.due = Instant::now();
-        self.list_sessions(None)
+        shared.sessions_page = None;
+        shared.refresh_after_publication();
+        Ok(())
     }
 
     pub(super) fn attach_session(&mut self, target: Option<Id>) -> Result<(), Error> {
@@ -317,6 +329,7 @@ impl Coordinator {
         }
         let saved_focus = shared.focus.get(&id).copied();
         shared.selected = Some(view.session.clone());
+        shared.sessions_page = None;
         shared.generation = None;
         shared.refresh_after_publication();
         if previous != Some(id) {
@@ -399,13 +412,45 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let at = TabAuthority::from(&tab.row);
+        let current = tab.authority();
         let shared = self.shared.as_mut().expect("attached tab has a profile");
-        shared.profile.call(move |registry| {
-            transact(registry, Change::Tab(TabChange::Remove(at)))?;
+        let LoadAuthority(at, content) = shared
+            .close_guard
+            .take_if(|(tab, _)| *tab == id)
+            .map_or(current, |(_, authority)| authority);
+        let result = shared.profile.call(move |registry| {
+            transact(registry, Change::Tab(TabChange::Remove { at, content }))?;
             registry.release(at, Work::Dirty)
-        })?;
+        });
         shared.refresh_after_publication();
+        result?;
+        Ok(())
+    }
+
+    pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
+        let authority = if let Some(After::Close(id)) = after
+            && let Some(tab) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.shared.as_ref())
+        {
+            if tab.is_scratch()
+                && !tab.claim
+                && tab.loaded != Some(tab.authority())
+                && self
+                    .state(id)
+                    .is_some_and(|state| state.screen.document.is_some())
+            {
+                return Err(Error::Busy);
+            }
+            Some((id, tab.authority()))
+        } else {
+            None
+        };
+        if let Some(shared) = &mut self.shared {
+            shared.close_guard = authority;
+        }
         Ok(())
     }
 
@@ -826,6 +871,11 @@ impl Coordinator {
                         && Some(view.session.id) == self.session_scope()
                     {
                         self.reconcile_shared(view)?;
+                        if let Some(after) =
+                            self.shared.as_ref().and_then(|shared| shared.sessions_page)
+                        {
+                            self.list_sessions(after)?;
+                        }
                         changed = true;
                     }
                 }

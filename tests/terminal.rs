@@ -3329,7 +3329,20 @@ fn default_session_shares_membership_and_survives_independent_quit() {
 /// Session naming, parking and reattachment use the same UI at the minimum size.
 #[test]
 fn sessions_pane_creates_renames_and_restores_parked_tabs() {
-    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), std::iter::empty::<&str>());
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut editor = launch();
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    peer.click_label("Sessions", 1);
+    peer.expect("[Switch]");
     editor.expect_status("No open tabs");
     editor.resize(40, 8);
     editor.click_label("Sessions", 1);
@@ -3337,6 +3350,7 @@ fn sessions_pane_creates_renames_and_restores_parked_tabs() {
     editor.expect("New session");
     editor.send(b"Planning\r");
     editor.expect_absent("New session");
+    peer.expect("Planning");
     editor.new_scratch();
     editor.send(b"park me");
     editor.expect_body("park me", TIMEOUT);
@@ -3349,6 +3363,8 @@ fn sessions_pane_creates_renames_and_restores_parked_tabs() {
     editor.expect("Rename session");
     editor.send(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\r");
     editor.expect_absent("Rename session");
+    peer.expect("Session 1");
+    peer.expect_absent("Planning");
     editor.click_label("Sessions", 1);
     editor.expect("┌ Sessions");
     editor.click_label("Session 1", 2);
@@ -3356,6 +3372,11 @@ fn sessions_pane_creates_renames_and_restores_parked_tabs() {
     editor.send(b"\x11");
     assert!(editor.wait().success());
     editor.assert_restored();
+    peer.send(b"\x1b");
+    peer.expect_absent("┌ Sessions");
+    peer.click_label("[Quit]", 1);
+    assert!(peer.wait().success());
+    peer.assert_restored();
 }
 
 /// C3: A losing same-base checkpoint can be retained as a separate durable scratch.

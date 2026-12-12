@@ -109,7 +109,10 @@ pub(crate) enum TabChange {
         id: Id,
         kind: NewTab,
     },
-    Remove(TabAuthority),
+    Remove {
+        at: TabAuthority,
+        content: Option<u64>,
+    },
     Reap(TabAuthority, Id),
     Convert {
         at: TabAuthority,
@@ -323,8 +326,20 @@ impl Registry {
                     }),
                 )
             }
-            TabChange::Remove(at) | TabChange::Reap(at, _) => {
+            TabChange::Remove { at, .. } | TabChange::Reap(at, _) => {
                 let old = require_tab(path, at)?;
+                if let TabChange::Remove { content, .. } = change
+                    && content
+                        != match &old.kind {
+                            TabKind::Scratch { content, .. } => Some(*content),
+                            _ => None,
+                        }
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Scratch changed after Close was requested. The published scratch was kept.",
+                    ));
+                }
                 if let TabChange::Reap(_, owner) = change
                     && (!matches!(old.kind, TabKind::Stream { owner: actual, .. } if owner == actual)
                         || instance_is_live(&self.options.root.join("instances"), owner)?)

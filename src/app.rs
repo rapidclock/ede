@@ -1488,6 +1488,10 @@ impl AppState {
             }
             let guarded = self.guard_request.is_some();
             let picker = matches!(self.modal, Some(Modal::Open(_)));
+            let sessions = matches!(
+                self.modal,
+                Some(Modal::Sessions(_) | Modal::SessionName { .. })
+            );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
                 let opener = if guarded && self.guard_return.is_some() {
@@ -1504,6 +1508,9 @@ impl AppState {
                 self.capture = None;
                 self.dirty = true;
                 self.show_open_error();
+                if sessions {
+                    return Some(Intent::Editor(Action::DismissSessions));
+                }
                 return match (picker, guarded) {
                     (true, true) => Some(Intent::CancelGuardedPicker),
                     (true, false) => Some(Intent::CancelPicker),

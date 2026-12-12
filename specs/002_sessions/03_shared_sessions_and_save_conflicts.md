@@ -140,6 +140,9 @@ the process actually exits and leaves durable checkpoints available.
 - Pending replies and persistence cleanup remain bound to the work's stable
   identity, revision and authority. A late checkpoint cannot recreate a
   retired scratch or write into a named file created by Save As.
+- A scratch Close confirmation also keeps the durable content revision from
+  when the dialog opened. If a peer advances that revision while the dialog
+  is open, the original decision cannot remove the newer checkpoint.
 
 ## Acceptance and checks
 
@@ -168,34 +171,32 @@ Cross-window tests use two real processes and isolate the state directory.
 
 ## Validation record
 
-Branch base `ea00a10` is the merged Stage 2 catalog and legacy upgrade.
-The catalog is compiled only in tests on that revision. Session attachment,
-switching, tab membership, and work claims are still pending in the running
-editor. The Stage 3 implementation includes those Stage 2 runtime dependencies
-with explicit approval. Development version `0.2.0-stage3.dev.1`.
+Branch `stage/sessions_shared_views` starts at `ea00a10`, the merged Stage 2
+catalog and legacy upgrade on `feat/sessions`. The user approved completing
+the Stage 2 runtime prerequisites on this branch. The candidate binary
+reported `ede 0.2.0-stage3.dev.1` on both platforms. [PR #31](https://github.com/rapidclock/ede/pull/31)
 
-- C1 executable check: attach two plain launches to an isolated `default`
-  session, create a scratch in the first, observe its row in the second without
-  changing focus, and verify independent Quit and relaunch. Pending.
+| Check | Evidence |
+| --- | --- |
+| C1 | Two-process tests verified shared membership, the 64-tab limit and slot reuse, independent Quit, and relaunch. A two-window terminal test covers creating and renaming from the compact Sessions pane, live peer list updates, and returning to parked edits. |
+| C2 | Two-process tests verified clean refresh, exact winning bytes, the losing editor's Undo history, a read-only comparison, and a create-only Save As copy. The existing refresh regression covers missing, invalid, and retargeted named files. In the gated save test the contender completes preflight before the winner publishes. A separate lock probe confirms exclusive ownership through directory sync. |
+| C3 | Two-process tests verified independent scratch edits, a durable winning checkpoint, a separate private copy, and relaunch with both versions. Gated tests verified clean refresh with Undo and Redo, refusal to grant dirty authority over unseen peer bytes, rejection of stale Close after a peer checkpoint, and retrying a failed Save As reservation release. |
 
-- C2 executable check: start two editors on one file with an isolated shared
-  profile, save while the second is clean, and wait for its refresh. Edit in
-  both, save the first, then save the second and check the conflict actions,
-  local text, Undo, and exact disk bytes. On the base runtime, the test reached
-  the generic save failure and failed on the missing Keep Editing action.
-- C2 publication ordering check: pause the first save during acknowledgement
-  while another owner tries to acquire the profile's file-save lock, then
-  confirm only one save based on the original version publishes. On the base
-  runtime, the exact assertion failed because the worker opened no save lock.
-- The macOS locked workspace suite exercised shared tab admission and removal,
-  the compact session chooser, independent Quit, named-file refresh and both
-  named conflict resolutions, and reopening the two durable scratch versions.
-- The independent reviewer gated a peer scratch load after publication and
-  reproduced an overwrite of the peer bytes when the old displayed buffer
-  could claim the newer base. The gated regression now verifies the committed
-  bytes, then exercises Undo and Redo after the clean refresh. In an isolated
-  copy the reviewer also removed the final named-save baseline comparison and
-  confirmed that the losing save reported success. The gated test passes with
-  that comparison in place.
-- Ubuntu 26.10 arm64 built the draft source with Rust 1.100.0. The full guest
-  suite, native terminal acceptance, and GitHub CI outcomes are pending.
+Independent reviewers ran the guard mutations in isolated copies. Removing
+the final named baseline check let the stale save report success. Removing
+loaded scratch authority overwrote the exact peer bytes. Bypassing either
+the Close prompt's captured revision or the registry's comparison let the
+stale discard succeed. The corresponding checks pass with the guards in place.
+
+Formatting, Clippy with warnings denied, and the locked workspace suite
+passed on macOS 27.2.1 arm64 and Ubuntu 26.10 arm64 in UTM with Rust 1.100.0
+on `4319d45`. The updated guard and list checks are exercised by the draft's
+normal workspace suite. [First draft macOS CI](https://github.com/rapidclock/ede/actions/runs/48923809543)
+
+On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
+windows confirmed a shared tab, a clean peer's named-file refresh, exact
+winning disk bytes, Keep Editing, and continued editing after the peer quit.
+The native macOS pointer opened Sessions. The UTM display showed the expected
+editor state, while host pointer delivery returned `noWindowsAvailable`.
+Automated terminal cases exercised mouse interactions and the scratch conflict
+on both platforms.

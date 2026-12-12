@@ -37,18 +37,22 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return;
         };
-        if !dialog.loading {
+        if !dialog.loading && dialog.rows == rows && dialog.next == next {
             return;
         }
-        dialog.highlight = if dialog.current.is_none() {
-            rows.iter()
-                .position(|row| {
-                    Some(row.id) == self.screen.session.as_ref().map(|active| active.id)
-                })
-                .unwrap_or_default()
+        let selected = if dialog.loading {
+            dialog
+                .current
+                .is_none()
+                .then(|| self.screen.session.as_ref().map(|row| row.id))
+                .flatten()
         } else {
-            0
+            dialog.rows.get(dialog.highlight).map(|row| row.id)
         };
+        dialog.highlight = rows
+            .iter()
+            .position(|row| Some(row.id) == selected)
+            .unwrap_or_default();
         dialog.rows = rows;
         dialog.next = next;
         dialog.loading = false;
