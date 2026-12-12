@@ -211,11 +211,11 @@ approval before this stage is finalized.
    free or the object cannot load, the close stops with the reason. The user can
    then choose Discard All or Move All. The spec's slot-free preparation and
    retire-after-save path are not implemented.
-3. **Reconfirmation.** A viewer that joins after the warning fails the commit
+3. **Reconfirmation.** *Approved by the human as implemented (2026-12-12).* A viewer that joins after the warning fails the commit
    with `Another window started viewing this session. Review Close again.` and
    the user starts Close again with a fresh count. A peer that is still
    attaching is reported as busy.
-4. **Bounds and parked views.** One close examines at most 4096 rows. A peer
+4. **Bounds and parked views.** *Approved by the human as implemented (2026-12-12).* One close examines at most 4096 rows. A peer
    with only parked, clean views of a closed session that it is not viewing
    keeps them unreachable in memory until it exits. They hold no claim and do
    not prompt on Quit.
