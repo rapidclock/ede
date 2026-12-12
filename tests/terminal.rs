@@ -967,6 +967,8 @@ fn clipboard_settings_validate_save_and_reload() {
     process.send(b"\x1b");
     process.expect_absent("[ms]");
     process.resize(80, 24);
+    // Both layouts show the field. Wait for the wide sidebar before locating it.
+    process.expect("[Clipboard]");
     process.click_label("Remote copy limit", 1);
     process.send(b"\x7f\x7f-1\r");
     process.click_label("[MB ▾]", 1);

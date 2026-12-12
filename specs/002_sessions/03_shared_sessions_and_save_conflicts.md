@@ -202,6 +202,12 @@ the slot. An Ubuntu clipboard case exposed a missed initial OSC 52 write
 under scheduler load. Its backpressure timer now starts when the first
 nonblocking write needs to retry. [Initial ready-for-review CI](https://github.com/rapidclock/ede/actions/runs/48925736224)
 
+On `c25eb6b`, formatting, Clippy, and the locked suite passed on both local
+platforms and [draft CI passed](https://github.com/rapidclock/ede/actions/runs/48939578502).
+The [macOS rerun](https://github.com/rapidclock/ede/actions/runs/48939880729/job/150521982143)
+showed a settings test clicking the old compact coordinates after resizing.
+It now waits for the full Clipboard sidebar label before locating the field.
+
 On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
 windows confirmed a shared tab, a clean peer's named-file refresh, exact
 winning disk bytes, Keep Editing, and continued editing after the peer quit.
