@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::{
-    editor::shared::{CloseChoice, CloseCommand, CloseSummary, SessionRow},
+    editor::shared::{CloseChoice, CloseCommand, CloseFailure, CloseSummary, SessionRow},
     recovery::Id,
 };
 
@@ -32,10 +32,16 @@ pub(crate) struct Dialog {
     pub(crate) label: String,
     pub(crate) summary: Option<Arc<CloseSummary>>,
     pub(crate) stage: Stage,
+    /// Progress shown while working, such as a sync that is being retried.
+    pub(crate) note: Option<String>,
 }
 
 impl Dialog {
     /// The explanatory text, most important facts first.
+    ///
+    /// The compact 40×8 dialog shows only about two lines, so warnings that
+    /// affect other windows and files come before the scratch counts, and the
+    /// session name is left to the dialog title.
     pub(crate) fn text(&self) -> String {
         let Some(summary) = &self.summary else {
             return format!("Checking {}…", self.label);
@@ -45,17 +51,27 @@ impl Dialog {
         }
         let viewers = match summary.viewers {
             0 => String::new(),
-            1 => " 1 other window will switch to default.".into(),
-            n => format!(" {n} other windows will switch to default."),
+            1 => "1 other window will switch to default. ".into(),
+            n => format!("{n} other windows will switch to default. "),
         };
         match self.stage {
             Stage::ConfirmDiscard => format!(
-                "Permanently discard {} in {}?{viewers} Named files stay on disk.",
+                "{viewers}Named files stay on disk. Permanently discard {} in {}?",
                 count(summary.scratches, "scratch", "scratches"),
                 summary.label
             ),
-            Stage::Working => format!("Closing {}…", summary.label),
+            Stage::Working => match &self.note {
+                Some(note) => format!("Closing {}… {note}", summary.label),
+                None => format!("Closing {}…", summary.label),
+            },
             Stage::Loading | Stage::Review => {
+                let mut text = viewers;
+                if summary.files > 0 {
+                    text.push_str(&format!(
+                        "{} will ask to save first. ",
+                        count(summary.files, "unsaved file", "unsaved files")
+                    ));
+                }
                 let mut details = Vec::new();
                 if summary.retained > 0 {
                     details.push(format!("{} in Recovery", summary.retained));
@@ -63,22 +79,11 @@ impl Dialog {
                 if summary.unloadable > 0 {
                     details.push(format!("{} cannot load", summary.unloadable));
                 }
-                let mut text = format!(
-                    "Close {}? {}",
-                    summary.label,
-                    count(summary.scratches, "scratch", "scratches")
-                );
+                text.push_str(&count(summary.scratches, "scratch", "scratches"));
                 if !details.is_empty() {
                     text.push_str(&format!(" ({})", details.join(", ")));
                 }
                 text.push('.');
-                text.push_str(&viewers);
-                if summary.files > 0 {
-                    text.push_str(&format!(
-                        " {} will ask to save first.",
-                        count(summary.files, "unsaved file", "unsaved files")
-                    ));
-                }
                 text
             }
         }
@@ -121,6 +126,7 @@ impl AppState {
             label: row.label.clone(),
             summary: None,
             stage: Stage::Loading,
+            note: None,
         })));
         self.close_plan = None;
         self.close_progress = None;
@@ -297,10 +303,33 @@ impl AppState {
         )
     }
 
-    pub(super) fn close_reply(&mut self, plan: u64, result: Result<String, String>) {
+    /// Show that a published close is still waiting for its sync.
+    pub(super) fn close_waiting(&mut self, plan: u64, note: String) {
+        if self.close_plan != Some(plan) {
+            return;
+        }
+        match &mut self.modal {
+            Some(Modal::CloseSession(dialog)) if dialog.stage == Stage::Working => {
+                dialog.note = Some(note);
+            }
+            Some(Modal::Sessions(dialog)) if dialog.closing.is_some() => {
+                dialog.error = Some(note);
+            }
+            _ => self.message(&note),
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn close_reply(&mut self, plan: u64, result: Result<String, CloseFailure>) {
         let ours = self.close_plan == Some(plan)
             || matches!(&self.modal, Some(Modal::CloseSession(d)) if d.summary.is_none());
         if !ours {
+            // A close that was already publishing completes even if its
+            // surface went away; never let the user believe it was canceled.
+            if let Ok(label) = result {
+                self.message(&format!("Closed {label}"));
+                self.dirty = true;
+            }
             return;
         }
         self.dirty = true;
@@ -314,10 +343,13 @@ impl AppState {
                 self.focus = Some(Control::Content);
                 self.message(&format!("Closed {label}"));
             }
-            Err(error) => {
+            Err(CloseFailure {
+                message: error,
+                choose_again,
+            }) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog.closing.is_some()
-                    && error.contains("room")
+                    && choose_again
                 {
                     dialog.close_busy = false;
                     dialog.error = Some(error);
@@ -479,7 +511,10 @@ mod tests {
         assert_eq!(choice, CloseChoice::MoveAll(other.id, other.membership));
         app.close_reply(
             9,
-            Err("Other has room for 1 more tabs; 2 scratches need to move".into()),
+            Err(CloseFailure {
+                message: "Other has room for 1 more tabs; 2 scratches need to move".into(),
+                choose_again: true,
+            }),
         );
         let Some(Modal::Sessions(dialog)) = &app.modal else {
             panic!("a full destination keeps the chooser")
@@ -493,6 +528,110 @@ mod tests {
         assert!(
             matches!(app.modal, Some(Modal::CloseSession(_))),
             "Escape returns"
+        );
+    }
+
+    fn rendered(app: &mut AppState) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let layout = LayoutSnapshot::for_app(COMPACT, app, 7);
+        app.sync_layout(&layout);
+        let mut terminal = Terminal::new(TestBackend::new(COMPACT.width, COMPACT.height)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, &layout))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..COMPACT.height)
+            .map(|y| {
+                (0..COMPACT.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .replace(['│', '─'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Q1. At 40×8 the peer and unsaved-file warnings stay visible in every consent stage.
+    #[test]
+    fn compact_close_dialog_keeps_warnings_visible() {
+        let mut app = AppState::new();
+        let session = Id::fresh().unwrap();
+        app.modal = Some(Modal::CloseSession(Box::new(Dialog {
+            session,
+            label: "Quarterly planning".into(),
+            summary: Some(Arc::new(CloseSummary {
+                plan: 9,
+                session,
+                label: "Quarterly planning".into(),
+                scratches: 3,
+                retained: 1,
+                unloadable: 1,
+                files: 1,
+                viewers: 2,
+                blockers: Vec::new(),
+            })),
+            stage: Stage::Review,
+            note: None,
+        })));
+        let text = rendered(&mut app);
+        assert!(
+            text.contains("2 other windows will switch to default"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 unsaved file will ask to save first"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Discard All") && text.contains("[Cancel]"),
+            "{text}"
+        );
+        if let Some(Modal::CloseSession(dialog)) = &mut app.modal {
+            dialog.stage = Stage::ConfirmDiscard;
+        }
+        let text = rendered(&mut app);
+        assert!(
+            text.contains("2 other windows will switch to default"),
+            "{text}"
+        );
+        assert!(text.contains("Named files stay on disk"), "{text}");
+    }
+
+    /// Q2. Escape cannot abandon a close that is publishing, and its outcome is always shown.
+    #[test]
+    fn working_close_ignores_escape_and_reports_waiting() {
+        let work = row("Work", false);
+        let mut app = sessions_app(vec![row("default", true), work.clone()]);
+        app.session_click(work.id, 3);
+        activate(&mut app, Control::SessionClose, 1);
+        app.close_survey(summary(work.id, 0, 0));
+        assert!(matches!(
+            activate(&mut app, Control::CloseConfirm, 2),
+            Some(Intent::Editor(Action::CloseSession(CloseCommand::Choose(
+                9,
+                CloseChoice::Close
+            ))))
+        ));
+        let layout = LayoutSnapshot::for_app(COMPACT, &app, 3);
+        assert!(app.command(Command::Cancel, &layout).is_none());
+        assert!(
+            matches!(&app.modal, Some(Modal::CloseSession(d)) if d.stage == Stage::Working),
+            "Escape is inert while publishing"
+        );
+        app.event(Event::CloseWaiting(9, "Retrying close sync: disk".into()));
+        let text = rendered(&mut app);
+        assert!(text.contains("Retrying close sync"), "{text}");
+        app.event(Event::Closed(9, Ok("Work".into())));
+        assert!(app.modal.is_none());
+        // A late success for a surface that is gone is still reported.
+        app.event(Event::Closed(4, Ok("Other".into())));
+        assert!(
+            app.status.text().contains("Closed Other"),
+            "{:?}",
+            app.status
         );
     }
 

@@ -17,7 +17,33 @@ use crate::{
     document::Cancellation,
     recovery::{Id, View, catalog::TabKind, lock_file},
 };
-use std::{io, path::Path};
+use std::{error, fmt, io, path::Path};
+
+/// A Move All refusal that choosing a destination again can fix.
+///
+/// It is carried inside an [`io::Error`] so the initiating window can keep its
+/// plan and destination chooser open without matching on the message text.
+#[derive(Debug)]
+pub(crate) struct ChooseAgain(String);
+
+impl ChooseAgain {
+    fn error(message: String) -> io::Error {
+        io::Error::other(Self(message))
+    }
+
+    /// Whether `error` refused only the chosen Move All destination.
+    pub(crate) fn matches(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for ChooseAgain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl error::Error for ChooseAgain {}
 
 /// Bound the rows a single close examines in memory, including retained scratches.
 const MAX_CLOSE_ROWS: usize = 4096;
@@ -194,8 +220,8 @@ impl Registry {
                 return Err(invalid("Choose another session"));
             }
             if target.membership != expected {
-                return Err(io::Error::other(
-                    "Destination changed. Choose the destination again.",
+                return Err(ChooseAgain::error(
+                    "Destination changed. Choose the destination again.".into(),
                 ));
             }
             let mut order = 0u64;
@@ -214,7 +240,7 @@ impl Registry {
             }
             // Retained scratches also count: they may be restored after the move.
             if ordinary + moving.len() > crate::TAB_LIMIT {
-                return Err(io::Error::other(format!(
+                return Err(ChooseAgain::error(format!(
                     "{} has room for {} more tabs; {} scratches need to move",
                     target.label(),
                     crate::TAB_LIMIT.saturating_sub(ordinary),
@@ -626,6 +652,7 @@ mod tests {
         let before = fs::read(options.root.join("catalog")).unwrap();
         let error = transact(&mut owner, batch(&survey, Some(&full))).unwrap_err();
         assert!(error.to_string().contains("room for 2"), "{error}");
+        assert!(ChooseAgain::matches(&error), "a full destination is typed");
         assert_eq!(fs::read(options.root.join("catalog")).unwrap(), before);
         let removed = owner
             .snapshot(Some(destination.id), None)

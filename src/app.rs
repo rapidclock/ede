@@ -756,6 +756,7 @@ impl AppState {
             Event::CloseSaveAs(plan, tab, progress) => {
                 return self.close_save_as(plan, tab, progress);
             }
+            Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
             Event::ScratchConflict(conflict, message) => {
@@ -1559,6 +1560,11 @@ impl AppState {
             }
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
                 return self.close_chooser_back();
+            }
+            // A close being published cannot be canceled; its reply is final.
+            if matches!(&self.modal, Some(Modal::CloseSession(d)) if d.stage == closing::Stage::Working)
+            {
+                return None;
             }
             if self.return_to_parent() {
                 return None;

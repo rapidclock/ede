@@ -442,7 +442,8 @@ impl LayoutSnapshot {
             Some(Modal::CloseSession(dialog)) => (
                 23,
                 dialog.summary.as_ref().map_or(0, |summary| summary.plan) << 2
-                    | dialog.stage as u64,
+                    | dialog.stage as u64
+                    | u64::from(dialog.note.is_some()) << 63,
             ),
             Some(Modal::Recovery(dialog)) => (8, dialog.revision),
             Some(Modal::DiscardRecovery(dialog, _)) => (9, dialog.revision),
@@ -567,6 +568,15 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
+        } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
+            // Consent text must stay readable at 40×8: use every row for the dialog.
+            let width = result.overlay_rect(76, 22).width;
+            Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y,
+                width,
+                area.height,
+            )
         } else {
             result.overlay_rect(76, 22)
         };
@@ -1695,6 +1705,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         let language_title = format!(" Language — {activate} to apply ");
         let theme_title = format!(" Syntax Theme — {activate} to apply ");
         let tabs_title = format!(" Tabs — {activate} to switch ");
+        let close_title = match &app.modal {
+            Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
+            _ => String::new(),
+        };
         let title = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
@@ -1715,7 +1729,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             {
                 " Discard all scratches? "
             }
-            Some(Modal::CloseSession(_)) => " Close session ",
+            Some(Modal::CloseSession(_)) => &close_title,
             Some(Modal::Sessions(_)) => " Sessions ",
             Some(Modal::SessionName {
                 session: Some(_), ..

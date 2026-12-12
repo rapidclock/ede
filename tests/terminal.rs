@@ -7131,7 +7131,9 @@ fn close_session_compact_save_individually_moves_peer() {
     editor.expect_absent("[Close]");
     editor.click_label("Sessions", 1);
     editor.click_label("[Close]", 1);
-    editor.expect("window will switch to default");
+    // The peer warning leads the compact dialog; the name is in its title.
+    editor.expect("Close Work");
+    editor.expect("1 other window will switch to");
     editor.expect("[Save Individually]");
     // Cancel is focused first; Enter backs out and the peer stays.
     editor.send(b"\r");

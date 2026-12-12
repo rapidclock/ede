@@ -13,7 +13,7 @@ use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
 mod closing;
-pub(crate) use closing::{CloseChoice, CloseCommand, CloseSummary};
+pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveGate, MoveRequest};
 mod refresh_scratch;

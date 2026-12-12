@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{CloseBatch, CloseSurvey},
+    catalog::registry::{ChooseAgain, CloseBatch, CloseSurvey},
     profile::transact_request,
 };
 
@@ -61,10 +61,23 @@ pub(crate) struct CloseSummary {
     pub(crate) blockers: Vec<String>,
 }
 
+/// Why a close stopped before it was published.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CloseFailure {
+    pub(crate) message: String,
+    /// Only the Move All destination was refused; the plan and chooser stay open.
+    pub(crate) choose_again: bool,
+}
+
 /// The initiating window's state for one close, bound to the surveyed revision.
 pub(super) struct ClosePlan {
     id: u64,
     survey: CloseSurvey,
+    /// The session this window viewed when the close started. A close of another
+    /// session shows the target only for its prompts, then returns here.
+    origin: Option<Id>,
+    /// Discard All: open scratch revisions when the user confirmed the discard.
+    discard: HashMap<TabId, Option<document::Revision>>,
     choice: Option<CloseChoice>,
     /// The tab whose guard or Save As is currently open.
     guarding: Option<TabId>,
@@ -89,18 +102,25 @@ impl Coordinator {
             CloseCommand::Step(plan) => self.step_close(plan),
         };
         if let Err(error) = result {
-            self.fail_close(plan, error.to_string());
+            self.fail_close(plan, &error);
         }
     }
 
-    fn fail_close(&mut self, plan: u64, message: String) {
-        let move_retry = self.close_plan().is_some_and(|current| {
-            current.id == plan && matches!(current.choice, Some(CloseChoice::MoveAll(..)))
-        }) && message.contains("room");
-        if !move_retry && let Some(shared) = &mut self.shared {
+    fn fail_close(&mut self, plan: u64, error: &Error) {
+        let choose_again = matches!(error, Error::Io(error) if ChooseAgain::matches(error))
+            && self.close_plan().is_some_and(|current| {
+                current.id == plan && matches!(current.choice, Some(CloseChoice::MoveAll(..)))
+            });
+        if !choose_again && let Some(shared) = &mut self.shared {
             shared.closing = None;
         }
-        self.event(Event::Closed(plan, Err(message)));
+        self.event(Event::Closed(
+            plan,
+            Err(CloseFailure {
+                message: error.to_string(),
+                choose_again,
+            }),
+        ));
     }
 
     fn close_plan(&self) -> Option<&ClosePlan> {
@@ -173,6 +193,8 @@ impl Coordinator {
             shared.closing = Some(ClosePlan {
                 id: plan,
                 survey,
+                origin: shared.selected.as_ref().map(|session| session.id),
+                discard: HashMap::new(),
                 choice: None,
                 guarding: None,
                 approved: HashMap::new(),
@@ -203,7 +225,30 @@ impl Coordinator {
         {
             return Err(io::Error::other("Close is already in progress").into());
         }
+        let first = current.choice.is_none();
         current.choice = Some(choice);
+        if first && choice == CloseChoice::DiscardAll {
+            let target = current.survey.session.id;
+            let discard = self
+                .tabs
+                .iter()
+                .filter(|tab| {
+                    tab.scope == Some(target)
+                        && tab
+                            .shared
+                            .as_ref()
+                            .is_some_and(|shared| shared.is_scratch())
+                })
+                .map(|tab| {
+                    let revision = self
+                        .state(tab.id)
+                        .and_then(|state| state.info.as_ref())
+                        .map(|info| info.revision);
+                    (tab.id, revision)
+                })
+                .collect();
+            self.close_plan_mut(plan)?.discard = discard;
+        }
         self.advance_close(plan)
     }
 
@@ -311,19 +356,18 @@ impl Coordinator {
                 let shared = tab.shared.as_ref().filter(|shared| shared.is_scratch())?;
                 Some((shared.row.order, tab.id))
             })
-            .min_by_key(|(order, _)| *order)
-            .map(|(_, id)| id);
-        if open.is_some() {
-            return Ok(open);
-        }
+            .min_by_key(|(order, _)| *order);
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
-        let Some(row) = shared
+        let retained = shared
             .profile
             .call(move |registry| registry.recovery_page(target, None, false))?
             .into_iter()
-            .next()
-        else {
-            return Ok(None);
+            .min_by_key(|row| row.order);
+        let row = match (open, retained) {
+            (Some((order, tab)), Some(row)) if order < row.order => return Ok(Some(tab)),
+            (Some((_, tab)), None) => return Ok(Some(tab)),
+            (_, Some(row)) => row,
+            (None, None) => return Ok(None),
         };
         let at = TabAuthority::from(&row);
         let label = format!("Scratch {}", row.order.saturating_add(1));
@@ -388,14 +432,14 @@ impl Coordinator {
             return Ok(false);
         };
         if let Err(error) = self.offer_close_save(plan) {
-            self.fail_close(plan, error.to_string());
+            self.fail_close(plan, &error);
         }
         Ok(true)
     }
 
     /// Recheck the plan against a fresh survey and publish the close.
     fn commit_close(&mut self, plan: u64) -> Result<(), Error> {
-        let (target, label, choice, warned, observed, approved) = {
+        let (target, label, choice, warned, observed, approved, discard, origin) = {
             let current = self.close_plan_mut(plan)?;
             (
                 current.survey.session.id,
@@ -404,6 +448,8 @@ impl Coordinator {
                 current.survey.viewers.clone(),
                 current.survey.tabs.clone(),
                 current.approved.clone(),
+                current.discard.clone(),
+                current.origin,
             )
         };
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
@@ -471,6 +517,28 @@ impl Coordinator {
             let Some(attached) = tab.shared.as_ref().filter(|shared| shared.is_scratch()) else {
                 continue;
             };
+            let edited = || {
+                attached.loaded == Some(attached.authority())
+                    && self.shared_mark(tab.id).is_some_and(|mark| {
+                        attached
+                            .acknowledged
+                            .is_none_or(|ack| !ack.same_content(mark))
+                    })
+            };
+            if choice == CloseChoice::DiscardAll {
+                // Discard only the text the user saw when confirming it.
+                let changed = match discard.get(&tab.id) {
+                    Some(Some(confirmed)) => revision != Some(*confirmed),
+                    Some(None) | None => edited(),
+                };
+                if changed {
+                    return Err(io::Error::other(
+                        "A scratch was edited after Discard All. Review Close again.",
+                    )
+                    .into());
+                }
+                continue;
+            }
             if !matches!(choice, CloseChoice::MoveAll(..)) {
                 continue;
             }
@@ -515,6 +583,7 @@ impl Coordinator {
         };
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
+        let events = self.events.clone();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         let result = shared.profile.call(move |registry| {
             let writer = registry.writer();
@@ -530,6 +599,7 @@ impl Coordinator {
                 return Err(error);
             }
             // A published close is never replayed; wait for its receipt.
+            let mut notified = false;
             loop {
                 let result = if registry.pending() == Some(request) {
                     registry.resolve(request).map(|_| ())
@@ -540,13 +610,31 @@ impl Coordinator {
                     result?;
                     break;
                 }
+                if !notified && let Err(error) = &result {
+                    notified = events
+                        .try_send(Event::CloseWaiting(
+                            plan,
+                            format!("Retrying close sync: {error}"),
+                        ))
+                        .is_ok();
+                }
                 thread::sleep(Duration::from_millis(250));
             }
-            registry.finish_close(target)?;
-            Ok(registry.published_rows(request)?.to_vec())
+            // The session is gone from here on: report later trouble without
+            // calling the close a failure. Claims of removed rows block no one.
+            let mut note = registry.finish_close(target).err();
+            let moved = match registry.published_rows(request) {
+                Ok(rows) => rows.to_vec(),
+                Err(error) => {
+                    // Moved text is already in the destination's catalog rows.
+                    note.get_or_insert(error);
+                    Vec::new()
+                }
+            };
+            Ok((moved, note))
         });
         shared.refresh_after_publication();
-        let moved = result?;
+        let (moved, note) = result?;
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
@@ -556,9 +644,16 @@ impl Coordinator {
         }
         self.release_closed_tabs(target, &moved)?;
         if viewing {
-            self.attach_session(None)?;
+            // Return to where the close started; `default` when that is gone too.
+            let back = origin.filter(|origin| *origin != target);
+            if back.is_none() || self.attach_session(back).is_err() {
+                self.attach_session(None)?;
+            }
         }
-        self.tab.screen.message = format!("Closed {label}");
+        self.tab.screen.message = match note {
+            None => format!("Closed {label}"),
+            Some(error) => format!("Closed {label}. Cleanup will finish later: {error}"),
+        };
         self.search.invalidate_documents();
         self.event(Event::Closed(plan, Ok(label)));
         Ok(())
@@ -600,15 +695,22 @@ impl Coordinator {
     /// A peer closed the session this window was viewing. Fall back to `default`.
     pub(super) fn leave_closed_session(&mut self) -> Result<(), Error> {
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let Some(id) = shared.selected.as_ref().map(|session| session.id) else {
+            return Ok(());
+        };
+        // Keep the current view until the catalog confirms the session is gone.
+        shared
+            .profile
+            .call(move |registry| registry.forget_session(id))?;
         let Some(closed) = shared.selected.take() else {
             return Ok(());
         };
         shared.closing = None;
         shared.focus.remove(&closed.id);
         shared.sessions_page = None;
-        let id = closed.id;
         let label = closed.label();
-        // Dirty work holds a claim and blocks every close; keep any such tab parked.
+        // A claim blocks every close under the registry lock, so a claimed view
+        // here is unexpected; keep it parked rather than drop its text.
         let local: Vec<_> = self
             .tabs
             .iter()
@@ -624,11 +726,6 @@ impl Coordinator {
         for tab in local {
             self.remove_tab(tab)?;
         }
-        self.shared
-            .as_ref()
-            .ok_or(Error::Closed)?
-            .profile
-            .call(move |registry| registry.forget_session(id))?;
         self.attach_session(None)?;
         self.search.invalidate_documents();
         self.tab.screen.message = format!("{label} was closed. Switched to default.");
@@ -687,14 +784,14 @@ mod tests {
         local.close_command(CloseCommand::Survey(id));
         wait(local, inbox, |event| match event {
             Event::CloseSurvey(summary) => Some(summary),
-            Event::Closed(_, Err(error)) => panic!("{error}"),
+            Event::Closed(_, Err(error)) => panic!("{}", error.message),
             _ => None,
         })
     }
 
     fn closed(local: &mut Coordinator, inbox: &Receiver<Event>) -> Result<String, String> {
         wait(local, inbox, |event| match event {
-            Event::Closed(_, result) => Some(result),
+            Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
         })
     }
@@ -939,6 +1036,137 @@ mod tests {
         assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
         assert_eq!(fs::read(&path).unwrap(), b"disk");
         assert!(local.tabs.iter().all(|entry| entry.id != tab));
+    }
+
+    /// Wait until the active tab's document is loaded.
+    fn loaded(local: &mut Coordinator) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local.tab.screen.loading || local.tab.screen.document.is_none() {
+            assert!(Instant::now() < deadline, "document did not load");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Choose, answer the named-file guard with Discard, and return the plan.
+    fn discard_guarded(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        target: Id,
+        file: TabId,
+    ) -> u64 {
+        let summary = survey(local, inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        wait(local, inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), true) if id == file)
+                .then_some(())
+        });
+        local
+            .action(Action::Discard(After::CloseSession(file), None))
+            .unwrap();
+        wait(local, inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        summary.plan
+    }
+
+    /// Q1, Q3. Discard All covers only the scratch text seen at confirmation, and a
+    /// close started from another session returns there afterwards.
+    #[test]
+    fn discard_all_rechecks_scratch_edits_and_returns_to_the_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let path = root.path().join("file.txt");
+        fs::write(&path, b"disk").unwrap();
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("seen".into())).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        local.action(Action::Open(path.clone())).unwrap();
+        let file = local.tab.screen.tab.unwrap();
+        loaded(&mut local);
+        local.action(Action::Insert("unsaved ".into())).unwrap();
+        local.action(Action::NewSession("Origin".into())).unwrap();
+        let origin = local.session_scope().unwrap();
+
+        let plan = discard_guarded(&mut local, &inbox, target, file);
+        assert_eq!(
+            local.session_scope(),
+            Some(target),
+            "the guard shows its file"
+        );
+        local.switch_tab(scratch).unwrap();
+        local.action(Action::Insert(" LATE".into())).unwrap();
+        local.close_command(CloseCommand::Step(plan));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("edited after Discard All"), "{error}");
+        assert_eq!(sessions(&local).len(), 3, "the session stays");
+
+        local.attach_session(Some(origin)).unwrap();
+        let plan = discard_guarded(&mut local, &inbox, target, file);
+        local.close_command(CloseCommand::Step(plan));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(
+            local.session_scope(),
+            Some(origin),
+            "back where Close started"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"disk");
+    }
+
+    /// Q3. Work still in flight in this window refuses the commit without publishing.
+    #[test]
+    fn close_refuses_a_busy_tab_at_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let path = root.path().join("file.txt");
+        fs::write(&path, b"disk").unwrap();
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        local.action(Action::Open(path)).unwrap();
+        let file = local.tab.screen.tab.unwrap();
+        loaded(&mut local);
+        local.action(Action::Insert("unsaved ".into())).unwrap();
+        local.attach_session(None).unwrap();
+        let plan = discard_guarded(&mut local, &inbox, target, file);
+        local.state_mut(scratch).unwrap().uncertain = Some(JobId(7));
+        local.close_command(CloseCommand::Step(plan));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("busy"), "{error}");
+        assert_eq!(sessions(&local).len(), 2);
+    }
+
+    /// Q2. A changed or full destination keeps the plan so another destination can be chosen.
+    #[test]
+    fn move_all_can_choose_again_after_the_destination_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("moving".into())).unwrap();
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership + 1),
+        ));
+        let failure = wait(&mut local, &inbox, |event| match event {
+            Event::Closed(_, Err(failure)) => Some(failure),
+            Event::Closed(_, Ok(label)) => panic!("closed {label}"),
+            _ => None,
+        });
+        assert!(failure.choose_again, "{}", failure.message);
+        assert!(failure.message.contains("Destination changed"));
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(local.session_scope(), Some(default.id));
     }
 
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.
