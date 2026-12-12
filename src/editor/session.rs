@@ -86,7 +86,7 @@ pub(super) struct TabState {
     pub(super) watch: Watch,
     pub(super) view_retry: Option<std::time::Instant>,
     reopen: Option<Reopen>,
-    pending_shared_save: Option<PendingSave>,
+    pub(super) pending_shared_save: Option<PendingSave>,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
@@ -287,12 +287,6 @@ impl Coordinator {
             .iter()
             .find(|tab| tab.id == id)
             .is_some_and(|tab| tab.scope != self.session_scope())
-            && matches!(
-                action,
-                Action::Paste(_)
-                    | Action::NativePaste { .. }
-                    | Action::NativeCopy { cut: true, .. }
-            )
         {
             return Err(Error::Cancelled);
         }
@@ -1460,10 +1454,15 @@ impl Coordinator {
     }
 
     fn guard_regular(&mut self, after: After) -> Result<(), Error> {
-        if after == After::Quit && self.tabs.len() > 1 {
+        if after == After::Quit
+            && (self.tabs.len() > 1 || (!self.tabs.is_empty() && self.tab.screen.tab.is_none()))
+        {
             self.event(Event::QuitTabs(
                 self.active_sequence,
-                self.tabs.iter().map(|tab| tab.id).collect(),
+                self.tabs
+                    .iter()
+                    .map(|tab| (tab.id, tab.path_hint.as_ref().unwrap_or(&tab.label).clone()))
+                    .collect(),
             ));
             Ok(())
         } else {

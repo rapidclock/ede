@@ -367,3 +367,41 @@ fn read_id(file: &mut impl Read) -> io::Result<Id> {
 fn write_id(file: &mut impl Write, id: Id) -> io::Result<()> {
     file.write_all(&id.0.to_le_bytes())
 }
+
+impl Registry {
+    /// A local dirty claim can follow its tab. An in-flight transition cannot.
+    pub(super) fn check_move_claims(&self, at: TabAuthority) -> io::Result<()> {
+        if self
+            .state
+            .claims
+            .get(&at.id)
+            .is_some_and(|claim| claim.at != at || claim.transition.is_some())
+        {
+            return Err(io::Error::other("Finish saving before moving tabs"));
+        }
+        self.check_peer_work(at.id, true)
+    }
+
+    /// Replace all local claims together. Until this succeeds, peers still check the stable ID.
+    pub(crate) fn finish_move(&mut self, request: Id) -> io::Result<Vec<super::Tab>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let rows = self.published_rows(request)?.to_vec();
+        if !rows
+            .iter()
+            .any(|row| self.state.claims.contains_key(&row.id))
+        {
+            return Ok(rows);
+        }
+        let mut state = self.state.clone();
+        for row in &rows {
+            if matches!(row.kind, TabKind::Scratch { .. }) {
+                state.claims.remove(&row.id);
+            } else if let Some(claim) = state.claims.get_mut(&row.id) {
+                claim.at = TabAuthority::from(row);
+            }
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(rows)
+    }
+}
