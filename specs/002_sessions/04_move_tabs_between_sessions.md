@@ -117,5 +117,42 @@ M1–M3 feed S4 and the chooser portion of S6 in [integrated acceptance](06_inte
 
 ## Validation record
 
-Pending. Record M1–M3 results, controlled orderings, mutation evidence, native
-mouse and keyboard outcomes on macOS and Ubuntu, and limitations here.
+Branch `stage/sessions_move_tabs` started at `d0bd8ed` on `feat/sessions`.
+The implementation candidate `6f2da59` reported `ede 0.2.0-stage4.dev.1`
+on both platforms. Finalizing `0.2.0-stage4` requires separate user approval.
+
+| Check | Evidence |
+| --- | --- |
+| M1 | The first compact terminal test failed on the missing Select All control. The executable tests now cover checkboxes, Space, keyboard and mouse Select All and Clear, marks outside the viewport, resize, Escape, Back, outside dismissal, Enter, Move Here and double-click. A mismatched release breaks the click sequence. An additional chooser test replaces the selected destination with a new ID under the same name and requires fresh selection. |
+| M2 | Two-process tests moved a mixed selection while a peer had a parked view. They checked the peer's caret, private edits, source fallback, Undo, Save, exact BOM and CRLF bytes, and relaunch. A single scratch kept its history. A sole moved dirty file prompted by path on Quit from an empty source, survived Cancel and saved on retry. The registry test checked one membership per stable ID and preserved scratch content revision. |
+| M3 | Tests rejected a duplicate path, a live stream, a private comparison, a changed or full destination and stale source commands. Completed stdin moved as an editable scratch. A 63-row parked destination accepted a move after a peer replaced a row. A barrier held peer work across admission. The same batch was refused with a Save As reservation and after a newer checkpoint. Injected failures before rename left the original catalog intact. A lost acknowledgement after rename resolved exactly once. Real session removal remains in Stage 5. |
+
+Independent review reproduced and rechecked the parked-file Quit guard,
+stale input and click rejection, peer reconciliation, capacity and retry
+handling. Compaction could reuse a history index after Undo followed by a
+different edit. The checkpoint and move checks now compare the document's
+stable content identity. In isolated builds, removing the guards failed the
+intended assertions for a stale checkpoint, an old-source edit or Close,
+a missing Quit prompt and a prematurely released dirty claim. Restoring the
+history-index move comparison published `AB` where the test required `AC`.
+
+On `6f2da59`, formatting, all-target Clippy with warnings denied and the
+locked workspace suite passed on macOS 27.2.1 arm64 (471 passed, 17 ignored)
+and Ubuntu 26.10 arm64 in UTM (474 passed, 18 ignored), using Rust 1.100.0.
+The guest's shared `/tmp` quota blocked compilation and two configuration
+fixtures. The successful run used a workspace temporary directory and a
+private bind mount for tests that explicitly use `/tmp`. The added
+destination-replacement test passed separately on macOS.
+
+Two macOS Terminal windows on `6f2da59` used an isolated profile. Directed
+terminal input opened Tabs, selected both rows, moved them to default and
+showed the source empty. The mover retained the unsaved file. The peer saw
+the original until Save, then refreshed to the saved CRLF text. In two
+Ubuntu Ptyxis windows, a dedicated tmux server delivered keyboard and SGR
+mouse sequences. At 40×8 a checkbox and Space marked two rows, outside
+dismissal restored both marks, Clear and Select All changed the count, and
+Enter moved the batch. Double-clicking default restored the dirty file and
+the scratch. Undo changed the scratch and Save published exactly
+`mine base\r\n` to the file and refreshed the peer. Both desktops were
+locked. Physical pointer and keyboard delivery through the graphical
+terminals remains unverified for integrated acceptance.

@@ -317,3 +317,50 @@ impl AppState {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    /// A deleted destination and a replacement with the same name have different IDs.
+    #[test]
+    fn move_tabs_lost_destination_requires_fresh_selection() {
+        let row = |name: &str| SessionRow {
+            id: Id::fresh().unwrap(),
+            membership: 1,
+            label: name.into(),
+            name: Some(name.into()),
+            default: false,
+        };
+        let mut app = AppState::new();
+        app.screen.session = Some(row("Source"));
+        let old = row("Target");
+        let replacement = row("Target");
+        let tab = TabId(7);
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            rows: vec![old.clone()].into(),
+            ..Default::default()
+        })));
+        let area = Rect::new(0, 0, 40, 8);
+        assert!(app.session_click(old.id, 2).is_none());
+        app.sessions_reply(Arc::from([]), None);
+        app.sessions_reply(vec![replacement.clone()].into(), None);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::MoveHere));
+        assert!(app.sessions_command(Command::Activate, &layout).is_none());
+        assert!(app.session_click(replacement.id, 2).is_none());
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        let Some(Intent::Editor(Action::MoveTabs(request))) =
+            app.sessions_command(Command::Activate, &layout)
+        else {
+            panic!("explicit selection must enable Move")
+        };
+        assert_eq!(request.destination.0, replacement.id);
+        assert_eq!(request.tabs, [tab]);
+    }
+}
