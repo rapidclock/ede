@@ -192,6 +192,12 @@ approval before this stage is finalized.
   shows the close notice once it attaches. Until then it refuses to open or
   create tabs with `Busy`, so no text is accepted without a session to
   protect it. Any successful attach ends the retry.
+- The initiating window's own idle checkpoint can publish a dirty scratch
+  while the close dialog is open. The registry accepts it only over the
+  content the plan reviewed, so the plan follows that one row to the published
+  content instead of refusing with `Session changed`. Discard All stays bound
+  to the local revisions the user confirmed. A peer checkpoint, a promotion or
+  any other change still requires a new review.
 - A stream that promotes to a scratch during the plan refuses the commit with
   `Session changed. Review Close again.` The new review counts the scratch and
   offers the scratch choices. The spec asks to "refresh the plan and ask for
@@ -240,7 +246,9 @@ Branch `stage/sessions_close` started at `96e4707` on `feat/sessions`. The
 candidate reported `0.2.0-stage5.dev.1`. The version was finalized as
 `0.2.0-stage5` with the human's approval at `8bf86d3`. Application code changed
 afterwards to add the remaining checks and the `default` retry, so the branch
-returned to `0.2.0-stage5.dev.2` until the human approves finalizing again.
+returned to `0.2.0-stage5.dev.2`. After the live checks below, the human
+asked to finalize the stage, and `Cargo.toml`, `Cargo.lock` and `ede --version`
+report `0.2.0-stage5`.
 
 | Check | Evidence |
 | --- | --- |
@@ -261,6 +269,53 @@ documentation-only commit then failed once on macOS in the Stage 4 PTY test
 window was still attaching the session it had just created. The test now
 waits for the new session name and for `working` to clear.
 
-Pending: live macOS Terminal and Ubuntu Ptyxis checks. The human will finalize
-`0.2.0-stage5` from a local session after that testing. All four amendments are
-approved.
+### Live checks
+
+Run on `67b87ad` and then on the fix below, at 40×8, with an isolated profile
+(`EDE_STATE_DIR`, `XDG_CONFIG_HOME`) and two windows A and B. Each window
+attached a dedicated tmux server pinned to 40×8. Keyboard input and SGR mouse
+press and release went through that tmux server, as in Stage 04. The app's
+background clicks reach Terminal only through accessibility, not as terminal
+mouse events, and its full-screen control prompt restarted the desktop app, so
+no native clicks were sent.
+
+| Step | macOS 27.2 arm64, Terminal | Ubuntu 26.10 arm64 in UTM, Ptyxis |
+| --- | --- | --- |
+| 1. Permanent default | `default` shows Switch and New only. `Work` shows Close. The `>` marks the window's current session and the color marks the highlighted row. | Same. |
+| 2. Warnings and Cancel | `Close Work` reads `1 other window will switch to default. 1 unsaved file will ask to save first. 2 scratches.` with Cancel focused. Tab cycles all four buttons. An outside click is ignored. Escape and a mouse click on Cancel back out. B stays in `Work`. | Same. |
+| 3. Discard All | The confirmation names 2 scratches and `Named files stay on disk`. Confirm opened the unsaved-file guard for `notes.txt`. Discard closed `Work`. B shows `Work was closed. Switched to default.` `notes.txt` still holds `saved on disk\n`. | Same. |
+| 4. Save Individually | `1 of 2` saved `first.txt` as exactly `first text`. Cancel at `2 of 2` kept that file and the session with the second scratch. Closing again showed `1 of 1` and saved `second text`. A new two-scratch session saved `line one\nline two` and `z` exactly. | Same. |
+| 5. Move All | The chooser lists only other sessions. An outside click, Escape and Back return to the dialog. Move Here appended the scratches to `default` in order, and Undo changed the moved text. | Same, including the idle-checkpoint timing below. |
+| 6. Keyboard and mouse | Every button of the dialog, the Discard All confirmation and the chooser takes Tab focus and a click. In Save As, Tab completes the path and the mouse reaches Up, Save and Cancel. Nothing is cut off at 40×8. | Same. |
+
+The first macOS Move All refused with `Session changed. Review Close again.`
+The window's idle checkpoint had published the scratch typed just before Close,
+so the content ID no longer matched the reviewed survey. The regression
+`own_checkpoint_during_the_plan_keeps_the_review` failed with that message
+before the fix and passes after it, for Move All and for Discard All. With the
+fix, waiting 6 s in the dialog before Move All closed the session on both
+systems. `peer_work_and_late_checkpoints_refuse_discard` still refuses a peer's
+newer checkpoint.
+
+Once on macOS, the first click on Save in Save As only focused the button and
+a second click saved. It did not recur in two attempts with the same steps on
+macOS or on Ubuntu. A checkpoint redraw arrived at that moment, which matches
+the existing stale-click protection.
+
+Outside this stage: a peer viewing a session with no selected tab keeps
+the empty-session screen and `No open tabs` while the tab bar lists tabs
+that arrived from another window. This also happens without Close, for
+example after Move All into `default`.
+
+On macOS 27.2 arm64 with Rust 1.100.0, formatting, all-target Clippy with
+warnings denied and the locked suite passed (499 passed, 17 ignored). On
+Ubuntu 26.10 arm64 in UTM, formatting and Clippy passed and the suite passed
+except two existing terminal tests: `safe_config_uses_bundled_theme_and_queries`
+and `settings_sections_and_menu_about_at_minimum_size` (500 passed, 18 ignored).
+Both create their fixtures with `tempdir_in("/tmp")`, and the guest's `/tmp` is
+at its user quota from earlier runs. Both pass on macOS. A private `/tmp` mount
+was not possible without privileges, so they were not rerun on Ubuntu. The
+Ubuntu desktop stayed locked, so the Ptyxis windows were driven and read
+through their tmux clients but not inspected on screen.
+
+All four amendments are approved. The stage is finalized as `0.2.0-stage5`.
