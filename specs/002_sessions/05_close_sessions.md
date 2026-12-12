@@ -171,14 +171,18 @@ approval before this stage is finalized.
   edited after Discard All. Review Close again.` **Save Individually** takes
   open and retained scratches in session order. An uncertain publication is
   resolved by its receipt and is never replayed. While its sync is retried, the
-  dialog shows `Retrying close sync: …`. Escape is ignored while publishing,
-  and the outcome is always reported. Cleanup failures after confirmed
+  dialog shows `Retrying close sync: …`. The coordinator reports when
+  publication starts. Before that, Escape drops the plan and any waiting close
+  guard. After it, Escape is ignored, and the outcome is always reported. Discard
+  All is bound whenever it is chosen, including after a refused Move All
+  destination on the same plan. Cleanup failures after confirmed
   publication are reported as `Closed NAME. Cleanup will finish later: …`,
   not as a failed close. A refused Move All destination, full or changed,
   carries a typed marker, not a message match, so the chooser stays open for
   another choice.
 - A peer whose active session reports not found first confirms its absence
-  under the registry lock and clears its presence. Only then does it drop its
+  under the registry lock and clears its presence. If that confirmation fails,
+  the peer keeps its view and retries with the normal refresh backoff. Only then does it drop its
   unclaimed views of that session, attach `default` and show
   `NAME was closed. Switched to default.`
 - The UI adds **Close** to Sessions for regular sessions and a close dialog
@@ -228,14 +232,13 @@ separate approval.
 | Q2 | Save Individually saved scratch 1 of 3 as exactly `one\r\n` and then canceled at `2 of 3`. The named file and two scratches remained. A later Discard All closed the session and kept the file. A retained scratch was restored and saved as `1 of 1`. A missing retained object stopped the close with the reason and kept the session. Move All appended the two open scratches in order, kept the retained scratch in Recovery with its diagnostic, preserved exact bytes and survived relaunch. Unsaved local text moved with its Undo history. A destination with room for 2 refused a set of 3 with the catalog unchanged. The UI chooser excluded the target, returned on Back and Escape, chose by double-click and kept the error for retry. |
 | Q3 | A peer's live dirty claim, including parked work, blocks the survey and the commit without changing the catalog. A newer peer checkpoint after the review refuses Discard All at both the editor and registry layers. A peer attaching to the target returns `WouldBlock`. An injected directory-sync failure after rename yields an uncertain status. That close is published once, and a later replay with the same request closes nothing. After commit a late peer claim on a removed row fails. |
 | Mutation | In an isolated copy, removing each guard failed its intended assertion: the registry scratch-revision check (`Review Close`), the unwarned-viewer check (`started viewing`), the peer-work check (commit unexpectedly succeeded), the capacity check (`room for 2`), the editor approval-revision check (later edit committed), and the editor scratch-set comparison (late checkpoint discarded). |
-| Review fixes | Independent review findings were fixed with regressions. At 40×8 the close dialog and the Discard All confirmation render the peer warning, the unsaved-file notice and `Named files stay on disk` (`compact_close_dialog_keeps_warnings_visible`). Escape is inert while publishing, `Retrying close sync` is shown, and a late success is still reported (`working_close_ignores_escape_and_reports_waiting`). A scratch edit after Discard All is confirmed refuses the commit. A guarded close started from another session returns there (`discard_all_rechecks_scratch_edits_and_returns_to_the_origin`). An uncertain local save refuses the commit (`close_refuses_a_busy_tab_at_commit`). A changed destination keeps the Move All plan for another choice (`move_all_can_choose_again_after_the_destination_changes`). The registry capacity refusal is typed. In an isolated copy, disabling each new guard failed its assertion: the Discard All recheck, the origin return, the typed retry, the busy check, the compact height and the Escape guard. |
+| Review fixes | Independent review findings were fixed with regressions. At 40×8 the close dialog and the Discard All confirmation render the peer warning, the unsaved-file notice and `Named files stay on disk` (`compact_close_dialog_keeps_warnings_visible`). Escape is inert while publishing, `Retrying close sync` is shown, and a late success is still reported (`working_close_ignores_escape_and_reports_waiting`). A scratch edit after Discard All is confirmed refuses the commit. A guarded close started from another session returns there (`discard_all_rechecks_scratch_edits_and_returns_to_the_origin`). An uncertain local save refuses the commit (`close_refuses_a_busy_tab_at_commit`). After re-review, Escape before publication drops the plan and ignores a late Save As (`working_close_can_be_canceled_before_publication`, `cancel_drops_the_plan_before_publication`), and Discard All after a refused destination closes (`discard_all_after_a_refused_destination_binds_the_current_text`). A changed destination keeps the Move All plan for another choice (`move_all_can_choose_again_after_the_destination_changes`). The registry capacity refusal is typed. In an isolated copy, disabling each new guard failed its assertion: the Discard All recheck, the origin return, the typed retry, the busy check, the compact height, the Escape guard while publishing, Escape cancelling before publication, and the Discard All rebinding. |
 | Terminal | `close_session_compact_save_individually_moves_peer` runs two PTY windows at 40×8. Escape and Cancel back out, the dialog warns about the other window, and Save Individually writes exactly `draft`. The peer switches to `default` with the notice, and only `default` remains with no Close control. |
 
 On this Linux container (Rust 1.100.0), formatting, all-target Clippy with
-warnings denied and the locked workspace suite passed (494 passed, 18 ignored).
-CI on the initial candidate `552286c` passed on the draft (macOS). After it
-was marked ready, macOS passed again, and Ubuntu passed formatting, Clippy and
-tests before the review fixes were pushed.
+warnings denied and the locked workspace suite passed (497 passed, 18 ignored).
+CI on the initial candidate `552286c` passed on the draft (macOS, run
+49025684243) and after it was marked ready (macOS and Ubuntu, run 49026063712).
 
 Pending: live macOS Terminal and Ubuntu Ptyxis checks, a peer poll gated
 between catalog rename and directory sync, stream promotion during the plan, a

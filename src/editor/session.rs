@@ -177,6 +177,20 @@ fn tab_path_hint(path: &Path) -> Arc<str> {
 }
 
 impl Coordinator {
+    /// Forget a close guard that is still waiting, after its plan was canceled.
+    pub(super) fn drop_close_guards(&mut self) {
+        if self
+            .waiting_guard
+            .as_ref()
+            .is_some_and(|guard| matches!(guard.after, After::CloseSession(_)))
+        {
+            self.waiting_guard = None;
+        }
+        if matches!(self.stream_guard, Some(After::CloseSession(_))) {
+            self.stream_guard = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn open_and_switch(&mut self, path: &Path) -> Result<(), Error> {
         self.begin();

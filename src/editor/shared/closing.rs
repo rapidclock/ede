@@ -26,6 +26,8 @@ pub(crate) enum CloseCommand {
     Choose(u64, CloseChoice),
     /// The guard or Save As opened for this plan finished successfully.
     Step(u64),
+    /// The user backed out before publication started. Drop the plan.
+    Cancel(u64),
 }
 
 /// How the scratches of the closing session are resolved.
@@ -95,11 +97,25 @@ impl Coordinator {
         let plan = match command {
             CloseCommand::Survey(_) => 0,
             CloseCommand::Choose(plan, _) | CloseCommand::Step(plan) => plan,
+            CloseCommand::Cancel(plan) => {
+                // A cancel that arrives after publication finds no plan and does nothing.
+                if let Some(shared) = &mut self.shared
+                    && shared
+                        .closing
+                        .as_ref()
+                        .is_some_and(|current| current.id == plan)
+                {
+                    shared.closing = None;
+                    self.drop_close_guards();
+                }
+                return;
+            }
         };
         let result = match command {
             CloseCommand::Survey(id) => self.survey_close(id),
             CloseCommand::Choose(plan, choice) => self.choose_close(plan, choice),
             CloseCommand::Step(plan) => self.step_close(plan),
+            CloseCommand::Cancel(_) => unreachable!("handled above"),
         };
         if let Err(error) = result {
             self.fail_close(plan, &error);
@@ -225,9 +241,11 @@ impl Coordinator {
         {
             return Err(io::Error::other("Close is already in progress").into());
         }
-        let first = current.choice.is_none();
+        let changed = current.choice != Some(choice);
         current.choice = Some(choice);
-        if first && choice == CloseChoice::DiscardAll {
+        // Bind Discard All to the text visible when it is confirmed, including
+        // after a refused Move All destination sent the user back.
+        if changed && choice == CloseChoice::DiscardAll {
             let target = current.survey.session.id;
             let discard = self
                 .tabs
@@ -581,6 +599,7 @@ impl Coordinator {
             },
             checkpoints: Vec::with_capacity(captures.len()),
         };
+        self.event(Event::CloseCommitting(plan));
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
         let events = self.events.clone();
@@ -1167,6 +1186,43 @@ mod tests {
         ));
         assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
         assert_eq!(local.session_scope(), Some(default.id));
+    }
+
+    /// Q2. After a refused destination the user may back out to Discard All on the same plan.
+    #[test]
+    fn discard_all_after_a_refused_destination_binds_the_current_text() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("unsaved".into())).unwrap();
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership + 1),
+        ));
+        assert!(closed(&mut local, &inbox).is_err());
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+    }
+
+    /// Q2. Canceling before publication drops the plan; a stale step cannot resume it.
+    #[test]
+    fn cancel_drops_the_plan_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Cancel(summary.plan));
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("canceled"), "{error}");
+        assert_eq!(sessions(&local).len(), 2);
     }
 
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.

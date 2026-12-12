@@ -34,6 +34,8 @@ pub(crate) struct Dialog {
     pub(crate) stage: Stage,
     /// Progress shown while working, such as a sync that is being retried.
     pub(crate) note: Option<String>,
+    /// Publication started. Escape no longer cancels; the reply is final.
+    pub(crate) committing: bool,
 }
 
 impl Dialog {
@@ -127,6 +129,7 @@ impl AppState {
             summary: None,
             stage: Stage::Loading,
             note: None,
+            committing: false,
         })));
         self.close_plan = None;
         self.close_progress = None;
@@ -301,6 +304,30 @@ impl AppState {
             Some(tab),
             Some(After::CloseSession(tab)),
         )
+    }
+
+    /// Publication started: the close can no longer be canceled.
+    pub(super) fn close_committing(&mut self, plan: u64) {
+        if self.close_plan != Some(plan) {
+            return;
+        }
+        if let Some(Modal::CloseSession(dialog)) = &mut self.modal {
+            dialog.committing = true;
+        }
+    }
+
+    /// Escape while the coordinator works before publication drops the plan.
+    pub(super) fn cancel_working_close(&mut self) -> Option<Intent> {
+        let Some(Modal::CloseSession(dialog)) = self.modal.take() else {
+            return None;
+        };
+        let plan = self.close_plan;
+        self.abort_guard();
+        self.focus = Some(Control::Content);
+        self.capture = None;
+        self.dirty = true;
+        self.message(&format!("{} stays open", dialog.label));
+        plan.map(|plan| Intent::Editor(Action::CloseSession(CloseCommand::Cancel(plan))))
     }
 
     /// Show that a published close is still waiting for its sync.
@@ -575,6 +602,7 @@ mod tests {
             })),
             stage: Stage::Review,
             note: None,
+            committing: false,
         })));
         let text = rendered(&mut app);
         assert!(
@@ -615,6 +643,7 @@ mod tests {
                 CloseChoice::Close
             ))))
         ));
+        app.event(Event::CloseCommitting(9));
         let layout = LayoutSnapshot::for_app(COMPACT, &app, 3);
         assert!(app.command(Command::Cancel, &layout).is_none());
         assert!(
@@ -633,6 +662,33 @@ mod tests {
             "{:?}",
             app.status
         );
+    }
+
+    /// Q2. Before publication starts, Escape drops the plan and a late picker never opens.
+    #[test]
+    fn working_close_can_be_canceled_before_publication() {
+        let work = row("Work", false);
+        let mut app = sessions_app(vec![row("default", true), work.clone()]);
+        app.session_click(work.id, 3);
+        activate(&mut app, Control::SessionClose, 1);
+        app.close_survey(summary(work.id, 2, 0));
+        activate(&mut app, Control::CloseSaveEach, 2);
+        app.expect_guard(40);
+        let layout = LayoutSnapshot::for_app(COMPACT, &app, 3);
+        assert!(matches!(
+            app.command(Command::Cancel, &layout),
+            Some(Intent::Editor(Action::CloseSession(CloseCommand::Cancel(
+                9
+            ))))
+        ));
+        assert!(app.modal.is_none());
+        assert_eq!(app.close_plan, None);
+        assert!(app.guard_request.is_none());
+        assert!(
+            app.event(Event::CloseSaveAs(9, TabId(5), "1 of 2".into()))
+                .is_none()
+        );
+        assert!(app.modal.is_none(), "a late Save As is ignored");
     }
 
     /// Q2. Guard steps continue the same plan and Save As shows `k of n`.

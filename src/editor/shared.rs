@@ -1001,8 +1001,18 @@ impl Coordinator {
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && shared.selected.is_some() =>
                 {
-                    self.leave_closed_session()?;
-                    return Ok(true);
+                    match self.leave_closed_session() {
+                        Ok(()) => return Ok(true),
+                        // The session may still exist: keep the view and retry later.
+                        Err(error) => {
+                            let shared = self.shared.as_mut().expect("the profile remains loaded");
+                            shared.failures = shared.failures.saturating_add(1);
+                            shared.due = Instant::now()
+                                + Duration::from_millis(250 << shared.failures.min(6));
+                            self.tab.screen.message = format!("Session refresh failed: {error}");
+                            changed = true;
+                        }
+                    }
                 }
                 Err(error) => {
                     shared.failures = shared.failures.saturating_add(1);

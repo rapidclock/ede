@@ -397,6 +397,8 @@ pub(crate) enum Event {
     CloseSurvey(Arc<shared::CloseSummary>),
     /// Open the guarded Save As picker for a scratch of the closing session.
     CloseSaveAs(u64, TabId, String),
+    /// The close passed its final checks and is being published; it can no longer be canceled.
+    CloseCommitting(u64),
     /// A published close is waiting for its sync to be confirmed.
     CloseWaiting(u64, String),
     Closed(u64, Result<String, shared::CloseFailure>),
