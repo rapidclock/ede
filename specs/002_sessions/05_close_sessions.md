@@ -238,7 +238,11 @@ separate approval.
 On this Linux container (Rust 1.100.0), formatting, all-target Clippy with
 warnings denied and the locked workspace suite passed (497 passed, 18 ignored).
 CI on the initial candidate `552286c` passed on the draft (macOS, run
-49025684243) and after it was marked ready (macOS and Ubuntu, run 49026063712).
+49025684243) and after it was marked ready (macOS and Ubuntu, run 49026063712). Both review-fix commits passed on macOS and Ubuntu. A
+documentation-only commit then failed once on macOS in the Stage 4 PTY test
+`move_tabs_stale_double_click_cannot_transfer`: it clicked Sessions while the
+window was still attaching the session it had just created. The test now
+waits for the new session name and for `working` to clear.
 
 Pending: live macOS Terminal and Ubuntu Ptyxis checks, a peer poll gated
 between catalog rename and directory sync, stream promotion during the plan, a

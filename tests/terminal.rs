@@ -7011,12 +7011,16 @@ fn move_tabs_stale_double_click_cannot_transfer() {
         Some(&profile),
     );
     editor.expect_status("No open tabs");
-    for name in [b"Blue\r".as_slice(), b"Red\r"] {
+    for name in ["Blue", "Red"] {
         editor.click_label("Sessions", 1);
         editor.click_label("[New]", 1);
         editor.expect("New session");
-        editor.send(name);
+        editor.send(format!("{name}\r").as_bytes());
         editor.expect_absent("New session");
+        // The status already read "No open tabs"; wait for the attach itself so
+        // the next click is not sent while the window is still switching.
+        editor.expect(name);
+        editor.expect_absent("| working");
         editor.expect_status("No open tabs");
     }
     editor.new_scratch();
