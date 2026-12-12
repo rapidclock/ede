@@ -761,16 +761,16 @@ impl Coordinator {
     /// window without a session and retries with the refresh backoff, so a
     /// transient error never leaves it stranded.
     pub(super) fn fall_back_to_default(&mut self) -> Result<(), Error> {
+        let notice = self.shared.as_mut().ok_or(Error::Closed)?.fallback.take();
         match self.attach_session(None) {
             Ok(()) => {
-                let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-                shared.failures = 0;
-                if let Some(notice) = shared.fallback.take() {
+                if let Some(notice) = notice {
                     self.tab.screen.message = notice;
                 }
             }
             Err(error) => {
                 let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+                shared.fallback = notice;
                 shared.failures = shared.failures.saturating_add(1);
                 shared.due = Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
                 self.tab.screen.message =
@@ -1407,6 +1407,11 @@ mod tests {
             "{}",
             local.tab.screen.message
         );
+        // Without a session nothing would protect new text: refuse it.
+        let tabs = local.tabs.len();
+        assert!(matches!(local.action(Action::New), Err(Error::Busy)));
+        let _ = local.action(Action::Insert("typed while stranded".into()));
+        assert_eq!(local.tabs.len(), tabs, "no unprotected tab was created");
         fault.0.store(false, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(10);
         while local.session_scope() != Some(default) {

@@ -458,6 +458,11 @@ impl Coordinator {
         path: Option<PathBuf>,
         scope: Option<crate::recovery::Id>,
     ) -> Result<TabId, Error> {
+        // A window still switching to `default` after its session closed has no
+        // session to protect new work; refuse it until the attach succeeds.
+        if scope.is_none() && self.stranded() {
+            return Err(Error::Busy);
+        }
         if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
             return Err(Error::ResourceLimit("64 open tabs"));
         }

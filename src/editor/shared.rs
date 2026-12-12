@@ -176,6 +176,13 @@ impl Shared {
 }
 
 impl Coordinator {
+    /// The viewed session was closed and attaching `default` is still being retried.
+    pub(super) fn stranded(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.selected.is_none() && shared.fallback.is_some())
+    }
+
     pub(super) fn session_scope(&self) -> Option<Id> {
         self.shared
             .as_ref()?
@@ -392,6 +399,11 @@ impl Coordinator {
             if let Some(tab) = target {
                 self.switch_tab(tab)?;
             }
+        }
+        // Any successful attach ends a pending fallback and its backoff.
+        if let Some(shared) = &mut self.shared {
+            shared.fallback = None;
+            shared.failures = 0;
         }
         Ok(())
     }

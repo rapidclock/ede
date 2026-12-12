@@ -181,21 +181,23 @@ approval before this stage is finalized.
   carries a typed marker, not a message match, so the chooser stays open for
   another choice.
 - A peer whose active session reports not found first confirms its absence
-  under the registry lock and clears its presence. If that confirmation fails,
-  the peer keeps its view and retries with the normal refresh backoff. Each
-  peer read verifies the catalog with its own directory sync, so a peer that
-  polls after the rename but before the sync succeeds keeps its view. If
-  attaching `default` fails after a close, in either the peer or the initiating
-  window, the window keeps retrying with the same backoff and shows the close
-  notice once it attaches.
+  under the registry lock and clears its presence. Only then does it drop its
+  unclaimed views of that session, attach `default` and show
+  `NAME was closed. Switched to default.` If the absence check fails, the
+  peer keeps its view and retries with the normal refresh backoff. Each peer
+  read verifies the catalog with its own directory sync, so a peer that polls
+  after the rename but before the sync succeeds keeps its view.
+- If attaching `default` fails after a close, in either the peer or the
+  initiating window, the window keeps retrying with the same backoff and
+  shows the close notice once it attaches. Until then it refuses to open or
+  create tabs with `Busy`, so no text is accepted without a session to
+  protect it. Any successful attach ends the retry.
 - A stream that promotes to a scratch during the plan refuses the commit with
   `Session changed. Review Close again.` The new review counts the scratch and
   offers the scratch choices. The spec asks to "refresh the plan and ask for
   the applicable guard"; this follows the same re-review pattern as amendment
   3 and needs the human's confirmation. A stream started after a choice gets
-  its own stream guard before the commit. Only then does it drop its
-  unclaimed views of that session, attach `default` and show
-  `NAME was closed. Switched to default.`
+  its own stream guard before the commit.
 - The UI adds **Close** to Sessions for regular sessions and a close dialog
   titled `Close NAME` with **Discard All**, **Move All**, **Save Individually**
   and **Cancel**. Below 64 columns it uses two button rows, and below 12 rows it
@@ -234,9 +236,10 @@ approval before this stage is finalized.
 ## Validation record
 
 Branch `stage/sessions_close` started at `96e4707` on `feat/sessions`. The
-candidate reported `0.2.0-stage5.dev.1`. With the human's approval the version
-was finalized as `0.2.0-stage5` (manifest and lockfile agree; `ede --version`
-prints `ede 0.2.0-stage5`).
+candidate reported `0.2.0-stage5.dev.1`. The version was finalized as
+`0.2.0-stage5` with the human's approval at `8bf86d3`. Application code changed
+afterwards to add the remaining checks and the `default` retry, so the branch
+returned to `0.2.0-stage5.dev.2` until the human approves finalizing again.
 
 | Check | Evidence |
 | --- | --- |
@@ -245,7 +248,7 @@ prints `ede 0.2.0-stage5`).
 | Q3 | A peer's live dirty claim, including parked work, blocks the survey and the commit without changing the catalog. A newer peer checkpoint after the review refuses Discard All at both the editor and registry layers. A peer attaching to the target returns `WouldBlock`. An injected directory-sync failure after rename yields an uncertain status. That close is published once, and a later replay with the same request closes nothing. After commit a late peer claim on a removed row fails. |
 | Mutation | In an isolated copy, removing each guard failed its intended assertion: the registry scratch-revision check (`Review Close`), the unwarned-viewer check (`started viewing`), the peer-work check (commit unexpectedly succeeded), the capacity check (`room for 2`), the editor approval-revision check (later edit committed), and the editor scratch-set comparison (late checkpoint discarded). |
 | Review fixes | Independent review findings were fixed with regressions. At 40×8 the close dialog and the Discard All confirmation render the peer warning, the unsaved-file notice and `Named files stay on disk` (`compact_close_dialog_keeps_warnings_visible`). Escape is inert while publishing, `Retrying close sync` is shown, and a late success is still reported (`working_close_ignores_escape_and_reports_waiting`). A scratch edit after Discard All is confirmed refuses the commit. A guarded close started from another session returns there (`discard_all_rechecks_scratch_edits_and_returns_to_the_origin`). An uncertain local save refuses the commit (`close_refuses_a_busy_tab_at_commit`). After re-review, Escape before publication drops the plan and ignores a late Save As (`working_close_can_be_canceled_before_publication`, `cancel_drops_the_plan_before_publication`), and Discard All after a refused destination closes (`discard_all_after_a_refused_destination_binds_the_current_text`). A changed destination keeps the Move All plan for another choice (`move_all_can_choose_again_after_the_destination_changes`). The registry capacity refusal is typed. In an isolated copy, disabling each new guard failed its assertion: the Discard All recheck, the origin return, the typed retry, the busy check, the compact height, the Escape guard while publishing, Escape cancelling before publication, and the Discard All rebinding. |
-| Remaining checks | `peer_keeps_its_view_until_a_failing_close_sync_is_confirmed` runs a peer on its own thread. A fault fails every directory sync after the close's catalog rename until released. The release waits until at least 6 syncs have failed, then 300 ms more while the peer keeps polling. The initiator reports `CloseCommitting` and `Retrying close sync`, the close is published once, and the peer switches exactly once, after release, with the notice. `falling_back_to_default_retries_after_a_failure`: a failed attach of `default` is retried and shows the notice. `a_stream_started_during_the_plan_is_guarded_before_commit`: a stream added after the file decision receives a stream guard and the session stays. `stream_promotion_during_the_plan_requires_a_new_review`: a stdin stream promoted at end of input refuses the commit, and a new survey counts one scratch. The four new tests passed 20 of 20 repeated runs. In an isolated copy: removing both peer sync confirmations (snapshot and absence check) failed `the peer switched before the sync was confirmed`, which also exposed and drove the `default` retry fix. Removing the retry failed `default was never attached`. Removing the stream guard condition failed `closed past a live stream`. Removing the empty-scratch check for Close failed the promotion test. Disabling the waiting notice failed `the user saw the retry`. The commit-time unapproved-stream check cannot be reached, because the guard scan runs immediately before it in the same step. It remains as a defensive check. |
+| Remaining checks | `peer_keeps_its_view_until_a_failing_close_sync_is_confirmed` runs a peer on its own thread. A fault fails every directory sync after the close's catalog rename until released. The release waits until at least 6 syncs have failed, then 300 ms more while the peer keeps polling. The initiator reports `CloseCommitting` and `Retrying close sync`, the close is published once, and the peer switches exactly once, after release, with the notice. `falling_back_to_default_retries_after_a_failure`: a failed attach of `default` is retried and shows the notice, and New and typing are refused until it attaches. `a_stream_started_during_the_plan_is_guarded_before_commit`: a stream added after the file decision receives a stream guard and the session stays. `stream_promotion_during_the_plan_requires_a_new_review`: a stdin stream promoted at end of input refuses the commit, and a new survey counts one scratch. The four new tests passed 20 of 20 repeated runs. In an isolated copy: removing both peer sync confirmations (snapshot and absence check) failed `the peer switched before the sync was confirmed`, which also exposed and drove the `default` retry fix. Removing the retry failed `default was never attached`. Removing the admission gate failed the `Busy` assertion. Removing the stream guard condition failed `closed past a live stream`. Removing the empty-scratch check for Close failed the promotion test. Disabling the waiting notice failed `the user saw the retry`. The commit-time unapproved-stream check cannot be reached, because the guard scan runs immediately before it in the same step. It remains as a defensive check. |
 | Terminal | `close_session_compact_save_individually_moves_peer` runs two PTY windows at 40×8. Escape and Cancel back out, the dialog warns about the other window, and Save Individually writes exactly `draft`. The peer switches to `default` with the notice, and only `default` remains with no Close control. |
 
 On this Linux container (Rust 1.100.0), formatting, all-target Clippy with
