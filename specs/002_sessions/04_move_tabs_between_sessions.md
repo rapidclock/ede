@@ -153,6 +153,21 @@ mouse sequences. At 40×8 a checkbox and Space marked two rows, outside
 dismissal restored both marks, Clear and Select All changed the count, and
 Enter moved the batch. Double-clicking default restored the dirty file and
 the scratch. Undo changed the scratch and Save published exactly
-`mine base\r\n` to the file and refreshed the peer. Both desktops were
-locked. Physical pointer and keyboard delivery through the graphical
-terminals remains unverified for integrated acceptance.
+`mine base\r\n` to the file and refreshed the peer. The desktops
+were locked during this first run.
+
+On `b96aeff`, both locked suites passed again with the destination-replacement
+test (472 passed on macOS, 475 on Ubuntu). [Draft CI passed](https://github.com/rapidclock/ede/actions/runs/49004589087).
+
+With the desktops unlocked, native macOS Terminal and Ubuntu Ptyxis through
+UTM and tmux both received graphical clicks and keystrokes at 40×8. In each
+window a checkbox marked the scratch, Up and Space marked the dirty file,
+and an outside click returned from Move with the file highlighted and both
+marks retained. Clear, Select All, Move and Move Here left the source empty.
+Sessions, Up and Enter opened default with `local Native baseline`. Undo
+removed the space, Save wrote exactly `localNative baseline\r\n`, and F8
+followed by Undo removed the last scratch edit. The Ubuntu peer listed
+both transferred rows. UTM repeated a key during fixture setup, so the scratch
+was reset to a single `x` before these checks.
+
+[PR #32](https://github.com/rapidclock/ede/pull/32) targets `feat/sessions`.
