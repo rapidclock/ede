@@ -199,7 +199,7 @@ approval before this stage is finalized.
 
 ### Proposed amendments
 
-1. **Visible target.** For unsaved-file and stream guards, and for **Save
+1. **Visible target.** *Approved by the human as implemented (2026-12-12).* For unsaved-file and stream guards, and for **Save
    Individually**, the initiating window switches to the closing session so
    the prompt and picker show the affected tab. Canceling then leaves that
    window in the closing session. After a successful close the window returns
