@@ -182,3 +182,9 @@ waits for match 1 before clicking match 3. It passed with the delayed page
 and in 20 consecutive focused runs. The editor's stale-click protection
 and test timeouts are unchanged. Terminal wait helpers now report the
 calling test line so repeated assertions can be distinguished.
+
+A local UTM rerun then exposed a separate ordering problem in the recovery
+fixture. It started the restore worker before corrupting the test object.
+The worker could read the valid bytes and produce no error. The test now
+writes the invalid bytes before starting restore. Its diagnostic path,
+recovery listing and successful retry assertions are unchanged.
