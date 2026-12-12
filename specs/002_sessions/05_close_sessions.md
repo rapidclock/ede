@@ -261,6 +261,6 @@ documentation-only commit then failed once on macOS in the Stage 4 PTY test
 window was still attaching the session it had just created. The test now
 waits for the new session name and for `working` to clear.
 
-Pending: live macOS Terminal and Ubuntu Ptyxis checks, and approval to
-finalize the version. All four amendments are
+Pending: live macOS Terminal and Ubuntu Ptyxis checks. The human will finalize
+`0.2.0-stage5` from a local session after that testing. All four amendments are
 approved.
