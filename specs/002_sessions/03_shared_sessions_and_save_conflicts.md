@@ -180,7 +180,7 @@ reported `ede 0.2.0-stage3.dev.1` on both platforms. [PR #31](https://github.com
 | --- | --- |
 | C1 | Two-process tests verified shared membership, the 64-tab limit and slot reuse, independent Quit, and relaunch. A two-window terminal test covers creating and renaming from the compact Sessions pane, live peer list updates, and returning to parked edits. |
 | C2 | Two-process tests verified clean refresh, exact winning bytes, the losing editor's Undo history, a read-only comparison, and a create-only Save As copy. The existing refresh regression covers missing, invalid, and retargeted named files. In the gated save test the contender completes preflight before the winner publishes. A separate lock probe confirms exclusive ownership through directory sync. |
-| C3 | Two-process tests verified independent scratch edits, a durable winning checkpoint, a separate private copy, and relaunch with both versions. Gated tests verified clean refresh with Undo and Redo, refusal to grant dirty authority over unseen peer bytes, rejection of stale Close after a peer checkpoint, and retrying a failed Save As reservation release. |
+| C3 | Two-process tests verified independent scratch edits, a durable winning checkpoint, a separate private copy, and relaunch with both versions. Gated tests verified clean refresh with Undo and Redo, refusal to grant dirty authority over unseen peer bytes, rejection of stale Close after a peer checkpoint, and settling a failed Save As reservation release through either retry or clean Close. |
 
 Independent reviewers ran the guard mutations in isolated copies. Removing
 the final named baseline check let the stale save report success. Removing
@@ -192,6 +192,8 @@ Formatting, Clippy with warnings denied, and the locked workspace suite
 passed on macOS 27.2.1 arm64 and Ubuntu 26.10 arm64 in UTM with Rust 1.100.0
 on `4319d45`. The updated guard and list checks are exercised by the draft's
 normal workspace suite. [First draft macOS CI](https://github.com/rapidclock/ede/actions/runs/48923809543)
+The independent legacy executable check also passed against an unmodified
+Ede 0.1.8 binary on macOS.
 
 On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
 windows confirmed a shared tab, a clean peer's named-file refresh, exact

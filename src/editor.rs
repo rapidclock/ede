@@ -1881,6 +1881,7 @@ impl Coordinator {
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
             Action::RemoveTab(tab) => {
+                self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
                 self.remove_tab(tab)?;
             }
@@ -2899,66 +2900,81 @@ mod tests {
             profile::transact,
         };
 
-        let directory = tempfile::tempdir().unwrap();
-        let profile = directory.path().join("state");
-        let options = Options {
-            root: profile.clone(),
-            ..Default::default()
-        };
-        let destination = directory.path().join("first.txt");
-        let gate = Arc::new(SaveGate::new(document::IoPoint::Publish, 1));
-        let mut worker = coordinator(OpenOptions {
-            faults: Some(gate.clone()),
-            ..Default::default()
-        });
-        worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
-        worker.attach_startup(false).unwrap();
-        worker.action(Action::New).unwrap();
-        worker.action(Action::Insert("kept".into())).unwrap();
-        worker
-            .action(Action::Save(Some(destination.clone())))
-            .unwrap();
-        gate.wait_until_blocked();
-
-        let instance = std::fs::read_dir(profile.join("instances"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let state = instance.join("state");
-        let backup = instance.join("original-state");
-        std::fs::rename(&state, &backup).unwrap();
-        std::fs::create_dir(&state).unwrap();
-        gate.release();
-        saved(&mut worker);
-        assert!(
+        for close_clean_tab in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let profile = directory.path().join("state");
+            let options = Options {
+                root: profile.clone(),
+                ..Default::default()
+            };
+            let destination = directory.path().join("first.txt");
+            let gate = Arc::new(SaveGate::new(document::IoPoint::Publish, 1));
+            let mut worker = coordinator(OpenOptions {
+                faults: Some(gate.clone()),
+                ..Default::default()
+            });
+            worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
+            worker.attach_startup(false).unwrap();
+            let original = directory.path().join("original.txt");
+            if close_clean_tab {
+                std::fs::write(&original, b"kept").unwrap();
+                worker.open_and_switch(&original).unwrap();
+            } else {
+                worker.action(Action::New).unwrap();
+                worker.action(Action::Insert("kept".into())).unwrap();
+            }
             worker
-                .tab
-                .screen
-                .message
-                .contains("reservation release pending")
-        );
-        std::fs::remove_dir(&state).unwrap();
-        std::fs::rename(&backup, &state).unwrap();
+                .action(Action::Save(Some(destination.clone())))
+                .unwrap();
+            gate.wait_until_blocked();
 
-        worker
-            .action(Action::Save(Some(directory.path().join("second.txt"))))
+            let instance = std::fs::read_dir(profile.join("instances"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let state = instance.join("state");
+            let backup = instance.join("original-state");
+            std::fs::rename(&state, &backup).unwrap();
+            std::fs::create_dir(&state).unwrap();
+            gate.release();
+            saved(&mut worker);
+            assert!(
+                worker
+                    .tab
+                    .screen
+                    .message
+                    .contains("reservation release pending")
+            );
+            std::fs::remove_dir(&state).unwrap();
+            std::fs::rename(&backup, &state).unwrap();
+
+            if close_clean_tab {
+                let tab = worker.tab.screen.tab.unwrap();
+                worker.action(Action::Guard(After::Close(tab))).unwrap();
+                worker.action(Action::RemoveTab(tab)).unwrap();
+                assert_eq!(std::fs::read(&original).unwrap(), b"kept");
+            } else {
+                worker
+                    .action(Action::Save(Some(directory.path().join("second.txt"))))
+                    .unwrap();
+                saved(&mut worker);
+                assert_eq!(contents(&mut worker), "kept");
+            }
+            assert!(!destination.exists());
+            let mut peer = Registry::open(options).unwrap();
+            let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+            transact(
+                &mut peer,
+                Change::Tab(TabChange::Add {
+                    session,
+                    id: crate::recovery::Id::fresh().unwrap(),
+                    kind: NewTab::Named(destination),
+                }),
+            )
             .unwrap();
-        saved(&mut worker);
-        assert_eq!(contents(&mut worker), "kept");
-        assert!(!destination.exists());
-        let mut peer = Registry::open(options).unwrap();
-        let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
-        transact(
-            &mut peer,
-            Change::Tab(TabChange::Add {
-                session,
-                id: crate::recovery::Id::fresh().unwrap(),
-                kind: NewTab::Named(destination),
-            }),
-        )
-        .unwrap();
+        }
     }
 
     /// The named save owns the profile lock through acknowledgement of its published bytes.

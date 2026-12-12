@@ -1228,7 +1228,11 @@ impl Coordinator {
     }
 
     /// Keep the exact reservation until its cleanup or membership acknowledgement succeeds.
-    fn settle_pending_save(&mut self, id: TabId, acknowledge_uncertain: bool) -> Result<(), Error> {
+    pub(super) fn settle_pending_save(
+        &mut self,
+        id: TabId,
+        acknowledge_uncertain: bool,
+    ) -> Result<(), Error> {
         let Some(pending) = self
             .state_mut(id)
             .and_then(|state| state.pending_shared_save.take())
