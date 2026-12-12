@@ -657,7 +657,7 @@ impl Coordinator {
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
-        let viewing = self.session_scope() == Some(target);
+        let mut viewing = self.session_scope() == Some(target);
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
         }
@@ -665,14 +665,20 @@ impl Coordinator {
         if viewing {
             // Return to where the close started; `default` when that is gone too.
             let back = origin.filter(|origin| *origin != target);
-            if back.is_none() || self.attach_session(back).is_err() {
-                self.attach_session(None)?;
+            if back.is_some() && self.attach_session(back).is_ok() {
+                viewing = false;
             }
         }
-        self.tab.screen.message = match note {
+        let notice = match note {
             None => format!("Closed {label}"),
             Some(error) => format!("Closed {label}. Cleanup will finish later: {error}"),
         };
+        if viewing {
+            self.shared.as_mut().ok_or(Error::Closed)?.fallback = Some(notice);
+            self.fall_back_to_default()?;
+        } else {
+            self.tab.screen.message = notice;
+        }
         self.search.invalidate_documents();
         self.event(Event::Closed(plan, Ok(label)));
         Ok(())
@@ -745,9 +751,32 @@ impl Coordinator {
         for tab in local {
             self.remove_tab(tab)?;
         }
-        self.attach_session(None)?;
         self.search.invalidate_documents();
-        self.tab.screen.message = format!("{label} was closed. Switched to default.");
+        self.shared.as_mut().ok_or(Error::Closed)?.fallback =
+            Some(format!("{label} was closed. Switched to default."));
+        self.fall_back_to_default()
+    }
+
+    /// Attach `default` after the viewed session was closed. A failure keeps the
+    /// window without a session and retries with the refresh backoff, so a
+    /// transient error never leaves it stranded.
+    pub(super) fn fall_back_to_default(&mut self) -> Result<(), Error> {
+        match self.attach_session(None) {
+            Ok(()) => {
+                let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+                shared.failures = 0;
+                if let Some(notice) = shared.fallback.take() {
+                    self.tab.screen.message = notice;
+                }
+            }
+            Err(error) => {
+                let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+                shared.failures = shared.failures.saturating_add(1);
+                shared.due = Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
+                self.tab.screen.message =
+                    format!("Switching to default failed: {error}. Retrying.");
+            }
+        }
         Ok(())
     }
 }
@@ -1223,6 +1252,295 @@ mod tests {
         let error = closed(&mut local, &inbox).unwrap_err();
         assert!(error.contains("canceled"), "{error}");
         assert_eq!(sessions(&local).len(), 2);
+    }
+
+    /// Start a standard-input stream in the active session and wait for its first bytes.
+    fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
+        use std::io::Write;
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = std::fs::File::from(write);
+        local
+            .add_stream(crate::stream::Source::Stdin(read.into()), true)
+            .unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        writer.write_all(b"live").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local
+            .state(tab)
+            .and_then(|state| state.info.as_ref())
+            .is_none_or(|info| info.len != 4)
+        {
+            assert!(Instant::now() < deadline, "stream bytes did not arrive");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        (tab, writer)
+    }
+
+    /// Open a file with unsaved edits in the active session.
+    fn dirty_file(local: &mut Coordinator, root: &tempfile::TempDir) -> TabId {
+        let path = root.path().join("file.txt");
+        fs::write(&path, b"disk").unwrap();
+        local.action(Action::Open(path)).unwrap();
+        let file = local.tab.screen.tab.unwrap();
+        loaded(local);
+        local.action(Action::Insert("unsaved ".into())).unwrap();
+        file
+    }
+
+    /// Q3. A stream started after the choice gets its own guard; it never closes unasked.
+    #[test]
+    fn a_stream_started_during_the_plan_is_guarded_before_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let file = dirty_file(&mut local, &root);
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), true) if id == file)
+                .then_some(())
+        });
+        local
+            .action(Action::Discard(After::CloseSession(file), None))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        // New live work appears after the decision on the file.
+        let (live, writer) = stream(&mut local);
+        local.close_command(CloseCommand::Step(summary.plan));
+        let guarded = wait(&mut local, &inbox, |event| match event {
+            Event::StreamGuard(_, After::CloseSession(id), _) => Some(id),
+            Event::Guard(_, After::CloseSession(id), _) => Some(id),
+            Event::Closed(_, result) => panic!("closed past a live stream: {result:?}"),
+            _ => None,
+        });
+        assert_eq!(guarded, live);
+        assert_eq!(sessions(&local).len(), 2, "the session stays");
+        drop(writer);
+    }
+
+    /// Q3. A stream that promotes to a scratch during the plan forces a fresh review.
+    #[test]
+    fn stream_promotion_during_the_plan_requires_a_new_review() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let file = dirty_file(&mut local, &root);
+        let (live, writer) = stream(&mut local);
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!(summary.scratches, 0, "a stream is not a scratch yet");
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), true) if id == file)
+                .then_some(())
+        });
+        local
+            .action(Action::Discard(After::CloseSession(file), None))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        // End of input promotes the stream to an editable scratch.
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local.tabs.iter().any(|tab| {
+            tab.id == live
+                && tab
+                    .shared
+                    .as_ref()
+                    .is_none_or(|shared| !shared.is_scratch() || shared.claim)
+        }) || local.state(live).is_some_and(|state| state.live.is_some())
+        {
+            assert!(Instant::now() < deadline, "stream did not promote");
+            local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        local.close_command(CloseCommand::Step(summary.plan));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Review Close"), "{error}");
+        assert_eq!(sessions(&local).len(), 2, "the session stays");
+        let again = survey(&mut local, &inbox, target);
+        assert_eq!(
+            again.scratches, 1,
+            "the new review offers the scratch choices"
+        );
+    }
+
+    /// Q3. A failed switch to `default` after a close is retried, never left stranded.
+    #[test]
+    fn falling_back_to_default_retries_after_a_failure() {
+        use std::sync::atomic::AtomicBool;
+
+        /// Fail every directory sync while set.
+        #[derive(Debug, Default)]
+        struct FailSyncs(AtomicBool);
+        impl crate::document::FaultInjector for FailSyncs {
+            fn check(&self, point: document::IoPoint) -> io::Result<()> {
+                if point == document::IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+                    return Err(io::Error::other("injected directory sync failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let fault = Arc::new(FailSyncs::default());
+        let options = Options {
+            faults: Some(fault.clone()),
+            ..profile(&root)
+        };
+        let (mut local, _inbox) = window(&options, true);
+        let default = sessions(&local)[0].id;
+        let shared = local.shared.as_mut().unwrap();
+        shared.selected = None;
+        shared.fallback = Some("Work was closed. Switched to default.".into());
+        fault.0.store(true, Ordering::Release);
+        local.fall_back_to_default().unwrap();
+        assert_eq!(local.session_scope(), None);
+        assert!(
+            local.tab.screen.message.contains("Retrying"),
+            "{}",
+            local.tab.screen.message
+        );
+        fault.0.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local.session_scope() != Some(default) {
+            assert!(Instant::now() < deadline, "default was never attached");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            local.tab.screen.message,
+            "Work was closed. Switched to default."
+        );
+    }
+
+    /// Q3. A peer polling between catalog rename and a failing sync keeps its view,
+    /// then switches exactly once after the sync succeeds.
+    #[test]
+    fn peer_keeps_its_view_until_a_failing_close_sync_is_confirmed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        /// Fail every directory sync after the armed catalog rename until released.
+        #[derive(Debug, Default)]
+        struct SyncGate {
+            armed: AtomicBool,
+            renamed: AtomicBool,
+            release: AtomicBool,
+            failures: AtomicUsize,
+        }
+        impl crate::document::FaultInjector for SyncGate {
+            fn check(&self, point: document::IoPoint) -> io::Result<()> {
+                match point {
+                    document::IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
+                        self.renamed.store(true, Ordering::Release);
+                    }
+                    document::IoPoint::DirectorySync
+                        if self.renamed.load(Ordering::Acquire)
+                            && !self.release.load(Ordering::Acquire) =>
+                    {
+                        self.failures.fetch_add(1, Ordering::AcqRel);
+                        return Err(io::Error::other("injected directory sync failure"));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SyncGate::default());
+        let options = Options {
+            faults: Some(gate.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let default = sessions(&local)[0].id;
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("gone".into())).unwrap();
+
+        // The peer runs on its own thread while the initiator waits on its receipt.
+        let (ready, attached) = std::sync::mpsc::channel();
+        let peer_gate = gate.clone();
+        let peer_options = options.clone();
+        let peer = thread::spawn(move || {
+            let (mut peer, _inbox) = window(&peer_options, false);
+            peer.attach_session(Some(target)).unwrap();
+            ready.send(()).unwrap();
+            let mut early = 0usize;
+            let mut switches = 0usize;
+            let mut scope = peer.session_scope();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while peer.session_scope() != Some(default) || switches == 0 {
+                assert!(Instant::now() < deadline, "peer did not switch");
+                let released = peer_gate.release.load(Ordering::Acquire);
+                peer.poll_background();
+                if peer.session_scope() != scope {
+                    switches += 1;
+                    scope = peer.session_scope();
+                    early += usize::from(!released);
+                }
+                if peer_gate.renamed.load(Ordering::Acquire) {
+                    // Give the peer a fresh observation during the gated window.
+                    peer.shared.as_mut().unwrap().due = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Keep polling briefly: the peer must not switch again.
+            for _ in 0..40 {
+                peer.poll_background();
+                assert_eq!(peer.session_scope(), Some(default));
+                thread::sleep(Duration::from_millis(5));
+            }
+            (early, switches, peer.tab.screen.message.clone())
+        });
+        attached.recv().unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!(summary.viewers, 1);
+
+        // Release the sync only after the peer has polled across the gate.
+        let releaser_gate = gate.clone();
+        let releaser = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while releaser_gate.failures.load(Ordering::Acquire) < 6 {
+                assert!(Instant::now() < deadline, "sync gate was never reached");
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(300));
+            releaser_gate.release.store(true, Ordering::Release);
+        });
+        gate.armed.store(true, Ordering::Release);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        gate.armed.store(false, Ordering::Release);
+        releaser.join().unwrap();
+        let mut waiting = false;
+        let mut committing = false;
+        let result = wait(&mut local, &inbox, |event| match event {
+            Event::CloseCommitting(_) => {
+                committing = true;
+                None
+            }
+            Event::CloseWaiting(_, note) => {
+                assert!(note.contains("Retrying close sync"), "{note}");
+                waiting = true;
+                None
+            }
+            Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
+            _ => None,
+        });
+        assert_eq!(result, Ok("Session 1".into()));
+        assert!(committing && waiting, "the user saw the retry");
+        assert_eq!(sessions(&local).len(), 1, "published exactly once");
+        let (early, switches, message) = peer.join().unwrap();
+        assert_eq!(early, 0, "the peer switched before the sync was confirmed");
+        assert_eq!(switches, 1);
+        assert_eq!(message, "Session 1 was closed. Switched to default.");
     }
 
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.

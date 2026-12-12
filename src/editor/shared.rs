@@ -117,6 +117,9 @@ pub(super) struct Shared {
     sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
     closing: Option<closing::ClosePlan>,
     close_counter: u64,
+    /// Notice to show once a window that lost its closed session attaches `default`.
+    /// Set while that attach is being retried with backoff.
+    fallback: Option<String>,
 }
 
 struct Checkpoint {
@@ -151,6 +154,7 @@ impl Shared {
             sessions_page: None,
             closing: None,
             close_counter: 0,
+            fallback: None,
         })
     }
 
@@ -1022,6 +1026,16 @@ impl Coordinator {
                     changed = true;
                 }
             }
+        }
+        // A window whose session was closed keeps retrying `default` until it attaches.
+        if let Some(shared) = &self.shared
+            && shared.fallback.is_some()
+            && shared.selected.is_none()
+            && shared.observation.is_none()
+            && Instant::now() >= shared.due
+        {
+            self.fall_back_to_default()?;
+            changed = true;
         }
         let scope = self.session_scope();
         let has_streams = self.tabs.iter().any(|tab| {
