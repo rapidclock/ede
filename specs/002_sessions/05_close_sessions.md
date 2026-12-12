@@ -196,7 +196,8 @@ approval before this stage is finalized.
   `Session changed. Review Close again.` The new review counts the scratch and
   offers the scratch choices. The spec asks to "refresh the plan and ask for
   the applicable guard"; this follows the same re-review pattern as amendment
-  3 and needs the human's confirmation. A stream started after a choice gets
+  3. *Approved by the human (2026-12-12): one extra Close is preferred to
+  closing work the user has not reviewed.* A stream started after a choice gets
   its own stream guard before the commit.
 - The UI adds **Close** to Sessions for regular sessions and a close dialog
   titled `Close NAME` with **Discard All**, **Move All**, **Save Individually**
@@ -260,6 +261,6 @@ documentation-only commit then failed once on macOS in the Stage 4 PTY test
 window was still attaching the session it had just created. The test now
 waits for the new session name and for `working` to clear.
 
-Pending: live macOS Terminal and Ubuntu Ptyxis checks, and the human's
-confirmation of the stream-promotion re-review note. All four amendments are
+Pending: live macOS Terminal and Ubuntu Ptyxis checks, and approval to
+finalize the version. All four amendments are
 approved.
