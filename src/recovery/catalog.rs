@@ -460,5 +460,36 @@ impl Publication {
         }
     }
 }
+/// Place a scratch in Recovery, as an overflow or unloadable row would be.
+#[cfg(test)]
+pub(crate) fn retain_for_test(options: &Options, id: Id, diagnostic: &str) {
+    let registry = open_registry(options).unwrap();
+    let _guard = lock_file(&registry, &Cancellation::default()).unwrap();
+    let path = options.root.join("catalog");
+    let generation = Reader::open(&path).unwrap().generation + 1;
+    let rows: Vec<_> = Reader::open(&path)
+        .unwrap()
+        .map(|row| {
+            let mut row = row.unwrap();
+            if let Record::Tab(tab) = &mut row
+                && tab.id == id
+                && let TabKind::Scratch {
+                    recovery,
+                    diagnostic: text,
+                    ..
+                } = &mut tab.kind
+            {
+                *recovery = true;
+                *text = diagnostic.into();
+            }
+            Ok(row)
+        })
+        .collect();
+    publish(options, generation, rows)
+        .unwrap()
+        .confirmed()
+        .unwrap();
+}
+
 #[cfg(test)]
 mod tests;

@@ -135,6 +135,10 @@ impl Registry {
                 }
             })
             .collect();
-        Ok(Update { sessions, tabs })
+        Ok(Update {
+            sessions,
+            tabs,
+            removed: None,
+        })
     }
 }

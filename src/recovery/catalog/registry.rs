@@ -14,6 +14,8 @@ use std::{
 };
 use unicase::UniCase;
 
+mod closing;
+pub(crate) use closing::{CloseBatch, CloseSurvey};
 mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
@@ -53,6 +55,7 @@ pub(crate) enum Change {
     },
     Tab(TabChange),
     Move(MoveBatch),
+    Close(CloseBatch),
 }
 
 /// A post-rename failure keeps the original request and its local work alive.
@@ -171,9 +174,11 @@ impl Registry {
         let update = match change {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
+            Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
             change => Update {
                 sessions: vec![prepare_session(&path, generation, change)?],
                 tabs: vec![],
+                removed: None,
             },
         };
         let mut obsolete = Vec::new();
@@ -199,6 +204,7 @@ impl Registry {
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
             },
+            Ok(Record::Session(old)) if update.removed == Some(old.id) => None,
             Ok(Record::Session(old)) => Some(Ok(Record::Session(
                 update
                     .sessions
@@ -330,6 +336,8 @@ struct SessionUpdate {
 struct Update {
     sessions: Vec<SessionUpdate>,
     tabs: Vec<TabUpdate>,
+    /// A closed session whose record is omitted from the next generation.
+    removed: Option<Id>,
 }
 
 struct TabUpdate {
@@ -345,7 +353,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             expected_name,
             name,
         } => (Some(id), expected_name, name),
-        Change::Tab(_) | Change::Move(_) => {
+        Change::Tab(_) | Change::Move(_) | Change::Close(_) => {
             unreachable!("tab mutations have their own preparation")
         }
     };

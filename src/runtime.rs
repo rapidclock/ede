@@ -619,6 +619,13 @@ fn effect(
                 if matches!(action, Action::CancelActiveOpen(Some(_))) {
                     editor.cancel();
                 }
+                let close_step = matches!(
+                    action,
+                    Action::CloseSession(
+                        crate::editor::shared::CloseCommand::Choose(..)
+                            | crate::editor::shared::CloseCommand::Step(_)
+                    )
+                );
                 let move_gate = match &action {
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
@@ -629,6 +636,9 @@ fn effect(
                     }
                     if let Some(after) = guard {
                         app.expect_guard_for(editor.sequence(), after);
+                    } else if close_step {
+                        // Close guards and Save As events carry this action's sequence.
+                        app.expect_guard(editor.sequence());
                     }
                     if switching {
                         app.switching = Some(editor.sequence());

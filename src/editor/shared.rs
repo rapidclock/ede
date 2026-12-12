@@ -12,6 +12,8 @@ use crate::recovery::{
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod closing;
+pub(crate) use closing::{CloseChoice, CloseCommand, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveGate, MoveRequest};
 mod refresh_scratch;
@@ -113,6 +115,8 @@ pub(super) struct Shared {
     scratch_refresh: Option<refresh_scratch::ScratchRefresh>,
     close_guard: Option<(TabId, LoadAuthority)>,
     sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
+    closing: Option<closing::ClosePlan>,
+    close_counter: u64,
 }
 
 struct Checkpoint {
@@ -145,6 +149,8 @@ impl Shared {
             scratch_refresh: None,
             close_guard: None,
             sessions_page: None,
+            closing: None,
+            close_counter: 0,
         })
     }
 
@@ -992,6 +998,12 @@ impl Coordinator {
                         changed = true;
                     }
                 }
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && shared.selected.is_some() =>
+                {
+                    self.leave_closed_session()?;
+                    return Ok(true);
+                }
                 Err(error) => {
                     shared.failures = shared.failures.saturating_add(1);
                     shared.due =
@@ -1020,7 +1032,12 @@ impl Coordinator {
             })?);
             shared.due = Instant::now() + POLL;
         }
-        Ok(changed | self.poll_scratch_refresh()? | self.poll_checkpoints()?)
+        Ok(
+            changed
+                | self.poll_scratch_refresh()?
+                | self.poll_checkpoints()?
+                | self.poll_close()?,
+        )
     }
 
     fn publish_session_view(&mut self, session: Id, active: Option<TabId>) -> Result<(), Error> {

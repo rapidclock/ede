@@ -23,6 +23,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod menu;
 pub(crate) mod recovery;
@@ -105,6 +106,7 @@ pub(crate) enum Modal {
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
     Sessions(Box<sessions::Dialog>),
+    CloseSession(Box<closing::Dialog>),
     SessionName {
         session: Option<crate::editor::shared::SessionRow>,
         text: String,
@@ -275,6 +277,10 @@ pub(crate) struct AppState {
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
     quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
+    /// The coordinator's close plan that guarded steps continue.
+    close_plan: Option<u64>,
+    /// Save Individually position, such as `2 of 4`, shown in the Save As picker.
+    pub(crate) close_progress: Option<String>,
     quit_target: Option<(TabId, Arc<str>)>,
     guard_busy: bool,
     pub switching: Option<u64>,
@@ -338,6 +344,8 @@ impl AppState {
             guard_focus: None,
             guard_return: None,
             quit_remaining: None,
+            close_plan: None,
+            close_progress: None,
             quit_target: None,
             guard_busy: false,
             switching: None,
@@ -744,6 +752,11 @@ impl AppState {
                 }
             }
             Event::Moved(gate, result) => self.move_reply(&gate, result),
+            Event::CloseSurvey(summary) => self.close_survey(summary),
+            Event::CloseSaveAs(plan, tab, progress) => {
+                return self.close_save_as(plan, tab, progress);
+            }
+            Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
@@ -796,9 +809,10 @@ impl AppState {
                 }
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
-            Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) => {
+            Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some() || d.closing.is_some()) => {
                 if let Some(Modal::Sessions(d)) = &mut self.modal {
                     d.loading = false;
+                    d.close_busy = false;
                     d.error = Some(message);
                     self.dirty = true;
                 }
@@ -980,6 +994,7 @@ impl AppState {
         match after {
             After::Quit => Some(Intent::Quit),
             After::QuitTab(_) => self.next_quit_tab(),
+            After::CloseSession(_) => self.close_step(),
             After::Close(tab) => {
                 self.abort_guard();
                 self.guard_return = None;
@@ -1003,6 +1018,8 @@ impl AppState {
         self.save_dialog = None;
         self.quit_remaining = None;
         self.quit_target = None;
+        self.close_plan = None;
+        self.close_progress = None;
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
@@ -1540,6 +1557,9 @@ impl AppState {
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) {
                 return self.cancel_move();
             }
+            if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
+                return self.close_chooser_back();
+            }
             if self.return_to_parent() {
                 return None;
             }
@@ -1605,6 +1625,9 @@ impl AppState {
         }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             return self.tabs_command(command, layout);
+        }
+        if matches!(self.modal, Some(Modal::CloseSession(_))) {
+            return self.close_command(command, layout);
         }
         if matches!(
             self.modal,

@@ -7094,3 +7094,68 @@ fn move_tabs_private_comparison_rejected() {
     editor.click_label("[Discard]", 1);
     assert!(editor.wait().success());
 }
+
+/// Q1/Q2: At 40×8, cancel a close, then Save Individually while a peer watches.
+#[test]
+fn close_session_compact_save_individually_moves_peer() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let saved = directory.path().join("draft.txt");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.resize(40, 8);
+    editor.click_label("Sessions", 1);
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Work\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"draft");
+    editor.expect_body("draft", TIMEOUT);
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    peer.choose_session("Work");
+    // The unsaved scratch text stays private to the editor until checkpointed.
+    peer.expect("Untitled 1");
+
+    editor.click_label("Sessions", 1);
+    editor.expect("[Close]");
+    editor.send(b"\x1b");
+    editor.expect_absent("[Close]");
+    editor.click_label("Sessions", 1);
+    editor.click_label("[Close]", 1);
+    editor.expect("window will switch to default");
+    editor.expect("[Save Individually]");
+    // Cancel is focused first; Enter backs out and the peer stays.
+    editor.send(b"\r");
+    editor.expect_absent("[Save Individually]");
+    peer.expect("Untitled 1");
+
+    editor.click_label("Sessions", 1);
+    editor.click_label("[Close]", 1);
+    editor.click_label("[Save Individually]", 1);
+    editor.expect("1 of 1: Save");
+    editor.send(saved.as_os_str().as_encoded_bytes());
+    editor.send(b"\r");
+    editor.expect_status("Closed Work");
+    peer.expect_status("Work was closed. Switched to default.");
+    peer.expect_absent("Untitled 1");
+    assert_eq!(std::fs::read(&saved).unwrap(), b"draft");
+    editor.click_label("Sessions", 1);
+    editor.expect("> default");
+    // Only the permanent default remains, so Close is unavailable.
+    editor.expect_absent("[Close]");
+    editor.send(b"\x1b");
+    editor.expect_absent("[Switch]");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    peer.send(b"\x11");
+    assert!(peer.wait().success());
+}

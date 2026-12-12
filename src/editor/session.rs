@@ -142,7 +142,7 @@ enum WaitForSave {
 impl After {
     pub(crate) fn target(self) -> Option<TabId> {
         match self {
-            Self::Close(tab) | Self::QuitTab(tab) => Some(tab),
+            Self::Close(tab) | Self::QuitTab(tab) | Self::CloseSession(tab) => Some(tab),
             Self::Quit => None,
         }
     }
@@ -1477,6 +1477,7 @@ impl Coordinator {
             && let Some(state) = self.state(id)
         {
             if state.live.is_some() {
+                self.approve_close_guard(after);
                 self.event(Event::Guard(sequence, after, false));
                 return Ok(());
             }
@@ -1514,6 +1515,9 @@ impl Coordinator {
                 });
                 return Ok(());
             }
+        }
+        if !dirty {
+            self.approve_close_guard(after);
         }
         self.event(Event::Guard(sequence, after, dirty));
         Ok(())
@@ -1587,6 +1591,7 @@ impl Coordinator {
             if matches!(after, After::Close(_)) && self.retire_before_close(id, after, sequence) {
                 return;
             }
+            self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));
         }
     }

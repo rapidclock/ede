@@ -119,6 +119,27 @@ selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
 comparison, or unresolved work in another window can block the entire move.
 
+To remove a session for good, highlight it in **Sessions** and choose **Close**.
+`default` is permanent. The dialog counts the session's scratches, including
+empty ones and those in Recovery, and warns how many other windows will switch
+to `default`. Cancel is selected initially. A session with scratches offers:
+
+- **Discard All** asks for a second confirmation, then retires every scratch.
+  Named files stay on disk.
+- **Save Individually** opens Save As for each scratch in order, showing
+  progress such as `2 of 4`. Each saved scratch becomes a named file. Canceling
+  or a failed save keeps the session open with the remaining scratches; files
+  already saved stay on disk.
+- **Move All** moves every scratch, including those in Recovery, to another
+  session you choose. If that session lacks room for the whole set, nothing
+  moves and you can pick another.
+
+Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
+work, a running save, or a live stream in another window blocks the close until
+it is resolved there. Other windows viewing the session switch to `default`
+only after the close succeeds and show which session closed. A later session
+can reuse the closed session's number.
+
 **Find** and **Find & Replace** open at the bottom right of the editor with
 matches above the form. **Settings → Editor → Find match rows** controls the
 list height in both windows, from 1 to 10 rows (default 3). Short terminals can

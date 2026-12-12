@@ -1,0 +1,1094 @@
+//! Close a regular session after its files, streams, scratches and peers are resolved.
+//!
+//! The initiating coordinator keeps a single [`ClosePlan`]. A survey binds the
+//! plan to the session's stable ID, membership revision, rows and warned
+//! viewers without holding the registry lock while the user answers. The user's
+//! choice then drives the ordinary unsaved-file and stream guards through
+//! [`After::CloseSession`], and **Save Individually** drives the guarded Save As
+//! picker one scratch at a time. The final step revalidates everything against
+//! a fresh survey, publishes one catalog generation through
+//! [`Change::Close`], and only then tears down local state. Peers learn about
+//! the close by polling and fall back to `default`
+//! ([`Coordinator::leave_closed_session`]).
+
+use super::*;
+use crate::recovery::{
+    catalog::registry::{CloseBatch, CloseSurvey},
+    profile::transact_request,
+};
+
+/// Requests from the terminal shell for the single close plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CloseCommand {
+    /// Inspect a session and report what closing it involves.
+    Survey(Id),
+    /// Start the plan with the user's choice for its scratches.
+    Choose(u64, CloseChoice),
+    /// The guard or Save As opened for this plan finished successfully.
+    Step(u64),
+}
+
+/// How the scratches of the closing session are resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CloseChoice {
+    /// The session has no scratches.
+    Close,
+    /// Retire every scratch with the session.
+    DiscardAll,
+    /// Save each scratch to a new named file before closing.
+    SaveIndividually,
+    /// Move every scratch to the destination session and membership revision.
+    MoveAll(Id, u64),
+}
+
+/// The facts shown in the first close dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CloseSummary {
+    pub(crate) plan: u64,
+    pub(crate) session: Id,
+    pub(crate) label: String,
+    /// All scratches, including empty, retained and unloadable ones.
+    pub(crate) scratches: usize,
+    /// Scratches listed in Recovery rather than as open tabs.
+    pub(crate) retained: usize,
+    /// Retained scratches whose contents could not be loaded.
+    pub(crate) unloadable: usize,
+    /// Named files with unsaved edits in this window.
+    pub(crate) files: usize,
+    /// Other windows that will switch to `default`.
+    pub(crate) viewers: usize,
+    /// Work that must be resolved before the session can close.
+    pub(crate) blockers: Vec<String>,
+}
+
+/// The initiating window's state for one close, bound to the surveyed revision.
+pub(super) struct ClosePlan {
+    id: u64,
+    survey: CloseSurvey,
+    choice: Option<CloseChoice>,
+    /// The tab whose guard or Save As is currently open.
+    guarding: Option<TabId>,
+    /// Guarded tabs and the document revision the user approved.
+    approved: HashMap<TabId, Option<document::Revision>>,
+    /// A Save As target that is still loading.
+    waiting: Option<TabId>,
+    saved: usize,
+    total: usize,
+}
+
+impl Coordinator {
+    /// Handle one close request and report failure on the close channel.
+    pub(in crate::editor) fn close_command(&mut self, command: CloseCommand) {
+        let plan = match command {
+            CloseCommand::Survey(_) => 0,
+            CloseCommand::Choose(plan, _) | CloseCommand::Step(plan) => plan,
+        };
+        let result = match command {
+            CloseCommand::Survey(id) => self.survey_close(id),
+            CloseCommand::Choose(plan, choice) => self.choose_close(plan, choice),
+            CloseCommand::Step(plan) => self.step_close(plan),
+        };
+        if let Err(error) = result {
+            self.fail_close(plan, error.to_string());
+        }
+    }
+
+    fn fail_close(&mut self, plan: u64, message: String) {
+        let move_retry = self.close_plan().is_some_and(|current| {
+            current.id == plan && matches!(current.choice, Some(CloseChoice::MoveAll(..)))
+        }) && message.contains("room");
+        if !move_retry && let Some(shared) = &mut self.shared {
+            shared.closing = None;
+        }
+        self.event(Event::Closed(plan, Err(message)));
+    }
+
+    fn close_plan(&self) -> Option<&ClosePlan> {
+        self.shared.as_ref()?.closing.as_ref()
+    }
+
+    fn close_plan_mut(&mut self, plan: u64) -> Result<&mut ClosePlan, Error> {
+        self.shared
+            .as_mut()
+            .and_then(|shared| shared.closing.as_mut())
+            .filter(|current| current.id == plan)
+            .ok_or_else(|| io::Error::other("Close was canceled. Start Close again.").into())
+    }
+
+    fn survey_close(&mut self, id: Id) -> Result<(), Error> {
+        let shared = self.shared.as_mut().ok_or(Error::InvalidRange)?;
+        let survey = shared
+            .profile
+            .call(move |registry| registry.close_survey(id))?;
+        shared.closing = None;
+        let mut blockers = survey.blockers.clone();
+        let mut files = 0;
+        for tab in self.tabs.iter().filter(|tab| tab.scope == Some(id)) {
+            let Some(state) = self.state(tab.id) else {
+                continue;
+            };
+            let label = &tab.label;
+            if self.saving_for(tab.id)
+                || self.queued_for(tab.id)
+                || state.uncertain.is_some()
+                || state.pending_shared_save.is_some()
+            {
+                blockers.push(format!("Finish saving {label} in this window first."));
+            } else if tab.shared.as_ref().is_some_and(|shared| shared.conflicted) {
+                blockers.push(format!("Resolve the conflict in {label} first."));
+            } else if state.screen.path.is_some() && state.screen.modified {
+                files += 1;
+            }
+        }
+        let mut scratches = 0;
+        let mut retained = 0;
+        let mut unloadable = 0;
+        for row in &survey.tabs {
+            if let TabKind::Scratch {
+                recovery,
+                diagnostic,
+                ..
+            } = &row.kind
+            {
+                scratches += 1;
+                retained += usize::from(*recovery);
+                unloadable += usize::from(*recovery && !diagnostic.is_empty());
+            }
+        }
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        shared.close_counter = shared.close_counter.wrapping_add(1).max(1);
+        let plan = shared.close_counter;
+        let summary = CloseSummary {
+            plan,
+            session: id,
+            label: survey.session.label(),
+            scratches,
+            retained,
+            unloadable,
+            files,
+            viewers: survey.viewers.len(),
+            blockers,
+        };
+        if summary.blockers.is_empty() {
+            shared.closing = Some(ClosePlan {
+                id: plan,
+                survey,
+                choice: None,
+                guarding: None,
+                approved: HashMap::new(),
+                waiting: None,
+                saved: 0,
+                total: scratches,
+            });
+        }
+        self.event(Event::CloseSurvey(Arc::new(summary)));
+        Ok(())
+    }
+
+    fn choose_close(&mut self, plan: u64, choice: CloseChoice) -> Result<(), Error> {
+        let current = self.close_plan_mut(plan)?;
+        let scratches = current.total;
+        let valid = match choice {
+            CloseChoice::Close => scratches == 0,
+            CloseChoice::MoveAll(destination, _) => {
+                scratches > 0 && destination != current.survey.session.id
+            }
+            CloseChoice::DiscardAll | CloseChoice::SaveIndividually => scratches > 0,
+        };
+        if !valid {
+            return Err(Error::InvalidRange);
+        }
+        if current.choice.is_some_and(|old| old != choice)
+            && !matches!(current.choice, Some(CloseChoice::MoveAll(..)))
+        {
+            return Err(io::Error::other("Close is already in progress").into());
+        }
+        current.choice = Some(choice);
+        self.advance_close(plan)
+    }
+
+    /// Record the revision a guard decision covered, when the decision is made.
+    pub(in crate::editor) fn approve_close_guard(&mut self, after: After) {
+        let After::CloseSession(tab) = after else {
+            return;
+        };
+        let revision = self
+            .state(tab)
+            .and_then(|state| state.info.as_ref())
+            .map(|info| info.revision);
+        if let Some(plan) = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.closing.as_mut())
+            .filter(|plan| plan.guarding == Some(tab))
+        {
+            plan.approved.insert(tab, revision);
+        }
+    }
+
+    fn step_close(&mut self, plan: u64) -> Result<(), Error> {
+        let current = self.close_plan_mut(plan)?;
+        let tab = current.guarding.take();
+        if let Some(tab) = tab {
+            if !current.approved.contains_key(&tab) {
+                return Err(io::Error::other("The close step was not completed").into());
+            }
+            let converted = self
+                .tabs
+                .iter()
+                .find(|entry| entry.id == tab)
+                .and_then(|entry| entry.shared.as_ref())
+                .is_some_and(|shared| !shared.is_scratch());
+            let current = self.close_plan_mut(plan)?;
+            if current.choice == Some(CloseChoice::SaveIndividually) && converted {
+                current.saved += 1;
+            }
+        }
+        self.advance_close(plan)
+    }
+
+    /// Show the target in this window so its guards and Save As have a visible tab.
+    fn show_closing(&mut self, target: Id) -> Result<(), Error> {
+        if self.session_scope() != Some(target) {
+            self.attach_session(Some(target))?;
+        }
+        Ok(())
+    }
+
+    /// Open the next required interaction, or commit when none remain.
+    fn advance_close(&mut self, plan: u64) -> Result<(), Error> {
+        let (target, choice, approved) = {
+            let current = self.close_plan_mut(plan)?;
+            (
+                current.survey.session.id,
+                current.choice.ok_or(Error::InvalidRange)?,
+                current.approved.clone(),
+            )
+        };
+        let guard = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == Some(target) && !approved.contains_key(&tab.id))
+            .find(|tab| {
+                self.state(tab.id).is_some_and(|state| {
+                    state
+                        .screen
+                        .stream
+                        .as_ref()
+                        .is_some_and(|status| !status.stopped || status.retained > 0)
+                        || (state.screen.path.is_some()
+                            && (state.screen.modified || state.uncertain.is_some()))
+                })
+            })
+            .map(|tab| tab.id);
+        if let Some(tab) = guard {
+            self.show_closing(target)?;
+            self.close_plan_mut(plan)?.guarding = Some(tab);
+            return self.guard(After::CloseSession(tab));
+        }
+        if choice == CloseChoice::SaveIndividually {
+            self.show_closing(target)?;
+            let next = self.next_close_scratch(target)?;
+            if let Some(tab) = next {
+                let current = self.close_plan_mut(plan)?;
+                current.guarding = Some(tab);
+                current.waiting = Some(tab);
+                // Showing a parked or restored scratch starts its load.
+                self.switch_tab(tab)?;
+                return self.offer_close_save(plan);
+            }
+        }
+        self.commit_close(plan)
+    }
+
+    /// The first scratch in session order, restoring a retained one when needed.
+    fn next_close_scratch(&mut self, target: Id) -> Result<Option<TabId>, Error> {
+        let open = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == Some(target))
+            .filter_map(|tab| {
+                let shared = tab.shared.as_ref().filter(|shared| shared.is_scratch())?;
+                Some((shared.row.order, tab.id))
+            })
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, id)| id);
+        if open.is_some() {
+            return Ok(open);
+        }
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        let Some(row) = shared
+            .profile
+            .call(move |registry| registry.recovery_page(target, None, false))?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let at = TabAuthority::from(&row);
+        let label = format!("Scratch {}", row.order.saturating_add(1));
+        let local = self.admit_tab(None)?;
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let restored = shared.profile.call(move |registry| {
+            let content = content_of(&row).ok_or_else(|| io::Error::other("Expected scratch"))?;
+            let _pinned = registry.pin_scratch(at, content)?;
+            transact_tab(registry, TabChange::RestoreRetained(at))
+        });
+        match restored {
+            Ok(row) => {
+                shared.refresh_after_publication();
+                self.configure_shared_row(local, row, true)?;
+                Ok(Some(local))
+            }
+            Err(error) => {
+                self.remove_tab(local)?;
+                Err(io::Error::other(format!(
+                    "{label} cannot be prepared for Save As: {error}. Choose Discard All or Move All instead."
+                ))
+                .into())
+            }
+        }
+    }
+
+    /// Ask for a path once the scratch's document has loaded.
+    fn offer_close_save(&mut self, plan: u64) -> Result<(), Error> {
+        let Some(current) = self.close_plan().filter(|current| current.id == plan) else {
+            return Ok(());
+        };
+        let Some(tab) = current.waiting else {
+            return Ok(());
+        };
+        let progress = format!("{} of {}", current.saved + 1, current.total.max(1));
+        let Some(state) = self.state(tab) else {
+            return Err(Error::Closed);
+        };
+        if state.screen.document.is_none() || state.screen.loading {
+            if state.attention {
+                return Err(io::Error::other(format!(
+                    "A scratch cannot be loaded: {}. Choose Discard All or Move All instead.",
+                    state.screen.message
+                ))
+                .into());
+            }
+            return Ok(());
+        }
+        self.close_plan_mut(plan)?.waiting = None;
+        self.switch_tab(tab)?;
+        self.event(Event::CloseSaveAs(plan, tab, progress));
+        Ok(())
+    }
+
+    /// Resume a Save Individually step whose scratch finished loading.
+    pub(super) fn poll_close(&mut self) -> Result<bool, Error> {
+        let Some(plan) = self
+            .close_plan()
+            .filter(|current| current.waiting.is_some())
+            .map(|current| current.id)
+        else {
+            return Ok(false);
+        };
+        if let Err(error) = self.offer_close_save(plan) {
+            self.fail_close(plan, error.to_string());
+        }
+        Ok(true)
+    }
+
+    /// Recheck the plan against a fresh survey and publish the close.
+    fn commit_close(&mut self, plan: u64) -> Result<(), Error> {
+        let (target, label, choice, warned, observed, approved) = {
+            let current = self.close_plan_mut(plan)?;
+            (
+                current.survey.session.id,
+                current.survey.session.label(),
+                current.choice.ok_or(Error::InvalidRange)?,
+                current.survey.viewers.clone(),
+                current.survey.tabs.clone(),
+                current.approved.clone(),
+            )
+        };
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        let survey = shared
+            .profile
+            .call(move |registry| registry.close_survey(target))?;
+        if let Some(blocker) = survey.blockers.first() {
+            return Err(io::Error::other(blocker.clone()).into());
+        }
+        if survey.viewers.iter().any(|viewer| !warned.contains(viewer)) {
+            return Err(io::Error::other(
+                "Another window started viewing this session. Review Close again.",
+            )
+            .into());
+        }
+        let scratches = |rows: &[CatalogTab]| -> Vec<(Id, Option<u64>)> {
+            rows.iter()
+                .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
+                .map(|row| (row.id, content_of(row)))
+                .collect()
+        };
+        let unchanged = match choice {
+            CloseChoice::Close | CloseChoice::SaveIndividually => {
+                scratches(&survey.tabs).is_empty()
+            }
+            CloseChoice::DiscardAll | CloseChoice::MoveAll(..) => {
+                scratches(&survey.tabs) == scratches(&observed)
+            }
+        } && survey
+            .tabs
+            .iter()
+            .all(|row| observed.iter().any(|old| old.id == row.id));
+        if !unchanged {
+            return Err(io::Error::other("Session changed. Review Close again.").into());
+        }
+        let mut captures = Vec::new();
+        let mut pending = Vec::new();
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        for tab in self.tabs.iter().filter(|tab| tab.scope == Some(target)) {
+            let state = self.state(tab.id).ok_or(Error::Closed)?;
+            if self.saving_for(tab.id)
+                || self.queued_for(tab.id)
+                || state.uncertain.is_some()
+                || state.pending_edit.is_some()
+                || state.pending_shared_save.is_some()
+                || shared.checkpoint.as_ref().is_some_and(|c| c.tab == tab.id)
+                || shared.checkpoint_ack.is_some_and(|c| c.tab == tab.id)
+            {
+                return Err(
+                    io::Error::other("A tab is busy. Retry Close when it is ready.").into(),
+                );
+            }
+            let revision = state.info.as_ref().map(|info| info.revision);
+            let active_stream = state
+                .screen
+                .stream
+                .as_ref()
+                .is_some_and(|status| !status.stopped || status.retained > 0);
+            let dirty_file = state.screen.path.is_some() && state.screen.modified;
+            if (dirty_file && approved.get(&tab.id) != Some(&revision))
+                || (active_stream && !approved.contains_key(&tab.id))
+            {
+                return Err(io::Error::other("Session changed. Review Close again.").into());
+            }
+            let Some(attached) = tab.shared.as_ref().filter(|shared| shared.is_scratch()) else {
+                continue;
+            };
+            if !matches!(choice, CloseChoice::MoveAll(..)) {
+                continue;
+            }
+            if attached.loaded != Some(attached.authority()) {
+                if state.screen.document.is_some() {
+                    return Err(io::Error::other("A scratch is refreshing. Retry Close.").into());
+                }
+                continue;
+            }
+            let Some(mark) = self.shared_mark(tab.id) else {
+                continue;
+            };
+            if attached
+                .acknowledged
+                .is_some_and(|ack| ack.same_content(mark))
+            {
+                continue;
+            }
+            pending.push((attached.row.id, mark));
+        }
+        for (id, mark) in pending {
+            let snapshot = self.snapshot_of(mark.document)?;
+            if snapshot.revision() != mark.revision {
+                return Err(Error::StaleRevision);
+            }
+            captures.push((id, snapshot, mark.view));
+        }
+        let batch_tabs = survey
+            .tabs
+            .iter()
+            .map(|row| (TabAuthority::from(row), content_of(row)))
+            .collect();
+        let mut batch = CloseBatch {
+            session: (target, survey.session.membership),
+            viewers: warned,
+            tabs: batch_tabs,
+            destination: match choice {
+                CloseChoice::MoveAll(id, membership) => Some((id, membership)),
+                _ => None,
+            },
+            checkpoints: Vec::with_capacity(captures.len()),
+        };
+        let stop = self.stop.clone();
+        let cancel = self.cancel.clone();
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let result = shared.profile.call(move |registry| {
+            let writer = registry.writer();
+            for (id, snapshot, view) in captures {
+                batch
+                    .checkpoints
+                    .push((id, writer.prepare(Some(&snapshot), &cancel)?, view));
+            }
+            let request = Id::fresh()?;
+            if let Err(error) = transact_request(registry, request, Change::Close(batch))
+                && registry.pending() != Some(request)
+            {
+                return Err(error);
+            }
+            // A published close is never replayed; wait for its receipt.
+            loop {
+                let result = if registry.pending() == Some(request) {
+                    registry.resolve(request).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if result.is_ok() || stop.load(Ordering::Acquire) {
+                    result?;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            registry.finish_close(target)?;
+            Ok(registry.published_rows(request)?.to_vec())
+        });
+        shared.refresh_after_publication();
+        let moved = result?;
+        shared.closing = None;
+        shared.sessions_page = None;
+        shared.focus.remove(&target);
+        let viewing = self.session_scope() == Some(target);
+        if viewing {
+            self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
+        }
+        self.release_closed_tabs(target, &moved)?;
+        if viewing {
+            self.attach_session(None)?;
+        }
+        self.tab.screen.message = format!("Closed {label}");
+        self.search.invalidate_documents();
+        self.event(Event::Closed(plan, Ok(label)));
+        Ok(())
+    }
+
+    /// Rebind moved scratches and drop every other local view of the closed session.
+    fn release_closed_tabs(&mut self, target: Id, moved: &[CatalogTab]) -> Result<(), Error> {
+        let local: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == Some(target))
+            .map(|tab| tab.id)
+            .collect();
+        for id in local {
+            let mark = self.shared_mark(id);
+            let entry = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == id)
+                .ok_or(Error::Closed)?;
+            if let Some(attached) = entry.shared.as_mut()
+                && let Some(row) = moved.iter().find(|row| row.id == attached.row.id)
+            {
+                entry.scope = Some(row.session);
+                attached.row = row.clone();
+                attached.loaded = Some(attached.authority());
+                attached.acknowledged = mark;
+                attached.claim = false;
+                if let Some(state) = self.state_mut(id) {
+                    state.screen.modified = false;
+                }
+                continue;
+            }
+            self.remove_tab(id)?;
+        }
+        Ok(())
+    }
+
+    /// A peer closed the session this window was viewing. Fall back to `default`.
+    pub(super) fn leave_closed_session(&mut self) -> Result<(), Error> {
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let Some(closed) = shared.selected.take() else {
+            return Ok(());
+        };
+        shared.closing = None;
+        shared.focus.remove(&closed.id);
+        shared.sessions_page = None;
+        let id = closed.id;
+        let label = closed.label();
+        // Dirty work holds a claim and blocks every close; keep any such tab parked.
+        let local: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.scope == Some(id) && tab.shared.as_ref().is_none_or(|shared| !shared.claim)
+            })
+            .map(|tab| tab.id)
+            .collect();
+        let mut empty = TabState::default();
+        empty.screen.loading = false;
+        empty.screen.message = "No open tabs".into();
+        self.set_active(empty);
+        for tab in local {
+            self.remove_tab(tab)?;
+        }
+        self.shared
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .profile
+            .call(move |registry| registry.forget_session(id))?;
+        self.attach_session(None)?;
+        self.search.invalidate_documents();
+        self.tab.screen.message = format!("{label} was closed. Switched to default.");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::tests::{contents, coordinator};
+    use std::{
+        fs,
+        sync::mpsc::{Receiver, sync_channel},
+    };
+
+    fn window(options: &Options, explicit: bool) -> (Coordinator, Receiver<Event>) {
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(explicit).unwrap();
+        (local, inbox)
+    }
+
+    fn profile(root: &tempfile::TempDir) -> Options {
+        Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        }
+    }
+
+    /// Run background work until an event matches, returning it.
+    fn wait<T>(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        mut found: impl FnMut(Event) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok(event) = inbox.try_recv() {
+                if let Event::Failure(message) = &event {
+                    panic!("unexpected failure: {message}");
+                }
+                if let Some(value) = found(event) {
+                    return value;
+                }
+            }
+            assert!(Instant::now() < deadline, "event did not arrive");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn survey(local: &mut Coordinator, inbox: &Receiver<Event>, id: Id) -> Arc<CloseSummary> {
+        local.close_command(CloseCommand::Survey(id));
+        wait(local, inbox, |event| match event {
+            Event::CloseSurvey(summary) => Some(summary),
+            Event::Closed(_, Err(error)) => panic!("{error}"),
+            _ => None,
+        })
+    }
+
+    fn closed(local: &mut Coordinator, inbox: &Receiver<Event>) -> Result<String, String> {
+        wait(local, inbox, |event| match event {
+            Event::Closed(_, result) => Some(result),
+            _ => None,
+        })
+    }
+
+    fn sessions(local: &Coordinator) -> Vec<Session> {
+        let profile = &local.shared.as_ref().unwrap().profile;
+        profile.call(|registry| registry.page(None)).unwrap()
+    }
+
+    /// Q1. A viewing peer keeps its view until the close commits, then lands in default.
+    #[test]
+    fn close_warns_viewers_and_switches_them_only_after_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let target = local.session_scope().unwrap();
+        let default = sessions(&local)[0].id;
+        let (mut peer, peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!((summary.scratches, summary.viewers), (1, 1));
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        assert!(!peer.poll_shared().unwrap() || peer.session_scope() == Some(target));
+        assert_eq!(peer.session_scope(), Some(target), "survey changes nothing");
+
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(local.session_scope(), Some(default));
+        assert_eq!(sessions(&local).len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while peer.session_scope() != Some(default) {
+            assert!(
+                Instant::now() < deadline,
+                "peer did not leave the closed session"
+            );
+            peer.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            peer.tab.screen.message,
+            "Session 1 was closed. Switched to default."
+        );
+        assert!(peer.tabs.iter().all(|tab| tab.scope != Some(target)));
+        drop(peer_inbox);
+        // A stale step from the finished plan cannot act again.
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert!(closed(&mut local, &inbox).is_err());
+    }
+
+    /// Q1, Q3. A viewer that joins after the warning requires a fresh review.
+    #[test]
+    fn close_rejects_an_unwarned_viewer_and_keeps_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!((summary.scratches, summary.viewers), (0, 0));
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("started viewing"), "{error}");
+        assert_eq!(sessions(&local).len(), 2);
+        assert_eq!(peer.session_scope(), Some(target));
+    }
+
+    /// Q2. Save one of three scratches, cancel, then close with the remaining two discarded.
+    #[test]
+    fn save_individually_keeps_earlier_saves_after_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        for text in ["one\r\n", "", "three"] {
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert(text.into())).unwrap();
+        }
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!(summary.scratches, 3);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let (tab, progress) = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, progress) => Some((tab, progress)),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(progress, "1 of 3");
+        assert_eq!(
+            local.session_scope(),
+            Some(target),
+            "Save As shows the target"
+        );
+        let path = root.path().join("notes.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), false) if id == tab)
+                .then_some(())
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"one\r\n");
+        local.close_command(CloseCommand::Step(summary.plan));
+        let progress = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, _, progress) => Some(progress),
+            _ => None,
+        });
+        assert_eq!(progress, "2 of 3");
+        // The user cancels the second picker. The coordinator plan is simply abandoned.
+        local.action(Action::CancelGuard).unwrap();
+        let again = survey(&mut local, &inbox, target);
+        assert_eq!(again.scratches, 2, "remaining scratches stay recoverable");
+        let view = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(move |registry| registry.snapshot(Some(target), None))
+            .unwrap()
+            .unwrap();
+        assert!(
+            view.tabs.iter().any(
+                |tab| matches!(&tab.kind, TabKind::Named { path: saved, .. } if *saved == path)
+            )
+        );
+        local.close_command(CloseCommand::Choose(again.plan, CloseChoice::DiscardAll));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"one\r\n", "saved file survives");
+    }
+
+    /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
+    #[test]
+    fn move_all_carries_unsaved_scratch_text_and_history() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("first".into())).unwrap();
+        let first = local.tab.screen.tab.unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("second".into())).unwrap();
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(local.session_scope(), Some(default.id));
+        let rows: Vec<_> = local
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == Some(default.id))
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        local.switch_tab(first).unwrap();
+        assert_eq!(contents(&mut local), "first");
+        local.action(Action::Command(Command::Undo)).unwrap();
+        assert_eq!(contents(&mut local), "", "local history moved with the tab");
+        drop(local);
+        let (mut relaunched, _inbox) = window(&options, false);
+        assert_eq!(sessions(&relaunched).len(), 1);
+        let view = relaunched
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.snapshot(None, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.tabs.len(), 2);
+        relaunched.poll_background();
+    }
+
+    /// Q1. A dirty named file uses the normal guard; Discard leaves the disk file intact.
+    #[test]
+    fn close_guards_a_dirty_named_file_before_publishing() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let path = root.path().join("file.txt");
+        fs::write(&path, b"disk").unwrap();
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::Open(path.clone())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local.tab.screen.loading {
+            assert!(Instant::now() < deadline);
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        local.action(Action::Insert("unsaved ".into())).unwrap();
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!((summary.files, summary.scratches), (1, 0));
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), true) if id == tab)
+                .then_some(())
+        });
+        assert_eq!(
+            local.session_scope(),
+            Some(target),
+            "the guard shows its file"
+        );
+        // A new edit after approval would need a fresh decision; Discard approves this one.
+        local
+            .action(Action::Discard(After::CloseSession(tab), None))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        // An edit after the approval is new work that the decision did not cover.
+        local.action(Action::Insert("later ".into())).unwrap();
+        local.close_command(CloseCommand::Step(summary.plan));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Review Close"), "{error}");
+        assert_eq!(sessions(&local).len(), 2);
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(_), true)).then_some(())
+        });
+        local
+            .action(Action::Discard(After::CloseSession(tab), None))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(fs::read(&path).unwrap(), b"disk");
+        assert!(local.tabs.iter().all(|entry| entry.id != tab));
+    }
+
+    /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.
+    #[test]
+    fn peer_work_and_late_checkpoints_refuse_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.poll_checkpoints().unwrap();
+        local.attach_session(None).unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while peer.tab.screen.loading || peer.tab.screen.document.is_none() {
+            assert!(Instant::now() < deadline);
+            peer.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        peer.action(Action::Insert("peer".into())).unwrap();
+        let blocked = survey(&mut local, &inbox, target);
+        assert!(
+            blocked
+                .blockers
+                .iter()
+                .any(|b| b.contains("unsaved changes")),
+            "{:?}",
+            blocked.blockers
+        );
+        // Parked work still blocks: the peer looking elsewhere does not release it.
+        peer.attach_session(None).unwrap();
+        assert!(!survey(&mut local, &inbox, target).blockers.is_empty());
+        let checkpoint = |peer: &mut Coordinator| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while peer
+                .tabs
+                .iter()
+                .any(|tab| tab.shared.as_ref().is_some_and(|s| s.claim))
+            {
+                assert!(Instant::now() < deadline, "peer checkpoint did not publish");
+                peer.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+                peer.poll_background();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        checkpoint(&mut peer);
+        let summary = survey(&mut local, &inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        // A newer checkpoint after the review must not be discarded by the old plan.
+        peer.attach_session(Some(target)).unwrap();
+        peer.action(Action::Insert(" newer".into())).unwrap();
+        checkpoint(&mut peer);
+        peer.attach_session(None).unwrap();
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Review Close"), "{error}");
+        assert_eq!(
+            sessions(&local).len(),
+            2,
+            "the newer scratch was not discarded"
+        );
+    }
+
+    /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
+    #[test]
+    fn save_individually_restores_retained_and_reports_unloadable() {
+        use crate::recovery::catalog::registry::Registry;
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.attach_session(None).unwrap();
+        let mut registry = Registry::open(options.clone()).unwrap();
+        let object = registry
+            .writer()
+            .prepare(None, &Cancellation::default())
+            .unwrap();
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session: target,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Scratch(object, SavedView::default()),
+            },
+        )
+        .unwrap();
+        drop(registry);
+        crate::recovery::catalog::retain_for_test(&options, row.id, "");
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!((summary.scratches, summary.retained), (1, 1));
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, progress) => {
+                assert_eq!(progress, "1 of 1");
+                Some(tab)
+            }
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        let path = root.path().join("retained.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(_), false)).then_some(())
+        });
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+
+        let (mut other, other_inbox) = window(&options, true);
+        let broken = other.session_scope().unwrap();
+        other.attach_session(None).unwrap();
+        let mut registry = Registry::open(options.clone()).unwrap();
+        let object = registry
+            .writer()
+            .prepare(None, &Cancellation::default())
+            .unwrap();
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session: broken,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Scratch(object, SavedView::default()),
+            },
+        )
+        .unwrap();
+        drop(registry);
+        crate::recovery::catalog::retain_for_test(&options, row.id, "Scratch object is missing");
+        if let TabKind::Scratch {
+            creator, object, ..
+        } = row.kind
+        {
+            fs::remove_file(options.object_path(creator, object)).unwrap();
+        }
+        let summary = survey(&mut other, &other_inbox, broken);
+        assert_eq!(summary.unloadable, 1);
+        other.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let error = closed(&mut other, &other_inbox).unwrap_err();
+        assert!(error.contains("cannot be prepared"), "{error}");
+        assert_eq!(sessions(&other).len(), 2, "the session stays open");
+    }
+}

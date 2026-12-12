@@ -492,6 +492,7 @@ impl Registry {
                 })
                 .collect(),
             tabs: tab.into_iter().collect(),
+            removed: None,
         })
     }
 

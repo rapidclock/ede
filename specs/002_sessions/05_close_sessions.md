@@ -139,7 +139,86 @@ submitting a close plan.
 Q1–Q3 feed S5, the final numbering check in S1, and the guarded dismissal
 checks in S6 of [integrated acceptance](06_integrated_live_acceptance.md#live-scenarios).
 
+## Implementation notes
+
+These notes record how the candidate implements the design above. Items under
+**Proposed amendments** differ from the text above. They need the human's
+approval before this stage is finalized.
+
+- The registry adds `close_survey`, `Change::Close` and `finish_close`
+  ([`registry/closing.rs`](../../src/recovery/catalog/registry/closing.rs)).
+  The survey reads rows, live peer presence (`active` and `attaching`) and peer
+  claims without reserving anything. The commit names the membership revision,
+  every row's authority and scratch content revision, and the warned viewer
+  instances. One generation then removes the session record and either retires
+  its rows or moves its scratches. Moved scratches keep their stable IDs, source
+  order, contents, format, Recovery placement and diagnostics. Retained
+  scratches count against the destination's 64 slots. Discarded objects are
+  reclaimed under the existing cleanup rules.
+- The coordinator keeps one close plan
+  ([`shared/closing.rs`](../../src/editor/shared/closing.rs)). The plan is bound
+  to the survey and a plan number that the UI echoes in every command.
+  Dirty named files and live streams use the ordinary guards through
+  `After::CloseSession`. The covered document revision is recorded when the
+  Discard, Save or Stop decision is made, not when the UI continues. **Save
+  Individually** uses the guarded create-only Save As with `k of n` progress.
+  Before publishing, a fresh survey must show no blockers, no unwarned viewer,
+  no new rows, and the same scratch set and revisions. A survey after **Save
+  Individually** must show no scratches. Busy local work refuses the commit.
+  Unsaved local scratch text is checkpointed for **Move All** and discarded for
+  **Discard All**. An uncertain publication is resolved by its receipt and is
+  never replayed.
+- A peer whose active session disappears drops its unclaimed views of that
+  session, clears its presence, attaches `default` and shows
+  `NAME was closed. Switched to default.`
+- The UI adds **Close** to Sessions for regular sessions and a close dialog
+  with **Discard All**, **Move All**, **Save Individually** and **Cancel**, using
+  two button rows below 64 columns
+  ([`app/closing.rs`](../../src/app/closing.rs)). Cancel has the initial focus. The
+  dialog and the Discard All confirmation ignore outside clicks. The Move All
+  chooser reuses the Sessions list without the closing session. Escape, Back
+  or an outside click return to the dialog. A full destination keeps the
+  chooser open with the reason. Sessions paging controls moved to their own
+  row so **Close** fits at 40 columns.
+
+### Proposed amendments
+
+1. **Visible target.** For unsaved-file and stream guards, and for **Save
+   Individually**, the initiating window switches to the closing session so
+   the prompt and picker show the affected tab. Canceling then leaves that
+   window in the closing session.
+2. **Retained scratches in Save Individually.** A retained scratch is restored
+   into an ordinary tab with the existing Recovery restore before Save As. This
+   uses a shared slot rather than a separate preparation slot. If no slot is
+   free or the object cannot load, the close stops with the reason. The user can
+   then choose Discard All or Move All. The spec's slot-free preparation and
+   retire-after-save path are not implemented.
+3. **Reconfirmation.** A viewer that joins after the warning fails the commit
+   with `Another window started viewing this session. Review Close again.` and
+   the user starts Close again with a fresh count. A peer that is still
+   attaching is reported as busy.
+4. **Bounds and parked views.** One close examines at most 4096 rows. A peer
+   with only parked, clean views of a closed session that it is not viewing
+   keeps them unreachable in memory until it exits. They hold no claim and do
+   not prompt on Quit.
+
 ## Validation record
 
-Pending. Record Q1–Q3 results, saved bytes, peer and stream orderings, mutation
-evidence, live macOS and Ubuntu outcomes, and any limits here.
+Branch `stage/sessions_close` started at `96e4707` on `feat/sessions`. The
+candidate reports `0.2.0-stage5.dev.1`. Finalizing `0.2.0-stage5` requires
+separate approval.
+
+| Check | Evidence |
+| --- | --- |
+| Q1 | Registry: the default session refuses close. Discard All removes the rows and objects, leaves named files on disk and survives relaunch. A new session reuses ordinal 1 with a new ID. Editor: a viewing peer stays in place during the survey, switches to `default` only after commit with the notice, and has no views of the closed rows. A stale step from a finished plan is refused. A viewer that joins after the warning fails the commit, and both windows keep their sessions. A dirty named file prompts with the normal guard and shows its session. An edit after the Discard decision refuses the commit. A fresh decision closes the session and leaves the disk file intact. UI: Close is absent for `default`, and Cancel has the initial focus. All choices are reachable at 40×8, and outside clicks do not dismiss the dialog. |
+| Q2 | Save Individually saved scratch 1 of 3 as exactly `one\r\n` and then canceled at `2 of 3`. The named file and two scratches remained. A later Discard All closed the session and kept the file. A retained scratch was restored and saved as `1 of 1`. A missing retained object stopped the close with the reason and kept the session. Move All appended the two open scratches in order, kept the retained scratch in Recovery with its diagnostic, preserved exact bytes and survived relaunch. Unsaved local text moved with its Undo history. A destination with room for 2 refused a set of 3 with the catalog unchanged. The UI chooser excluded the target, returned on Back and Escape, chose by double-click and kept the error for retry. |
+| Q3 | A peer's live dirty claim, including parked work, blocks the survey and the commit without changing the catalog. A newer peer checkpoint after the review refuses Discard All at both the editor and registry layers. A peer attaching to the target returns `WouldBlock`. An injected directory-sync failure after rename yields an uncertain status. That close is published once, and a later replay with the same request closes nothing. After commit a late peer claim on a removed row fails. |
+| Mutation | In an isolated copy, removing each guard failed its intended assertion: the registry scratch-revision check (`Review Close`), the unwarned-viewer check (`started viewing`), the peer-work check (commit unexpectedly succeeded), the capacity check (`room for 2`), the editor approval-revision check (later edit committed), and the editor scratch-set comparison (late checkpoint discarded). |
+| Terminal | `close_session_compact_save_individually_moves_peer` runs two PTY windows at 40×8. Escape and Cancel back out, the dialog warns about the other window, and Save Individually writes exactly `draft`. The peer switches to `default` with the notice, and only `default` remains with no Close control. |
+
+On this Linux container (Rust 1.100.0), formatting, all-target Clippy with
+warnings denied and the locked workspace suite passed (489 passed, 18 ignored).
+
+Pending: live macOS Terminal and Ubuntu Ptyxis checks, a peer poll gated
+between catalog rename and directory sync, stream promotion during the plan,
+and the amendments above. CI results are recorded below when available.
