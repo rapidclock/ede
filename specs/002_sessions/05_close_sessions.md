@@ -205,7 +205,7 @@ approval before this stage is finalized.
    window in the closing session. After a successful close the window returns
    to the session it viewed when Close started, or to `default` if that was
    the closed session or can no longer be attached.
-2. **Retained scratches in Save Individually.** A retained scratch is restored
+2. **Retained scratches in Save Individually.** *Approved by the human as implemented for this stage (2026-12-12). A later improvement may replace it, either with one temporary extra tab during the close or with a soft tab limit.* A retained scratch is restored
    into an ordinary tab with the existing Recovery restore before Save As. This
    uses a shared slot rather than a separate preparation slot. If no slot is
    free or the object cannot load, the close stops with the reason. The user can
@@ -247,5 +247,5 @@ waits for the new session name and for `working` to clear.
 Pending: live macOS Terminal and Ubuntu Ptyxis checks, a peer poll gated
 between catalog rename and directory sync, stream promotion during the plan, a
 local live or retained stream reaching commit unapproved (guarded first, so not
-reached by tests), an editor-level injected sync failure during close, and the
-amendments above.
+reached by tests), an editor-level injected sync failure during close, and finalizing the
+version. All four amendments are approved.
