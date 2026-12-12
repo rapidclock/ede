@@ -1,7 +1,7 @@
 //! Serialized profile membership transactions and acknowledgement recovery.
 
 use super::{
-    Id, Options, Publication, Reader, Receipt, Record, Session, audit, invalid, lock_file,
+    Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit, invalid, lock_file,
     next_generation, open_registry, private_directory, private_open, publish, synchronize,
     try_lock, unlock, upgrade_locked, valid_custom_name,
 };
@@ -14,21 +14,33 @@ use std::{
 };
 use unicase::UniCase;
 
+mod maintenance;
+mod tabs;
+mod work;
+pub(crate) use tabs::{
+    CatalogView, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange,
+};
+pub(crate) use work::Work;
+
 /// One registration per worker. The lease protects the receipt while the instance lives.
-pub(super) struct Registry {
+pub(crate) struct Registry {
     options: Options,
     lock: File,
     instance: Id,
     lease: File,
     uncertain: Option<Id>,
+    published_tab: Option<(Id, Tab)>,
+    obsolete_object: Option<(Id, Id)>,
+    protected_receipt: Option<Id>,
+    state: work::State,
 }
 
 /// A session-list cursor is stable across metadata updates and ordinal reuse.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Cursor(bool, u64, u64, Id);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Cursor(bool, u64, u64, Id);
 
 /// Mutations are authorized against a freshly opened and verified catalog.
-pub(super) enum Change {
+pub(crate) enum Change {
     Create {
         name: String,
     },
@@ -37,17 +49,32 @@ pub(super) enum Change {
         expected_name: Option<String>,
         name: String,
     },
+    Tab(TabChange),
 }
 
 /// A post-rename failure keeps the original request and its local work alive.
 #[derive(Debug)]
-pub(super) enum ChangeStatus {
+pub(crate) enum ChangeStatus {
     Committed(u64),
     Uncertain { request: Id, error: io::Error },
 }
 
 impl Registry {
-    pub(super) fn open(options: Options) -> io::Result<Self> {
+    pub(crate) fn pending(&self) -> Option<Id> {
+        self.uncertain
+    }
+
+    pub(crate) fn protect_receipt(&mut self, request: Id) {
+        if self.uncertain == Some(request) {
+            self.protected_receipt = Some(request);
+        }
+    }
+
+    pub(crate) fn receipt_is_protected(&self, request: Id) -> bool {
+        self.protected_receipt == Some(request)
+    }
+
+    pub(crate) fn open(options: Options) -> io::Result<Self> {
         let lock = open_registry(&options)?;
         let guard = lock_file(&lock, &Cancellation::default())?;
         upgrade_locked(&options)?;
@@ -66,6 +93,8 @@ impl Registry {
         if !try_lock(&lease)? {
             return Err(invalid("New session instance lease was already held"));
         }
+        // A cleanup error preserves the verified catalog and can be retried on next attach.
+        let _ = maintenance::sweep(&options, instance);
         drop(guard);
         Ok(Self {
             options,
@@ -73,11 +102,15 @@ impl Registry {
             instance,
             lease,
             uncertain: None,
+            published_tab: None,
+            obsolete_object: None,
+            protected_receipt: None,
+            state: work::State::default(),
         })
     }
 
     /// List a bounded page in creation order, with default first.
-    pub(super) fn page(&self, after: Option<Cursor>) -> io::Result<Vec<Session>> {
+    pub(crate) fn page(&self, after: Option<Cursor>) -> io::Result<Vec<Session>> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         let path = self.path();
         self.verify(&path)?;
@@ -102,7 +135,7 @@ impl Registry {
     }
 
     /// Publish a change once. A directory-sync failure retains the original request ID.
-    pub(super) fn change(&mut self, request: Id, change: Change) -> io::Result<ChangeStatus> {
+    pub(crate) fn change(&mut self, request: Id, change: Change) -> io::Result<ChangeStatus> {
         if request == Id::default() || self.uncertain.is_some_and(|pending| pending != request) {
             return Err(invalid("Resolve the pending session publication first"));
         }
@@ -122,6 +155,7 @@ impl Registry {
         };
         if let Some(receipt) = receipt {
             self.uncertain = None;
+            self.protected_receipt = None;
             return Ok(ChangeStatus::Committed(receipt.generation));
         }
         if self.uncertain.is_some() {
@@ -131,7 +165,25 @@ impl Registry {
             });
         }
         let generation = next_generation(generation)?;
-        let update = prepare_session(&path, generation, change)?;
+        let update = match change {
+            Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
+            change => Update {
+                session: Some(prepare_session(&path, generation, change)?),
+                tab: None,
+            },
+        };
+        let obsolete = if let Some(id) = update.tab.as_ref().and_then(|tab| tab.replaces) {
+            maintenance::object_for(&path, id)?.filter(|object| {
+                update
+                    .tab
+                    .as_ref()
+                    .and_then(|tab| tab.replacement.as_ref())
+                    .and_then(maintenance::object_of)
+                    != Some(*object)
+            })
+        } else {
+            None
+        };
         let receipt = Receipt {
             instance: self.instance,
             request,
@@ -146,18 +198,55 @@ impl Registry {
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
             },
-            Ok(Record::Session(old)) if update.replaces == Some(old.id) => {
-                Some(Ok(Record::Session(update.session.clone())))
+            Ok(Record::Session(old)) => Some(Ok(Record::Session(
+                update
+                    .session
+                    .as_ref()
+                    .filter(|session| session.replaces == Some(old.id))
+                    .map_or(old, |session| session.session.clone()),
+            ))),
+            Ok(Record::Tab(old))
+                if update
+                    .tab
+                    .as_ref()
+                    .is_some_and(|tab| tab.replaces == Some(old.id)) =>
+            {
+                update
+                    .tab
+                    .as_ref()
+                    .and_then(|tab| tab.replacement.clone())
+                    .map(|tab| Ok(Record::Tab(tab)))
             }
             row => Some(row),
         });
         let created = update
-            .replaces
-            .is_none()
-            .then(|| Ok(Record::Session(update.session.clone())));
-        let rows = rows.chain(created).chain([Ok(Record::Receipt(receipt))]);
-        match publish(&self.options, generation, rows)? {
-            Publication::Confirmed => Ok(ChangeStatus::Committed(generation)),
+            .session
+            .as_ref()
+            .filter(|session| session.replaces.is_none())
+            .map(|session| Ok(Record::Session(session.session.clone())));
+        let added_tab = update
+            .tab
+            .as_ref()
+            .filter(|tab| tab.replaces.is_none())
+            .and_then(|tab| tab.replacement.clone())
+            .map(|tab| Ok(Record::Tab(tab)));
+        let rows = rows
+            .chain(created)
+            .chain(added_tab)
+            .chain([Ok(Record::Receipt(receipt))]);
+        let outcome = publish(&self.options, generation, rows)?;
+        self.published_tab = update
+            .tab
+            .and_then(|update| update.replacement)
+            .map(|tab| (request, tab));
+        self.obsolete_object = obsolete;
+        match outcome {
+            Publication::Confirmed => {
+                if let Some(object) = self.obsolete_object.take() {
+                    let _ = maintenance::reclaim(&self.options, &path, object);
+                }
+                Ok(ChangeStatus::Committed(generation))
+            }
             Publication::Uncertain(error) => {
                 self.uncertain = Some(request);
                 Ok(ChangeStatus::Uncertain { request, error })
@@ -177,6 +266,31 @@ impl Registry {
         Ok(None)
     }
 
+    /// Recheck the exact receipt without replaying the operation or preparing a new object.
+    pub(crate) fn resolve(&mut self, request: Id) -> io::Result<u64> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        let receipt = self
+            .receipt(&path, request)?
+            .ok_or_else(|| invalid("Session publication receipt is missing"))?;
+        self.uncertain = None;
+        self.protected_receipt = None;
+        if let Some(object) = self.obsolete_object.take() {
+            let _ = maintenance::reclaim(&self.options, &path, object);
+        }
+        Ok(receipt.generation)
+    }
+
+    /// Take the exact row built by this publication, even if a peer has already advanced it.
+    pub(crate) fn published_tab(&self, request: Id) -> io::Result<Tab> {
+        self.published_tab
+            .as_ref()
+            .filter(|(published, _)| *published == request)
+            .map(|(_, tab)| tab.clone())
+            .ok_or_else(|| invalid("Missing acknowledged tab publication"))
+    }
+
     fn verify(&self, path: &Path) -> io::Result<u64> {
         let generation = audit::validate(path)?;
         synchronize(&self.options)?;
@@ -190,16 +304,20 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
+        if try_lock(&self.lock).unwrap_or(false) {
+            let _ = maintenance::remove_instance(&self.options, self.instance);
+            unlock(&self.lock);
+        }
         unlock(&self.lease);
     }
 }
 
 impl Session {
-    pub(super) fn cursor(&self) -> Cursor {
+    pub(crate) fn cursor(&self) -> Cursor {
         Cursor(self.ordinal != 0, self.created, self.ordinal, self.id)
     }
 
-    pub(super) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| {
             if self.ordinal == 0 {
                 "default".into()
@@ -215,6 +333,16 @@ struct SessionUpdate {
     replaces: Option<Id>,
 }
 
+struct Update {
+    session: Option<SessionUpdate>,
+    tab: Option<TabUpdate>,
+}
+
+struct TabUpdate {
+    replaces: Option<Id>,
+    replacement: Option<Tab>,
+}
+
 fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<SessionUpdate> {
     let (target, expected, name) = match change {
         Change::Create { name } => (None, None, name),
@@ -223,6 +351,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             expected_name,
             name,
         } => (Some(id), expected_name, name),
+        Change::Tab(_) => unreachable!("tab mutations have their own preparation"),
     };
     let name = name.trim().to_owned();
     let name = if name.is_empty() {
@@ -308,7 +437,11 @@ fn instance_is_live(instances: &Path, instance: Id) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
-    let lease = private_open(&directory.join("lease"), false)?;
+    let lease = match private_open(&directory.join("lease"), false) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
     if try_lock(&lease)? {
         unlock(&lease);
         Ok(false)

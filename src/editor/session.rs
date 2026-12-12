@@ -1,6 +1,9 @@
 //! Tab ownership and asynchronous file, save, and close coordination.
 
+use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
+mod conflicts;
+use conflicts::Reopen;
 
 /// Stable session identity, allocated before a document has finished loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -82,14 +85,19 @@ pub(super) struct TabState {
     pub(super) scratch: Option<RetainedScratch>,
     pub(super) watch: Watch,
     pub(super) view_retry: Option<std::time::Instant>,
+    reopen: Option<Reopen>,
+    pending_shared_save: Option<PendingSave>,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
 pub(super) struct Tab {
     pub(super) id: TabId,
-    label: Arc<str>,
-    path_hint: Option<Arc<str>>,
+    pub(super) label: Arc<str>,
+    pub(super) path_hint: Option<Arc<str>>,
     startup: bool,
+    pub(super) comparison_of: Option<TabId>,
+    pub(super) scope: Option<crate::recovery::Id>,
+    pub(super) shared: Option<super::shared::AttachedTab>,
     pub(super) state: Option<TabState>,
     path_charge: Option<document::Permit>,
     _metadata: document::Permit,
@@ -100,18 +108,22 @@ pub(super) struct OpenJob {
     job: Job,
     request: u64,
     released: Option<Tab>,
+    reopen: Option<Reopen>,
+    shared: Option<super::shared::LoadAuthority>,
 }
 
 /// The destination and its charge are retained until the save outcome is reconciled.
 pub(super) struct SaveIntent {
     pub(super) tab: TabId,
     destination: Option<(Arc<Path>, document::Permit)>,
+    copy: Option<NamedConflict>,
 }
 
 pub(super) struct RunningSave {
     pub job: Job,
     request: u64,
     pub(super) intent: SaveIntent,
+    reservation: Option<SaveReservation>,
 }
 
 pub(super) struct WaitingGuard {
@@ -151,7 +163,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Limit display expansion independently of the native path and storage admission.
-fn path_label(path: &Path) -> Arc<str> {
+pub(super) fn path_label(path: &Path) -> Arc<str> {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -200,7 +212,9 @@ impl Coordinator {
         for tab in &mut self.tabs {
             tab.startup = true;
         }
-        if let Some(first) = self.tabs.first() {
+        if self.tab.screen.tab.is_none()
+            && let Some(first) = self.tabs.first()
+        {
             self.activate(first.id);
         }
         if let Err(error) = self.restore_startup() {
@@ -268,6 +282,20 @@ impl Coordinator {
 
     /// Apply input to its original document, even when a paste finishes after a switch.
     pub(super) fn tab_action(&mut self, id: TabId, action: Action) -> Result<(), Error> {
+        if self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| tab.scope != self.session_scope())
+            && matches!(
+                action,
+                Action::Paste(_)
+                    | Action::NativePaste { .. }
+                    | Action::NativeCopy { cut: true, .. }
+            )
+        {
+            return Err(Error::Cancelled);
+        }
         if let Action::Save(path) = action {
             return self.queue_save(id, path);
         }
@@ -320,60 +348,65 @@ impl Coordinator {
 
     /// Publish compact summaries, reusing the Arc for ordinary input and progress frames.
     pub(super) fn summarize(&mut self) {
-        let summaries = self.tabs.iter().map(|tab| {
-            let state = tab.state.as_ref().unwrap_or(&self.tab);
-            let opening = self.opening.as_ref().is_some_and(|job| job.tab == tab.id);
-            TabSummary {
-                id: tab.id,
-                label: tab.label.clone(),
-                path_hint: tab.path_hint.clone(),
-                modified: state.screen.modified,
-                waiting: state.screen.loading && !opening,
-                loading: state.screen.loading && opening,
-                saving: self
-                    .saving
-                    .as_ref()
-                    .is_some_and(|save| save.intent.tab == tab.id),
-                queued_save: self.saves.iter().any(|save| save.tab == tab.id),
-                attention: state.attention
-                    || state.uncertain.is_some()
-                    || state.watch.warning.is_some(),
-                scratch: state.screen.path.is_none() && state.live.is_none(),
-                retention: if self
-                    .retention
-                    .as_ref()
-                    .is_some_and(|retention| retention.checkpointing(tab.id))
-                {
-                    "Checkpointing"
-                } else {
-                    state.scratch.as_ref().map_or("", |scratch| {
-                        scratch.status(state.info.as_ref().map(|info| info.revision))
-                    })
-                },
-                warning: state
-                    .scratch
-                    .as_ref()
-                    .and_then(|scratch| scratch.warning.as_deref())
-                    .or(state.watch.warning.as_deref())
-                    .map(Arc::from)
-                    .or_else(|| {
-                        (state.attention || state.uncertain.is_some())
-                            .then(|| Arc::from(state.screen.message.as_str()))
+        let scope = self.session_scope();
+        let summaries = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == scope)
+            .map(|tab| {
+                let state = tab.state.as_ref().unwrap_or(&self.tab);
+                let opening = self.opening.as_ref().is_some_and(|job| job.tab == tab.id);
+                TabSummary {
+                    id: tab.id,
+                    label: tab.label.clone(),
+                    path_hint: tab.path_hint.clone(),
+                    modified: state.screen.modified,
+                    waiting: state.screen.loading && !opening,
+                    loading: state.screen.loading && opening,
+                    saving: self
+                        .saving
+                        .as_ref()
+                        .is_some_and(|save| save.intent.tab == tab.id),
+                    queued_save: self.saves.iter().any(|save| save.tab == tab.id),
+                    attention: state.attention
+                        || state.uncertain.is_some()
+                        || state.watch.warning.is_some(),
+                    scratch: state.screen.path.is_none() && state.live.is_none(),
+                    retention: if self
+                        .retention
+                        .as_ref()
+                        .is_some_and(|retention| retention.checkpointing(tab.id))
+                    {
+                        "Checkpointing"
+                    } else {
+                        state.scratch.as_ref().map_or("", |scratch| {
+                            scratch.status(state.info.as_ref().map(|info| info.revision))
+                        })
+                    },
+                    warning: state
+                        .scratch
+                        .as_ref()
+                        .and_then(|scratch| scratch.warning.as_deref())
+                        .or(state.watch.warning.as_deref())
+                        .map(Arc::from)
+                        .or_else(|| {
+                            (state.attention || state.uncertain.is_some())
+                                .then(|| Arc::from(state.screen.message.as_str()))
+                        }),
+                    language: state
+                        .screen
+                        .syntax_language
+                        .effective(state.screen.path.as_deref(), &self.tab.screen.syntax_config),
+                    language_auto: state.screen.syntax_language == syntax::Choice::Auto,
+                    line_ending: state.line_ending_status(self.default_line_ending),
+                    counts: state.info.as_ref().map(|info| DocumentCounts {
+                        lines: info.lines,
+                        bytes: info.len,
                     }),
-                language: state
-                    .screen
-                    .syntax_language
-                    .effective(state.screen.path.as_deref(), &self.tab.screen.syntax_config),
-                language_auto: state.screen.syntax_language == syntax::Choice::Auto,
-                line_ending: state.line_ending_status(self.default_line_ending),
-                counts: state.info.as_ref().map(|info| DocumentCounts {
-                    lines: info.lines,
-                    bytes: info.len,
-                }),
-                stream: state.screen.stream.clone(),
-                parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
-            }
-        });
+                    stream: state.screen.stream.clone(),
+                    parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
+                }
+            });
         if !summaries.clone().eq(self.summaries.iter().cloned()) {
             self.summaries = summaries.collect();
         }
@@ -396,16 +429,28 @@ impl Coordinator {
 
     /// A cancelled preparation retains its tab charge until completion settles.
     pub(super) fn tab_slots_used(&self) -> usize {
+        self.tab_slots_in_scope(self.session_scope())
+    }
+
+    fn tab_slots_in_scope(&self, scope: Option<crate::recovery::Id>) -> usize {
         let cancelling = self
             .opening
             .as_ref()
-            .is_some_and(|job| self.state(job.tab).is_none());
-        self.tabs.len() + usize::from(cancelling)
+            .is_some_and(|job| job.released.as_ref().is_some_and(|tab| tab.scope == scope));
+        self.tabs.iter().filter(|tab| tab.scope == scope).count() + usize::from(cancelling)
     }
 
     /// Charge retained path copies and the bounded Stage 02 history positions up front.
     pub(super) fn admit_tab(&mut self, path: Option<PathBuf>) -> Result<TabId, Error> {
-        if self.tab_slots_used() >= crate::TAB_LIMIT {
+        self.admit_tab_in_scope(path, self.session_scope())
+    }
+
+    pub(super) fn admit_tab_in_scope(
+        &mut self,
+        path: Option<PathBuf>,
+        scope: Option<crate::recovery::Id>,
+    ) -> Result<TabId, Error> {
+        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
             return Err(Error::ResourceLimit("64 open tabs"));
         }
         // Charge both 1,000-entry history stacks, Vec growth, and tab metadata.
@@ -440,6 +485,9 @@ impl Coordinator {
             label,
             path_hint,
             startup: false,
+            comparison_of: None,
+            scope,
+            shared: None,
             state: Some(state),
             path_charge,
             _metadata: metadata,
@@ -467,12 +515,20 @@ impl Coordinator {
         let id = self.admit_tab(None)?;
         match self.call(Request::New) {
             Ok(Response::Ready { document, .. }) => {
+                if let Err(error) =
+                    self.publish_shared_tab(id, super::shared::NewMembership::EmptyScratch)
+                {
+                    self.service.close(document);
+                    self.remove_tab(id)?;
+                    return Err(error);
+                }
                 self.activate(id);
                 self.tab.screen.document = Some(document);
                 self.tab.screen.loading = false;
                 self.tab.screen.message = "Ready".into();
                 self.tab.scratch = self.fresh_scratch()?;
                 self.refresh()?;
+                self.acknowledge_shared_open(id);
                 self.layout(true)
             }
             response => {
@@ -484,6 +540,15 @@ impl Coordinator {
 
     /// Focus an exact duplicate or append a new named tab in admission order.
     pub(super) fn add_named(&mut self, path: &Path, focus: bool) -> Result<(), Error> {
+        self.add_named_in_scope(path, focus, self.session_scope())
+    }
+
+    fn add_named_in_scope(
+        &mut self,
+        path: &Path,
+        focus: bool,
+        scope: Option<crate::recovery::Id>,
+    ) -> Result<(), Error> {
         let path = absolute(&self.launch_directory, path);
         if self.reserved(&path) {
             return Err(Error::ResourceLimit("path busy with Save As"));
@@ -492,15 +557,30 @@ impl Coordinator {
             .tabs
             .iter()
             .find(|tab| {
-                self.state(tab.id)
-                    .and_then(|s| s.screen.path.as_deref())
-                    .is_some_and(|p| same_path(p, &path))
+                tab.scope == scope
+                    && tab.comparison_of.is_none()
+                    && self
+                        .state(tab.id)
+                        .and_then(|s| s.screen.path.as_deref())
+                        .is_some_and(|p| same_path(p, &path))
                     && self.state(tab.id).is_some_and(|state| state.live.is_none())
             })
             .map(|tab| tab.id);
         let id = match existing {
-            Some(id) => id,
-            None => self.admit_tab(Some(path))?,
+            Some(id) => {
+                self.retry_shared_open(id);
+                id
+            }
+            None => {
+                let id = self.admit_tab_in_scope(Some(path.clone()), scope)?;
+                if let Err(error) =
+                    self.publish_shared_tab(id, super::shared::NewMembership::Named(path))
+                {
+                    self.remove_tab(id)?;
+                    return Err(error);
+                }
+                id
+            }
         };
         if focus {
             self.switch_tab(id)?;
@@ -521,6 +601,12 @@ impl Coordinator {
         else {
             return false;
         };
+        self.set_active(next);
+        true
+    }
+
+    pub(super) fn set_active(&mut self, next: TabState) {
+        let id = next.screen.tab;
         let cursor = self
             .tab
             .screen
@@ -531,7 +617,7 @@ impl Coordinator {
             .view_cancel
             .current
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(id);
+            .unwrap_or_else(|poison| poison.into_inner()) = id;
         if let Some(retention) = &mut self.retention
             && let Some(scratch) = &self.tab.scratch
         {
@@ -555,10 +641,17 @@ impl Coordinator {
         if let Some(entry) = self.tabs.iter_mut().find(|t| Some(t.id) == old.screen.tab) {
             entry.state = Some(old);
         }
-        true
     }
 
     pub(super) fn switch_tab(&mut self, id: TabId) -> Result<(), Error> {
+        let scope = self.session_scope();
+        if !self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.scope == scope)
+        {
+            return Ok(());
+        }
         if self.activate(id) && self.tab.screen.document.is_some() {
             self.layout(false)?;
         }
@@ -566,18 +659,23 @@ impl Coordinator {
     }
 
     pub(super) fn cycle_tab(&mut self, backwards: bool) -> Result<(), Error> {
-        if let Some(index) = self
+        let scope = self.session_scope();
+        let tabs: Vec<_> = self
             .tabs
             .iter()
-            .position(|t| Some(t.id) == self.tab.screen.tab)
-        {
-            let count = self.tabs.len();
+            .filter(|tab| tab.scope == scope)
+            .map(|tab| tab.id)
+            .collect();
+        if let Some(index) = tabs.iter().position(|id| Some(*id) == self.tab.screen.tab) {
+            let count = tabs.len();
             let next = if backwards {
                 (index + count - 1) % count
             } else {
                 (index + 1) % count
             };
-            self.switch_tab(self.tabs[next].id)?;
+            self.switch_tab(tabs[next])?;
+        } else if let Some(&tab) = tabs.first() {
+            self.switch_tab(tab)?;
         }
         Ok(())
     }
@@ -612,7 +710,12 @@ impl Coordinator {
             self.tab.screen.loading = false;
             self.tab.screen.message = "No open tabs".into();
             self.cache = Checkpoints::default();
-            if let Some(next) = self.tabs.get(index).or_else(|| self.tabs.last()) {
+            let scope = self.session_scope();
+            if let Some(next) = self.tabs[index..]
+                .iter()
+                .find(|tab| tab.scope == scope)
+                .or_else(|| self.tabs[..index].iter().rfind(|tab| tab.scope == scope))
+            {
                 self.switch_tab(next.id)?;
             }
         }
@@ -674,23 +777,56 @@ impl Coordinator {
                     changed = true;
                 }
             }
-        } else if let Some((tab, path, restore)) = self.tabs.iter().find_map(|t| {
+        } else if let Some((tab, path, restore, reopen, shared)) = self.tabs.iter().find_map(|t| {
             let state = t.state.as_ref().unwrap_or(&self.tab);
+            if let Some(reopen) = state.reopen.clone() {
+                return state
+                    .screen
+                    .path
+                    .clone()
+                    .map(|path| (t.id, path, None, Some(reopen), None));
+            }
+            if let Some(shared) = self.pending_shared_load(t.id) {
+                return Some((
+                    t.id,
+                    state.screen.path.clone().unwrap_or_default(),
+                    None,
+                    None,
+                    Some(shared),
+                ));
+            }
             if state.screen.loading && state.live.is_none() {
                 if let Some(scratch) = &state.scratch
                     && let Some((entry, path)) = &scratch.restore
                 {
-                    Some((t.id, path.clone(), Some(*entry)))
+                    Some((t.id, path.clone(), Some(*entry), None, None))
                 } else {
-                    state.screen.path.clone().map(|path| (t.id, path, None))
+                    state
+                        .screen
+                        .path
+                        .clone()
+                        .map(|path| (t.id, path, None, None, None))
                 }
             } else {
                 None
             }
         }) {
+            if let Some(state) = self.state_mut(tab) {
+                state.reopen = None;
+            }
+            if shared.is_some() {
+                self.clear_shared_load(tab);
+            }
             self.counter += 1;
-            match self.service.submit(
-                self.counter,
+            let request = if shared.is_some() {
+                match self.shared_restore(tab) {
+                    Ok(request) => request.unwrap_or_else(|| Request::Open(path.clone())),
+                    Err(error) => {
+                        self.shared_open_failed(tab, &error);
+                        return Ok(true);
+                    }
+                }
+            } else {
                 restore.map_or_else(
                     || Request::Open(path.clone()),
                     |entry| Request::Restore {
@@ -698,22 +834,31 @@ impl Coordinator {
                         format: entry.format,
                         len: entry.len,
                     },
-                ),
-            ) {
+                )
+            };
+            match self.service.submit(self.counter, request) {
                 Ok(job) => {
                     self.opening = Some(OpenJob {
                         tab,
                         job,
                         request: self.counter,
                         released: None,
+                        reopen,
+                        shared,
                     });
                     if let Some(state) = self.state_mut(tab) {
                         state.screen.message = "Preparing document".into();
                     }
                 }
                 Err(error) => {
-                    self.remove_tab(tab)?;
-                    self.open_error(&path, &error.error);
+                    if shared.is_some() {
+                        self.shared_open_failed(tab, &error.error);
+                    } else if reopen.is_none() {
+                        self.remove_tab(tab)?;
+                    }
+                    if shared.is_none() {
+                        self.open_error(&path, &error.error);
+                    }
                 }
             }
             changed = true;
@@ -721,7 +866,7 @@ impl Coordinator {
         Ok(changed)
     }
 
-    fn open_error(&self, path: &Path, error: &Error) {
+    pub(super) fn open_error(&self, path: &Path, error: &Error) {
         self.event(Event::OpenFailed(format!(
             "Open {}: {error} — {}",
             path_label(path),
@@ -733,6 +878,12 @@ impl Coordinator {
     pub(super) fn open_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
         let opening = self.opening.take().expect("matching open job");
         let id = opening.tab;
+        if let Some(reopen) = opening.reopen {
+            return self.finish_reopen(id, reopen, completion);
+        }
+        if let Some(shared) = opening.shared {
+            return self.finish_shared_load(id, shared, completion);
+        }
         let startup = self.tabs.iter().any(|tab| tab.id == id && tab.startup);
         let failed = completion.result.is_err();
         let Some(state) = self.state_mut(id) else {
@@ -777,6 +928,7 @@ impl Coordinator {
                 state.info = Some(info);
                 state.parked_cursor = Some((0, 0));
                 let restored = self.restore_view(id)?;
+                self.acknowledge_shared_open(id);
                 if self.tab.screen.tab == Some(id) {
                     self.layout(!restored)?;
                 }
@@ -867,6 +1019,25 @@ impl Coordinator {
 
     /// Retain at most one pending intent per tab and reserve Save As immediately.
     pub(super) fn queue_save(&mut self, id: TabId, path: Option<PathBuf>) -> Result<(), Error> {
+        self.queue_save_intent(id, path, None)
+    }
+
+    pub(super) fn saving_for(&self, id: TabId) -> bool {
+        self.saving
+            .as_ref()
+            .is_some_and(|save| save.intent.tab == id)
+    }
+
+    pub(super) fn queued_for(&self, id: TabId) -> bool {
+        self.saves.iter().any(|save| save.tab == id)
+    }
+
+    fn queue_save_intent(
+        &mut self,
+        id: TabId,
+        path: Option<PathBuf>,
+        copy: Option<NamedConflict>,
+    ) -> Result<(), Error> {
         let Some(state) = self.state(id) else {
             return Ok(());
         };
@@ -913,6 +1084,7 @@ impl Coordinator {
         self.saves.push_back(SaveIntent {
             tab: id,
             destination,
+            copy,
         });
         self.start_next_save()
     }
@@ -980,8 +1152,30 @@ impl Coordinator {
                 .map_or(SaveTarget::Current, |(path, _)| {
                     SaveTarget::New(path.to_path_buf())
                 });
+            let mut reservation = None;
             let result = self.snapshot_of(document).and_then(|snapshot| {
+                self.settle_pending_save(intent.tab, intent.destination.is_some())?;
+                reservation = self.admit_shared_save(
+                    intent.tab,
+                    intent
+                        .destination
+                        .as_ref()
+                        .filter(|_| intent.copy.is_none())
+                        .map(|(path, _)| path.to_path_buf()),
+                    intent.copy.is_some(),
+                )?;
                 self.counter += 1;
+                if let Some(copy) = intent.copy {
+                    if copy.document != document || copy.revision != snapshot.revision() {
+                        return Err(Error::StaleRevision);
+                    }
+                    let (path, _) = intent.destination.as_ref().ok_or(Error::InvalidRange)?;
+                    return self.service.submit_save_copy(
+                        self.counter,
+                        snapshot,
+                        path.to_path_buf(),
+                    );
+                }
                 self.service
                     .submit(self.counter, Request::Save { snapshot, target })
                     .map_err(|error| error.error)
@@ -995,16 +1189,21 @@ impl Coordinator {
                         job,
                         intent,
                         request: self.counter,
+                        reservation,
                     });
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
+                    let release = reservation.and_then(|reservation| {
+                        self.release_finished_save(intent.tab, reservation).err()
+                    });
                     self.saves.retain(|next| next.tab != intent.tab);
                     self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
                     self.report_save(
                         intent.tab,
                         SaveResult::Failed,
-                        format!("Save failed: {error}. Use Save As (F4)."),
+                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
+                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
                     );
                 }
             }
@@ -1019,22 +1218,91 @@ impl Coordinator {
             message = format!("{} — {message}", tab.label);
         }
         if let Some(state) = self.state_mut(id) {
-            state.attention = matches!(result, SaveResult::Failed | SaveResult::Uncertain)
-                || state.uncertain.is_some();
+            state.attention = matches!(
+                result,
+                SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
+            ) || state.uncertain.is_some();
             state.screen.message.clone_from(&message);
         }
         self.event(Event::Saved(id, result, message));
+    }
+
+    /// Keep the exact reservation until its cleanup or membership acknowledgement succeeds.
+    pub(super) fn settle_pending_save(
+        &mut self,
+        id: TabId,
+        acknowledge_uncertain: bool,
+    ) -> Result<(), Error> {
+        let Some(pending) = self
+            .state_mut(id)
+            .and_then(|state| state.pending_shared_save.take())
+        else {
+            return Ok(());
+        };
+        let result = match &pending.settlement {
+            SaveSettlement::ConfirmedCopy(path) => {
+                self.confirm_shared_save_as(id, pending.reservation, path)
+            }
+            SaveSettlement::UncertainFile if !acknowledge_uncertain => Err(Error::SaveAsRequired(
+                "an earlier Save As needs acknowledgement",
+            )),
+            SaveSettlement::Release | SaveSettlement::UncertainFile => {
+                self.release_shared_save(pending.reservation)
+            }
+        };
+        if result.is_err()
+            && let Some(state) = self.state_mut(id)
+        {
+            state.pending_shared_save = Some(pending);
+        }
+        result
+    }
+
+    fn release_finished_save(
+        &mut self,
+        id: TabId,
+        reservation: SaveReservation,
+    ) -> Result<(), Error> {
+        let result = self.release_shared_save(reservation);
+        if result.is_err()
+            && let Some(state) = self.state_mut(id)
+        {
+            state.pending_shared_save = Some(PendingSave {
+                reservation,
+                settlement: SaveSettlement::Release,
+            });
+        }
+        result
     }
 
     /// Apply the exact saved point and pathname only to the originating document.
     fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
         let saving = self.saving.take().expect("matching save job");
         let id = saving.intent.tab;
-        let (result, mut message) = match completion.result {
+        let current = self.state(id).and_then(|state| state.info.as_ref());
+        let (mut result, mut message) = match completion.result {
             Ok(Response::Saved(report)) => match report.outcome {
                 SaveOutcome::Saved => (SaveResult::Saved, "Saved".into()),
                 SaveOutcome::NotCommitted if matches!(report.error, Some(Error::Cancelled)) => {
                     (SaveResult::Cancelled, "Save cancelled".into())
+                }
+                SaveOutcome::NotCommitted
+                    if saving.intent.destination.is_none()
+                        && matches!(report.error, Some(Error::SaveConflict)) =>
+                {
+                    let label = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map_or("File", |tab| &tab.label);
+                    (
+                        SaveResult::Conflict(NamedConflict {
+                            tab: id,
+                            document: report.document,
+                            revision: current.map_or(report.revision, |info| info.revision),
+                        }),
+                        format!("{label} changed on disk. Your edits are still in this tab."),
+                    )
                 }
                 SaveOutcome::NotCommitted => (
                     SaveResult::Failed,
@@ -1065,13 +1333,20 @@ impl Coordinator {
             ),
             _ => (SaveResult::Failed, "Unexpected save response".into()),
         };
+        let destination = saving.intent.destination;
         if result == SaveResult::Saved
-            && let Some((path, charge)) = saving.intent.destination
+            && saving.intent.copy.is_none()
+            && let Some((path, _)) = destination.as_ref()
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
         {
-            tab.label = path_label(&path);
-            tab.path_hint = Some(tab_path_hint(&path));
-            tab.path_charge = Some(charge);
+            tab.label = path_label(path);
+            tab.path_hint = Some(tab_path_hint(path));
+            tab.path_charge = destination.map(|(_, charge)| charge);
+        } else if result == SaveResult::Saved
+            && let Some(copy) = saving.intent.copy
+            && let Some((path, _)) = destination
+        {
+            message = self.finish_conflict_copy(copy, &path);
         }
         if let Some(state) = self.state_mut(id) {
             match result {
@@ -1081,7 +1356,41 @@ impl Coordinator {
             }
         }
         self.refresh_tab(id, completion.document)?;
-        if result == SaveResult::Saved && self.state(id).is_some_and(|state| state.screen.modified)
+        if let Some(reservation) = saving.reservation {
+            if result == SaveResult::Saved {
+                let path = self
+                    .state(id)
+                    .and_then(|state| state.screen.path.clone())
+                    .ok_or(Error::StaleRevision)?;
+                if let Err(error) = self.confirm_shared_save_as(id, reservation, &path) {
+                    result = SaveResult::Uncertain;
+                    message = format!(
+                        "Saved {}. Session membership could not be confirmed: {error}",
+                        crate::text::safe(&path.to_string_lossy())
+                    );
+                    if let Some(state) = self.state_mut(id) {
+                        state.uncertain = Some(completion.job);
+                        state.pending_shared_save = Some(PendingSave {
+                            reservation,
+                            settlement: SaveSettlement::ConfirmedCopy(path),
+                        });
+                    }
+                }
+            } else if result != SaveResult::Uncertain {
+                if let Err(error) = self.release_finished_save(id, reservation) {
+                    result = SaveResult::Failed;
+                    message.push_str(&format!(". Save As reservation release pending: {error}"));
+                }
+            } else if let Some(state) = self.state_mut(id) {
+                state.pending_shared_save = Some(PendingSave {
+                    reservation,
+                    settlement: SaveSettlement::UncertainFile,
+                });
+            }
+        }
+        if result == SaveResult::Saved
+            && saving.intent.copy.is_none()
+            && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
         }
@@ -1091,7 +1400,9 @@ impl Coordinator {
         self.report_save(id, result, message);
         if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
             match guard.decision {
-                WaitForSave::Discard(acknowledged) if result != SaveResult::Failed => {
+                WaitForSave::Discard(acknowledged)
+                    if !matches!(result, SaveResult::Failed | SaveResult::Conflict(_)) =>
+                {
                     self.finish_discard(guard.after, id, guard.sequence, acknowledged);
                 }
                 WaitForSave::Clean
@@ -1117,6 +1428,7 @@ impl Coordinator {
 
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
+        self.capture_shared_close(Some(after))?;
         self.waiting_guard = None;
         self.stream_guard = None;
         let streams: Vec<_> = self
@@ -1173,11 +1485,15 @@ impl Coordinator {
                 self.refresh_tab(id, document)?;
             }
             let state = self.state(id).expect("checked tab");
+            let shared_scratch = self.shared_scratch(id);
             dirty = (state.screen.modified || state.uncertain.is_some())
                 && !(self.retention.is_some()
                     && state.screen.path.is_none()
                     && state.scratch.is_some()
                     && !matches!(after, After::Close(_)));
+            if shared_scratch && state.uncertain.is_none() {
+                dirty = matches!(after, After::Close(_));
+            }
             if self.retention.is_some()
                 && state.screen.path.is_none()
                 && state.scratch.is_some()
@@ -1210,7 +1526,8 @@ impl Coordinator {
             let result = match after {
                 After::Quit => self.guard_regular(after),
                 After::Close(tab) if self.state(tab).is_some_and(|state| state.live.is_some()) => {
-                    self.remove_tab(tab)
+                    self.retire_shared_tab(tab)
+                        .and_then(|()| self.remove_tab(tab))
                         .map(|()| self.event(Event::Proceed(self.active_sequence, after)))
                 }
                 _ => self.check_guard(after, self.active_sequence),
@@ -1252,6 +1569,22 @@ impl Coordinator {
         {
             self.event(Event::Uncertain(sequence, after, job));
         } else {
+            if let Err(error) = self.settle_pending_save(id, true) {
+                self.event(Event::Failure(format!("Could not settle Save As: {error}")));
+                return;
+            }
+            if matches!(after, After::Close(_))
+                && let Some(conflict) = self.shared_conflict_target(id)
+            {
+                match self
+                    .authorize_scratch_conflict(conflict)
+                    .and_then(|at| self.resolve_scratch_copy(id, at))
+                {
+                    Ok(()) => self.event(Event::GuardSaveStopped(sequence)),
+                    Err(error) => self.event(Event::Failure(error.to_string())),
+                }
+                return;
+            }
             if matches!(after, After::Close(_)) && self.retire_before_close(id, after, sequence) {
                 return;
             }

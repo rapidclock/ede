@@ -1,0 +1,638 @@
+//! Membership and content transactions for active profile sessions.
+
+use super::{
+    Reader, Record, Registry, Session, SessionUpdate, Tab, TabUpdate, Update, instance_is_live,
+    invalid,
+};
+use crate::{
+    document::{ByteOffset, Cancellation, IoPoint, Snapshot},
+    recovery::{
+        Id, Options, View,
+        catalog::{Binding, SavedView, StreamSource, TabKind},
+        check_cancel, document_error, lock_file, private_open,
+    },
+};
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+/// Tab identity and the specific membership revision admitted by the editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TabAuthority {
+    pub(crate) id: Id,
+    pub(crate) session: Id,
+    pub(crate) membership: u64,
+}
+
+impl From<&Tab> for TabAuthority {
+    fn from(tab: &Tab) -> Self {
+        Self {
+            id: tab.id,
+            session: tab.session,
+            membership: tab.membership,
+        }
+    }
+}
+
+/// The visible session slice of a complete durable catalog generation.
+pub(crate) struct CatalogView {
+    pub(crate) generation: u64,
+    pub(crate) session: Session,
+    pub(crate) tabs: Vec<Tab>,
+}
+
+/// Kind-specific metadata required to create or convert a tab.
+pub(crate) enum NewTab {
+    Named(PathBuf),
+    Scratch(ScratchCheckpoint, View),
+    Stream(StreamSource, String),
+}
+
+/// A separately synchronized immutable object that can be installed after admission.
+pub(crate) struct ScratchCheckpoint {
+    staged: tempfile::NamedTempFile,
+    object: Id,
+    len: u64,
+    format: crate::document::Format,
+}
+
+/// Cloneable inputs for bulk preparation on a worker outside the registry lock.
+#[derive(Clone)]
+pub(crate) struct ObjectWriter(Options, Id);
+
+impl ObjectWriter {
+    pub(crate) fn prepare(
+        &self,
+        snapshot: Option<&Snapshot>,
+        cancel: &Cancellation,
+    ) -> io::Result<ScratchCheckpoint> {
+        check_cancel(cancel)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(&format!("session-object-stage-{:032x}-", self.1.0))
+            .tempfile_in(self.0.root.join("objects"))?;
+        let (len, format) = snapshot.map_or((0, Default::default()), |snapshot| {
+            (snapshot.len(), snapshot.format())
+        });
+        self.0.reserve(staged.as_file(), len.saturating_add(3))?;
+        if let Some(snapshot) = snapshot {
+            if format.bom {
+                staged.write_all(&[0xef, 0xbb, 0xbf])?;
+            }
+            let mut offset = 0;
+            while offset < len {
+                check_cancel(cancel)?;
+                self.0.check(IoPoint::Write)?;
+                let window = snapshot
+                    .read_window_with_cancel(ByteOffset(offset), 64 << 10, cancel)
+                    .map_err(document_error)?;
+                staged.write_all(window.text().as_bytes())?;
+                offset += window.text().len() as u64;
+            }
+        }
+        self.0.check(IoPoint::Sync)?;
+        staged.as_file().sync_all()?;
+        Ok(ScratchCheckpoint {
+            staged,
+            object: Id::fresh()?,
+            len,
+            format,
+        })
+    }
+}
+
+/// Compare the exact stable row and content authority before changing the catalog.
+pub(crate) enum TabChange {
+    Add {
+        session: Id,
+        id: Id,
+        kind: NewTab,
+    },
+    Remove {
+        at: TabAuthority,
+        content: Option<u64>,
+    },
+    Reap(TabAuthority, Id),
+    Convert {
+        at: TabAuthority,
+        kind: NewTab,
+    },
+    Checkpoint {
+        at: TabAuthority,
+        base: u64,
+        object: Option<ScratchCheckpoint>,
+        view: View,
+    },
+    Focus {
+        session: Id,
+        tab: Option<Id>,
+    },
+    View {
+        at: TabAuthority,
+        view: SavedView,
+    },
+    RestoreRetained(TabAuthority),
+}
+
+impl Registry {
+    pub(crate) fn retained(&self, at: TabAuthority) -> io::Result<Tab> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        let tab = require_tab(&path, at)?;
+        if !matches!(tab.kind, TabKind::Scratch { recovery: true, .. }) {
+            return Err(stale_tab());
+        }
+        Ok(tab)
+    }
+    /// Look for a dead stream lease independently of the generation counter.
+    pub(crate) fn dead_stream(&self, session: Id) -> io::Result<Option<(TabAuthority, Id)>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        for row in Reader::open(&self.path())? {
+            if let Record::Tab(tab) = row?
+                && tab.session == session
+                && let TabKind::Stream { owner, .. } = tab.kind
+                && owner != self.instance
+                && !instance_is_live(&self.options.root.join("instances"), owner)?
+            {
+                return Ok(Some((TabAuthority::from(&tab), owner)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A read lease for initial attachment, explicit switch or background observation.
+    pub(crate) fn snapshot(
+        &self,
+        session: Option<Id>,
+        after: Option<u64>,
+    ) -> io::Result<Option<CatalogView>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        if after == Some(Reader::open(&path)?.generation) {
+            return Ok(None);
+        }
+        let generation = self.verify(&path)?;
+        let mut selected = None;
+        let mut tabs = Vec::with_capacity(crate::TAB_LIMIT);
+        for row in Reader::open(&path)? {
+            match row? {
+                Record::Session(row) if session.map_or(row.ordinal == 0, |id| id == row.id) => {
+                    selected = Some(row)
+                }
+                Record::Tab(row)
+                    if selected
+                        .as_ref()
+                        .is_some_and(|session| session.id == row.session)
+                        && !matches!(row.kind, TabKind::Scratch { recovery: true, .. }) =>
+                {
+                    tabs.push(row)
+                }
+                _ => {}
+            }
+        }
+        let session = selected
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))?;
+        tabs.sort_unstable_by_key(|tab| tab.order);
+        Ok(Some(CatalogView {
+            generation,
+            session,
+            tabs,
+        }))
+    }
+
+    /// Return the session allocated by this generation, even after a later rename.
+    pub(crate) fn created_at(&self, generation: u64) -> io::Result<Id> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        for row in Reader::open(&self.path())? {
+            if let Record::Session(session) = row?
+                && session.created == generation
+            {
+                return Ok(session.id);
+            }
+        }
+        Err(invalid("Created session no longer exists"))
+    }
+
+    pub(crate) fn writer(&self) -> ObjectWriter {
+        ObjectWriter(self.options.clone(), self.instance)
+    }
+
+    pub(crate) fn instance(&self) -> Id {
+        self.instance
+    }
+
+    /// Recheck current authority and open the immutable object under the same lock.
+    pub(crate) fn pin_scratch(
+        &self,
+        at: TabAuthority,
+        revision: u64,
+    ) -> io::Result<(File, PathBuf)> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        let row = require_tab(&path, at)?;
+        let TabKind::Scratch {
+            content,
+            creator,
+            object,
+            ..
+        } = row.kind
+        else {
+            return Err(stale_tab());
+        };
+        if content != revision {
+            return Err(stale_content());
+        }
+        let path = self.options.object_path(creator, object);
+        Ok((private_open(&path, false)?, path))
+    }
+
+    /// Page retained overflow from the selected session without loading its objects.
+    pub(crate) fn recovery_page(
+        &self,
+        session: Id,
+        cursor: Option<(u64, Id)>,
+        previous: bool,
+    ) -> io::Result<Vec<Tab>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        let mut page = Vec::with_capacity(crate::recovery::PAGE_ENTRIES);
+        let key = |row: &Tab| (row.order, row.id);
+        for row in Reader::open(&path)? {
+            let Record::Tab(tab) = row? else { continue };
+            if tab.session != session
+                || !matches!(tab.kind, TabKind::Scratch { recovery: true, .. })
+                || cursor.is_some_and(|cursor| {
+                    if previous {
+                        key(&tab) >= cursor
+                    } else {
+                        key(&tab) <= cursor
+                    }
+                })
+            {
+                continue;
+            }
+            let index = page.partition_point(|row| {
+                if previous {
+                    key(row) > key(&tab)
+                } else {
+                    key(row) < key(&tab)
+                }
+            });
+            if index < crate::recovery::PAGE_ENTRIES {
+                if page.len() == crate::recovery::PAGE_ENTRIES {
+                    page.pop();
+                }
+                page.insert(index, tab);
+            }
+        }
+        if previous {
+            page.reverse();
+        }
+        Ok(page)
+    }
+
+    pub(super) fn prepare_tab(
+        &self,
+        path: &Path,
+        generation: u64,
+        change: TabChange,
+    ) -> io::Result<Update> {
+        let (session, tab) = match change {
+            TabChange::Add { session, id, kind } => {
+                let mut session = require_session(path, session)?;
+                if let NewTab::Named(destination) = &kind {
+                    self.check_peer_path(destination)?;
+                }
+                let order = new_order(path, session.id, id, &kind)?;
+                let (kind, view) = self.install_kind(kind, generation)?;
+                let tab = Tab {
+                    id,
+                    session: session.id,
+                    order,
+                    membership: generation,
+                    kind,
+                    view,
+                };
+                session.membership = generation;
+                (
+                    Some(session),
+                    Some(TabUpdate {
+                        replaces: None,
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::Remove { at, .. } | TabChange::Reap(at, _) => {
+                let old = require_tab(path, at)?;
+                if let TabChange::Remove { content, .. } = change
+                    && content
+                        != match &old.kind {
+                            TabKind::Scratch { content, .. } => Some(*content),
+                            _ => None,
+                        }
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Scratch changed after Close was requested. The published scratch was kept.",
+                    ));
+                }
+                if let TabChange::Reap(_, owner) = change
+                    && (!matches!(old.kind, TabKind::Stream { owner: actual, .. } if owner == actual)
+                        || instance_is_live(&self.options.root.join("instances"), owner)?)
+                {
+                    return Err(stale_tab());
+                }
+                self.check_peer_work(at.id, true)?;
+                let mut session = require_session(path, at.session)?;
+                session.focus = session.focus.filter(|id| *id != at.id);
+                session.membership = generation;
+                (
+                    Some(session),
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: None,
+                    }),
+                )
+            }
+            TabChange::Convert { at, kind } => {
+                let mut tab = require_tab(path, at)?;
+                self.check_peer_work(at.id, true)?;
+                if let NewTab::Named(destination) = &kind {
+                    self.check_peer_path(destination)?;
+                    check_path_duplicate(path, at.session, at.id, destination)?;
+                }
+                let (kind, view) = self.install_kind(kind, generation)?;
+                tab.membership = generation;
+                tab.kind = kind;
+                tab.view = view;
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::Checkpoint {
+                at,
+                base,
+                object,
+                view,
+            } => {
+                let mut tab = require_tab(path, at)?;
+                self.check_peer_work(at.id, false)?;
+                let TabKind::Scratch { content, .. } = tab.kind else {
+                    return Err(stale_tab());
+                };
+                if content != base {
+                    return Err(stale_content());
+                }
+                tab.view = if let Some(object) = object {
+                    let (kind, view) =
+                        self.install_kind(NewTab::Scratch(object, view), generation)?;
+                    tab.kind = kind;
+                    view
+                } else {
+                    Some(SavedView {
+                        binding: Binding::Scratch(content),
+                        view,
+                    })
+                };
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::Focus { session, tab } => {
+                let mut session = require_session(path, session)?;
+                session.focus = tab.filter(|id| {
+                    find_tab(path, *id)
+                        .is_ok_and(|row| row.is_some_and(|row| row.session == session.id))
+                });
+                (Some(session), None)
+            }
+            TabChange::View { at, view } => {
+                let mut tab = require_tab(path, at)?;
+                let valid = match (&tab.kind, view.binding) {
+                    (TabKind::Scratch { content, .. }, Binding::Scratch(expected)) => {
+                        *content == expected
+                    }
+                    (TabKind::Named { .. }, Binding::Named(_)) => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(stale_content());
+                }
+                tab.view = Some(view);
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::RestoreRetained(at) => {
+                let mut tab = require_tab(path, at)?;
+                self.check_peer_work(at.id, true)?;
+                check_capacity(path, at.session)?;
+                let TabKind::Scratch { recovery, .. } = &mut tab.kind else {
+                    return Err(stale_tab());
+                };
+                if !*recovery {
+                    return Err(stale_tab());
+                }
+                *recovery = false;
+                tab.membership = generation;
+                let mut session = require_session(path, at.session)?;
+                session.membership = generation;
+                (
+                    Some(session),
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+        };
+        Ok(Update {
+            session: session.map(|session| SessionUpdate {
+                replaces: Some(session.id),
+                session,
+            }),
+            tab,
+        })
+    }
+
+    fn install_kind(
+        &self,
+        kind: NewTab,
+        generation: u64,
+    ) -> io::Result<(TabKind, Option<SavedView>)> {
+        Ok(match kind {
+            NewTab::Named(path) => (
+                TabKind::Named {
+                    path,
+                    diagnostic: String::new(),
+                },
+                None,
+            ),
+            NewTab::Stream(source, label) => (
+                TabKind::Stream {
+                    owner: self.instance,
+                    source,
+                    label,
+                },
+                None,
+            ),
+            NewTab::Scratch(checkpoint, view) => {
+                let ScratchCheckpoint {
+                    staged,
+                    object,
+                    len,
+                    format,
+                } = checkpoint;
+                let destination = self.options.object_path(self.instance, object);
+                staged
+                    .persist_noclobber(destination)
+                    .map_err(|error| error.error)?;
+                File::open(self.options.root.join("objects"))?.sync_all()?;
+                (
+                    TabKind::Scratch {
+                        content: generation,
+                        creator: self.instance,
+                        object,
+                        len,
+                        format,
+                        recovery: false,
+                        diagnostic: String::new(),
+                    },
+                    Some(SavedView {
+                        binding: Binding::Scratch(generation),
+                        view,
+                    }),
+                )
+            }
+        })
+    }
+}
+
+pub(super) fn require_session(path: &Path, id: Id) -> io::Result<Session> {
+    for row in Reader::open(path)? {
+        if let Record::Session(row) = row?
+            && row.id == id
+        {
+            return Ok(row);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Session no longer exists",
+    ))
+}
+
+pub(super) fn require_tab(path: &Path, at: TabAuthority) -> io::Result<Tab> {
+    find_tab(path, at.id)?
+        .filter(|tab| TabAuthority::from(tab) == at)
+        .ok_or_else(stale_tab)
+}
+
+pub(super) fn find_tab(path: &Path, id: Id) -> io::Result<Option<Tab>> {
+    for row in Reader::open(path)? {
+        if let Record::Tab(tab) = row?
+            && tab.id == id
+        {
+            return Ok(Some(tab));
+        }
+    }
+    Ok(None)
+}
+
+fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64> {
+    let mut order = 0;
+    let mut ordinary = 0;
+    for row in Reader::open(path)? {
+        match row? {
+            Record::Session(row) if row.id == id => {
+                return Err(invalid("Tab identity already exists"));
+            }
+            Record::Tab(row) if row.id == id => return Err(invalid("Tab identity already exists")),
+            Record::Tab(row) if row.session == session => {
+                order = order.max(
+                    row.order
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("Tab ordering limit reached"))?,
+                );
+                ordinary +=
+                    usize::from(!matches!(row.kind, TabKind::Scratch { recovery: true, .. }));
+            }
+            _ => {}
+        }
+    }
+    if ordinary == crate::TAB_LIMIT {
+        return Err(io::Error::other("64 open tabs"));
+    }
+    if let NewTab::Named(destination) = kind {
+        check_path_duplicate(path, session, id, destination)?;
+    }
+    Ok(order)
+}
+
+fn check_capacity(path: &Path, session: Id) -> io::Result<()> {
+    let mut ordinary = 0;
+    for row in Reader::open(path)? {
+        if let Record::Tab(row) = row?
+            && row.session == session
+            && !matches!(row.kind, TabKind::Scratch { recovery: true, .. })
+        {
+            ordinary += 1;
+        }
+    }
+    if ordinary >= crate::TAB_LIMIT {
+        Err(io::Error::other("64 open tabs"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn check_path_duplicate(
+    path: &Path,
+    session: Id,
+    id: Id,
+    destination: &Path,
+) -> io::Result<()> {
+    for row in Reader::open(path)? {
+        if let Record::Tab(row) = row?
+            && row.session == session
+            && row.id != id
+            && matches!(row.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "This path already has a tab in the session",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stale_tab() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "Tab membership changed in another window",
+    )
+}
+
+fn stale_content() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Scratch changed in another window. Your edits are still in this tab.",
+    )
+}

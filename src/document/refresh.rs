@@ -28,6 +28,20 @@ pub struct FileObservation {
     version: Version,
 }
 
+impl FileObservation {
+    /// Persist only the identity and version needed to bind initial view coordinates.
+    pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {
+        let version = &self.version;
+        crate::recovery::catalog::NamedVersion {
+            device: version.dev,
+            inode: version.ino,
+            len: version.len,
+            modified: (version.modified.0, version.modified.1 as u32),
+            changed: (version.changed.0, version.changed.1 as u32),
+        }
+    }
+}
+
 /// Observe regular-file identity on a background worker without reading contents.
 pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
     let (_, resolved, version) = platform::open(path)?;
@@ -37,7 +51,7 @@ pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
 /// Immutable input captured by the owner; expensive preparation is independent of it.
 pub struct RefreshTask {
     before: Snapshot,
-    baseline: Baseline,
+    baseline: Option<Baseline>,
     history: History,
     info: DocumentInfo,
     options: OpenOptions,
@@ -49,8 +63,8 @@ pub struct RefreshTask {
 /// A complete private replacement with exact metadata and original publication guards.
 pub struct PreparedRefresh {
     before: Snapshot,
-    baseline: Baseline,
-    destination: Baseline,
+    baseline: Option<Baseline>,
+    destination: Option<Baseline>,
     replacement: Option<Box<Document>>,
     report: RefreshReport,
     admission: Option<(Arc<AtomicU64>, u64)>,
@@ -97,13 +111,14 @@ impl RefreshTask {
 
     /// Prepare with bounded byte-progress updates; no update history is retained.
     pub fn run_with_progress(
-        mut self,
+        self,
         cancel: &Cancellation,
         mut progress: impl FnMut(RefreshProgress),
     ) -> Result<PreparedRefresh, Error> {
         cancel.check()?;
+        let baseline = self.baseline.as_ref().ok_or(Error::InvalidRange)?;
         let candidate = Document::open_shared(
-            &self.baseline.supplied,
+            &baseline.supplied,
             self.options.clone(),
             self.resources.clone(),
             cancel,
@@ -126,7 +141,32 @@ impl RefreshTask {
         {
             return Err(Error::SourceChanged);
         }
-        let input = candidate.background_snapshot()?;
+        self.run_candidate(
+            candidate.background_snapshot()?,
+            Some(destination),
+            Some(observation),
+            cancel,
+            progress,
+        )
+    }
+
+    /// Build a replacement from a pinned and validated immutable scratch object.
+    pub(crate) fn run_scratch(
+        self,
+        input: Snapshot,
+        cancel: &Cancellation,
+    ) -> Result<PreparedRefresh, Error> {
+        self.run_candidate(input, None, None, cancel, |_| {})
+    }
+
+    fn run_candidate(
+        mut self,
+        input: Snapshot,
+        destination: Option<Baseline>,
+        observation: Option<FileObservation>,
+        cancel: &Cancellation,
+        mut progress: impl FnMut(RefreshProgress),
+    ) -> Result<PreparedRefresh, Error> {
         let mut same = input.format() == self.before.format() && input.len() == self.before.len();
         let mut offset = 0;
         while same && offset < input.len() {
@@ -138,7 +178,7 @@ impl RefreshTask {
             offset += new.text().len() as u64;
         }
         let (replacement, report) = if same {
-            self.info.file_observation = Some(observation);
+            self.info.file_observation = observation;
             let report = RefreshReport {
                 revision: self.before.revision(),
                 changed: false,
@@ -160,7 +200,7 @@ impl RefreshTask {
                     });
                 },
             )?;
-            store.original_longest = candidate
+            store.original_longest = input
                 .store
                 .lock()
                 .map_err(|_| Error::CorruptStorage)?
@@ -173,7 +213,7 @@ impl RefreshTask {
             let mut document = Document {
                 store: Arc::new(Mutex::new(store)),
                 current: *self.before.state,
-                baseline: Some(self.baseline.clone()),
+                baseline: self.baseline.clone(),
                 attention: false,
                 history,
                 id: self.before.document(),
@@ -206,9 +246,11 @@ impl RefreshTask {
         let destination = replacement
             .as_ref()
             .and_then(|document| document.baseline.clone())
-            .unwrap_or(Baseline {
-                state: *self.before.state,
-                ..destination
+            .or_else(|| {
+                destination.map(|destination| Baseline {
+                    state: *self.before.state,
+                    ..destination
+                })
             });
         let mut prepared = PreparedRefresh {
             before: self.before,
@@ -229,7 +271,7 @@ impl RefreshTask {
 fn append_replacement(
     document: &mut Document,
     input: &Snapshot,
-    destination: Baseline,
+    destination: Option<Baseline>,
     cancel: &Cancellation,
     progress: &mut impl FnMut(RefreshProgress),
 ) -> Result<(bool, u64), Error> {
@@ -279,7 +321,7 @@ fn append_replacement(
     cancel.check()?;
     document.history.publish(next, begin);
     document.current = state;
-    document.baseline = Some(Baseline {
+    document.baseline = destination.map(|destination| Baseline {
         state,
         ..destination
     });
@@ -337,11 +379,12 @@ impl PreparedRefresh {
     pub(crate) fn validate_source(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         cancel.check()?;
         self.before.reader.source.check(super::IoPoint::Verify)?;
-        let observed = observe(&self.destination.supplied)?;
-        if observed.resolved != self.destination.resolved
-            || observed.version != self.destination.version
-        {
-            return Err(Error::SourceChanged);
+        if let Some(destination) = &self.destination {
+            let observed = observe(&destination.supplied)?;
+            if observed.resolved != destination.resolved || observed.version != destination.version
+            {
+                return Err(Error::SourceChanged);
+            }
         }
         self.verified = true;
         Ok(())
@@ -355,6 +398,17 @@ impl Document {
             return Err(Error::SaveConflict);
         }
         let baseline = self.baseline.clone().ok_or(Error::SaveConflict)?;
+        self.capture_refresh(Some(baseline))
+    }
+
+    pub(super) fn prepare_scratch_refresh(&self) -> Result<RefreshTask, Error> {
+        if self.baseline.is_some() {
+            return Err(Error::SaveConflict);
+        }
+        self.capture_refresh(None)
+    }
+
+    fn capture_refresh(&self, baseline: Option<Baseline>) -> Result<RefreshTask, Error> {
         let before = self.background_snapshot()?;
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let options = OpenOptions {
@@ -365,10 +419,10 @@ impl Document {
         };
         let info = DocumentInfo {
             revision: self.revision(),
-            dirty: false,
+            dirty: self.is_dirty(),
             len: self.current.root.entry.bytes,
             lines: self.current.root.entry.lines + 1,
-            path: Some(baseline.supplied.clone()),
+            path: baseline.as_ref().map(|baseline| baseline.supplied.clone()),
             history: self.history.cursor,
             history_begin: self.history.begin,
             compaction_pending: false,
@@ -408,8 +462,8 @@ impl Document {
             || prepared.before.document() != self.id
             || prepared.before.revision() != self.revision()
             || !Arc::ptr_eq(&prepared.before.store, &self.store)
-            || self.is_dirty()
-            || self.baseline.as_ref() != Some(&prepared.baseline)
+            || (prepared.baseline.is_some() && self.is_dirty())
+            || self.baseline != prepared.baseline
         {
             return Err(Error::StaleRevision);
         }
@@ -426,7 +480,7 @@ impl Document {
             prepared.check_admission()?;
             *self = *replacement;
         } else {
-            self.baseline = Some(prepared.destination);
+            self.baseline = prepared.destination;
         }
         Ok(prepared.report)
     }

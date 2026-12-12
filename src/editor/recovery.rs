@@ -467,6 +467,7 @@ impl Coordinator {
 
     /// Yield a background lease before compaction rather than rejecting the accepted edit.
     pub(super) fn yield_checkpoint(&mut self, tab: TabId) -> Result<(), Error> {
+        self.cancel_shared_checkpoint(tab);
         if let Some(retention) = &mut self.retention
             && retention.pending.as_ref().is_some_and(|(_, pending)| matches!(pending, Pending::Checkpoint { tab: current, .. } if *current == tab))
         {

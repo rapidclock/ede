@@ -35,9 +35,10 @@ Run in a terminal with a usable `TERM`, at least 40 columns by 8 rows. Smaller
 windows preserve work and show a resize prompt; return to a supported size to
 answer unsaved-change prompts. `--help` and `--version` work without a terminal.
 
-A launch without a file or retained scratch opens a welcome screen. Choose
-**Open File** (Ctrl+O) or **New Scratch** (Ctrl+N). File-open errors are shown
-in the session. Existing scratch documents restore on launch.
+A plain launch opens the `default` session. File arguments, stdin, and
+`--follow` each start a new session. Use **Sessions** to switch, create, or
+rename sessions. An empty session shows **Open File** (Ctrl+O) and
+**New Scratch** (Ctrl+N).
 
 Start with `--safe-config` to use bundled configuration for the session. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -259,11 +260,12 @@ An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal
 Quit. Relaunch restores text, tab order, active scratch, caret, selection, and
-viewport with fresh undo history. Each running instance owns a separate scratch
-set; a new instance claims scratches from exited or crashed instances. Excess
-entries beyond 64 open tabs remain in **Menu → File → Recovery**, with Open, Retry,
-Discard, and paging. A crash restores the last complete checkpoint; unsaved
-named-file edits are outside this recovery scope.
+viewport with fresh undo history. Windows using the same profile share session
+membership and published contents. Each window keeps its own active tab, caret,
+and selection. If two windows edit the same scratch version, the first
+checkpoint wins. The other window can keep its edits, retain a separate scratch,
+or save a copy. Excess retained scratches remain in **Menu → File → Recovery**.
+A crash restores the last complete checkpoint.
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
@@ -404,6 +406,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `retry_refresh` | — |
 | `global` | `save` | Ctrl+S / Cmd+S |
 | `global` | `save_as` | Shift+Cmd+S / F4 |
+| `global` | `sessions` | — |
 | `global` | `settings` | F5 |
 | `global` | `suspend` | — |
 | `global` | `syntax_theme` | — |

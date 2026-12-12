@@ -140,6 +140,9 @@ the process actually exits and leaves durable checkpoints available.
 - Pending replies and persistence cleanup remain bound to the work's stable
   identity, revision and authority. A late checkpoint cannot recreate a
   retired scratch or write into a named file created by Save As.
+- A scratch Close confirmation also keeps the durable content revision from
+  when the dialog opened. If a peer advances that revision while the dialog
+  is open, the original decision cannot remove the newer checkpoint.
 
 ## Acceptance and checks
 
@@ -168,5 +171,55 @@ Cross-window tests use two real processes and isolate the state directory.
 
 ## Validation record
 
-Pending. Record C1–C3 results, tested process orderings, mutation evidence, live
-macOS and Ubuntu outcomes, and any limitations here.
+Branch `stage/sessions_shared_views` starts at `ea00a10`, the merged Stage 2
+catalog and legacy upgrade on `feat/sessions`. The user approved completing
+the Stage 2 runtime prerequisites on this branch. The candidate binary
+reported `ede 0.2.0-stage3.dev.1` on both platforms. [PR #31](https://github.com/rapidclock/ede/pull/31)
+
+On `42e0c78`, [draft CI](https://github.com/rapidclock/ede/actions/runs/48940832384)
+and [ready-for-review CI](https://github.com/rapidclock/ede/actions/runs/48941143827)
+passed, including the Ubuntu constrained-memory checks. The user approved
+finalizing Stage 3 as `0.2.0-stage3` for merge into `feat/sessions`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | Two-process tests verified shared membership, the 64-tab limit and slot reuse, independent Quit, and relaunch. A two-window terminal test covers creating and renaming from the compact Sessions pane, live peer list updates, and returning to parked edits. |
+| C2 | Two-process tests verified clean refresh, exact winning bytes, the losing editor's Undo history, a read-only comparison, and a create-only Save As copy. The existing refresh regression covers missing, invalid, and retargeted named files. In the gated save test the contender completes preflight before the winner publishes. A separate lock probe confirms exclusive ownership through directory sync. |
+| C3 | Two-process tests verified independent scratch edits, a durable winning checkpoint, a separate private copy, and relaunch with both versions. Gated tests verified clean refresh with Undo and Redo, refusal to grant dirty authority over unseen peer bytes, rejection of stale Close after a peer checkpoint, and settling a failed Save As reservation release through either retry or clean Close. |
+
+Independent reviewers ran the guard mutations in isolated copies. Removing
+the final named baseline check let the stale save report success. Removing
+loaded scratch authority overwrote the exact peer bytes. Bypassing either
+the Close prompt's captured revision or the registry's comparison let the
+stale discard succeed. The corresponding checks pass with the guards in place.
+
+Formatting, Clippy with warnings denied, and the locked workspace suite
+passed on macOS 27.2.1 arm64 and Ubuntu 26.10 arm64 in UTM with Rust 1.100.0
+on `4319d45`. The updated guard and list checks are exercised by the draft's
+normal workspace suite. [First draft macOS CI](https://github.com/rapidclock/ede/actions/runs/48923809543)
+The independent legacy executable check also passed against an unmodified
+Ede 0.1.8 binary on both platforms.
+
+The first ready-for-review run exposed a terminal capacity test that clicked
+while tabs were still restoring. The test now waits for the peer to load the
+last tab, verifies automatic fallback when that tab closes, and then reuses
+the slot. An Ubuntu clipboard case exposed a missed initial OSC 52 write
+under scheduler load. Its backpressure timer now starts when the first
+nonblocking write needs to retry. [Initial ready-for-review CI](https://github.com/rapidclock/ede/actions/runs/48925736224)
+
+On `c25eb6b`, formatting, Clippy, and the locked suite passed on both local
+platforms and [draft CI passed](https://github.com/rapidclock/ede/actions/runs/48939578502).
+The [macOS rerun](https://github.com/rapidclock/ede/actions/runs/48939880729/job/150521982143)
+showed a settings test clicking the old compact coordinates after resizing.
+It now waits for the full Clipboard sidebar label before locating the field.
+The [64-tab fixture](https://github.com/rapidclock/ede/actions/runs/48940402536)
+showed “Waiting to load” after five seconds on macOS. Restoring the last
+queued tab now has a separate 60-second deadline before checking its status.
+
+On `4319d45`, two native macOS Terminal windows and two native Ubuntu Ptyxis
+windows confirmed a shared tab, a clean peer's named-file refresh, exact
+winning disk bytes, Keep Editing, and continued editing after the peer quit.
+The native macOS pointer opened Sessions. The UTM display showed the expected
+editor state, while host pointer delivery returned `noWindowsAvailable`.
+Automated terminal cases exercised mouse interactions and the scratch conflict
+on both platforms.

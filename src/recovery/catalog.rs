@@ -4,7 +4,9 @@ use super::{
     Catalog as LegacyCatalog, Entry, Id, MAGIC as LEGACY_MAGIC, Options, PAGE_ENTRIES, View,
     invalid, lock_file, private_directory, private_open, try_lock, unlock,
 };
-use crate::document::{Cancellation, Format, IoPoint};
+#[cfg(test)]
+use crate::document::Cancellation;
+use crate::document::{Format, IoPoint};
 use codec::{MAGIC, Reader};
 use std::{
     fs::{self, File},
@@ -15,31 +17,33 @@ use unicase::UniCase;
 
 mod audit;
 mod codec;
-mod registry;
+pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Session {
-    id: Id,
-    ordinal: u64,
-    created: u64,
-    name: Option<String>,
-    membership: u64,
-    focus: Option<Id>,
+pub(crate) struct Session {
+    pub(crate) id: Id,
+    pub(crate) ordinal: u64,
+    pub(crate) created: u64,
+    pub(crate) name: Option<String>,
+    pub(crate) membership: u64,
+    pub(crate) focus: Option<Id>,
 }
 
+/// A stable tab identity with membership authority independent of document content.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Tab {
-    id: Id,
-    session: Id,
-    order: u64,
-    membership: u64,
-    kind: TabKind,
-    view: Option<SavedView>,
+pub(crate) struct Tab {
+    pub(crate) id: Id,
+    pub(crate) session: Id,
+    pub(crate) order: u64,
+    pub(crate) membership: u64,
+    pub(crate) kind: TabKind,
+    pub(crate) view: Option<SavedView>,
 }
 
+/// Persistent membership and the facts required to reopen a tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum TabKind {
+pub(crate) enum TabKind {
     Named {
         path: PathBuf,
         diagnostic: String,
@@ -61,30 +65,30 @@ enum TabKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StreamSource {
+pub(crate) enum StreamSource {
     Stdin,
     Follow,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct NamedVersion {
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: (i64, u32),
-    changed: (i64, u32),
+pub(crate) struct NamedVersion {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) len: u64,
+    pub(crate) modified: (i64, u32),
+    pub(crate) changed: (i64, u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Binding {
+pub(crate) enum Binding {
     Scratch(u64),
     Named(NamedVersion),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SavedView {
-    binding: Binding,
-    view: View,
+pub(crate) struct SavedView {
+    pub(crate) binding: Binding,
+    pub(crate) view: View,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,6 +130,7 @@ fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
 }
 
 /// The registry lock covers the lease scan and the catalog's single visibility point.
+#[cfg(test)]
 fn upgrade(options: &Options) -> io::Result<()> {
     let registry = open_registry(options)?;
     let _guard = lock_file(&registry, &Cancellation::default())?;

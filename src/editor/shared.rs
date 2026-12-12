@@ -1,0 +1,998 @@
+//! Process-local views of the durable Sessions catalog.
+
+use super::*;
+use crate::recovery::{
+    Id, Options, View as SavedView,
+    catalog::{
+        Binding, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab, TabKind,
+        registry::{CatalogView, Change, NewTab, TabAuthority, TabChange, Work},
+    },
+    profile::{Profile, reap_streams, transact, transact_tab},
+};
+use std::{collections::HashMap, io, time::Instant};
+
+mod checkpoint;
+mod refresh_scratch;
+mod retained;
+mod save;
+pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
+
+const POLL: Duration = Duration::from_millis(250);
+
+/// User-visible identity of a session without transferring its tabs into the terminal loop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionRow {
+    pub(crate) id: Id,
+    pub(crate) label: String,
+    pub(crate) name: Option<String>,
+    pub(crate) default: bool,
+}
+
+/// Live state for one stable row. A dirty buffer keeps the revision it first edited.
+pub(super) struct AttachedTab {
+    row: CatalogTab,
+    pub(super) claim: bool,
+    acknowledged: Option<ContentMark>,
+    pub(super) pending_load: bool,
+    loaded: Option<LoadAuthority>,
+    pub(super) conflicted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ContentMark {
+    document: DocumentId,
+    history: u64,
+    revision: document::Revision,
+    view: SavedView,
+}
+
+/// A prepared document can only install if the exact row is still current.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct LoadAuthority(TabAuthority, Option<u64>);
+
+impl AttachedTab {
+    fn new(row: CatalogTab, pending_load: bool) -> Self {
+        Self {
+            row,
+            claim: false,
+            acknowledged: None,
+            pending_load,
+            loaded: None,
+            conflicted: false,
+        }
+    }
+
+    pub(super) fn is_scratch(&self) -> bool {
+        matches!(self.row.kind, TabKind::Scratch { .. })
+    }
+
+    fn content(&self) -> Option<u64> {
+        match self.row.kind {
+            TabKind::Scratch { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    fn authority(&self) -> LoadAuthority {
+        LoadAuthority(TabAuthority::from(&self.row), self.content())
+    }
+}
+
+/// Local intent to publish a stable membership before exposing a newly opened tab.
+pub(super) enum NewMembership {
+    Named(PathBuf),
+    EmptyScratch,
+    Stream(StreamSource, String),
+}
+
+/// One pending asynchronous catalog observation and local focus for each visited session.
+pub(super) struct Shared {
+    profile: Profile,
+    selected: Option<Session>,
+    generation: Option<u64>,
+    focus: HashMap<Id, Option<TabId>>,
+    observation: Option<Receiver<io::Result<Option<CatalogView>>>>,
+    due: Instant,
+    failures: u8,
+    quitting: Option<u64>,
+    checkpoint_due: Instant,
+    checkpoint_interval: Duration,
+    checkpoint: Option<Checkpoint>,
+    checkpoint_ack: Option<checkpoint::PendingAcknowledgement>,
+    recovery_page: Option<(u64, Id, Vec<CatalogTab>)>,
+    scratch_refresh: Option<refresh_scratch::ScratchRefresh>,
+    close_guard: Option<(TabId, LoadAuthority)>,
+    sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
+}
+
+struct Checkpoint {
+    tab: TabId,
+    authority: TabAuthority,
+    base: u64,
+    mark: ContentMark,
+    worker: JoinHandle<io::Result<crate::recovery::catalog::registry::ScratchCheckpoint>>,
+    cancel: Cancellation,
+    kind: checkpoint::CheckpointKind,
+}
+
+impl Shared {
+    pub(super) fn new(options: Options) -> io::Result<Self> {
+        let checkpoint_interval = options.interval;
+        Ok(Self {
+            profile: Profile::new(options)?,
+            selected: None,
+            generation: None,
+            focus: HashMap::new(),
+            observation: None,
+            due: Instant::now(),
+            failures: 0,
+            quitting: None,
+            checkpoint_due: Instant::now() + checkpoint_interval,
+            checkpoint_interval,
+            checkpoint: None,
+            checkpoint_ack: None,
+            recovery_page: None,
+            scratch_refresh: None,
+            close_guard: None,
+            sessions_page: None,
+        })
+    }
+
+    pub(super) fn shutdown(mut self) {
+        if let Some(refresh) = self.scratch_refresh.take() {
+            refresh.shutdown();
+        }
+        if let Some(checkpoint) = self.checkpoint.take() {
+            checkpoint.cancel.cancel();
+            let _ = checkpoint.worker.join();
+        }
+        self.profile.shutdown();
+    }
+
+    fn refresh_after_publication(&mut self) {
+        self.observation = None;
+        self.due = Instant::now();
+    }
+}
+
+impl Coordinator {
+    pub(super) fn session_scope(&self) -> Option<Id> {
+        self.shared
+            .as_ref()?
+            .selected
+            .as_ref()
+            .map(|session| session.id)
+    }
+
+    pub(super) fn focus_conflict_tab(&mut self, tab: TabId) -> Result<(), Error> {
+        let scope = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .ok_or(Error::StaleRevision)?
+            .scope;
+        if scope != self.session_scope() && scope.is_some() {
+            self.attach_session(scope)?;
+        }
+        self.switch_tab(tab)
+    }
+
+    pub(super) fn session_row(&self) -> Option<SessionRow> {
+        self.shared.as_ref()?.selected.as_ref().map(session_row)
+    }
+
+    pub(super) fn attach_startup(&mut self, explicit: bool) -> Result<(), Error> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        let target = if explicit {
+            Some(shared.profile.call(|registry| {
+                let generation = transact(
+                    registry,
+                    Change::Create {
+                        name: String::new(),
+                    },
+                )?;
+                registry.created_at(generation)
+            })?)
+        } else {
+            None
+        };
+        for _ in 0..4 {
+            match self.attach_session(target) {
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+        self.attach_session(target)
+    }
+
+    pub(super) fn list_sessions(
+        &mut self,
+        after: Option<crate::recovery::catalog::registry::Cursor>,
+    ) -> Result<(), Error> {
+        let Some(shared) = &mut self.shared else {
+            return Ok(());
+        };
+        let page = shared.profile.call(move |registry| registry.page(after))?;
+        let next = (page.len() == crate::recovery::PAGE_ENTRIES)
+            .then(|| page.last().expect("full page").cursor());
+        let rows: Arc<_> = page.iter().map(session_row).collect();
+        shared.sessions_page = Some(after);
+        shared.due = Instant::now();
+        self.event(Event::Sessions(rows, next));
+        Ok(())
+    }
+
+    pub(super) fn dismiss_sessions(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.sessions_page = None;
+        }
+    }
+
+    pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
+        let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+        let id = shared.profile.call(move |registry| {
+            let generation = transact(registry, Change::Create { name })?;
+            registry.created_at(generation)
+        })?;
+        self.attach_session(Some(id))
+    }
+
+    pub(super) fn rename_session(
+        &mut self,
+        id: Id,
+        expected_name: Option<String>,
+        name: String,
+    ) -> Result<(), Error> {
+        let shared = self.shared.as_mut().ok_or(Error::InvalidRange)?;
+        shared.profile.call(move |registry| {
+            transact(
+                registry,
+                Change::Rename {
+                    id,
+                    expected_name,
+                    name,
+                },
+            )
+        })?;
+        shared.sessions_page = None;
+        shared.refresh_after_publication();
+        Ok(())
+    }
+
+    pub(super) fn attach_session(&mut self, target: Option<Id>) -> Result<(), Error> {
+        let previous = self.session_scope();
+        let previous_tab = self.tab.screen.tab;
+        if let Some(previous) = previous.filter(|previous| target != Some(*previous)) {
+            self.publish_session_view(previous, previous_tab)?;
+        }
+        let shared = self.shared.as_mut().ok_or(Error::InvalidRange)?;
+        let view = shared.profile.call(move |registry| {
+            let mut view = registry
+                .snapshot(target, None)?
+                .ok_or_else(|| io::Error::other("Missing session snapshot"))?;
+            reap_streams(registry, view.session.id)?;
+            if let Some(newer) = registry.snapshot(Some(view.session.id), Some(view.generation))? {
+                view = newer;
+            }
+            registry.presence(previous, Some(view.session.id))?;
+            Ok(view)
+        })?;
+        let id = view.session.id;
+        let shared_focus = view.session.focus;
+        let generation = view.generation;
+        let mut staged = Vec::new();
+        let admission = (|| {
+            // Preserve the old viewport and its work until capacity and authority both hold.
+            if previous != Some(id) {
+                for row in &view.tabs {
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.shared.as_ref().is_some_and(|tab| tab.row.id == row.id))
+                    {
+                        continue;
+                    }
+                    let path = match &row.kind {
+                        TabKind::Named { path, .. } => Some(path.clone()),
+                        _ => None,
+                    };
+                    let local = self.admit_tab_in_scope(path, Some(id))?;
+                    staged.push(local);
+                    self.configure_shared_row(local, row.clone(), true)?;
+                }
+            }
+            self.cancel.check()?;
+            self.shared
+                .as_ref()
+                .ok_or(Error::Closed)?
+                .profile
+                .call(move |registry| registry.attach(previous, id, generation))?;
+            Ok::<_, Error>(())
+        })();
+        if let Err(error) = admission {
+            for local in staged {
+                self.remove_tab(local)?;
+            }
+            let _ = self
+                .shared
+                .as_ref()
+                .ok_or(Error::Closed)?
+                .profile
+                .call(move |registry| registry.presence(previous, None));
+            return Err(error);
+        }
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        if let Some(previous) = previous {
+            shared.focus.insert(previous, previous_tab);
+        }
+        let saved_focus = shared.focus.get(&id).copied();
+        shared.selected = Some(view.session.clone());
+        shared.sessions_page = None;
+        shared.generation = None;
+        shared.refresh_after_publication();
+        if previous != Some(id) {
+            let mut empty = TabState::default();
+            empty.screen.loading = false;
+            empty.screen.message = "No open tabs".into();
+            self.set_active(empty);
+            self.search.invalidate_documents();
+        }
+        self.reconcile_shared(view)?;
+        if previous != Some(id) {
+            let mut tabs = self.tabs.iter().filter(|tab| tab.scope == Some(id));
+            let fallback = tabs
+                .clone()
+                .find(|tab| {
+                    tab.shared
+                        .as_ref()
+                        .is_some_and(|tab| Some(tab.row.id) == shared_focus)
+                })
+                .or_else(|| tabs.next())
+                .map(|tab| tab.id);
+            let target = match saved_focus {
+                Some(None) => None,
+                Some(Some(id)) => self.state(id).map(|_| id).or(fallback),
+                None => fallback,
+            };
+            if let Some(tab) = target {
+                self.switch_tab(tab)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish a row first, then associate it with the visible local entry.
+    pub(super) fn publish_shared_tab(
+        &mut self,
+        tab: TabId,
+        membership: NewMembership,
+    ) -> Result<(), Error> {
+        let Some(session) = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.scope)
+        else {
+            return Ok(());
+        };
+        let shared = self
+            .shared
+            .as_mut()
+            .expect("selected session belongs to a profile");
+        let id = Id::fresh()?;
+        let row = shared.profile.call(move |registry| {
+            reap_streams(registry, session)?;
+            let kind = match membership {
+                NewMembership::Named(path) => NewTab::Named(path),
+                NewMembership::EmptyScratch => NewTab::Scratch(
+                    registry.writer().prepare(None, &Cancellation::default())?,
+                    Default::default(),
+                ),
+                NewMembership::Stream(source, label) => NewTab::Stream(source, label),
+            };
+            transact_tab(registry, TabChange::Add { session, id, kind })
+        })?;
+        if let Some(tab) = self.tabs.iter_mut().find(|entry| entry.id == tab) {
+            let needs_open = matches!(row.kind, TabKind::Named { .. });
+            tab.shared = Some(AttachedTab::new(row, needs_open));
+        }
+        shared.refresh_after_publication();
+        Ok(())
+    }
+
+    /// Remove shared membership only after the normal close guard has accepted it.
+    pub(super) fn retire_shared_tab(&mut self, id: TabId) -> Result<(), Error> {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref())
+        else {
+            return Ok(());
+        };
+        let current = tab.authority();
+        let shared = self.shared.as_mut().expect("attached tab has a profile");
+        let LoadAuthority(at, content) = shared
+            .close_guard
+            .take_if(|(tab, _)| *tab == id)
+            .map_or(current, |(_, authority)| authority);
+        let result = shared.profile.call(move |registry| {
+            transact(registry, Change::Tab(TabChange::Remove { at, content }))?;
+            registry.release(at, Work::Dirty)
+        });
+        shared.refresh_after_publication();
+        result?;
+        Ok(())
+    }
+
+    pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
+        let authority = if let Some(After::Close(id)) = after
+            && let Some(tab) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.shared.as_ref())
+        {
+            if tab.is_scratch()
+                && !tab.claim
+                && tab.loaded != Some(tab.authority())
+                && self
+                    .state(id)
+                    .is_some_and(|state| state.screen.document.is_some())
+            {
+                return Err(Error::Busy);
+            }
+            Some((id, tab.authority()))
+        } else {
+            None
+        };
+        if let Some(shared) = &mut self.shared {
+            shared.close_guard = authority;
+        }
+        Ok(())
+    }
+
+    /// Pin a scratch descriptor before sending it to the independent document-open worker.
+    pub(super) fn shared_restore(&mut self, id: TabId) -> Result<Option<Request>, Error> {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref())
+        else {
+            return Ok(None);
+        };
+        let TabKind::Scratch {
+            content,
+            format,
+            len,
+            ..
+        } = tab.row.kind
+        else {
+            return Ok(None);
+        };
+        let at = TabAuthority::from(&tab.row);
+        let profile = &self
+            .shared
+            .as_ref()
+            .expect("attached tab has a profile")
+            .profile;
+        let (file, _) = profile.call(move |registry| registry.pin_scratch(at, content))?;
+        Ok(Some(Request::RestorePinned { file, format, len }))
+    }
+
+    pub(super) fn pending_shared_load(&self, id: TabId) -> Option<LoadAuthority> {
+        let tab = self.tabs.iter().find(|tab| tab.id == id)?.shared.as_ref()?;
+        if tab.is_scratch()
+            && self.state(id)?.screen.document.is_some()
+            && self.shared.as_ref()?.scratch_refresh.is_some()
+        {
+            return None;
+        }
+        tab.pending_load.then(|| tab.authority())
+    }
+
+    pub(super) fn clear_shared_load(&mut self, id: TabId) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_mut())
+        {
+            tab.pending_load = false;
+        }
+    }
+
+    pub(super) fn retry_shared_open(&mut self, id: TabId) -> bool {
+        let Some(attached) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_mut())
+        else {
+            return false;
+        };
+        if attached.loaded == Some(attached.authority())
+            || matches!(attached.row.kind, TabKind::Stream { .. })
+        {
+            return false;
+        }
+        attached.pending_load = true;
+        if let Some(state) = self.state_mut(id) {
+            state.screen.loading = state.screen.document.is_none();
+        }
+        true
+    }
+
+    pub(super) fn acknowledge_shared_open(&mut self, id: TabId) {
+        let mark = self.shared_mark(id);
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_mut())
+        {
+            tab.acknowledged = mark;
+            tab.loaded = Some(tab.authority());
+        }
+        if let Some(state) = self.state_mut(id)
+            && state.screen.path.is_none()
+        {
+            state.screen.modified = false;
+        }
+    }
+
+    fn shared_mark(&self, id: TabId) -> Option<ContentMark> {
+        let state = self.state(id)?;
+        let info = state.info.as_ref()?;
+        Some(ContentMark {
+            document: state.screen.document?,
+            history: info.history,
+            revision: info.revision,
+            view: SavedView {
+                caret: state.screen.position.caret,
+                anchor: state.screen.position.anchor,
+                top: state.top,
+                left: state.left,
+                preferred: state.preferred,
+                ..SavedView::default()
+            },
+        })
+    }
+
+    pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
+        let path = if let Some(state) = self.state_mut(id) {
+            state.screen.loading = false;
+            state.screen.preview = None;
+            state.attention = true;
+            state.screen.message = format!("Could not open shared tab: {error}");
+            state.screen.path.clone()
+        } else {
+            None
+        };
+        if !matches!(error, Error::Cancelled) {
+            if let Some(path) = path {
+                self.open_error(&path, error);
+            } else {
+                self.event(Event::OpenFailed(format!(
+                    "Could not open shared tab: {error}"
+                )));
+            }
+        }
+        if self.startup_tab(id)
+            && self.tab.screen.tab == Some(id)
+            && self.tab.screen.document.is_none()
+        {
+            let scope = self.session_scope();
+            let next = self
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.scope == scope
+                        && tab.id != id
+                        && self.state(tab.id).is_some_and(|state| {
+                            state.screen.loading || state.screen.document.is_some()
+                        })
+                })
+                .map(|tab| tab.id);
+            if let Some(next) = next {
+                let _ = self.switch_tab(next);
+            }
+        }
+    }
+
+    pub(super) fn finish_shared_load(
+        &mut self,
+        id: TabId,
+        authority: LoadAuthority,
+        completion: document::Completion,
+    ) -> Result<(), Error> {
+        let document = completion.document;
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref())
+        else {
+            self.service.close(document);
+            return Ok(());
+        };
+        if authority != tab.authority() || tab.claim {
+            self.service.close(document);
+            return Ok(());
+        }
+        let saved = tab.row.view;
+        let old = self.state(id).and_then(|state| state.screen.document);
+        let prepared = completion.result.and_then(|response| {
+            if matches!(response, Response::Ready { document: ready, .. } if ready == document) {
+                self.read_info(document)
+            } else {
+                Err(Error::CorruptStorage)
+            }
+        });
+        let info = match prepared {
+            Ok(info) => info,
+            Err(error) => {
+                self.service.close(document);
+                self.shared_open_failed(id, &error);
+                return Ok(());
+            }
+        };
+        if authority.1.is_some()
+            && let Some(old) = old
+        {
+            return self.prepare_scratch_refresh(id, authority, old, document);
+        }
+        let mut view = match (old, saved) {
+            (Some(_), _) => self
+                .shared_mark(id)
+                .map_or_else(SavedView::default, |mark| mark.view),
+            (None, Some(view))
+                if match view.binding {
+                    Binding::Scratch(_) => true,
+                    Binding::Named(version) => info
+                        .file_observation
+                        .as_ref()
+                        .is_some_and(|observation| observation.session_version() == version),
+                } =>
+            {
+                view.view
+            }
+            _ => Default::default(),
+        };
+        let mapped = (|| {
+            let replacement = self.snapshot_of(document)?;
+            let cancel = self.cancel.clone();
+            let mut next = Text::new(&replacement, &cancel);
+            if let Some(old) = old {
+                let prior = self.snapshot_of(old)?;
+                let mut prior = Text::new(&prior, &cancel);
+                let caret = prior.grapheme_coordinates(view.caret)?;
+                let anchor = prior.grapheme_coordinates(view.anchor)?;
+                view.caret = next.at_grapheme(caret.0.min(info.lines - 1), caret.1)?;
+                view.anchor = next.at_grapheme(anchor.0.min(info.lines - 1), anchor.1)?;
+            } else {
+                view.caret = next.ceil(
+                    replacement
+                        .floor_scalar(ByteOffset(view.caret.min(info.len)))?
+                        .0,
+                )?;
+                view.anchor = next.ceil(
+                    replacement
+                        .floor_scalar(ByteOffset(view.anchor.min(info.len)))?
+                        .0,
+                )?;
+            }
+            view.top = view.top.min(info.lines - 1);
+            Ok::<_, Error>(())
+        })();
+        if let Err(error) = mapped {
+            self.service.close(document);
+            self.shared_open_failed(id, &error);
+            return Ok(());
+        }
+        if old.is_some()
+            && self
+                .state(id)
+                .is_some_and(|state| state.input.pending.load(Ordering::Acquire) != 0)
+        {
+            self.service.close(document);
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.shared.as_mut())
+            {
+                tab.pending_load = true;
+            }
+            return Ok(());
+        }
+        if let Some(old) = old {
+            self.service.close(old);
+        }
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
+        state.input.value.fetch_add(2, Ordering::AcqRel);
+        state.screen.document = Some(document);
+        state.screen.loading = false;
+        state.screen.preview = None;
+        state.screen.view = None;
+        state.screen.pointer_press = None;
+        state.screen.position = Position {
+            caret: view.caret,
+            anchor: view.anchor,
+        };
+        state.top = view.top;
+        state.left = view.left;
+        state.preferred = view.preferred;
+        state.attention = false;
+        state.undo_views.clear();
+        state.redo_views.clear();
+        state.apply_info(info);
+        state.screen.message = if old.is_some() {
+            "Refreshed from session"
+        } else {
+            "Ready"
+        }
+        .into();
+        self.acknowledge_shared_open(id);
+        if old.is_some() {
+            self.search.invalidate_documents();
+        }
+        if self.tab.screen.tab == Some(id) {
+            self.cache = Checkpoints::default();
+            self.render_refreshed();
+        }
+        Ok(())
+    }
+
+    fn reconcile_shared(&mut self, view: CatalogView) -> Result<(), Error> {
+        let session = view.session.id;
+        let removed: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let shared = tab.shared.as_ref()?;
+                (tab.scope == Some(session)
+                    && !shared.claim
+                    && !view.tabs.iter().any(|row| row.id == shared.row.id))
+                .then_some(tab.id)
+            })
+            .collect();
+        for id in removed {
+            self.remove_tab(id)?;
+            self.search.invalidate_documents();
+        }
+        for row in view.tabs {
+            let existing = self
+                .tabs
+                .iter()
+                .position(|tab| tab.shared.as_ref().is_some_and(|tab| tab.row.id == row.id));
+            if let Some(index) = existing {
+                let id = self.tabs[index].id;
+                let current = self.tabs[index]
+                    .shared
+                    .as_ref()
+                    .expect("existing shared tab");
+                let content_changed = current.is_scratch() && current.content() != content_of(&row);
+                let membership_changed = current.row.membership != row.membership;
+                if !current.claim && (membership_changed || content_changed) {
+                    self.configure_shared_row(id, row, false)?;
+                }
+                continue;
+            }
+            if self.tab_slots_used() == crate::TAB_LIMIT {
+                let evict = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.scope == Some(session) && tab.comparison_of.is_some())
+                    .map(|tab| tab.id);
+                if let Some(evict) = evict {
+                    self.remove_tab(evict)?;
+                    self.tab.screen.message =
+                        "Closed the oldest saved-version comparison to open a shared tab".into();
+                }
+            }
+            let path = match &row.kind {
+                TabKind::Named { path, .. } => Some(path.clone()),
+                _ => None,
+            };
+            let id = self.admit_tab(path)?;
+            self.configure_shared_row(id, row, true)?;
+        }
+        if let Some(shared) = &mut self.shared {
+            shared.generation = Some(view.generation);
+            shared.selected = Some(view.session);
+        }
+        Ok(())
+    }
+
+    fn configure_shared_row(
+        &mut self,
+        id: TabId,
+        row: CatalogTab,
+        initial: bool,
+    ) -> Result<(), Error> {
+        let own_instance = self.shared.as_ref().ok_or(Error::Closed)?.profile.instance;
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
+        let mut loading = true;
+        let mut label = None;
+        match &row.kind {
+            TabKind::Named { path, .. } => {
+                state.screen.path = Some(path.clone());
+                state.capability = crate::search::Capability::Editable;
+                state.input.read_only.store(false, Ordering::Release);
+                label = Some(super::session::path_label(path));
+            }
+            TabKind::Scratch { .. } => {
+                state.screen.path = None;
+                state.capability = crate::search::Capability::Editable;
+                state.input.read_only.store(false, Ordering::Release);
+            }
+            TabKind::Stream {
+                owner,
+                label: source,
+                ..
+            } if *owner != own_instance => {
+                loading = false;
+                state.capability = crate::search::Capability::ReadOnly;
+                state.input.read_only.store(true, Ordering::Release);
+                state.screen.message = "This read-only stream is open in another window".into();
+                label = Some(Arc::from(format!("{source} (another window)")));
+            }
+            TabKind::Stream { .. } => return Ok(()),
+        }
+        if initial {
+            state.screen.loading = loading;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            if let Some(label) = label {
+                tab.label = label;
+            }
+            tab.shared = Some(AttachedTab::new(row, loading));
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_shared(&mut self) -> Result<bool, Error> {
+        let Some(shared) = &mut self.shared else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        if let Some(pending) = &shared.observation
+            && let Ok(result) = pending.try_recv()
+        {
+            shared.observation = None;
+            match result {
+                Ok(view) => {
+                    shared.failures = 0;
+                    if let Some(view) = view
+                        && Some(view.session.id) == self.session_scope()
+                    {
+                        self.reconcile_shared(view)?;
+                        if let Some(after) =
+                            self.shared.as_ref().and_then(|shared| shared.sessions_page)
+                        {
+                            self.list_sessions(after)?;
+                        }
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    shared.failures = shared.failures.saturating_add(1);
+                    shared.due =
+                        Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
+                    self.tab.screen.message = format!("Session refresh failed: {error}");
+                    changed = true;
+                }
+            }
+        }
+        let scope = self.session_scope();
+        let has_streams = self.tabs.iter().any(|tab| {
+            tab.scope == scope
+                && tab
+                    .shared
+                    .as_ref()
+                    .is_some_and(|attached| matches!(attached.row.kind, TabKind::Stream { .. }))
+        });
+        let shared = self.shared.as_mut().expect("the profile remains loaded");
+        if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
+            let generation = shared.generation;
+            shared.observation = Some(shared.profile.submit(move |registry| {
+                if has_streams && let Some(session) = scope {
+                    reap_streams(registry, session)?;
+                }
+                registry.snapshot(scope, generation)
+            })?);
+            shared.due = Instant::now() + POLL;
+        }
+        Ok(changed | self.poll_scratch_refresh()? | self.poll_checkpoints()?)
+    }
+
+    fn publish_session_view(&mut self, session: Id, active: Option<TabId>) -> Result<(), Error> {
+        let focus = active
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|tab| tab.shared.as_ref())
+            .map(|tab| tab.row.id);
+        let views: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                if tab.scope != Some(session) {
+                    return None;
+                }
+                let attached = tab.shared.as_ref()?;
+                let state = self.state(tab.id)?;
+                if attached.loaded != Some(attached.authority())
+                    || state.screen.loading
+                    || attached.claim
+                {
+                    return None;
+                }
+                let mark = self.shared_mark(tab.id)?;
+                let binding = if let Some(content) = attached.content() {
+                    Binding::Scratch(content)
+                } else {
+                    Binding::Named(
+                        state
+                            .info
+                            .as_ref()?
+                            .file_observation
+                            .as_ref()?
+                            .session_version(),
+                    )
+                };
+                let view = BoundView {
+                    binding,
+                    view: mark.view,
+                };
+                (attached.row.view != Some(view))
+                    .then_some((TabAuthority::from(&attached.row), view))
+            })
+            .collect();
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        shared.profile.call(move |registry| {
+            for (at, view) in views {
+                match transact(registry, Change::Tab(TabChange::View { at, view })) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        continue;
+                    }
+                    result => {
+                        result?;
+                    }
+                }
+            }
+            transact(
+                registry,
+                Change::Tab(TabChange::Focus {
+                    session,
+                    tab: focus,
+                }),
+            )
+        })?;
+        shared.refresh_after_publication();
+        Ok(())
+    }
+}
+
+fn session_row(session: &Session) -> SessionRow {
+    SessionRow {
+        id: session.id,
+        label: session.label(),
+        name: session.name.clone(),
+        default: session.ordinal == 0,
+    }
+}
+
+fn content_of(tab: &CatalogTab) -> Option<u64> {
+    match tab.kind {
+        TabKind::Scratch { content, .. } => Some(content),
+        _ => None,
+    }
+}

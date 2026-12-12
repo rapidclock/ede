@@ -5,7 +5,7 @@ use crate::{
     document::{Cancellation, JobId},
     editor::{
         Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, LineEndingStatus,
-        PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
     },
     input::{CLICK_INTERVAL, Input},
     picker,
@@ -27,6 +27,7 @@ mod dialogs;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
+pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 
 /// Share the one-based display and unavailable state between footer and details.
@@ -103,6 +104,11 @@ pub(crate) enum Modal {
     GoTo(String),
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
+    Sessions(Box<sessions::Dialog>),
+    SessionName {
+        session: Option<crate::editor::shared::SessionRow>,
+        text: String,
+    },
     Confirm(After, Option<JobId>),
     TabDetails {
         tab: Option<TabId>,
@@ -118,6 +124,8 @@ pub(crate) enum Modal {
     Details(String),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
+    SaveConflict(NamedConflict, String),
+    ScratchConflict(NamedConflict, String),
     PersistenceError(String),
     Recovery(Box<recovery::Dialog>),
     DiscardRecovery(Box<recovery::Dialog>, crate::recovery::Id),
@@ -261,6 +269,7 @@ pub(crate) struct AppState {
     pub save_error_tab: Option<TabId>,
     persistence_retry: After,
     path_tab: Option<TabId>,
+    conflict_copy: Option<NamedConflict>,
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
     quit_remaining: Option<VecDeque<TabId>>,
@@ -320,6 +329,7 @@ impl AppState {
             save_error_tab: None,
             persistence_retry: After::Quit,
             path_tab: None,
+            conflict_copy: None,
             guard_focus: None,
             guard_return: None,
             quit_remaining: None,
@@ -532,8 +542,10 @@ impl AppState {
     }
 
     fn field_open(&self) -> bool {
-        matches!(self.modal, Some(Modal::GoTo(_) | Modal::Open(_)))
-            || self.search_field_focused()
+        matches!(
+            self.modal,
+            Some(Modal::GoTo(_) | Modal::Open(_) | Modal::SessionName { .. })
+        ) || self.search_field_focused()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
                     .settings_ui
@@ -696,6 +708,24 @@ impl AppState {
             return None;
         }
         match event {
+            Event::ProfileUnavailable(message) => self.message(&message),
+            Event::Sessions(rows, next) => self.sessions_reply(rows, next),
+            Event::ScratchConflict(conflict, message) => {
+                self.message(&message);
+                if self.modal.is_none() || self.guard_request.is_some() {
+                    let had_guard = self.guard_request.is_some();
+                    self.abort_guard();
+                    self.guard_return = None;
+                    self.help = false;
+                    self.capture = None;
+                    self.modal = Some(Modal::ScratchConflict(conflict, message));
+                    self.focus = Some(Control::KeepEditing);
+                    self.dirty = true;
+                    if had_guard {
+                        return Some(Intent::Editor(Action::CancelGuard));
+                    }
+                }
+            }
             Event::Exported(message) => {
                 self.export_feedback = Some(StatusMessage::new(Severity::Info, &message));
                 self.dirty = true;
@@ -806,8 +836,10 @@ impl AppState {
                     .guard_after
                     .is_some_and(|after| after.target().or(self.screen.tab) == Some(tab));
                 self.message(&message);
-                if matches!(result, SaveResult::Failed | SaveResult::Uncertain)
-                    && !(self.discarding && guarded && result == SaveResult::Uncertain)
+                if matches!(
+                    result,
+                    SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
+                ) && !(self.discarding && guarded && result == SaveResult::Uncertain)
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
                     let had_guard = self.guard_request.is_some();
@@ -816,8 +848,13 @@ impl AppState {
                     self.save_error_tab = Some(tab);
                     self.capture = None;
                     self.help = false;
-                    self.modal = Some(Modal::SaveError(message));
-                    self.focus = Some(Control::PathCancel);
+                    (self.modal, self.focus) = match result {
+                        SaveResult::Conflict(conflict) => (
+                            Some(Modal::SaveConflict(conflict, message)),
+                            Some(Control::KeepEditing),
+                        ),
+                        _ => (Some(Modal::SaveError(message)), Some(Control::PathCancel)),
+                    };
                     self.help_scroll = 0;
                     self.dirty = true;
                     if had_guard {
@@ -1443,8 +1480,18 @@ impl AppState {
             if self.return_to_parent() {
                 return None;
             }
+            if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+                self.modal
+            {
+                self.modal = None;
+                return self.tab_change(Action::FocusConflictTab(conflict.tab));
+            }
             let guarded = self.guard_request.is_some();
             let picker = matches!(self.modal, Some(Modal::Open(_)));
+            let sessions = matches!(
+                self.modal,
+                Some(Modal::Sessions(_) | Modal::SessionName { .. })
+            );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
                 let opener = if guarded && self.guard_return.is_some() {
@@ -1461,6 +1508,9 @@ impl AppState {
                 self.capture = None;
                 self.dirty = true;
                 self.show_open_error();
+                if sessions {
+                    return Some(Intent::Editor(Action::DismissSessions));
+                }
                 return match (picker, guarded) {
                     (true, true) => Some(Intent::CancelGuardedPicker),
                     (true, false) => Some(Intent::CancelPicker),
@@ -1492,6 +1542,12 @@ impl AppState {
         }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             return self.tabs_command(command, layout);
+        }
+        if matches!(
+            self.modal,
+            Some(Modal::Sessions(_) | Modal::SessionName { .. })
+        ) {
+            return self.sessions_command(command, layout);
         }
         if matches!(
             self.modal,
@@ -1637,6 +1693,33 @@ impl AppState {
             }
             return None;
         }
+        if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+            self.modal
+        {
+            match command {
+                Command::FocusNext | Command::FocusPrevious | Command::Tab => {
+                    self.focus = layout.next(self.focus, command == Command::FocusPrevious);
+                    self.dirty = true;
+                }
+                Command::SaveAs | Command::Activate | Command::Newline => {
+                    if command == Command::SaveAs || self.focus == Some(Control::SaveErrorAs) {
+                        let intent = self.open_picker(picker::Mode::Save, Some(conflict.tab), None);
+                        self.conflict_copy = Some(conflict);
+                        return intent;
+                    }
+                    let action = match self.focus {
+                        Some(Control::OpenSavedVersion) => Action::OpenSavedVersion(conflict),
+                        Some(Control::KeepSeparateScratch) => Action::KeepSeparateScratch(conflict),
+                        Some(Control::DiscardScratchEdits) => Action::DiscardScratchEdits(conflict),
+                        _ => Action::FocusConflictTab(conflict.tab),
+                    };
+                    self.modal = None;
+                    return self.tab_change(action);
+                }
+                _ => {}
+            }
+            return None;
+        }
         if let Some(Modal::SaveError(_)) = self.modal {
             if matches!(command, Command::Move(..)) {
                 self.help_scroll =
@@ -1778,6 +1861,7 @@ impl AppState {
                     | Command::About
                     | Command::TabDetails
                     | Command::Tabs
+                    | Command::Sessions
                     | Command::Open
                     | Command::FollowFile
                     | Command::Recovery
@@ -1834,6 +1918,7 @@ impl AppState {
                 };
                 self.open_picker(mode, None, None)
             }
+            Command::Sessions => self.open_sessions(),
             Command::Tabs => {
                 self.opener = self.focus;
                 self.help = false;
@@ -1930,7 +2015,7 @@ impl AppState {
                 Some(Intent::Editor(Action::RetryRefresh(self.screen.tab?)))
             }
             Command::Save if self.ready() && self.screen.tab.is_some() => {
-                if self.screen.stream.is_some() {
+                if !self.screen.can_replace {
                     self.message("Document is read-only");
                     return None;
                 }
@@ -1941,7 +2026,7 @@ impl AppState {
                 None
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
-                if self.screen.stream.is_some() {
+                if !self.screen.can_replace {
                     self.message("Document is read-only");
                     return None;
                 }
@@ -2355,6 +2440,9 @@ impl AppState {
                         if self.dialog_click(capture.control) {
                             return None;
                         }
+                        if let Control::SessionRow(id) = capture.control {
+                            return self.session_click(id, mouse.row);
+                        }
                         // Keyboard focus may have changed while the button was held.
                         // Activate the clicked control, not another focused button.
                         if !matches!(
@@ -2437,6 +2525,7 @@ impl AppState {
                 | Modal::Language { .. }
                 | Modal::SyntaxTheme { .. }
                 | Modal::Tabs(_)
+                | Modal::Sessions(_)
                 | Modal::Open(_)
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
@@ -2692,7 +2781,7 @@ impl AppState {
             }
         } else {
             match &mut self.modal {
-                Some(Modal::GoTo(field)) => field,
+                Some(Modal::GoTo(field) | Modal::SessionName { text: field, .. }) => field,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
                     _ => return false,

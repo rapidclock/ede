@@ -143,7 +143,7 @@ impl Host for TerminalHost<'_> {
 pub(crate) struct Launch {
     pub directory: PathBuf,
     pub documents: crate::stream::Startup,
-    pub recovery: crate::recovery::Store,
+    pub recovery: crate::recovery::Options,
     pub syntax_program: Option<PathBuf>,
     pub desktop_clipboard: Option<Arc<crate::clipboard::Backend>>,
     pub config: crate::settings::Location,
@@ -283,6 +283,9 @@ fn event_loop_impl(
                 let Ok(event) = bridge.events.try_recv() else {
                     break;
                 };
+                if let crate::editor::Event::ProfileUnavailable(message) = event {
+                    return Err(io::Error::other(message));
+                }
                 let had_surface = app.modal.is_some() || app.help;
                 let intent = app.event(event);
                 if !had_surface && (app.modal.is_some() || app.help) {
@@ -600,6 +603,8 @@ fn effect(
                     action,
                     Action::New
                         | Action::Open(_)
+                        | Action::SelectSession(_)
+                        | Action::NewSession(_)
                         | Action::Follow(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
@@ -611,6 +616,9 @@ fn effect(
                     _ => None,
                 };
                 let find = matches!(&action, Action::Search(request) if request.operation == crate::editor::search::Operation::First);
+                if matches!(action, Action::CancelActiveOpen(Some(_))) {
+                    editor.cancel();
+                }
                 if editor.submit(action) {
                     if find {
                         app.expect_find_focus(editor.sequence());

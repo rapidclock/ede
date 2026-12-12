@@ -329,7 +329,7 @@ mod tests {
         let prepared = task.run(transaction, &cancel).unwrap();
         document.finish_edit(prepared, &cancel).unwrap();
         assert_eq!(
-            document.finish_save(save.run(&cancel)).outcome,
+            document.finish_save(save.run(&cancel, None)).outcome,
             SaveOutcome::Saved
         );
         assert!(document.is_dirty());

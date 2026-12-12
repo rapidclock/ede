@@ -25,7 +25,12 @@ mod search;
 /// Blank terminal cells between adjacent workspace buttons.
 const WORKSPACE_BUTTON_GAP: u16 = 2;
 /// Display and focus order for the right-hand header cluster.
-const WORKSPACE_BUTTONS: [Control; 3] = [Control::Tabs, Control::Menu, Control::Quit];
+const WORKSPACE_BUTTONS: [Control; 4] = [
+    Control::Sessions,
+    Control::Tabs,
+    Control::Menu,
+    Control::Quit,
+];
 /// Leave room for a heading and close target before using normal button spacing.
 const MIN_TAB_STRIP_WIDTH: u16 = 12;
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
@@ -54,6 +59,14 @@ pub(crate) enum Control {
     PaneOutside,
     Quit,
     Tabs,
+    Sessions,
+    SessionList,
+    SessionRow(crate::recovery::Id),
+    SessionSwitch,
+    SessionNew,
+    SessionRename,
+    SessionNext,
+    SessionPrevious,
     Tab(TabId),
     TabClose(TabId),
     TabDivider,
@@ -94,6 +107,10 @@ pub(crate) enum Control {
     ConfirmCancel,
     DetailsClose,
     SaveErrorAs,
+    KeepEditing,
+    OpenSavedVersion,
+    KeepSeparateScratch,
+    DiscardScratchEdits,
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -119,6 +136,7 @@ impl Control {
             | Self::PathField
             | Self::Tab(_)
             | Self::TabListRow(_)
+            | Self::SessionRow(_)
             | Self::PickerRow(_) => None,
             Self::RecoveryRow(_) | Self::RecoveryList => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
@@ -127,7 +145,9 @@ impl Control {
             Self::ToggleFollow => Some(Command::ToggleFollow),
             Self::Menu => Some(Command::Menu),
             Self::SaveErrorAs => Some(Command::SaveAs),
+            Self::KeepEditing => Some(Command::Cancel),
             Self::Tabs => Some(Command::Tabs),
+            Self::Sessions => Some(Command::Sessions),
             Self::Quit | Self::HelpQuit => Some(Command::Quit),
             Self::HelpSuspend => Some(Command::Suspend),
             Self::HelpClose | Self::PathCancel | Self::DetailsClose | Self::TabListBack => {
@@ -173,6 +193,13 @@ impl Control {
             Self::RecoveryErrorRetry => "Retry",
             Self::RecoveryErrorCancel => "Cancel quit",
             Self::Tabs => "Tabs",
+            Self::Sessions => "Sessions",
+            Self::SessionList | Self::SessionRow(_) => "",
+            Self::SessionSwitch => "Switch",
+            Self::SessionNew => "New",
+            Self::SessionRename => "Rename",
+            Self::SessionNext => "Next",
+            Self::SessionPrevious => "Prev",
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
             Self::PaneOutside => "",
@@ -194,6 +221,10 @@ impl Control {
             Self::PathCancel | Self::ConfirmCancel => "Cancel",
             Self::ConfirmSave => "Save",
             Self::SaveErrorAs => "Save As",
+            Self::KeepEditing => "Keep Editing",
+            Self::OpenSavedVersion => "Open Saved Version",
+            Self::KeepSeparateScratch => "Keep as Separate Scratch",
+            Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
         }
     }
@@ -346,7 +377,7 @@ impl LayoutSnapshot {
             result.add(Control::HelpSuspend, Rect::new(overlay.x + 9, y, 11, 1));
             result.add(Control::HelpClose, Rect::new(overlay.x + 22, y, 9, 1));
         } else {
-            result.add_workspace_buttons();
+            result.add_workspace_buttons(false);
             result.add(Control::Content, result.content());
         }
         result
@@ -371,9 +402,15 @@ impl LayoutSnapshot {
             Some(Modal::About { .. }) => (16, 0),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
+            Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
+            Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
             Some(Modal::Tabs(tab)) => (7, tab.map_or(0, |tab| tab.0)),
+            Some(Modal::Sessions(dialog)) => {
+                (20, dialog.revision ^ ((dialog.highlight as u64) << 32))
+            }
+            Some(Modal::SessionName { .. }) => (21, 0),
             Some(Modal::Recovery(dialog)) => (8, dialog.revision),
             Some(Modal::DiscardRecovery(dialog, _)) => (9, dialog.revision),
             Some(Modal::Settings) => (
@@ -441,9 +478,11 @@ impl LayoutSnapshot {
         }
         if app.modal.is_none() {
             if !app.help {
-                result
-                    .targets
-                    .retain(|target| target.control != Control::Content);
+                result.targets.retain(|target| {
+                    target.control != Control::Content
+                        && !WORKSPACE_BUTTONS.contains(&target.control)
+                });
+                result.add_workspace_buttons(app.screen.session.is_some());
                 result.add_tab_strip(app);
                 if result.signature.welcome {
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
@@ -690,6 +729,58 @@ impl LayoutSnapshot {
                 result.add(Control::PathSubmit, Rect::new(overlay.x + 2, y, 6, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
             }
+            Some(Modal::SessionName { .. }) => {
+                result.add(
+                    Control::PathField,
+                    Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
+                );
+                result.add(Control::PathSubmit, Rect::new(overlay.x + 1, y, 8, 1));
+                result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
+            }
+            Some(Modal::Sessions(dialog)) => {
+                let rows = overlay.height.saturating_sub(3);
+                result.list_rows = rows;
+                result.add(
+                    Control::SessionList,
+                    Rect::new(overlay.x + 1, overlay.y + 1, overlay.width - 2, rows),
+                );
+                for (line, row) in dialog
+                    .rows
+                    .iter()
+                    .skip(list_start(dialog.highlight, rows))
+                    .take(rows as usize)
+                    .enumerate()
+                {
+                    result.add(
+                        Control::SessionRow(row.id),
+                        Rect::new(
+                            overlay.x + 1,
+                            overlay.y + 1 + line as u16,
+                            overlay.width - 2,
+                            1,
+                        ),
+                    );
+                }
+                for (control, start, width, available) in [
+                    (Control::SessionSwitch, 0, 8, !dialog.rows.is_empty()),
+                    (Control::SessionNew, 8, 5, true),
+                    (
+                        Control::SessionRename,
+                        13,
+                        8,
+                        dialog
+                            .rows
+                            .get(dialog.highlight)
+                            .is_some_and(|row| !row.default),
+                    ),
+                    (Control::SessionPrevious, 21, 6, !dialog.previous.is_empty()),
+                    (Control::SessionNext, 27, 6, dialog.next.is_some()),
+                ] {
+                    if available && !dialog.loading {
+                        result.add(control, Rect::new(overlay.x + 1 + start, y, width, 1));
+                    }
+                }
+            }
             Some(Modal::Recovery(dialog)) => {
                 let rows = overlay.height.saturating_sub(4);
                 result.list_rows = rows;
@@ -837,6 +928,52 @@ impl LayoutSnapshot {
                 result.add(Control::SaveErrorAs, Rect::new(overlay.x + 1, y, 11, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 15, y, 10, 1));
             }
+            Some(Modal::SaveConflict(..)) => {
+                let x = overlay.x + 1;
+                let wide = overlay.width >= 48;
+                result.add(
+                    Control::KeepEditing,
+                    Rect::new(x, y - u16::from(!wide), 14, 1),
+                );
+                result.add(
+                    Control::OpenSavedVersion,
+                    Rect::new(if wide { x + 15 } else { x }, y, 20, 1),
+                );
+                result.add(
+                    Control::SaveErrorAs,
+                    Rect::new(x + if wide { 36 } else { 21 }, y, 9, 1),
+                );
+            }
+            Some(Modal::ScratchConflict(..)) => {
+                let x = overlay.x + 1;
+                let wide = overlay.width >= 64;
+                result.add(
+                    Control::KeepEditing,
+                    Rect::new(x, y - u16::from(!wide), 14, 1),
+                );
+                result.add(
+                    Control::KeepSeparateScratch,
+                    Rect::new(if wide { x + 15 } else { x }, y, 26, 1),
+                );
+                result.add(
+                    Control::SaveErrorAs,
+                    Rect::new(
+                        if wide { x + 42 } else { x + 15 },
+                        y - u16::from(!wide),
+                        9,
+                        1,
+                    ),
+                );
+                result.add(
+                    Control::DiscardScratchEdits,
+                    Rect::new(
+                        if wide { x + 52 } else { x + 25 },
+                        y - u16::from(!wide),
+                        9,
+                        1,
+                    ),
+                );
+            }
             Some(Modal::PersistenceError(_)) => {
                 result.add(
                     Control::RecoveryErrorRetry,
@@ -906,10 +1043,17 @@ impl LayoutSnapshot {
     }
 
     /// Right-align the visible buttons, adding their targets in display order.
-    fn add_workspace_buttons(&mut self) {
-        let widths = WORKSPACE_BUTTONS.map(|control| control.label().width() as u16 + 2);
-        let buttons: u16 = widths.iter().sum();
-        let gaps = (widths.len() - 1) as u16;
+    fn add_workspace_buttons(&mut self, sessions: bool) {
+        let controls = if sessions {
+            &WORKSPACE_BUTTONS[..]
+        } else {
+            &WORKSPACE_BUTTONS[1..]
+        };
+        let widths = controls
+            .iter()
+            .map(|control| control.label().width() as u16 + 2);
+        let buttons: u16 = widths.clone().sum();
+        let gaps = (controls.len() - 1) as u16;
         let gap = if buttons + gaps * WORKSPACE_BUTTON_GAP + MIN_TAB_STRIP_WIDTH <= self.area.width
         {
             WORKSPACE_BUTTON_GAP
@@ -918,7 +1062,7 @@ impl LayoutSnapshot {
         };
         let mut right = self.area.right();
         let start = self.targets.len();
-        for (control, width) in WORKSPACE_BUTTONS.into_iter().zip(widths).rev() {
+        for (&control, width) in controls.iter().zip(widths).rev() {
             let x = right - width;
             self.add(control, Rect::new(x, self.area.y, width, 1));
             right = x.saturating_sub(gap);
@@ -931,12 +1075,17 @@ impl LayoutSnapshot {
         let area = self.area;
         let tabs = &app.screen.tabs;
         let strip_right = self
-            .target_area(WORKSPACE_BUTTONS[0])
+            .target_area(Control::Sessions)
+            .or_else(|| self.target_area(Control::Tabs))
             .expect("workspace button geometry")
             .x;
-        let Some(active) = tabs.iter().position(|t| Some(t.id) == app.screen.tab) else {
+        if tabs.is_empty() {
             return;
-        };
+        }
+        let active = tabs
+            .iter()
+            .position(|t| Some(t.id) == app.screen.tab)
+            .unwrap_or_default();
         let width = strip_right - area.x;
         let count = usize::from(width / MIN_TAB_STRIP_WIDTH)
             .max(1)
@@ -1248,8 +1397,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             row,
         );
     }
-    if app.screen.tab.is_none()
-        && let Some(button) = layout.target_area(WORKSPACE_BUTTONS[0])
+    if app.screen.tabs.is_empty()
+        && let Some(button) = layout
+            .target_area(Control::Sessions)
+            .or_else(|| layout.target_area(Control::Tabs))
     {
         frame.render_widget(
             Paragraph::new(if app.screen.loading {
@@ -1259,6 +1410,26 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }),
             Rect::new(area.x, area.y, button.x - area.x, 1),
         );
+    }
+    if let Some(session) = &app.screen.session
+        && let Some(button) = layout.target_area(Control::Sessions)
+    {
+        let label = safe(&session.label);
+        let used = layout
+            .targets
+            .iter()
+            .filter_map(|target| {
+                matches!(target.control, Control::TabClose(_)).then_some(target.area.right())
+            })
+            .max()
+            .unwrap_or_else(|| area.x + 19);
+        let width = label.width() as u16;
+        if used.saturating_add(width).saturating_add(2) <= button.x {
+            frame.render_widget(
+                Paragraph::new(label),
+                Rect::new(button.x - width - 2, area.y, width, 1),
+            );
+        }
     }
     if app.switching.is_some() {
         frame.render_widget(
@@ -1435,6 +1606,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Mode::Export => " Export Retained Copy (new path) ",
             },
             Some(Modal::Tabs(_)) => &tabs_title,
+            Some(Modal::Sessions(_)) => " Sessions ",
+            Some(Modal::SessionName {
+                session: Some(_), ..
+            }) => " Rename session ",
+            Some(Modal::SessionName { session: None, .. }) => " New session ",
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
             Some(Modal::GoTo(_)) => " Go to line[:cell] (from 1) ",
@@ -1449,6 +1625,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::About { .. }) => " About ",
             Some(Modal::SettingsDiagnostic { .. }) => " Settings Details ",
             Some(Modal::SaveError(_)) => " Save failed — work retained ",
+            Some(Modal::SaveConflict(..)) => " Save conflict — work retained ",
+            Some(Modal::ScratchConflict(..)) => " Scratch conflict — work retained ",
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             None => " Help ",
         };
@@ -1461,7 +1639,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.x + 1,
             overlay.y + 1,
             overlay.width - 2,
-            overlay.height - 3,
+            overlay.height
+                - 3
+                - u16::from(
+                    (matches!(app.modal, Some(Modal::SaveConflict(..))) && overlay.width < 48)
+                        || (matches!(app.modal, Some(Modal::ScratchConflict(..)))
+                            && overlay.width < 64),
+                ),
         );
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
@@ -1483,9 +1667,17 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::SyntaxTheme { .. }
                 | Modal::SearchDetails(_)
                 | Modal::GoTo(_)
+                | Modal::SessionName { .. }
                 | Modal::Open(_)
                 | Modal::Tabs(_),
             ) => String::new(),
+            Some(Modal::Sessions(dialog)) => {
+                if dialog.loading {
+                    "Loading sessions…".into()
+                } else {
+                    String::new()
+                }
+            }
             Some(Modal::Recovery(dialog)) => {
                 if dialog.loading {
                     "Loading retained scratches…".into()
@@ -1529,9 +1721,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
             Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
-            Some(Modal::Details(text) | Modal::SaveError(text) | Modal::PersistenceError(text)) => {
-                safe(text)
-            }
+            Some(
+                Modal::Details(text)
+                | Modal::SaveError(text)
+                | Modal::SaveConflict(_, text)
+                | Modal::ScratchConflict(_, text)
+                | Modal::PersistenceError(text),
+            ) => safe(text),
             None => {
                 let map = &app.settings.applied.map;
                 let up = map.portable_hint(
@@ -1661,6 +1857,23 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             if let Some(area) = layout.target_area(Control::PathField) {
                 render_picker_field(frame, dialog, app.focus == Some(Control::PathField), area);
             }
+        } else if let Some(Modal::SessionName { text, .. }) = &app.modal {
+            frame.render_widget(
+                Paragraph::new("Name (optional)"),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            render_field(
+                frame,
+                app,
+                text,
+                Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            );
+            if let Some(error) = &app.field_error {
+                frame.render_widget(
+                    Paragraph::new(safe(error)),
+                    Rect::new(inner.x, inner.y + 2, inner.width, 1),
+                );
+            }
         } else if let Some(Modal::GoTo(field)) = &app.modal {
             frame.render_widget(
                 Paragraph::new("Line[:cell], starting at 1:"),
@@ -1768,6 +1981,27 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             continue;
         }
         let row = match (target.control, &app.modal) {
+            (Control::SessionRow(id), Some(Modal::Sessions(dialog))) if !dialog.loading => dialog
+                .rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.id == id)
+                .map(|(index, row)| {
+                    let marker = if app
+                        .screen
+                        .session
+                        .as_ref()
+                        .is_some_and(|active| active.id == id)
+                    {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    (
+                        format!("{marker} {}", safe(&row.label)),
+                        index == dialog.highlight,
+                    )
+                }),
             (Control::ToggleFollow, _) => app.screen.stream.as_ref().map(|status| {
                 (
                     if status.following {
@@ -1873,6 +2107,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Control::PathField
                 | Control::PickerList
                 | Control::TabList
+                | Control::SessionList
                 | Control::RecoveryList
         ) {
             continue;
@@ -1906,7 +2141,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             format!("[{title}]")
         };
         let color = match target.control {
-            Control::Tabs => Some(Color::Cyan),
+            Control::Tabs | Control::Sessions => Some(Color::Cyan),
             Control::Menu => Some(Color::Magenta),
             Control::Quit | Control::TabListClose => Some(Color::Red),
             Control::TabListSwitch => Some(Color::Green),
@@ -2784,7 +3019,10 @@ mod tests {
             for modal in [
                 None,
                 Some(Modal::Menu(menu::Menu {
-                    category: 7,
+                    category: menu::GROUPS
+                        .iter()
+                        .position(|(label, _)| *label == "Help")
+                        .unwrap(),
                     row: 2,
                     commands_focused: true,
                 })),

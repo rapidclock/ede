@@ -1,0 +1,369 @@
+//! Process-backed presence and work guards for profile catalog transactions.
+
+use super::{Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs};
+use crate::document::Cancellation;
+use crate::recovery::{Id, catalog::TabKind, lock_file, private_open};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+
+const MAGIC: &[u8; 8] = b"EDEWORK3";
+const MAX_CLAIMS: usize = 4096;
+const MAX_PATH_BYTES: usize = 16 << 10;
+
+/// The authority held by this process between registry admissions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Work {
+    Dirty,
+    Transition(Id),
+}
+
+#[derive(Clone)]
+struct Claim {
+    at: TabAuthority,
+    dirty: bool,
+    transition: Option<Id>,
+    destination: Option<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct State {
+    active: Option<Id>,
+    attaching: Option<Id>,
+    claims: BTreeMap<Id, Claim>,
+}
+
+impl Registry {
+    /// Recover a committed conversion while its original reservation still protects the row.
+    pub(crate) fn converted_save_as(
+        &self,
+        before: TabAuthority,
+        request: Id,
+        destination: &Path,
+    ) -> io::Result<Option<super::Tab>> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        if !self.state.claims.get(&before.id).is_some_and(|claim| {
+            claim.at == before
+                && claim.transition == Some(request)
+                && claim.destination.as_deref() == Some(destination)
+        }) {
+            return Err(invalid("Save As reservation no longer exists"));
+        }
+        Ok(tabs::find_tab(&path, before.id)?.filter(|tab| tab.session == before.session
+            && tab.membership > before.membership
+            && matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())))
+    }
+
+    /// Transfer protected work from the reserved revision to its confirmed replacement.
+    pub(crate) fn rebind_work(
+        &mut self,
+        before: TabAuthority,
+        after: TabAuthority,
+        request: Id,
+        dirty: bool,
+    ) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let mut state = self.state.clone();
+        let claim = state
+            .claims
+            .get_mut(&before.id)
+            .filter(|claim| claim.at == before && claim.transition == Some(request))
+            .ok_or_else(|| invalid("Save As reservation no longer exists"))?;
+        claim.at = after;
+        claim.transition = None;
+        claim.destination = None;
+        claim.dirty = dirty;
+        if !dirty {
+            state.claims.remove(&before.id);
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Advertise both views during switch, then commit active presence under the same authority.
+    pub(crate) fn presence(&mut self, active: Option<Id>, attaching: Option<Id>) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        for target in [active, attaching].into_iter().flatten() {
+            tabs::require_session(&path, target)?;
+        }
+        let state = State {
+            active,
+            attaching,
+            ..self.state.clone()
+        };
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Commit a switch only if its prepared catalog generation and attaching state still match.
+    pub(crate) fn attach(
+        &mut self,
+        previous: Option<Id>,
+        target: Id,
+        expected: u64,
+    ) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        if self.verify(&path)? != expected
+            || self.state.active != previous
+            || self.state.attaching != Some(target)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Session changed during attachment; retry the switch",
+            ));
+        }
+        tabs::require_session(&path, target)?;
+        let state = State {
+            active: Some(target),
+            attaching: None,
+            ..self.state.clone()
+        };
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Admit a dirty claim or membership transition only against current authority.
+    pub(crate) fn claim(
+        &mut self,
+        at: TabAuthority,
+        content: Option<u64>,
+        work: Work,
+    ) -> io::Result<()> {
+        self.claim_work(at, content, work, None)
+    }
+
+    pub(crate) fn reserve_save_as(
+        &mut self,
+        at: TabAuthority,
+        content: Option<u64>,
+        request: Id,
+        destination: PathBuf,
+    ) -> io::Result<()> {
+        self.claim_work(at, content, Work::Transition(request), Some(destination))
+    }
+
+    fn claim_work(
+        &mut self,
+        at: TabAuthority,
+        content: Option<u64>,
+        work: Work,
+        destination: Option<PathBuf>,
+    ) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let path = self.path();
+        self.verify(&path)?;
+        let tab = tabs::require_tab(&path, at)?;
+        if let Some(content) = content
+            && !matches!(tab.kind, TabKind::Scratch { content: current, .. } if content == current)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Scratch changed in another window; retry after refresh",
+            ));
+        }
+        self.check_peer_work(at.id, matches!(work, Work::Transition(_)))?;
+        if let Some(destination) = destination.as_ref() {
+            if !destination.is_absolute() || destination.as_os_str().len() > MAX_PATH_BYTES {
+                return Err(invalid(
+                    "Save As path exceeds the profile reservation limit",
+                ));
+            }
+            self.check_peer_path(destination)?;
+            tabs::check_path_duplicate(&path, at.session, at.id, destination)?;
+        }
+        let mut state = self.state.clone();
+        if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
+            return Err(io::Error::other("Too many protected tabs in this window"));
+        }
+        let claim = state.claims.entry(at.id).or_insert(Claim {
+            at,
+            dirty: false,
+            transition: None,
+            destination: None,
+        });
+        if claim.at != at {
+            return Err(invalid(
+                "Existing work belongs to an earlier membership revision",
+            ));
+        }
+        match work {
+            Work::Dirty => claim.dirty = true,
+            Work::Transition(request) => {
+                if claim.transition.is_some_and(|running| request != running) {
+                    return Err(io::Error::other("A tab transition is already in progress"));
+                }
+                claim.transition = Some(request);
+                claim.destination = destination;
+            }
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Release precisely the completed kind of work while retaining other claims.
+    pub(crate) fn release(&mut self, at: TabAuthority, work: Work) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let mut state = self.state.clone();
+        let Some(claim) = state.claims.get_mut(&at.id).filter(|claim| claim.at == at) else {
+            return Ok(());
+        };
+        match work {
+            Work::Dirty => claim.dirty = false,
+            Work::Transition(request) if claim.transition == Some(request) => {
+                claim.transition = None;
+                claim.destination = None;
+            }
+            Work::Transition(_) => return Ok(()),
+        }
+        if !claim.dirty && claim.transition.is_none() {
+            state.claims.remove(&at.id);
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// A live process with unfinished work keeps its authority even if suspended.
+    pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            if claim.at.id == id && (claim.transition.is_some() || (exclusive && claim.dirty)) {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window has work in this tab",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            if claim
+                .destination
+                .as_ref()
+                .is_some_and(|path| path.as_os_str() == destination.as_os_str())
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window reserved this Save As path",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
+        let instances = self.options.root.join("instances");
+        for entry in fs::read_dir(&instances)? {
+            let entry = entry?;
+            let peer = entry.file_name();
+            let peer = peer
+                .to_str()
+                .filter(|name| name.len() == 32)
+                .and_then(|name| u128::from_str_radix(name, 16).ok())
+                .map(Id)
+                .filter(|id| *id != Id::default())
+                .ok_or_else(|| invalid("Invalid session instance identity"))?;
+            if peer == self.instance || !instance_is_live(&instances, peer)? {
+                continue;
+            }
+            let mut file = match private_open(&entry.path().join("state"), false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let mut magic = [0; 8];
+            file.read_exact(&mut magic)?;
+            if &magic != MAGIC || read_id(&mut file)? != peer {
+                return Err(invalid("Invalid session instance state"));
+            }
+            let _presence = (read_id(&mut file)?, read_id(&mut file)?);
+            let mut count = [0; 4];
+            file.read_exact(&mut count)?;
+            let count = u32::from_le_bytes(count) as usize;
+            if count > MAX_CLAIMS {
+                return Err(invalid("Instance state exceeds protected tab capacity"));
+            }
+            for _ in 0..count {
+                let tab = read_id(&mut file)?;
+                let session = read_id(&mut file)?;
+                let mut revision = [0; 8];
+                file.read_exact(&mut revision)?;
+                let mut dirty = [0; 1];
+                file.read_exact(&mut dirty)?;
+                let transition = read_id(&mut file)?;
+                let mut length = [0; 4];
+                file.read_exact(&mut length)?;
+                let length = u32::from_le_bytes(length) as usize;
+                if length > MAX_PATH_BYTES || dirty[0] > 1 {
+                    return Err(invalid("Invalid session instance claim"));
+                }
+                let mut destination = vec![0; length];
+                file.read_exact(&mut destination)?;
+                check(Claim {
+                    at: TabAuthority {
+                        id: tab,
+                        session,
+                        membership: u64::from_le_bytes(revision),
+                    },
+                    dirty: dirty[0] != 0,
+                    transition: (transition != Id::default()).then_some(transition),
+                    destination: (length != 0)
+                        .then(|| PathBuf::from(std::ffi::OsString::from_vec(destination))),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_state(&self, state: &State) -> io::Result<()> {
+        let directory = instance_directory(&self.options.root.join("instances"), self.instance);
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(MAGIC)?;
+        write_id(&mut file, self.instance)?;
+        write_id(&mut file, state.active.unwrap_or_default())?;
+        write_id(&mut file, state.attaching.unwrap_or_default())?;
+        file.write_all(&(state.claims.len() as u32).to_le_bytes())?;
+        for claim in state.claims.values() {
+            write_id(&mut file, claim.at.id)?;
+            write_id(&mut file, claim.at.session)?;
+            file.write_all(&claim.at.membership.to_le_bytes())?;
+            file.write_all(&[u8::from(claim.dirty)])?;
+            write_id(&mut file, claim.transition.unwrap_or_default())?;
+            let destination = claim
+                .destination
+                .as_ref()
+                .map_or(&[][..], |path| path.as_os_str().as_bytes());
+            file.write_all(&(destination.len() as u32).to_le_bytes())?;
+            file.write_all(destination)?;
+        }
+        file.persist(directory.join("state"))
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+fn read_id(file: &mut impl Read) -> io::Result<Id> {
+    let mut bytes = [0; 16];
+    file.read_exact(&mut bytes)?;
+    Ok(Id(u128::from_le_bytes(bytes)))
+}
+
+fn write_id(file: &mut impl Write, id: Id) -> io::Result<()> {
+    file.write_all(&id.0.to_le_bytes())
+}
