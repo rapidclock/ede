@@ -289,6 +289,32 @@ impl Coordinator {
         }
     }
 
+    /// Advance the reviewed scratch to this window's own published checkpoint.
+    ///
+    /// The idle timer may checkpoint a dirty scratch while the close dialog is
+    /// open. The registry accepted it only over `base`, so when the plan still
+    /// holds `base` for that row, the new content is text from this window
+    /// rather than a change the user has not reviewed. Discard All stays bound
+    /// to the local revisions confirmed by the user. A peer's checkpoint, a
+    /// promotion or any other change still requires a new review.
+    pub(super) fn follow_own_checkpoint(&mut self, base: u64, row: &CatalogTab) {
+        let Some(plan) = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.closing.as_mut())
+        else {
+            return;
+        };
+        if let Some(observed) = plan.survey.tabs.iter_mut().find(|old| {
+            old.id == row.id
+                && old.session == row.session
+                && content_of(old) == Some(base)
+                && content_of(row).is_some()
+        }) {
+            *observed = row.clone();
+        }
+    }
+
     fn step_close(&mut self, plan: u64) -> Result<(), Error> {
         let current = self.close_plan_mut(plan)?;
         let tab = current.guarding.take();
@@ -1608,6 +1634,58 @@ mod tests {
             2,
             "the newer scratch was not discarded"
         );
+    }
+
+    /// Publish this window's dirty scratch checkpoints, as the idle timer would.
+    fn own_checkpoint(local: &mut Coordinator) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local
+            .tabs
+            .iter()
+            .any(|tab| tab.shared.as_ref().is_some_and(|s| s.claim))
+        {
+            assert!(Instant::now() < deadline, "checkpoint did not publish");
+            local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Q2. This window's own idle checkpoint while the dialog is open is not a
+    /// change by someone else, so Move All and Discard All still commit.
+    #[test]
+    fn own_checkpoint_during_the_plan_keeps_the_review() {
+        for discard in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = profile(&root);
+            let (mut local, inbox) = window(&options, true);
+            let target = local.session_scope().unwrap();
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert("typed".into())).unwrap();
+            let default = sessions(&local)[0].clone();
+            let summary = survey(&mut local, &inbox, target);
+            own_checkpoint(&mut local);
+            let choice = if discard {
+                CloseChoice::DiscardAll
+            } else {
+                CloseChoice::MoveAll(default.id, default.membership)
+            };
+            local.close_command(CloseCommand::Choose(summary.plan, choice));
+            assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+            assert_eq!(sessions(&local).len(), 1);
+            let view = local
+                .shared
+                .as_ref()
+                .unwrap()
+                .profile
+                .call(|registry| registry.snapshot(None, None))
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.tabs.len(), usize::from(!discard));
+            if !discard {
+                assert_eq!(contents(&mut local), "typed");
+            }
+        }
     }
 
     /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
