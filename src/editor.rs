@@ -31,6 +31,7 @@ mod refresh;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod session;
+pub(crate) mod shared;
 mod streams;
 pub(crate) use streams::StreamStatus;
 #[path = "editor/syntax.rs"]
@@ -207,6 +208,15 @@ pub(crate) enum After {
     QuitTab(TabId),
     Close(TabId),
 }
+
+/// Exact working buffer offered the known-file-change actions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NamedConflict {
+    pub(crate) tab: TabId,
+    document: DocumentId,
+    revision: document::Revision,
+}
+
 /// Ordered intent submitted by the terminal shell.
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -257,6 +267,10 @@ pub(crate) enum Action {
         cursor: Option<(u64, crate::recovery::Id)>,
         previous: bool,
     },
+    ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
+    SelectSession(crate::recovery::Id),
+    NewSession(String),
+    RenameSession(crate::recovery::Id, Option<String>, String),
     OpenRetained {
         generation: u64,
         scratch: crate::recovery::Id,
@@ -266,6 +280,11 @@ pub(crate) enum Action {
         scratch: crate::recovery::Id,
     },
     ForTab(TabId, Box<Action>),
+    OpenSavedVersion(NamedConflict),
+    SaveConflictCopy(NamedConflict, PathBuf),
+    KeepSeparateScratch(NamedConflict),
+    DiscardScratchEdits(NamedConflict),
+    FocusConflictTab(TabId),
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
@@ -323,6 +342,10 @@ impl Action {
                             | Self::RemoveTab(_)
                             | Self::New
                             | Self::Open(_)
+                            | Self::OpenSavedVersion(_)
+                            | Self::SelectSession(_)
+                            | Self::NewSession(_)
+                            | Self::FocusConflictTab(_)
                             | Self::Follow(_)
                             | Self::CancelActiveOpen(_)
                             | Self::CancelOpen(_)
@@ -339,9 +362,14 @@ impl Action {
                 request.query.literal.capacity() + request.replacement.capacity()
             }
             Self::Insert(text) => text.capacity(),
-            Self::Open(path) | Self::Save(Some(path)) | Self::SaveGuard(_, Some(path)) => {
-                path.capacity()
+            Self::NewSession(name) => name.capacity(),
+            Self::RenameSession(_, previous, name) => {
+                previous.as_ref().map_or(0, String::capacity) + name.capacity()
             }
+            Self::Open(path)
+            | Self::Save(Some(path))
+            | Self::SaveConflictCopy(_, path)
+            | Self::SaveGuard(_, Some(path)) => path.capacity(),
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
@@ -372,6 +400,12 @@ pub(crate) enum Event {
     QuitReady(u64),
     PersistenceFailed(TabId, After, String),
     RecoveryPage(u64, Arc<RecoveryPage>),
+    Sessions(
+        Arc<[shared::SessionRow]>,
+        Option<crate::recovery::catalog::registry::Cursor>,
+    ),
+    ProfileUnavailable(String),
+    ScratchConflict(NamedConflict, String),
 }
 /// Save outcomes that require different handling while a discard is pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -379,11 +413,13 @@ pub(crate) enum SaveResult {
     Saved,
     Cancelled,
     Failed,
+    Conflict(NamedConflict),
     Uncertain,
 }
 /// Most recent document state plus prepared immutable viewport.
 #[derive(Clone)]
 pub(crate) struct Screen {
+    pub(crate) session: Option<shared::SessionRow>,
     pub stream: Option<StreamStatus>,
     pub exporting: bool,
     pub syntax_language: syntax::Choice,
@@ -423,6 +459,7 @@ impl Default for Screen {
     /// Pending startup is visibly distinct from a ready empty buffer.
     fn default() -> Self {
         Self {
+            session: None,
             stream: None,
             exporting: false,
             syntax_language: syntax::Choice::Auto,
@@ -543,7 +580,7 @@ impl Editor {
     pub fn new(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
-        recovery: crate::recovery::Store,
+        recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
     ) -> std::io::Result<Self> {
@@ -561,7 +598,7 @@ impl Editor {
     pub(crate) fn with_options(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
-        recovery: crate::recovery::Store,
+        recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
         options: OpenOptions,
@@ -579,10 +616,12 @@ impl Editor {
         let output = screen.clone();
         let stopping = stop.clone();
         let active = activity.clone();
+        let recovery = recovery.into();
+        let save_profile = Some(Arc::from(recovery.root()));
         let worker = thread::Builder::new()
             .name("ede-editor".into())
-            .spawn(
-                move || match StorageService::with_stop_flag(options, stopping.clone()) {
+            .spawn(move || {
+                match StorageService::with_stop_flag(options, stopping.clone(), save_profile) {
                     Ok(service) => {
                         let mut coordinator = Coordinator::new(
                             service,
@@ -592,8 +631,28 @@ impl Editor {
                             stopping,
                             active,
                             view_cancellation,
-                        )
-                        .with_retention(recovery);
+                        );
+                        match recovery {
+                            crate::recovery::Startup::Legacy(store) => {
+                                coordinator = coordinator.with_retention(store);
+                            }
+                            crate::recovery::Startup::Profile(options) => {
+                                match shared::Shared::new(options) {
+                                    Ok(shared) => coordinator.shared = Some(shared),
+                                    Err(error) => {
+                                        coordinator
+                                            .event(Event::ProfileUnavailable(error.to_string()));
+                                        coordinator.stop.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                                if let Err(error) = coordinator.start_file_monitor() {
+                                    coordinator.event(Event::ProfileUnavailable(error.to_string()));
+                                    coordinator.stop.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        }
                         coordinator.syntax = syntax_state::State::new(syntax_config_directory);
                         coordinator.run(launch_directory, startup);
                     }
@@ -606,8 +665,8 @@ impl Editor {
                             });
                         }
                     }
-                },
-            )?;
+                }
+            })?;
         Ok(Self {
             sender: Some(sender),
             events,
@@ -888,6 +947,7 @@ struct Coordinator {
     summaries: Arc<[TabSummary]>,
     parked_action: bool,
     retention: Option<Retention>,
+    shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
     clipboard: Option<Arc<Spool>>,
     cut_clipboard: Option<Arc<Spool>>,
@@ -917,6 +977,11 @@ enum Replacement<'a> {
 }
 
 impl Coordinator {
+    fn start_file_monitor(&mut self) -> Result<(), Error> {
+        self.monitor = Some(Monitor::new(self.service.reserve_interaction(1 << 20)?)?);
+        Ok(())
+    }
+
     /// Initialize empty interaction metadata; storage owns document contents.
     fn new(
         service: StorageService,
@@ -954,6 +1019,7 @@ impl Coordinator {
             summaries: Arc::default(),
             parked_action: false,
             retention: None,
+            shared: None,
             monitor: None,
             clipboard: None,
             cut_clipboard: None,
@@ -979,6 +1045,13 @@ impl Coordinator {
     /// Process lifecycle commands and asynchronous results in admission order.
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
+        if let Err(error) =
+            self.attach_startup(startup.source.is_some() || !startup.paths.is_empty())
+        {
+            self.event(Event::ProfileUnavailable(error.to_string()));
+            self.stop.store(true, Ordering::Release);
+            return;
+        }
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
@@ -1089,6 +1162,9 @@ impl Coordinator {
             let _ = worker.join();
         }
         let _ = shutdown.wait();
+        if let Some(shared) = self.shared.take() {
+            shared.shutdown();
+        }
     }
     /// Install a new cancellation token for exactly one foreground operation.
     fn begin(&mut self) {
@@ -1116,6 +1192,7 @@ impl Coordinator {
     }
     /// Coalesce screen updates; two bounded layouts at most are retained across the bridge.
     fn publish(&mut self) {
+        self.tab.screen.session = self.session_row();
         self.syntax.screen(&mut self.tab.screen);
         self.tab.screen.settings_generation = self.settings_generation;
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
@@ -1325,6 +1402,7 @@ impl Coordinator {
         let result = (|| {
             let changed = self.settle_completions()?
                 | self.receive()?
+                | self.poll_shared()?
                 | self.poll_streams()?
                 | self.poll_export()?
                 | self.poll_opens()?
@@ -1367,6 +1445,7 @@ impl Coordinator {
             return Err(Error::ReadOnly);
         }
         if let Some(tab) = self.tab.screen.tab {
+            self.admit_shared_edit(tab)?;
             self.yield_refresh_for_edit(tab)?;
         }
         if self
@@ -1580,6 +1659,7 @@ impl Coordinator {
             if let Some(retention) = &mut self.retention {
                 retention.set_interval(Instant::now(), values.checkpoint());
             }
+            self.set_shared_interval(values.checkpoint());
             if self.syntax.set_limits(values.syntax()) {
                 self.tab.screen.syntax_projection = None;
                 self.tab.screen.syntax_status = syntax::Status::Preparing;
@@ -1694,16 +1774,34 @@ impl Coordinator {
             } => {
                 if let Some(retention) = &mut self.retention {
                     retention.request_page(generation, cursor, previous);
+                } else if self.shared.is_some() {
+                    self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
+            Action::ListSessions(after) => self.list_sessions(after)?,
+            Action::SelectSession(id) => self.attach_session(Some(id))?,
+            Action::NewSession(name) => self.create_session(name)?,
+            Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::OpenRetained {
                 generation,
                 scratch,
-            } => self.open_retained(generation, scratch)?,
+            } => {
+                if self.shared.is_some() {
+                    self.open_shared_retained(generation, scratch)?;
+                } else {
+                    self.open_retained(generation, scratch)?;
+                }
+            }
             Action::DiscardRetained {
                 generation,
                 scratch,
-            } => self.discard_retained(generation, scratch)?,
+            } => {
+                if self.shared.is_some() {
+                    self.discard_shared_retained(generation, scratch)?;
+                } else {
+                    self.discard_retained(generation, scratch)?;
+                }
+            }
             Action::FieldPaste(paste, generation) => {
                 // Field length is independently bounded; document paste has no size cutoff.
                 let result = (|| -> Result<String, Error> {
@@ -1741,6 +1839,15 @@ impl Coordinator {
                     self.active_open_admission = Some((tab, self.active_sequence));
                 }
             }
+            Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
+            Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
+            Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,
+            Action::DiscardScratchEdits(conflict) => {
+                let authority = self.authorize_scratch_conflict(conflict)?;
+                self.focus_conflict_tab(conflict.tab)?;
+                self.resolve_scratch_copy(conflict.tab, authority)?;
+            }
+            Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
             Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
             Action::RetryFinish(tab) => self.retry_stream_finish(tab)?,
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
@@ -1771,17 +1878,23 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
-            Action::RemoveTab(tab) => self.remove_tab(tab)?,
+            Action::RemoveTab(tab) => {
+                self.retire_shared_tab(tab)?;
+                self.remove_tab(tab)?;
+            }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
+                self.cancel_shared_quit();
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
-                if self.retention.is_some() {
+                if self.shared.is_some() {
+                    self.begin_shared_quit(self.active_sequence);
+                } else if self.retention.is_some() {
                     self.cancel_retained_close()?;
                     self.begin_retained_quit(self.active_sequence);
                 } else {
@@ -2008,6 +2121,9 @@ impl Coordinator {
                     self.replace(Replacement::Text(String::new()), range)?;
                 }
                 Command::Undo | Command::Redo => {
+                    if let Some(tab) = self.tab.screen.tab {
+                        self.admit_shared_edit(tab)?;
+                    }
                     let expected = self.tab.info.as_ref().ok_or(Error::Busy)?.revision;
                     let document = self.document()?;
                     let response = self.call(if command == Command::Undo {
@@ -2549,6 +2665,229 @@ mod tests {
         }
     }
 
+    /// Old displayed bytes cannot gain write authority for a newer peer revision.
+    #[test]
+    fn gated_peer_refresh_cannot_authorize_old_scratch_text() {
+        use crate::recovery::{
+            Id, Options,
+            catalog::{
+                TabKind,
+                registry::{Change, NewTab, Registry, TabAuthority, TabChange},
+            },
+            profile::transact,
+        };
+        use std::io::Read;
+
+        #[derive(Debug)]
+        struct RestoreGate {
+            armed: AtomicBool,
+            gate: SaveGate,
+        }
+        impl document::FaultInjector for RestoreGate {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Read
+                    && thread::current().name() == Some("ede-open")
+                    && self.armed.swap(false, Ordering::AcqRel)
+                {
+                    return self.gate.check(point);
+                }
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut peer = Registry::open(options.clone()).unwrap();
+        let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+        let id = Id::fresh().unwrap();
+        let scratch = |registry: &Registry, text: &str| {
+            let mut doc = document::Document::new(OpenOptions::default()).unwrap();
+            let cancel = Cancellation::default();
+            doc.apply(
+                doc.revision(),
+                [document::Edit {
+                    range: document::TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &cancel,
+            )
+            .unwrap();
+            registry
+                .writer()
+                .prepare(Some(&doc.snapshot().unwrap()), &cancel)
+                .unwrap()
+        };
+        let base = scratch(&peer, "base");
+        let revision = transact(
+            &mut peer,
+            Change::Tab(TabChange::Add {
+                session,
+                id,
+                kind: NewTab::Scratch(base, Default::default()),
+            }),
+        )
+        .unwrap();
+        let at = TabAuthority::from(&peer.snapshot(Some(session), None).unwrap().unwrap().tabs[0]);
+        let gate = Arc::new(RestoreGate {
+            armed: AtomicBool::new(false),
+            gate: SaveGate {
+                fail: false,
+                ..SaveGate::new(document::IoPoint::Read, 1)
+            },
+        });
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(shared::Shared::new(options).unwrap());
+        local.attach_startup(false).unwrap();
+        let wait = |local: &mut Coordinator, until: fn(&Coordinator) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !until(local) {
+                local.poll_shared().unwrap();
+                local.poll_opens().unwrap();
+                local.receive().unwrap();
+                assert!(Instant::now() < deadline, "condition did not arrive");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut local, |local| local.tab.screen.document.is_some());
+        assert_eq!(contents(&mut local), "base");
+        gate.armed.store(true, Ordering::Release);
+        let new = scratch(&peer, "peer");
+        transact(
+            &mut peer,
+            Change::Tab(TabChange::Checkpoint {
+                at,
+                base: revision,
+                object: Some(new),
+                view: Default::default(),
+            }),
+        )
+        .unwrap();
+        wait(&mut local, |local| local.opening.is_some());
+        gate.gate.wait_until_blocked();
+        let edit = local.action(Action::Insert("local ".into()));
+        gate.gate.release();
+        wait(&mut local, |local| local.opening.is_none());
+        if edit.is_err() {
+            wait(&mut local, |local| {
+                local.tab.screen.message == "Refreshed from session"
+            });
+            assert_eq!(contents(&mut local), "peer");
+            local.action(Action::Command(Command::Undo)).unwrap();
+            assert_eq!(contents(&mut local), "base");
+            local.action(Action::Command(Command::Redo)).unwrap();
+            assert_eq!(contents(&mut local), "peer");
+        }
+        local.begin_shared_quit(1);
+        wait(&mut local, |local| local.quit_ready);
+        let snapshot = peer.snapshot(Some(session), None).unwrap().unwrap();
+        let row = &snapshot.tabs[0];
+        let TabKind::Scratch { content, .. } = row.kind else {
+            panic!("expected scratch")
+        };
+        let mut file = peer
+            .pin_scratch(TabAuthority::from(row), content)
+            .unwrap()
+            .0;
+        let mut saved = String::new();
+        file.read_to_string(&mut saved).unwrap();
+        assert_eq!(
+            saved, "peer",
+            "peer's committed contents were overwritten; edit {edit:?}"
+        );
+        assert!(matches!(edit, Err(Error::Busy)));
+    }
+
+    /// The named save owns the profile lock through acknowledgement of its published bytes.
+    #[test]
+    fn shared_profile_lock_covers_named_save_acknowledgement() {
+        use nix::fcntl::{Flock, FlockArg};
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("state");
+        let path = directory.path().join("report.txt");
+        std::fs::write(&path, b"base").unwrap();
+        let gate = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::DirectorySync, 1)
+        });
+        let competing = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::Publish, 1)
+        });
+        let launch = |faults: Option<Arc<dyn document::FaultInjector>>| {
+            Editor::with_options(
+                directory.path().to_path_buf(),
+                crate::stream::Startup {
+                    paths: vec![path.clone()],
+                    source: None,
+                },
+                crate::recovery::Store::open(crate::recovery::Options {
+                    root: profile.clone(),
+                    ..Default::default()
+                })
+                .unwrap(),
+                None,
+                None,
+                OpenOptions {
+                    faults,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut first = launch(Some(gate.clone()));
+        let mut second = launch(Some(competing.clone()));
+        let wait_for = |editor: &Editor, predicate: fn(&Screen) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !editor.screen().is_some_and(|screen| predicate(&screen)) {
+                assert!(
+                    Instant::now() < deadline,
+                    "editor did not reach expected state"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for (editor, text) in [(&mut first, "first "), (&mut second, "second ")] {
+            wait_for(editor, |screen| {
+                !screen.loading && screen.document.is_some()
+            });
+            assert!(editor.submit(Action::Insert(text.into())));
+            wait_for(editor, |screen| screen.modified);
+        }
+
+        // Both saves have read the old bytes before the winner's rename.
+        assert!(second.submit(Action::Save(None)));
+        competing.wait_until_blocked();
+        assert!(first.submit(Action::Save(None)));
+        gate.wait_until_blocked();
+        let lock = std::fs::File::open(profile.join("file-save.lock"));
+        let held = lock.map(|file| {
+            matches!(
+                Flock::lock(file, FlockArg::LockExclusiveNonblock),
+                Err((_, nix::errno::Errno::EWOULDBLOCK))
+            )
+        });
+        competing.release();
+        gate.release();
+
+        let outcome = |editor: &Editor| loop {
+            let event = editor.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Event::Saved(_, result, _) = event {
+                break result;
+            }
+        };
+        assert_eq!(outcome(&first), SaveResult::Saved);
+        assert!(matches!(outcome(&second), SaveResult::Conflict(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first base");
+        assert!(held.expect("the save worker must open the profile's file-save.lock"));
+        first.shutdown().unwrap().join().unwrap();
+        second.shutdown().unwrap().join().unwrap();
+    }
+
     /// The retry publishes after an older warning was shown and needs its own acknowledgement.
     #[test]
     fn retry_uncertainty_requires_a_fresh_discard_acknowledgement() {
@@ -2694,6 +3033,7 @@ mod tests {
                 ..OpenOptions::default()
             },
             stop.clone(),
+            None,
         )
         .unwrap();
         let (_, inbox) = mpsc::sync_channel(1);

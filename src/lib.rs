@@ -231,7 +231,7 @@ fn run_validated(
     safe: bool,
 ) -> Result<Exit, Failure> {
     let launch_directory = std::env::current_dir()?;
-    let recovery = recovery::Store::open(recovery::Options::environment()?)?;
+    let recovery = recovery::Options::environment()?;
     let desktop_clipboard = if safe {
         None
     } else {

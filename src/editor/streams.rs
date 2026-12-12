@@ -36,7 +36,7 @@ impl Default for StreamStatus {
 pub(super) struct LiveTab {
     reader: stream::Reader,
     pub snapshot: Option<Snapshot>,
-    adoption: Option<document::CaptureAdoption>,
+    pub(super) adoption: Option<document::CaptureAdoption>,
     draw_after: std::time::Instant,
     protected_path: Option<PathBuf>,
     pub syntax_due: std::time::Instant,
@@ -179,11 +179,27 @@ impl Coordinator {
             None => source,
         };
         let id = self.admit_tab(path.clone())?;
+        let kind = if let Some(path) = path.as_ref() {
+            super::shared::NewMembership::Stream(
+                crate::recovery::catalog::StreamSource::Follow,
+                super::session::path_label(path).to_string(),
+            )
+        } else {
+            super::shared::NewMembership::Stream(
+                crate::recovery::catalog::StreamSource::Stdin,
+                "Stdin".into(),
+            )
+        };
+        if let Err(error) = self.publish_shared_tab(id, kind) {
+            self.remove_tab(id)?;
+            return Err(error);
+        }
         self.view_cancel.streamed.store(true, Ordering::Release);
         let reader =
             match stream::Reader::spawn(source, self.service.captures(), &self.reader_slots) {
                 Ok(reader) => reader,
                 Err(error) => {
+                    self.retire_shared_tab(id)?;
                     self.remove_tab(id)?;
                     return Err(error);
                 }
@@ -254,6 +270,7 @@ impl Coordinator {
                         || "Stdin".into(),
                         |path| crate::text::safe(&path.to_string_lossy()),
                     );
+                self.retire_shared_tab(id)?;
                 self.remove_tab(id)?;
                 self.event(Event::OpenFailed(format!("{label}: {reason}")));
                 if startup {
@@ -377,7 +394,7 @@ impl Coordinator {
     }
 
     /// Install the disk-backed result only while this tab still owns this source.
-    fn finish_stream(&mut self, id: TabId) -> Result<(), Error> {
+    pub(super) fn finish_stream(&mut self, id: TabId) -> Result<(), Error> {
         let Some(prepared) = self
             .state(id)
             .and_then(|s| s.live.as_ref())
@@ -385,6 +402,9 @@ impl Coordinator {
         else {
             return Ok(());
         };
+        if self.prepare_stream_promotion(id)? {
+            return Ok(());
+        }
         let active = self.tab.screen.tab == Some(id);
         let prior_active = self
             .retention
@@ -427,6 +447,7 @@ impl Coordinator {
                 if active && let Some((old, len)) = prior {
                     self.cache.edited(old, revision, len);
                 }
+                self.acknowledge_shared_open(id);
                 self.search.stream_promoted(id);
                 Ok(())
             }

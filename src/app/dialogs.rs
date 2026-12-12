@@ -229,6 +229,7 @@ impl AppState {
                 .map_or_else(|| self.launch_directory.clone(), std::path::Path::to_owned)
         };
         self.reset_path_field();
+        self.conflict_copy = None;
         self.path_tab = tab;
         self.guarded_path = after;
         self.modal = Some(Modal::Open(Box::new(picker::Dialog::new(
@@ -370,7 +371,9 @@ impl AppState {
             picker::Mode::Open => Action::Open(path),
             picker::Mode::Follow => Action::Follow(path),
             picker::Mode::Save => {
-                if let Some(after) = self.guarded_path.take() {
+                if let Some(conflict) = self.conflict_copy.take() {
+                    Action::SaveConflictCopy(conflict, path)
+                } else if let Some(after) = self.guarded_path.take() {
                     Action::SaveGuard(after, Some(path))
                 } else if let Some(tab) = self.path_tab.take() {
                     Action::ForTab(tab, Box::new(Action::Save(Some(path))))

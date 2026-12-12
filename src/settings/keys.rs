@@ -244,6 +244,7 @@ impl Default for Keymap {
             C::ToggleFollow,
             C::RetryFinish,
             C::ExportRetained,
+            C::Sessions,
             C::Tabs,
             C::TabDetails,
             C::About,

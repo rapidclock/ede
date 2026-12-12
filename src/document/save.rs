@@ -60,7 +60,7 @@ impl Document {
         cancel: &Cancellation,
     ) -> SaveReport {
         match self.prepare_save(snapshot, target) {
-            Ok(task) => self.finish_save(task.run(cancel)),
+            Ok(task) => self.finish_save(task.run(cancel, None)),
             Err(error) => SaveReport {
                 document: self.id(),
                 revision: snapshot.revision(),
@@ -131,7 +131,7 @@ impl Snapshot {
             })
         })();
         match result {
-            Ok(task) => task.run(cancel).report,
+            Ok(task) => task.run(cancel, None).report,
             Err(error) => SaveReport {
                 document: self.document(),
                 revision: self.revision(),
@@ -156,11 +156,20 @@ pub(super) struct SaveCompletion {
     baseline: Option<Baseline>,
     report: SaveReport,
 }
+
+impl SaveCompletion {
+    /// A confirmed copy leaves the source document's path and dirty baseline intact.
+    pub(super) fn keep_source(mut self) -> Self {
+        self.baseline = None;
+        self
+    }
+}
+
 impl SaveTask {
     /// Perform all potentially slow filesystem work using immutable read handles.
-    pub(super) fn run(self, cancel: &Cancellation) -> SaveCompletion {
+    pub(super) fn run(self, cancel: &Cancellation, profile: Option<&Path>) -> SaveCompletion {
         let mut committed = false;
-        let result = self.save_inner(cancel, &mut committed);
+        let result = self.save_inner(cancel, profile, &mut committed);
         let (baseline, outcome, error) = match result {
             Ok(baseline) => (Some(baseline), SaveOutcome::Saved, None),
             Err(error) if committed => {
@@ -179,7 +188,12 @@ impl SaveTask {
         }
     }
     /// Execute the ordered preflight/staging/conflict/publication/acknowledgement protocol.
-    fn save_inner(&self, cancel: &Cancellation, committed: &mut bool) -> Result<Baseline, Error> {
+    fn save_inner(
+        &self,
+        cancel: &Cancellation,
+        profile: Option<&Path>,
+        committed: &mut bool,
+    ) -> Result<Baseline, Error> {
         cancel.check()?;
         let store = &self.reader;
         let target = &self.target;
@@ -273,6 +287,21 @@ impl SaveTask {
             check_destination(baseline, store, cancel)?;
         }
         store.source.check(IoPoint::Publish)?;
+        // Cooperating editors share this lock from the final baseline check through verification.
+        let publication = profile
+            .map(crate::recovery::open_file_save_lock)
+            .transpose()?;
+        let _publication_guard = publication
+            .as_ref()
+            .map(|file| crate::recovery::lock_file(file, cancel))
+            .transpose()
+            .map_err(|error| {
+                if cancel.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    Error::Io(error)
+                }
+            })?;
         cancel.check()?;
         if !Version::of(&fs::metadata(parent_path)?).same_object(&parent_version) {
             return Err(Error::SaveConflict);

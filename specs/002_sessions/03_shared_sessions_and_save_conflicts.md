@@ -168,5 +168,34 @@ Cross-window tests use two real processes and isolate the state directory.
 
 ## Validation record
 
-Pending. Record C1–C3 results, tested process orderings, mutation evidence, live
-macOS and Ubuntu outcomes, and any limitations here.
+Branch base `ea00a10` is the merged Stage 2 catalog and legacy upgrade.
+The catalog is compiled only in tests on that revision. Session attachment,
+switching, tab membership, and work claims are still pending in the running
+editor. The Stage 3 implementation includes those Stage 2 runtime dependencies
+with explicit approval. Development version `0.2.0-stage3.dev.1`.
+
+- C1 executable check: attach two plain launches to an isolated `default`
+  session, create a scratch in the first, observe its row in the second without
+  changing focus, and verify independent Quit and relaunch. Pending.
+
+- C2 executable check: start two editors on one file with an isolated shared
+  profile, save while the second is clean, and wait for its refresh. Edit in
+  both, save the first, then save the second and check the conflict actions,
+  local text, Undo, and exact disk bytes. On the base runtime, the test reached
+  the generic save failure and failed on the missing Keep Editing action.
+- C2 publication ordering check: pause the first save during acknowledgement
+  while another owner tries to acquire the profile's file-save lock, then
+  confirm only one save based on the original version publishes. On the base
+  runtime, the exact assertion failed because the worker opened no save lock.
+- The macOS locked workspace suite exercised shared tab admission and removal,
+  the compact session chooser, independent Quit, named-file refresh and both
+  named conflict resolutions, and reopening the two durable scratch versions.
+- The independent reviewer gated a peer scratch load after publication and
+  reproduced an overwrite of the peer bytes when the old displayed buffer
+  could claim the newer base. The gated regression now verifies the committed
+  bytes, then exercises Undo and Redo after the clean refresh. In an isolated
+  copy the reviewer also removed the final named-save baseline comparison and
+  confirmed that the losing save reported success. The gated test passes with
+  that comparison in place.
+- Ubuntu 26.10 arm64 built the draft source with Rust 1.100.0. The full guest
+  suite, native terminal acceptance, and GitHub CI outcomes are pending.

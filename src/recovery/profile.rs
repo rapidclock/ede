@@ -1,0 +1,148 @@
+//! Bounded profile registry worker with independent scratch object preparation.
+
+use super::catalog::{Tab, registry::TabChange};
+use super::{
+    Id, Options,
+    catalog::registry::{Change, ChangeStatus, ObjectWriter, Registry},
+};
+use std::{
+    io,
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread::{self, JoinHandle},
+};
+
+type Operation = Box<dyn FnOnce(&mut Registry) + Send>;
+
+/// Only this worker holds the mutable registry and its instance lease.
+pub(crate) struct Profile {
+    inbox: Option<SyncSender<Operation>>,
+    worker: Option<JoinHandle<()>>,
+    pub(crate) objects: ObjectWriter,
+    pub(crate) instance: Id,
+}
+
+impl Profile {
+    /// Open the profile on the editor coordinator before transferring it to the profile worker.
+    pub(crate) fn new(options: Options) -> io::Result<Self> {
+        let mut registry = Registry::open(options)?;
+        let objects = registry.writer();
+        let instance = registry.instance();
+        let (inbox, jobs) = mpsc::sync_channel::<Operation>(2);
+        let worker = thread::Builder::new()
+            .name("ede-profile".into())
+            .spawn(move || {
+                for job in jobs {
+                    job(&mut registry);
+                }
+            })?;
+        Ok(Self {
+            inbox: Some(inbox),
+            worker: Some(worker),
+            objects,
+            instance,
+        })
+    }
+
+    /// Enqueue bounded metadata work without waiting for the profile lock.
+    pub(crate) fn submit<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Registry) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<Receiver<io::Result<T>>> {
+        let (reply, result) = mpsc::sync_channel(1);
+        let operation = Box::new(move |registry: &mut Registry| {
+            let result = work(registry);
+            let _ = reply.send(result);
+        });
+        self.inbox
+            .as_ref()
+            .ok_or_else(closed)?
+            .try_send(operation)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "Profile worker is busy")
+                }
+                mpsc::TrySendError::Disconnected(_) => closed(),
+            })?;
+        Ok(result)
+    }
+
+    /// Wait from the coordinator for an ordered action's short metadata acknowledgement.
+    pub(crate) fn call<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Registry) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.submit(work)?.recv().map_err(|_| closed())?
+    }
+
+    /// Join after terminal restoration has its own independent cleanup path.
+    pub(crate) fn shutdown(mut self) {
+        self.inbox.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Resolve the original receipt before letting a later publication replace it.
+pub(crate) fn transact(registry: &mut Registry, change: Change) -> io::Result<u64> {
+    transact_request(registry, Id::fresh()?, change)
+}
+
+pub(crate) fn transact_tab(registry: &mut Registry, change: TabChange) -> io::Result<Tab> {
+    let request = Id::fresh()?;
+    transact_request(registry, request, Change::Tab(change))?;
+    registry.published_tab(request)
+}
+
+/// Keep a checkpoint or Save As acknowledgement bound to its original intent.
+pub(crate) fn transact_protected_tab(
+    registry: &mut Registry,
+    request: Id,
+    change: TabChange,
+) -> io::Result<Tab> {
+    let result = transact_request(registry, request, Change::Tab(change));
+    if result.is_err() {
+        registry.protect_receipt(request);
+    }
+    result?;
+    registry.published_tab(request)
+}
+
+/// Retire stale visible streams only after rechecking their lease under publication authority.
+pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<()> {
+    for _ in 0..crate::TAB_LIMIT {
+        let Some((tab, owner)) = registry.dead_stream(session)? else {
+            break;
+        };
+        match transact(registry, Change::Tab(TabChange::Reap(tab, owner))) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transact_request(registry: &mut Registry, request: Id, change: Change) -> io::Result<u64> {
+    if let Some(pending) = registry.pending() {
+        if pending == request {
+            return registry.resolve(request);
+        }
+        if registry.receipt_is_protected(pending) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Awaiting acknowledgement of an earlier session publication",
+            ));
+        }
+        registry.resolve(pending)?;
+    }
+    match registry.change(request, change)? {
+        ChangeStatus::Committed(generation) => Ok(generation),
+        ChangeStatus::Uncertain { request, error } => registry.resolve(request).map_err(|_| error),
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Sessions profile worker stopped")
+}

@@ -37,6 +37,12 @@ pub enum Request {
         /// Expected logical text length, excluding the serialization BOM.
         len: u64,
     },
+    #[doc(hidden)]
+    RestorePinned {
+        file: std::fs::File,
+        format: super::Format,
+        len: u64,
+    },
     /// Create an unnamed empty document.
     New,
     /// Install a completely prepared capture as a new editable document.
@@ -116,6 +122,8 @@ pub enum Request {
     Compact(DocumentId),
     /// Capture immutable clean named state for background refresh preparation.
     PrepareRefresh(DocumentId),
+    #[doc(hidden)]
+    PrepareScratchRefresh(DocumentId),
     /// Capture an editable branch for off-owner batch preparation.
     PrepareEdit(DocumentId),
     /// Publish a complete private batch against its original revision.
@@ -137,13 +145,18 @@ impl Request {
     /// Originating identity, except when opening/creating a new one.
     fn document(&self) -> Option<DocumentId> {
         match self {
-            Self::Open(_) | Self::Restore { .. } | Self::New | Self::Adopt(_) => None,
+            Self::Open(_)
+            | Self::Restore { .. }
+            | Self::RestorePinned { .. }
+            | Self::New
+            | Self::Adopt(_) => None,
             Self::Info(id)
             | Self::Stats(id)
             | Self::Snapshot(id)
             | Self::BackgroundSnapshot(id)
             | Self::Compact(id)
             | Self::PrepareRefresh(id)
+            | Self::PrepareScratchRefresh(id)
             | Self::PrepareEdit(id) => Some(*id),
             Self::Read { snapshot, .. }
             | Self::LocateLine { snapshot, .. }
@@ -331,6 +344,7 @@ struct Envelope {
     request: Request,
     cancel: Cancellation,
     detect_line_ending: bool,
+    save_copy: bool,
     closed: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
     admission: Admission,
@@ -411,12 +425,13 @@ impl StorageService {
 
     /// Spawn the mutation, read, and preparation workers over one resource pool.
     pub fn new(options: OpenOptions) -> Result<Self, Error> {
-        Self::with_stop_flag(options, Arc::new(AtomicBool::new(false)))
+        Self::with_stop_flag(options, Arc::new(AtomicBool::new(false)), None)
     }
     /// Allow the terminal owner to cancel all storage jobs even if the coordinator is busy.
     pub(crate) fn with_stop_flag(
         options: OpenOptions,
         stopping: Arc<AtomicBool>,
+        save_profile: Option<Arc<std::path::Path>>,
     ) -> Result<Self, Error> {
         let resources = Resources::new(&options.limits)?;
         resources.cleanup.enable();
@@ -442,6 +457,7 @@ impl StorageService {
                     owner_output,
                     owner_options,
                     owner_resources,
+                    save_profile,
                 )
             })?;
         let reader = thread::Builder::new()
@@ -480,11 +496,31 @@ impl StorageService {
         authority: Option<Cancellation>,
         detect_line_ending: bool,
     ) -> Result<Job, SubmissionError> {
-        match self.admit(request_id, request, authority, detect_line_ending) {
+        match self.admit(request_id, request, authority, detect_line_ending, false) {
             Ok(job) => Ok(job),
             Err((error, request)) => Err(SubmissionError { error, request }),
         }
     }
+    /// Publish an immutable snapshot at a create-only path without rebinding its document.
+    pub(crate) fn submit_save_copy(
+        &mut self,
+        request_id: u64,
+        snapshot: Snapshot,
+        path: PathBuf,
+    ) -> Result<Job, Error> {
+        self.admit(
+            request_id,
+            Request::Save {
+                snapshot,
+                target: SaveTarget::New(path),
+            },
+            None,
+            false,
+            true,
+        )
+        .map_err(|(error, _)| error)
+    }
+
     /// Reserve entry and payload capacity before sending an envelope to its owner.
     fn admit(
         &mut self,
@@ -492,6 +528,7 @@ impl StorageService {
         request: Request,
         authority: Option<Cancellation>,
         detect_line_ending: bool,
+        save_copy: bool,
     ) -> Result<Job, (Error, Box<Request>)> {
         if self
             .entries
@@ -562,6 +599,7 @@ impl StorageService {
             request,
             cancel: cancel.clone(),
             detect_line_ending,
+            save_copy,
             closed: closed.clone(),
             progress: progress.clone(),
             admission,
@@ -706,28 +744,51 @@ fn prepare_opens(
     resources: Arc<Resources>,
 ) {
     for mut envelope in inbox {
-        let (path, restore) = match std::mem::replace(&mut envelope.request, Request::New) {
-            Request::Open(path) => (path, None),
-            Request::Restore { path, format, len } => (path, Some((format, len))),
-            _ => unreachable!("only opens/restores go to the preparation worker"),
-        };
+        let request = std::mem::replace(&mut envelope.request, Request::New);
         let result = (|| {
             envelope.cancel.check()?;
             let permit = resources.buffers.acquire(4096)?;
-            let mut document = Document::open_shared(
-                &path,
-                options.clone(),
-                resources.clone(),
-                &envelope.cancel,
-                |update| {
-                    if let Ok(mut slot) = envelope.progress.lock() {
-                        match update {
-                            OpenProgress::Preview { .. } => slot.preview = Some(update),
-                            _ => slot.latest = Some(update),
-                        }
+            let progress = |update| {
+                if let Ok(mut slot) = envelope.progress.lock() {
+                    match update {
+                        OpenProgress::Preview { .. } => slot.preview = Some(update),
+                        _ => slot.latest = Some(update),
                     }
-                },
-            )?;
+                }
+            };
+            let (mut document, restore) = match request {
+                Request::Open(path) => (
+                    Document::open_shared(
+                        &path,
+                        options.clone(),
+                        resources.clone(),
+                        &envelope.cancel,
+                        progress,
+                    )?,
+                    None,
+                ),
+                Request::Restore { path, format, len } => (
+                    Document::open_shared(
+                        &path,
+                        options.clone(),
+                        resources.clone(),
+                        &envelope.cancel,
+                        progress,
+                    )?,
+                    Some((format, len)),
+                ),
+                Request::RestorePinned { file, format, len } => (
+                    Document::open_pinned(
+                        file,
+                        options.clone(),
+                        resources.clone(),
+                        &envelope.cancel,
+                        progress,
+                    )?,
+                    Some((format, len)),
+                ),
+                _ => unreachable!("only opens/restores go to the preparation worker"),
+            };
             if let Some((format, len)) = restore {
                 document.restore_scratch(format, len)?;
             }
@@ -826,6 +887,7 @@ fn worker(
     outbox: SyncSender<Completion>,
     options: OpenOptions,
     resources: Arc<Resources>,
+    save_profile: Option<Arc<std::path::Path>>,
 ) {
     let mut documents: HashMap<DocumentId, OwnedDocument> = HashMap::new();
     // Requests can use Job.document before Ready. Preserve admission order for
@@ -947,7 +1009,10 @@ fn worker(
                 break;
             }
         };
-        if matches!(envelope.request, Request::Open(_) | Request::Restore { .. }) {
+        if matches!(
+            envelope.request,
+            Request::Open(_) | Request::Restore { .. } | Request::RestorePinned { .. }
+        ) {
             let document = envelope.document;
             // All envelopes share the admission bound, including this open.
             if let Err(error) = opens.try_send(envelope) {
@@ -1026,10 +1091,18 @@ fn worker(
             };
             if let Ok(task) = task {
                 let cancel = envelope.cancel.clone();
+                let profile = save_profile.clone();
+                let save_copy = envelope.save_copy;
                 match thread::Builder::new()
                     .name("ede-save".into())
-                    .spawn(move || task.run(&cancel))
-                {
+                    .spawn(move || {
+                        let completion = task.run(&cancel, profile.as_deref());
+                        if save_copy {
+                            completion.keep_source()
+                        } else {
+                            completion
+                        }
+                    }) {
                     Ok(handle) => {
                         let worker = SaveWorker {
                             handle: Some(handle),
@@ -1208,6 +1281,9 @@ fn execute(
                 Request::PrepareRefresh(_) => {
                     Ok(Response::RefreshTask(Box::new(document.prepare_refresh()?)))
                 }
+                Request::PrepareScratchRefresh(_) => document
+                    .prepare_scratch_refresh()
+                    .map(|task| Response::RefreshTask(Box::new(task))),
                 Request::PrepareEdit(_) => {
                     Ok(Response::EditTask(Box::new(document.prepare_edit()?)))
                 }
@@ -1222,6 +1298,7 @@ fn execute(
                 | Request::Save { .. }
                 | Request::Open(_)
                 | Request::Restore { .. }
+                | Request::RestorePinned { .. }
                 | Request::Adopt(_)
                 | Request::New => unreachable!("routed before executing a document mutation"),
             }

@@ -1,0 +1,100 @@
+//! Recovery cleanup performed only while the verified catalog is pinned by the registry lock.
+
+use super::{Id, Options, Reader, Record, Tab, instance_directory, instance_is_live};
+use crate::recovery::catalog::TabKind;
+use std::{fs, io, path::Path};
+
+pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
+    if let TabKind::Scratch {
+        creator, object, ..
+    } = tab.kind
+    {
+        Some((creator, object))
+    } else {
+        None
+    }
+}
+
+pub(super) fn object_for(path: &Path, id: Id) -> io::Result<Option<(Id, Id)>> {
+    for row in Reader::open(path)? {
+        if let Record::Tab(tab) = row?
+            && tab.id == id
+        {
+            return Ok(object_of(&tab));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn reclaim(options: &Options, path: &Path, object: (Id, Id)) -> io::Result<()> {
+    for row in Reader::open(path)? {
+        if let Record::Tab(tab) = row?
+            && object_of(&tab) == Some(object)
+        {
+            return Ok(());
+        }
+    }
+    remove_file(&options.object_path(object.0, object.1))
+}
+
+pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()> {
+    let directory = instance_directory(&options.root.join("instances"), instance);
+    remove_file(&directory.join("state"))?;
+    remove_file(&directory.join("lease"))?;
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// The startup sweep can discard abandoned staging and finalized unpublished objects.
+pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
+    let instances = options.root.join("instances");
+    let catalog = options.root.join("catalog");
+    for entry in fs::read_dir(options.root.join("objects"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some((owner, temporary)) = name
+            .strip_prefix("session-object-stage-")
+            .and_then(|rest| rest.split_once('-'))
+            && !temporary.is_empty()
+            && let Some(owner) = parse_id(owner)
+            && !instance_is_live(&instances, owner)?
+        {
+            remove_file(&entry.path())?;
+        } else if let Some((owner, object)) = name.split_once('-')
+            && let (Some(owner), Some(object)) = (parse_id(owner), parse_id(object))
+        {
+            reclaim(options, &catalog, (owner, object))?;
+        }
+    }
+    for entry in fs::read_dir(&instances)? {
+        let entry = entry?;
+        if let Some(instance) = entry.file_name().to_str().and_then(parse_id)
+            && instance != current
+            && !instance_is_live(&instances, instance)?
+        {
+            let _ = remove_instance(options, instance);
+        }
+    }
+    Ok(())
+}
+
+fn parse_id(name: &str) -> Option<Id> {
+    (name.len() == 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| u128::from_str_radix(name, 16).ok())
+    .flatten()
+    .filter(|value| *value != 0)
+    .map(Id)
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}

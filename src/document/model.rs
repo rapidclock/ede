@@ -11,7 +11,7 @@ use super::{
     types::identity,
 };
 use std::{
-    fs,
+    fs::{self, File},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -58,10 +58,45 @@ impl Document {
         options: OpenOptions,
         resources: Arc<Resources>,
         cancel: &Cancellation,
-        mut progress: impl FnMut(OpenProgress),
+        progress: impl FnMut(OpenProgress),
     ) -> Result<Self, Error> {
         cancel.check()?;
         let (original, resolved, version) = platform::open(path)?;
+        Self::read_open(
+            original,
+            version,
+            Some((path, resolved)),
+            options,
+            resources,
+            cancel,
+            progress,
+        )
+    }
+
+    /// Restore through an immutable descriptor pinned under the profile registry lock.
+    pub(super) fn open_pinned(
+        original: File,
+        options: OpenOptions,
+        resources: Arc<Resources>,
+        cancel: &Cancellation,
+        progress: impl FnMut(OpenProgress),
+    ) -> Result<Self, Error> {
+        let version = Version::of(&original.metadata()?);
+        Self::read_open(
+            original, version, None, options, resources, cancel, progress,
+        )
+    }
+
+    fn read_open(
+        original: File,
+        version: Version,
+        named: Option<(&Path, PathBuf)>,
+        options: OpenOptions,
+        resources: Arc<Resources>,
+        cancel: &Cancellation,
+        mut progress: impl FnMut(OpenProgress),
+    ) -> Result<Self, Error> {
+        cancel.check()?;
         let _buffers = resources
             .buffers
             .acquire(options.limits.text_page_bytes * 6 + 512)?;
@@ -114,10 +149,15 @@ impl Document {
             }
         }
         cancel.check()?;
-        if Version::of(&original.metadata()?) != version
-            || fs::canonicalize(path)? != resolved
-            || Version::of(&fs::metadata(&resolved)?) != version
-        {
+        let observed = Version::of(&original.metadata()?);
+        if let Some((path, resolved)) = &named {
+            if observed != version
+                || fs::canonicalize(path)? != *resolved
+                || Version::of(&fs::metadata(resolved)?) != version
+            {
+                return Err(Error::SourceChanged);
+            }
+        } else if !observed.same_immutable_content(&version) {
             return Err(Error::SourceChanged);
         }
         let skip = if validator.format.bom { 3 } else { 0 };
@@ -133,13 +173,16 @@ impl Document {
             format: validator.format,
             identity: identity()?,
         };
-        let baseline = Baseline {
-            state,
-            supplied: absolute(path)?,
-            resolved,
-            version,
+        let baseline = match named {
+            Some((path, resolved)) => Some(Baseline {
+                state,
+                supplied: absolute(path)?,
+                resolved,
+                version,
+            }),
+            None => None,
         };
-        Self::from_store(store, state, Some(baseline))
+        Self::from_store(store, state, baseline)
     }
     /// Create an unnamed empty document; the recovery service persists its snapshots.
     pub fn new(options: OpenOptions) -> Result<Self, Error> {
