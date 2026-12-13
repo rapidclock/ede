@@ -80,11 +80,16 @@ label text is colored by role:
 | Role | Color | Buttons |
 | --- | --- | --- |
 | Header | Blue, cyan, magenta, red | Session button, **Tabs**, **Menu**, **Quit** respectively |
-| Go ahead | Green | Sessions **Switch**, **Move Here**, name dialog **OK**; Tabs **Switch** |
-| Create | Cyan | Sessions **New** |
-| Transfer | Yellow | Tabs **Move to another Session** |
+| Create and confirm | Green | Sessions **New**, **Move Here**, name dialog **OK** |
+| Switch | Cyan | Sessions **Switch**; Tabs **Switch** |
+| Change | Yellow (standard ANSI yellow, not the bright variant, for contrast on light and dark backgrounds) | Sessions **Rename**; Tabs **Move to another Session** |
 | Destructive | Red | Sessions **Close**; close dialog **Discard All** and **Confirm**; Tabs **Close Tab(s)** |
-| Neutral | Default foreground | **Rename**, **Details**, **Select All**, **Clear Selection**, **Back**, **Cancel**, **Save Individually**, **Move All**, paging |
+| Neutral | Default foreground | **Details**, **Select All**, **Clear Selection**, **Back**, **Cancel**, **Save Individually**, **Move All**, paging |
+
+The highlighted row of a list is drawn the same way in the Sessions pane, the
+destination chooser and the Tabs pane: a full-width cyan background with bold
+dark text. The `>` marker keeps its meaning (this window's session in Sessions,
+the active tab in Tabs) and is independent of the highlight.
 
 The Sessions pane (including the move and Move All destination chooser) draws
 its border and title in blue. The Tabs pane draws its border and title in
@@ -157,7 +162,7 @@ reachable.
 | Check | Requirement | Evidence |
 | --- | --- | --- |
 | U1 | R1 header geometry at 80×24 and 40×8: label, truncation, gap cells, order, hit targets, and the Sessions pane opening from the button by click and keyboard | Unit layout tests and a PTY screen check |
-| U2 | R2 colors in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
+| U2 | R2 colors and the shared row highlight in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
 | U3 | R3 spacing, alignment, order and focus order in each listed dialog at 80×24 and 40×8 | Unit layout tests |
 | U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear Selection visibility | Unit layout tests |
 | U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | Unit tests through the app and editor, and a PTY test |
