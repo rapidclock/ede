@@ -525,11 +525,18 @@ fn effect(
     match intent {
         Intent::Sequence(intents) => {
             let mut editor = editor;
-            for intent in intents {
-                if effect(intent, host, app, editor.as_deref_mut(), picker)? {
-                    return Ok(true);
-                }
-            }
+            return apply_sequence(intents, |intent| {
+                let rejections = app.editor_rejections;
+                Ok(
+                    if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                        Applied::Quit
+                    } else if app.editor_rejections != rejections {
+                        Applied::Rejected
+                    } else {
+                        Applied::Continue
+                    },
+                )
+            });
         }
         Intent::Quit => {
             if let Some(editor) = editor {
@@ -661,6 +668,7 @@ fn effect(
                     if let Some(request) = search_page {
                         app.search_page_rejected(request);
                     }
+                    app.editor_rejections = app.editor_rejections.wrapping_add(1);
                     let message = "Busy: input rejected; retry when ready";
                     // Keep rejection visible even when a pending worker immediately
                     // replaces the status row with its next ordinary completion.
@@ -674,6 +682,35 @@ fn effect(
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+/// How one step of an [`Intent::Sequence`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Applied {
+    Continue,
+    /// The step ended the run.
+    Quit,
+    /// The editor refused the step; later steps depend on it and are dropped.
+    Rejected,
+}
+
+/// Apply a sequence in order, stopping at the first step that quits or is rejected.
+///
+/// Later steps of a sequence assume the earlier ones took effect, as when a
+/// batch close removes one tab and then guards the next. Returns whether the
+/// run should end.
+fn apply_sequence(
+    intents: Vec<Intent>,
+    mut apply: impl FnMut(Intent) -> io::Result<Applied>,
+) -> io::Result<bool> {
+    for intent in intents {
+        match apply(intent)? {
+            Applied::Continue => {}
+            Applied::Quit => return Ok(true),
+            Applied::Rejected => break,
         }
     }
     Ok(false)
@@ -741,6 +778,27 @@ mod tests {
     use crate::{command::Command, status};
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use std::{cell::Cell, collections::VecDeque};
+
+    /// A sequence stops at the first rejected or quitting step, so a batch
+    /// close never guards the next tab after the previous removal was refused.
+    #[test]
+    fn sequence_stops_at_the_first_rejected_or_quitting_step() {
+        for (outcomes, applied, quit) in [
+            (vec![Applied::Continue, Applied::Continue], 2, false),
+            (vec![Applied::Rejected, Applied::Continue], 1, false),
+            (vec![Applied::Continue, Applied::Rejected], 2, false),
+            (vec![Applied::Quit, Applied::Continue], 1, true),
+        ] {
+            let mut steps = outcomes.into_iter();
+            let mut count = 0;
+            let result = apply_sequence(vec![Intent::DismissSearch, Intent::DismissSearch], |_| {
+                count += 1;
+                Ok(steps.next().unwrap())
+            })
+            .unwrap();
+            assert_eq!((count, result), (applied, quit));
+        }
+    }
 
     /// Settings and suspension can overtake a Copy held inside a real storage read.
     #[test]

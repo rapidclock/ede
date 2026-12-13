@@ -1198,8 +1198,10 @@ impl LayoutSnapshot {
                 .map(|(_, width)| width + BUTTON_GAP)
                 .sum::<u16>();
             let room = self.area.width.saturating_sub(others + MIN_TAB_STRIP_WIDTH);
-            let name = (safe(name).width() as u16).clamp(1, SESSION_LABEL_MAX);
-            buttons.insert(0, (Control::Sessions, (name + 2).min(room).max(4)));
+            // Size the button from the label it will show, so the gap stays one cell.
+            let cells = room.saturating_sub(2).clamp(2, SESSION_LABEL_MAX);
+            let label = fit_cells(&safe(name), cells);
+            buttons.insert(0, (Control::Sessions, label.width() as u16 + 2));
         }
         let mut right = self.area.right();
         let start = self.targets.len();
@@ -2003,7 +2005,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::Confirm(after, uncertain)) => {
                 if let Some(message) = &app.stream_confirmation {
-                    message.clone()
+                    match &app.tab_close {
+                        Some(batch) if batch.total > 1 && matches!(after, After::Close(_)) => {
+                            format!("Close {} of {}\n{message}", batch.position, batch.total)
+                        }
+                        _ => message.clone(),
+                    }
                 } else {
                     let verb = if matches!(after, After::Close(_) | After::CloseSession(_)) {
                         "Close"
@@ -3169,10 +3176,16 @@ mod tests {
         (layout, terminal.backend().buffer().clone())
     }
 
+    /// One screen row as text. A wide character's trailing cell is skipped.
     fn line(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
-        (0..buffer.area.width)
-            .map(|x| buffer[(x, y)].symbol())
-            .collect()
+        let mut text = String::new();
+        let mut x = 0;
+        while x < buffer.area.width {
+            let symbol = buffer[(x, y)].symbol();
+            text.push_str(symbol);
+            x += (symbol.width() as u16).max(1);
+        }
+        text
     }
 
     /// U1. The session button carries the name, truncates to keep 12 tab-strip
@@ -3186,6 +3199,10 @@ mod tests {
             (COMPACT, "Session 1", "[Sess…]"),
             (COMPACT, "Work", "[Work]"),
             (COMPACT, long, "[Quar…]"),
+            (COMPACT, "A", "[A]"),
+            (WIDE, "A", "[A]"),
+            // Wide characters truncate to whole graphemes; the button fits the label.
+            (Rect::new(0, 0, 41, 8), "界界界界界界界界界界", "[界界…]"),
         ] {
             let mut app = workspace(name, &["a.txt"]);
             let (layout, buffer) = draw(&mut app, area);
@@ -3193,7 +3210,7 @@ mod tests {
             let expected = format!("{label} [Tabs] [Menu] [Quit]");
             assert!(header.ends_with(&expected), "{name} at {area:?}: {header}");
             let button = layout.target_area(Control::Sessions).unwrap();
-            assert_eq!(button.width as usize, label.chars().count(), "{header}");
+            assert_eq!(button.width as usize, label.width(), "{header}");
             assert!(
                 button.x >= MIN_TAB_STRIP_WIDTH,
                 "tab strip keeps 12 cells: {header}"

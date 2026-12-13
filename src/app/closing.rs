@@ -643,6 +643,59 @@ mod tests {
         assert!(text.contains("2 scratches"), "{text}");
     }
 
+    /// U3. With no scratches, at the Discard All confirmation, and when
+    /// blocked, Cancel stays at the left and Confirm, red, at the right.
+    #[test]
+    fn close_dialog_other_stages_keep_cancel_left() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let session = Id::fresh().unwrap();
+        let blocked = Arc::new(CloseSummary {
+            blockers: vec!["Another window has unsaved work.".into()],
+            ..(*summary(session, 2, 0)).clone()
+        });
+        for (summary, stage, confirm) in [
+            (summary(session, 0, 0), Stage::Review, true),
+            (summary(session, 2, 0), Stage::ConfirmDiscard, true),
+            (blocked, Stage::Review, false),
+        ] {
+            let mut app = AppState::new();
+            app.modal = Some(Modal::CloseSession(Box::new(Dialog {
+                session,
+                label: "Work".into(),
+                summary: Some(summary),
+                stage,
+                note: None,
+                committing: false,
+            })));
+            app.focus = Some(Control::CloseCancel);
+            for area in [Rect::new(0, 0, 80, 24), COMPACT] {
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                let overlay = layout.overlay.unwrap();
+                let bottom = overlay.bottom() - 2;
+                assert_eq!(
+                    layout.target_area(Control::CloseCancel),
+                    Some(Rect::new(overlay.x + 1, bottom, 8, 1)),
+                    "{stage:?}"
+                );
+                assert_eq!(
+                    layout.target_area(Control::CloseConfirm),
+                    confirm.then(|| Rect::new(overlay.right() - 10, bottom, 9, 1)),
+                    "{stage:?}"
+                );
+                let mut terminal =
+                    Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &app, &layout))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+                if confirm {
+                    assert_eq!(buffer[(overlay.right() - 9, bottom)].fg, Color::Red);
+                }
+            }
+        }
+    }
+
     /// Q1. At 40×8 the peer and unsaved-file warnings stay visible in every consent stage.
     #[test]
     fn compact_close_dialog_keeps_warnings_visible() {

@@ -169,8 +169,12 @@ reachable.
   `Close 2 of 3 — notes.md`. **Cancel**, Escape
   or a failed save stops the batch. The tab being guarded and any later
   targets stay open, and their marks are kept. Tabs already closed stay
-  closed. When the batch stops, the Tabs pane returns with the stopped tab
-  highlighted and focus on **Close Tab(s)**. When every target has closed, the
+  closed. When Cancel or Escape stops the batch, the Tabs pane returns with the
+  stopped tab highlighted and focus on **Close Tab(s)**. When an error stops it
+  (a failed save, a persistence failure, a scratch conflict, or the editor
+  refusing a step as busy), the error is shown as for a single close and the
+  pane does not return. *Implementation amendment (2026-12-13, pending human
+  approval): this matches the existing single-tab close.* When every target has closed, the
   pane closes as a single close did before. Marks of closed tabs are removed.
 - A target that disappears during the batch (closed or moved by this or a
   peer window) is skipped.
@@ -183,7 +187,7 @@ reachable.
 | U2 | R2 colors and the shared row highlight in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
 | U3 | R3 spacing, alignment, order and focus order in each listed dialog at 80×24 and 40×8 | Unit layout tests |
 | U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear Selection visibility | Unit layout tests |
-| U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | Unit tests through the app and editor, and a PTY test |
+| U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | App unit tests with simulated guard replies, a runtime unit test for stopping a sequence, and a PTY test through the editor |
 
 Live checks S1, S4 and S7 below exercise the refined interface.
 
@@ -254,7 +258,7 @@ outstanding work here.
 Branch `stage/sessions_live_acceptance`, version `0.2.0-stage6.dev.1`, on this
 Linux container (Rust 1.100.0). `cargo fmt --check`, `cargo clippy --locked
 --all-targets -- -D warnings` and `cargo test --locked` passed (514 passed,
-18 ignored). CI and the live run are recorded below when done.
+18 ignored), and again after the review fixes (517 passed, 18 ignored). CI and the live run are recorded below when done.
 
 The unit tests were written with the implementation rather than before it,
 because the layout helpers they exercise did not exist yet. To show that the
@@ -274,6 +278,26 @@ isolated copy and each failed its intended assertion:
 | U3 | `sessions_buttons_are_right_aligned_colored_and_stable` at 80×24 and 40×8: exact positions, focus order, and stable slots when `default` hides Rename and Close. `chooser_and_name_dialog_put_dismissal_left`: Back and Cancel at the left, Move Here and OK at the right edge, green. `close_dialog_buttons_put_cancel_left`: Cancel left and first in focus, then Save Individually, Move All and Discard All; at 40×8 Save Individually wraps above. `compact_close_dialog_keeps_warnings_visible` still passes. |
 | U4 | `tabs_pane_layout_and_focus_order`: Select All on the top row, Clear Selection only while marked, checkboxes at the left, Back at the bottom left, the four actions right-aligned with full labels at 80×24, compact labels on the row above Back at 40×8 with one list row, and focus order Select All, Clear Selection, list, Back, Details, Switch, Move, Close. |
 | U5 | `close_tabs_runs_the_marked_batch_and_stops_on_cancel`: marked tabs close in tab order through `Guard(After::Close)`; the dirty tab prompts `Close 2 of 3 — t2.txt`; Cancel returns to Tabs with the stopped tab highlighted, the batch dropped and later marks kept. `close_tabs_skips_vanished_targets_and_defaults_to_the_highlight`: a target removed by a peer is skipped, the last close ends the batch, and with no marks only the highlighted tab closes. PTY `close_tabs_batch_stops_on_cancel_and_continues_on_discard`: Cancel at `Close 2 of 3` keeps `2 of 2 marked`; Discard at `Close 1 of 2` closes the rest; all three files keep their bytes. |
+
+Independent review under `REVIEW.md` covered `0c45034` against `ba06001`. It
+found no path that closes a tab without its guard or after Cancel or Escape,
+and checked layouts at widths 40 to 120 and heights 8 to 24 for overlapping or
+off-pane targets. Its findings were fixed:
+
+- A busy rejection inside the two-step batch sequence let the next guard run.
+  `Intent::Sequence` now stops at the first refused or quitting step
+  (`sequence_stops_at_the_first_rejected_or_quitting_step`).
+- A one-cell or wide-character session name left a two-cell header gap, part of
+  it clickable. The button is now sized from the label it shows (`[A]`,
+  `[界界…]` cases in `session_button_shows_and_fits_the_session_name`).
+- A live stream's confirmation inside a batch did not show progress. It now
+  starts with `Close N of M`, and Escape stops the batch like Cancel
+  (`close_tabs_escape_stops_and_stream_prompt_shows_progress`).
+- Errors that stop a batch do not bring back the Tabs pane. The spec now
+  records this as matching a single close.
+- Added the chooser row highlight and border, and the close dialog's
+  no-scratch, Discard All confirmation and blocked layouts
+  (`close_dialog_other_stages_keep_cancel_left`).
 
 Existing PTY tests were updated for the new labels (`[Move to another
 Session]`, `[Close Tab(s)]`, `Clear Selection`), positions, focus order and the

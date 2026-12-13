@@ -305,6 +305,8 @@ pub(crate) struct AppState {
     guard_return: Option<Modal>,
     /// Remaining work of a Tabs pane Close Tab(s) request.
     pub(crate) tab_close: Option<TabCloseBatch>,
+    /// Counts editor actions refused as busy, so a sequence can stop at one.
+    pub(crate) editor_rejections: u64,
     quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
     /// The coordinator's close plan that guarded steps continue.
     close_plan: Option<u64>,
@@ -374,6 +376,7 @@ impl AppState {
             guard_focus: None,
             guard_return: None,
             tab_close: None,
+            editor_rejections: 0,
             quit_remaining: None,
             close_plan: None,
             close_progress: None,

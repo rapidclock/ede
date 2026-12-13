@@ -478,6 +478,18 @@ mod tests {
             assert_eq!((here.right(), here.y), (overlay.right() - 1, bottom));
             assert_eq!(buffer[(here.x + 1, bottom)].fg, Color::Green);
             assert_eq!(
+                buffer[(overlay.x, overlay.y)].fg,
+                Color::Blue,
+                "chooser border"
+            );
+            let row = layout.target_area(Control::SessionList).unwrap();
+            let cell = &buffer[(row.right() - 1, row.y)];
+            assert_eq!(
+                (cell.bg, cell.fg),
+                (Color::Cyan, Color::Black),
+                "chooser row bar"
+            );
+            assert_eq!(
                 layout.next(Some(Control::TabListBack), false),
                 Some(Control::MoveHere)
             );

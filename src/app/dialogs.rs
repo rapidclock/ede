@@ -902,6 +902,45 @@ mod tests {
         ));
     }
 
+    /// U5. Escape at a batch prompt stops the batch like Cancel, and a live
+    /// stream's confirmation also shows the batch progress.
+    #[test]
+    fn close_tabs_escape_stops_and_stream_prompt_shows_progress() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(40, After::Close(TabId(1)));
+        assert!(
+            app.event(Event::StreamGuard(
+                40,
+                After::Close(TabId(1)),
+                "Discard the live stream?".into()
+            ))
+            .is_none()
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Close 1 of 2"), "{screen}");
+        assert!(screen.contains("Discard the live stream?"), "{screen}");
+        app.command(Command::Cancel, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+        assert!(app.tab_close.is_none());
+        assert!(app.marked_tabs.contains(&TabId(1)) && app.marked_tabs.contains(&TabId(2)));
+    }
+
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]
     fn picker_edits_selection_and_reopening_revoke_deferred_work() {
