@@ -777,3 +777,35 @@ and for the intended destination's cyan highlight after Down before
 submitting the move. The original passed 48 local stress attempts, so the
 specific timing of the CI failure remains unconfirmed. The revised check
 passed alone and on all 48 runs with up to 16 concurrent copies.
+
+Additional native observations after the first table:
+
+- S2 on both platforms, the Recovery pane listed Scratch 65 through Scratch
+  75. The overflow counts and visible headings together accounted for 64
+  attached tabs. On macOS, opening the first attached row displayed
+  `B filler 01`, and startup had restored `B filler 36` as active.
+- S3 on both platforms, two windows edited the same absolute named file.
+  The source saved `source base mac\n` or `source base guest\n`. The peer
+  retained its dirty `peer base …` tab, showed the save conflict, and opened
+  the source bytes in a separate **Open Saved Version** tab.
+- S4 and S6 on `cdf7274` behavior in both terminals, a peer moved a scratch
+  while the source displayed the guarded Save As picker. The source submitted
+  a fresh output path after the move. The picker closed without creating the
+  file, and a fresh window attached to `default` still showed the empty
+  scratch. On macOS, native checkbox clicks marked a named file and a
+  scratch, and the mixed move left the remaining named tabs in the source.
+  An outside click dismissed Tabs and did not change the caret column.
+- S5 on both platforms, Save Individually closed the session and wrote the
+  exact scratch text without a trailing newline. Escape from the Move All
+  chooser returned to the close dialog with the scratch still present. A
+  second attempt moved the scratch, closed the session and showed the
+  original scratch text in `default`.
+- S7 on macOS, clicks on the two rule rows kept the caret on column 1. A
+  drag began in the editor, the wheel scrolled, and **Menu → Settings**
+  opened the Recovery settings page. Find & Replace for `lazy` showed
+  matches on successive lines. The macOS wheel also moved the tab strip in
+  both directions without changing the active document.
+
+The full locked suite on macOS at `8c0cc50` passed with 539 tests and 17
+ignored. The additional observations narrow the pending live checks. The
+complete S1–S7 acceptance matrix remains open.
