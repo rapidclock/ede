@@ -591,7 +591,7 @@ Cause of the `close_tabs_batch_stops_on_cancel_and_continues_on_discard`
 failures: the test, added in this stage, waits for `Ready` and then presses
 F8. Startup still loads the later files in the background after `Ready`. The
 loading tab shows a read-only preview with its text, and typing into it is
-ignored, as it has been since Stage 04 (`App::ready`). The test typed
+ignored, as it has been since 001 Stage 04 (`App::ready`, `fb5b8c2`). The test typed
 `edited ` as soon as the preview showed `two.txt`, and the editor dropped the
 first characters (`ited two.txt`) or all of them. A temporary trace at the
 drop site recorded `loading=true`, no document, and tab 2 for every dropped
@@ -623,3 +623,21 @@ copy is kept for each platform run.
 
 On `0.2.0-stage6.dev.7` on macOS, fmt, Clippy and the full suite passed
 (530 passed, 17 ignored; Linux runs three more tests).
+
+Independent review under `REVIEW.md` covered `c4d6517` against `3e017ba` and
+found no defect in the change. It confirmed the cause: a loading tab draws its
+preview, and `App::ready` gates typing the same way on `main`. It also
+confirmed the wait. The caret is drawn only when the tab is not loading and
+no action is pending, which also means no switch is pending. Once the preview
+row has matched, the rest of that frame hides the caret, so a caret at the
+document start can only come from a loaded `two.txt` frame. It found no other
+new or changed test that types right after switching into a loading tab. It
+did find that the test binary under `target/` was older than its source
+according to cargo's timestamps: it still panicked at the pre-change line
+(7198) and failed 13 of 48 parallel runs. A fresh build in a separate target
+failed 0 of 48. After the test file was touched and the repository build
+refreshed, 48 parallel runs failed 0, and the full suite passed again (530
+passed, 0 failed, 17 ignored). The review also noted the same race in
+`cancel_quit_preserves_tabs_after_earlier_discard_choice`, a test unchanged
+since `main`. It types after F8 once the strip shows `second.txt`, which can
+still be a loading preview. That is left as a separate follow-up.
