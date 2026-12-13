@@ -1103,6 +1103,16 @@ impl AppState {
     }
     /// Remember which tab's asynchronous outcome can resolve a guard.
     pub fn expect_guard_for(&mut self, sequence: u64, after: After) {
+        // A batch still waiting on its final removal is over once another
+        // guard starts, so that guard cannot inherit its return to Tabs.
+        if self
+            .tab_close
+            .as_ref()
+            .is_some_and(|batch| batch.removing.is_some())
+        {
+            self.tab_close = None;
+            self.guard_return = None;
+        }
         self.expect_guard(sequence);
         self.guard_after = Some(after);
     }

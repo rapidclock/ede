@@ -565,3 +565,15 @@ each with a test that failed first:
 | The Tabs highlight misses the checkbox | The bar was drawn over the label area only | The highlight style extends over the checkbox and gap. `buttons_borders_and_highlights_use_role_colors` |
 
 After these fixes, fmt, Clippy and the full suite passed (532 passed, 18 ignored).
+
+The reviewer's check of `31de706` confirmed six of the fixes, rerunning its
+strip fuzz with the strict heading-column check: 6525 cases, no failures. It
+found that a close started from the workspace while a batch was still
+waiting on its final removal inherited the batch's return to Tabs, on Cancel
+or on an error. Starting any other guard now ends the lingering batch
+(`workspace_close_after_a_batch_does_not_reopen_tabs`, which failed first).
+It also noted that the same "Save on a vanished tab never answers" gap
+applied to quitting a tab and closing a session. `save_for_guard` now answers
+any guarded target that is gone, matching how `check_guard` treats a missing
+target; `save_guard_for_a_vanished_tab_proceeds` covers all three.
+fmt, Clippy and the full suite passed (533 passed, 18 ignored).

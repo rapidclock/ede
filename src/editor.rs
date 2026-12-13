@@ -3337,9 +3337,9 @@ mod tests {
             Ok(Event::Guard(3, After::Quit, false))
         ));
     }
-    /// Saving a close target that has already gone (closed or moved by a
-    /// peer) has nothing to save, so the close proceeds instead of leaving
-    /// the guard waiting for a save that never starts.
+    /// Saving a guarded target that has already gone (closed or moved by a
+    /// peer) has nothing to save, so the close or quit proceeds instead of
+    /// waiting for a save that never starts.
     #[test]
     fn save_guard_for_a_vanished_tab_proceeds() {
         let mut worker = coordinator(OpenOptions::default());
@@ -3347,16 +3347,17 @@ mod tests {
         worker.events = sender;
         worker.active_sequence = 5;
         let gone = TabId(999);
-        worker
-            .action(Action::SaveGuard(After::Close(gone), None))
-            .unwrap();
-        assert!(
-            matches!(
-                events.try_recv(),
-                Ok(Event::Proceed(5, After::Close(id))) if id == gone
-            ),
-            "the guard is answered"
-        );
+        for after in [
+            After::Close(gone),
+            After::QuitTab(gone),
+            After::CloseSession(gone),
+        ] {
+            worker.action(Action::SaveGuard(after, None)).unwrap();
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Proceed(5, answered)) if answered == after),
+                "{after:?} is answered"
+            );
+        }
     }
     /// Reversing at EOF must move up even when preceding layouts were skipped.
     #[test]

@@ -1137,6 +1137,38 @@ mod tests {
         assert!(app.modal.is_none());
     }
 
+    /// U5. A close started from the workspace while a batch waits on its
+    /// final removal does not inherit the batch's return to Tabs.
+    #[test]
+    fn workspace_close_after_a_batch_does_not_reopen_tabs() {
+        for fail in [false, true] {
+            let (mut app, layout) = tabs_app();
+            app.marked_tabs.insert(TabId(2));
+            press_close(&mut app, &layout);
+            app.expect_guard_for(120, After::Close(TabId(2)));
+            app.event(Event::Proceed(120, After::Close(TabId(2))));
+            // Before the removal shows, the workspace closes tab 3.
+            app.expect_guard_for(121, After::Close(TabId(3)));
+            if fail {
+                app.event(Event::PersistenceFailed(
+                    TabId(3),
+                    After::Close(TabId(3)),
+                    "recovery store unavailable".into(),
+                ));
+            } else {
+                app.event(Event::Guard(121, After::Close(TabId(3)), true));
+            }
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            app.command(Command::Cancel, &layout);
+            assert!(
+                !matches!(app.modal, Some(Modal::Tabs(_))),
+                "fail={fail}: {:?}",
+                app.modal
+            );
+        }
+    }
+
     /// U5. At 40×8 the batch progress and a long stream name share one line,
     /// so the destructive warning stays fully visible.
     #[test]
