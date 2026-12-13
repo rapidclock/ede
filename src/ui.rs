@@ -3532,6 +3532,71 @@ mod tests {
         assert!(line(&buffer, 0).contains(" 4›"), "{}", line(&buffer, 0));
     }
 
+    /// U6. A scroll position does not return after switching away and back,
+    /// a heading click with nothing hidden pins nothing, and a focused
+    /// arrow that disappears hands focus to the nearest heading.
+    #[test]
+    fn tab_strip_scroll_is_forgotten_and_keeps_keyboard_focus() {
+        let mut app = long_tabs();
+        for _ in 0..5 {
+            let (layout, _) = draw(&mut app, WIDE);
+            pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        }
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(layout.target_area(Control::Tab(TabId(6))).is_none());
+        app.screen.tab = Some(TabId(3));
+        draw(&mut app, WIDE);
+        app.screen.tab = Some(TabId(6));
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(
+            layout.target_area(Control::Tab(TabId(6))).is_some(),
+            "{:?}",
+            layout.tab_scroll
+        );
+
+        // Everything fits: a heading click and a wheel notch pin nothing,
+        // so a narrower window still shows the active tab.
+        let wide = Rect::new(0, 0, 160, 24);
+        let mut app = workspace(
+            "Work",
+            &[
+                "f-1.txt", "f-2.txt", "f-3.txt", "f-4.txt", "f-5.txt", "f-6.txt",
+            ],
+        );
+        let (layout, _) = draw(&mut app, wide);
+        pointer(&mut app, &layout, MouseEventKind::ScrollDown, 2);
+        click(&mut app, &layout, Control::Tab(TabId(6)));
+        app.screen.tab = Some(TabId(6));
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 50, 24));
+        assert!(
+            layout.target_area(Control::Tab(TabId(6))).is_some(),
+            "{:?}",
+            layout.tab_scroll
+        );
+
+        // Enter on `‹1` scrolls to the start; focus moves to the first heading.
+        let mut app = long_tabs();
+        for _ in 0..3 {
+            let (layout, _) = draw(&mut app, WIDE);
+            pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        }
+        let (layout, _) = draw(&mut app, WIDE);
+        app.focus = Some(Control::TabStripPrev);
+        app.input(crate::input::Input::Command(Command::Activate), &layout);
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::TabStripPrev));
+        assert_eq!(app.focus, Some(Control::Tab(TabId(1))));
+        // Enter on the right arrow at the end moves focus to the last heading.
+        for _ in 0..4 {
+            let (layout, _) = draw(&mut app, WIDE);
+            app.focus = Some(Control::TabStripNext);
+            app.input(crate::input::Input::Command(Command::Activate), &layout);
+        }
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::TabStripNext));
+        assert_eq!(app.focus, Some(Control::Tab(TabId(6))));
+    }
+
     /// U1. The session button carries the name, truncates to keep 12 tab-strip
     /// cells, and the header buttons are separated by inert one-cell gaps.
     #[test]

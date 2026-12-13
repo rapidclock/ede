@@ -1085,6 +1085,45 @@ mod tests {
             }
         }
 
+        // A named file's save conflict: Keep Editing and Escape return;
+        // Open Saved Version continues its own flow.
+        for (choice, back) in [
+            (Some(Control::KeepEditing), true),
+            (None, true),
+            (Some(Control::OpenSavedVersion), false),
+        ] {
+            let (mut app, layout) = tabs_app();
+            press_close(&mut app, &layout);
+            app.expect_guard_for(90, After::Close(TabId(1)));
+            app.event(Event::Guard(90, After::Close(TabId(1)), true));
+            let conflict = crate::editor::NamedConflict::sample(TabId(1));
+            app.event(Event::Saved(
+                TabId(1),
+                crate::editor::SaveResult::Conflict(conflict),
+                "changed on disk".into(),
+            ));
+            assert!(matches!(app.modal, Some(Modal::SaveConflict(..))));
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            match choice {
+                Some(control) => {
+                    app.focus = Some(control);
+                    app.command(Command::Activate, &layout);
+                }
+                None => {
+                    app.command(Command::Cancel, &layout);
+                }
+            }
+            assert_eq!(
+                matches!(app.modal, Some(Modal::Tabs(_))),
+                back,
+                "{choice:?}"
+            );
+            if back {
+                assert_back_in_tabs(&app, TabId(1), &[]);
+            }
+        }
+
         let mut app = AppState::new();
         app.event(Event::Failure("open failed".into()));
         app.command(Command::Cancel, &layout);

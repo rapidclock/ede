@@ -210,8 +210,14 @@ to 24 cells and dropped tabs that did not fit.
   strip never scrolls past the point where the last tab is visible.
 - By default the strip ends with the active tab, as before. Switching to a
   different tab (by any means) returns the strip to that default, so the
-  active tab is visible. Scrolling does not change the active tab.
+  active tab is visible, and switching back later does not restore an older
+  scroll position. Scrolling does not change the active tab. Clicking a
+  visible heading switches without moving the strip while tabs are hidden;
+  when every tab fits, nothing is remembered, so a narrower window still
+  follows the active tab.
 - The arrows are focusable in visual order and activate with Enter or Space.
+  When a focused arrow disappears because the strip reached that end, focus
+  moves to the heading at that end.
 - When the strip is too narrow for an arrow and a heading of at least three
   cells, the arrows are omitted and the active heading is shown truncated.
 
@@ -411,3 +417,33 @@ After the human's decision to add **Back** to the Sessions pane and label
 
 Removing the rule that leaves Back out fails
 `sessions_back_yields_the_last_list_row` at its Back assertion.
+
+### Review of the tab strip and error return
+
+Independent review under `REVIEW.md` covered `78fb59a` against `828e39b`. It
+ran a randomized geometry check of the strip (widths 40 to 196, 1 to 64 tabs,
+labels of 1 to 34 cells including wide characters, scrolling both ways) with
+no panic, overlap, out-of-strip target or bound violation, and found no stale
+error-return path. Its findings:
+
+- A scroll position came back after switching to another tab and back, which
+  could hide the active tab. The position is now forgotten as soon as another
+  tab becomes active, except while a switch started from the strip is pending.
+- A heading click or wheel notch with every tab visible remembered a position,
+  so a narrower window could hide the active tab. Nothing is remembered now
+  unless tabs are hidden.
+- Keyboard focus left the strip when Enter on an arrow scrolled it to the end
+  and the arrow disappeared. Focus now moves to the heading at that end.
+- When the editor refuses the removal step of a batch as busy, dismissing the
+  error highlights the tab the batch would guard next rather than the one
+  still waiting for removal. Both stay marked, so Close Tab(s) retries them.
+  Accepted as recorded in R4.
+- Test gaps for the named-file save conflict and Escape on a conflict were
+  filled.
+
+`tab_strip_scroll_is_forgotten_and_keeps_keyboard_focus` covers the first
+three; removing the forgetting, pinning without hidden tabs, or the focus
+handoff each fails it. `busy_refusal_in_a_batch_returns_to_tabs_and_other_errors_do_not`
+now also covers a save conflict: Keep Editing and Escape return to Tabs, and
+Open Saved Version does not. After these fixes, fmt, Clippy and the full
+suite passed (525 passed, 18 ignored).

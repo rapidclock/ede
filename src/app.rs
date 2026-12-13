@@ -105,12 +105,16 @@ pub(crate) struct TabCloseBatch {
 }
 /// Where the user scrolled the tab strip to.
 ///
-/// The position applies only while `active` is still the active tab, so a
-/// switch made elsewhere returns the strip to show the new active tab.
+/// The position applies while `active` is the active tab, and while a switch
+/// requested from the strip is still pending (`from` is active). Any other
+/// active tab forgets it, so a switch made elsewhere returns the strip to
+/// show the new active tab, and switching back does not restore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TabStrip {
-    /// The active tab when the strip was scrolled or a heading was clicked.
+    /// The active tab the position belongs to.
     active: Option<TabId>,
+    /// The active tab when a heading was clicked, until the switch lands.
+    from: Option<TabId>,
     /// The first visible tab.
     first: TabId,
 }
@@ -621,6 +625,7 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        self.settle_tab_strip();
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
@@ -807,6 +812,7 @@ impl AppState {
             }
         }
         self.screen = screen;
+        self.settle_tab_strip();
         self.sync_find_focus();
         self.pending = pending;
         self.dirty = true;
@@ -1133,21 +1139,46 @@ impl AppState {
     /// the active tab is unchanged and the first tab is still open.
     pub(crate) fn strip_first(&self) -> Option<TabId> {
         self.tab_strip
-            .filter(|strip| strip.active == self.screen.tab)
+            .filter(|strip| self.screen.tab == strip.active || self.screen.tab == strip.from)
             .map(|strip| strip.first)
             .filter(|first| self.screen.tabs.iter().any(|tab| tab.id == *first))
     }
 
+    /// Forget a strip position whose tab is no longer active, and finish a
+    /// pending heading switch once it lands.
+    fn settle_tab_strip(&mut self) {
+        let active = self.screen.tab;
+        match &mut self.tab_strip {
+            Some(strip) if strip.active == active => strip.from = active,
+            Some(strip) if strip.from == active => {}
+            _ => self.tab_strip = None,
+        }
+    }
+
     /// Shift the tab strip by `step` tabs, within the window the layout allows.
+    ///
+    /// A focused arrow that disappears at either end hands focus to the
+    /// heading beside it, so keyboard users stay in the strip.
     fn scroll_tab_strip(&mut self, step: isize, layout: &LayoutSnapshot) {
         let Some(scroll) = layout.tab_scroll else {
             return;
         };
+        if scroll.last_start == 0 {
+            return;
+        }
         let start = scroll
             .start
             .saturating_add_signed(step)
             .min(scroll.last_start);
         self.pin_tab_strip(start, self.screen.tab);
+        let edge = match self.focus {
+            Some(Control::TabStripPrev) if start == 0 => self.screen.tabs.first(),
+            Some(Control::TabStripNext) if start == scroll.last_start => self.screen.tabs.last(),
+            _ => None,
+        };
+        if let Some(tab) = edge {
+            self.focus = Some(Control::Tab(tab.id));
+        }
     }
 
     /// Keep the strip starting at tab index `start` while `active` is active.
@@ -1155,6 +1186,7 @@ impl AppState {
         if let Some(tab) = self.screen.tabs.get(start) {
             self.tab_strip = Some(TabStrip {
                 active,
+                from: self.screen.tab,
                 first: tab.id,
             });
             self.dirty = true;
@@ -1162,8 +1194,13 @@ impl AppState {
     }
 
     /// Switch to a heading chosen in the strip without moving the strip.
+    ///
+    /// Nothing is pinned when every tab fits, so a later, narrower window
+    /// still follows the active tab.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
-        if let Some(scroll) = layout.tab_scroll {
+        if let Some(scroll) = layout.tab_scroll
+            && (scroll.start > 0 || scroll.end < scroll.total)
+        {
             self.pin_tab_strip(scroll.start, Some(tab));
         }
         self.tab_change(Action::Switch(tab))
