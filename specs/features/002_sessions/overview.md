@@ -480,10 +480,19 @@ workflow. Each was reproduced by a new test that failed before its fix.
   scratch that Save As converts counts now. Regression
   `save_individually_progress_skips_a_guarded_named_file`.
 
+An independent review of that fix found that a scratch refreshing to a
+peer's checkpoint was offered while it still showed its old text, so every
+save from that picker was refused. The picker now waits until the current
+row has loaded, and binds to that text. Regressions
+`save_individually_offers_a_refreshing_scratch_after_it_loads` and, for the
+local revision check that no test covered,
+`save_individually_refuses_a_local_edit_while_the_save_is_queued`.
+
 In an isolated copy, each deliberate break failed its intended assertion:
-disabling the recheck, the admission recheck alone, the checkpoint follow,
-the in-flight reload or the offer-only count. With only the picker-time
-recheck disabled, the admission recheck still stopped both reproductions.
-On Linux x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the
-locked test suite passed (555 passed, 18 ignored). These fixes were not
+disabling the recheck, the admission recheck alone, the local revision
+check, the checkpoint follow, the wait for a refreshing scratch, the
+in-flight reload or the offer-only count. With only the picker-time recheck
+disabled, the admission recheck still stopped both reproductions. On Linux
+x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the locked
+test suite passed (557 passed, 18 ignored). These fixes were not
 rerun natively on macOS or Ubuntu.

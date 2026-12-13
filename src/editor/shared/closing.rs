@@ -463,7 +463,7 @@ impl Coordinator {
         }
     }
 
-    /// Ask for a path once the scratch's document has loaded.
+    /// Ask for a path once the scratch's document has loaded its current row.
     fn offer_close_save(&mut self, plan: u64) -> Result<(), Error> {
         let Some(current) = self.close_plan().filter(|current| current.id == plan) else {
             return Ok(());
@@ -475,7 +475,24 @@ impl Coordinator {
         let Some(state) = self.state(tab) else {
             return Err(Error::Closed);
         };
-        if state.screen.document.is_none() || state.screen.loading {
+        let attached = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab && entry.scope == Some(current.survey.session.id))
+            .and_then(|entry| entry.shared.as_ref())
+            .filter(|attached| attached.is_scratch())
+            .ok_or_else(|| io::Error::other("Session changed. Review Close again."))?;
+        if attached.conflicted {
+            return Err(io::Error::other(
+                "A scratch has a conflict with another window. Resolve it, then Close again.",
+            )
+            .into());
+        }
+        // A scratch refreshing to a peer's checkpoint still shows its old
+        // text. Offer it once the text the user will save is on screen.
+        let at = attached.authority();
+        let refreshing = attached.loaded != Some(at);
+        if state.screen.document.is_none() || state.screen.loading || refreshing {
             if state.attention {
                 return Err(io::Error::other(format!(
                     "A scratch cannot be loaded: {}. Choose Discard All or Move All instead.",
@@ -486,14 +503,6 @@ impl Coordinator {
             return Ok(());
         }
         let revision = state.info.as_ref().map(|info| info.revision);
-        let at = self
-            .tabs
-            .iter()
-            .find(|entry| entry.id == tab && entry.scope == Some(current.survey.session.id))
-            .and_then(|entry| entry.shared.as_ref())
-            .filter(|attached| attached.is_scratch())
-            .map(AttachedTab::authority)
-            .ok_or_else(|| io::Error::other("Session changed. Review Close again."))?;
         let current = self.close_plan_mut(plan)?;
         current.waiting = None;
         current.offer = Some(CloseOffer { tab, at, revision });
@@ -2575,5 +2584,128 @@ mod tests {
             "the moved row stays a scratch"
         );
         assert_eq!(fs::read(&named).unwrap(), b"edited named");
+    }
+
+    /// A scratch that is refreshing to a peer's checkpoint when Save
+    /// Individually reaches it is offered once the new text has loaded, and
+    /// that text is saved.
+    #[test]
+    fn save_individually_offers_a_refreshing_scratch_after_it_loads() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        own_checkpoint(&mut local);
+        let tab = local.tab.screen.tab.unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        settle(&mut peer, |peer| {
+            !peer.tab.screen.loading && peer.tab.screen.document.is_some()
+        });
+        let summary = survey(&mut local, &inbox, target);
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        own_checkpoint(&mut peer);
+        // Observe the checkpoint without letting the refresh finish.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .is_some_and(|attached| attached.loaded == Some(attached.authority()))
+        {
+            assert!(Instant::now() < deadline, "the checkpoint was not observed");
+            local.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!local.tab.screen.loading, "the old text stays visible");
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let offered = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(offered, tab);
+        assert_eq!(
+            contents(&mut local),
+            "basepeer ",
+            "the picker shows the new text"
+        );
+
+        let path = root.path().join("refreshed.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| match event {
+            Event::Guard(_, After::CloseSession(id), false) if id == tab => Some(()),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"basepeer ");
+    }
+
+    /// A local edit made while the picker's save waits in the queue stops it.
+    #[test]
+    fn save_individually_refuses_a_local_edit_while_the_save_is_queued() {
+        use crate::editor::tests::SaveGate;
+
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let gate = SaveGate::pause_publication();
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        own_checkpoint(&mut local);
+        local.attach_session(None).unwrap();
+        let named = root.path().join("named.txt");
+        fs::write(&named, b"named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        let path = root.path().join("queued.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        assert!(local.queued_for(tab), "the save waits behind the held save");
+        assert_eq!(local.tab.screen.tab, Some(tab));
+        local.action(Action::Insert("late ".into())).unwrap();
+
+        gate.release();
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Review Close again"), "{error}");
+        assert!(!path.exists(), "no file is created");
+        assert!(catalog_scratch(&local, target), "the row stays a scratch");
     }
 }
