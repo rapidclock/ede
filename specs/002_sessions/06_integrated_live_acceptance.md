@@ -720,3 +720,8 @@ remove it. The close must advance without creating a file, discarding the
 scratch, or removing it from the destination. The same rule applies if the
 peer moves the scratch before the source presses Discard or before the final
 removal runs. Validation pending.
+
+Re-review of the first fix reproduced a second queued-save failure. After
+a cancelled guard, a peer can move the scratch away and back before a new
+close. The stale queued save must not prevent the new guard from showing
+Save As.

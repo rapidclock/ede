@@ -517,13 +517,16 @@ impl Coordinator {
     }
 
     pub(super) fn tab_has_membership(&self, id: TabId, at: TabAuthority) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.id == id
-                && tab
-                    .shared
-                    .as_ref()
-                    .is_some_and(|attached| TabAuthority::from(&attached.row) == at)
-        })
+        self.tab_membership(id) == Some(at)
+    }
+
+    /// Identify the currently loaded shared row independently of any guard.
+    pub(super) fn tab_membership(&self, id: TabId) -> Option<TabAuthority> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
     }
 
     /// Pin a scratch descriptor before sending it to the independent document-open worker.

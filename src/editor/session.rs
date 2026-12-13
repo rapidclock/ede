@@ -1151,6 +1151,15 @@ impl Coordinator {
         if self.skip_departed_close(after, self.active_sequence) {
             return Ok(());
         }
+        // A cancelled close may have left a save queued for an old
+        // membership. It cannot satisfy this guard or suppress its picker.
+        let membership = self.tab_membership(id);
+        self.saves.retain(|save| {
+            save.tab != id
+                || save
+                    .close_membership
+                    .is_none_or(|(_, at)| Some(at) == membership)
+        });
         let Some(state) = self.state(id) else {
             // A guarded target that is already gone has nothing left to
             // save here; answer the guard so the close, a batch or a quit

@@ -557,4 +557,63 @@ mod tests {
         .unwrap();
         peer.finish_move(request).unwrap();
     }
+
+    /// An obsolete queued save must not suppress the new guard's picker.
+    #[test]
+    fn retrying_close_after_peer_move_offers_fresh_save_as() {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let gate = SaveGate::pause_publication();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let named = root.path().join("named");
+        std::fs::write(&named, "named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        let copy = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(copy.clone())))
+            .unwrap();
+        assert!(local.queued_for(id));
+        local.action(Action::CancelGuard).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        local.active_sequence = 10;
+        local.action(Action::Guard(after)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Guard(10, _, true))));
+        local.active_sequence = 11;
+        local.action(Action::SaveGuard(after, None)).unwrap();
+        gate.release();
+        saved(&mut local);
+        assert!(!copy.exists());
+        assert!(events.try_iter().any(|event| matches!(event, Event::NeedGuardSaveAs(11, target, tab) if target == after && tab == id)));
+    }
 }
