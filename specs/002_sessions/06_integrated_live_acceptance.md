@@ -80,28 +80,47 @@ label text is colored by role:
 | Role | Color | Buttons |
 | --- | --- | --- |
 | Header | Blue, cyan, magenta, red | Session button, **Tabs**, **Menu**, **Quit** respectively |
-| Go ahead | Green | Sessions **Switch**, **New**, **Move Here**; Tabs **Switch** |
+| Go ahead | Green | Sessions **Switch**, **Move Here**, name dialog **OK**; Tabs **Switch** |
+| Create | Cyan | Sessions **New** |
 | Transfer | Yellow | Tabs **Move to another Session** |
-| Destructive | Red | Sessions **Close**; Tabs **Close Tab(s)** |
-| Neutral | Default foreground | **Rename**, **Details**, **Select All**, **Clear**, **Back**, paging |
+| Destructive | Red | Sessions **Close**; close dialog **Discard All** and **Confirm**; Tabs **Close Tab(s)** |
+| Neutral | Default foreground | **Rename**, **Details**, **Select All**, **Clear Selection**, **Back**, **Cancel**, **Save Individually**, **Move All**, paging |
 
 The Sessions pane (including the move and Move All destination chooser) draws
 its border and title in blue. The Tabs pane draws its border and title in
 cyan. Other panes keep their current colors. Color is never the only cue: the
 label and focus markers stay unchanged.
 
-### R3 — Sessions pane spacing
+### R3 — Sessions dialogs: spacing and alignment
 
-Sessions pane buttons are separated by one blank cell: `[Switch] [New]
-[Rename] [Close]`, `[Move Here] [Back]`, and `[Prev] [Next]`. All available
-buttons stay on one row at 40×8 (31 cells within the 34-cell interior).
-Availability rules are unchanged.
+Buttons are separated by one blank cell. The Sessions pane, the destination
+chooser, the session name dialog, the close dialog and its Discard All
+confirmation share the Tabs pane's alignment (R4): the dismiss button
+(**Back** or **Cancel**) sits at the left edge of the bottom row, and the other
+buttons are right-aligned in the order below. If a group does not fit beside
+the dismiss button, it wraps right-aligned onto the row above. Paging
+(**Prev**, **Next**) stays on its own row, left-aligned.
+
+| Dialog | Left | Right-aligned, left to right |
+| --- | --- | --- |
+| Sessions | — | **New**, **Rename**, **Switch**, **Close** |
+| Destination chooser (Move, Move All) | **Back** | **Move Here** |
+| New or Rename session | **Cancel** | **OK** |
+| Close session, with scratches | **Cancel** | **Save Individually**, **Move All**, **Discard All** |
+| Close session, no scratches, or Discard All confirmation | **Cancel** | **Confirm** |
+| Close session, blocked | **Cancel** | — |
+
+Focus traversal follows the visual order. Initial focus and availability rules
+are unchanged: the list in Sessions and the chooser, the field in the name
+dialog, and **Cancel** in the close dialogs. At 40×8 the Sessions buttons fit
+on one row (31 of 34 interior cells), and every close dialog choice remains
+reachable.
 
 ### R4 — Tabs pane layout and batch close
 
-- The first interior row holds **Select All** and **Clear**, left-aligned,
-  separated by one cell. They act only on the checkboxes. **Clear** is shown
-  only while at least one tab is marked.
+- The first interior row holds **Select All** and **Clear Selection**,
+  left-aligned, separated by one cell. They act only on the checkboxes.
+  **Clear Selection** is shown only while at least one tab is marked.
 - Each list row shows its checkbox on the left, then the active-tab marker and
   label: `[x] > a.txt *`. Clicking the checkbox toggles the mark. Clicking the
   label highlights the row, and double-clicking it switches. Space toggles the
@@ -109,7 +128,7 @@ Availability rules are unchanged.
 - The bottom row places **Back** at the left edge. The other buttons are
   right-aligned, in this order from left to right: **Details**, **Switch**,
   **Move to another Session**, **Close Tab(s)**. Focus traversal follows the
-  same visual order: Select All, Clear, list, Back, Details, Switch, Move,
+  same visual order: Select All, Clear Selection, list, Back, Details, Switch, Move,
   Close.
 - If the full labels do not fit on one row, **Move to another Session** and
   **Close Tab(s)** use the compact labels **Move** and **Close**. If they still
@@ -139,8 +158,8 @@ Availability rules are unchanged.
 | --- | --- | --- |
 | U1 | R1 header geometry at 80×24 and 40×8: label, truncation, gap cells, order, hit targets, and the Sessions pane opening from the button by click and keyboard | Unit layout tests and a PTY screen check |
 | U2 | R2 colors in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
-| U3 | R3 Sessions spacing and single-row fit at 40×8 | Unit layout test |
-| U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear visibility | Unit layout tests |
+| U3 | R3 spacing, alignment, order and focus order in each listed dialog at 80×24 and 40×8 | Unit layout tests |
+| U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear Selection visibility | Unit layout tests |
 | U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | Unit tests through the app and editor, and a PTY test |
 
 Live checks S1, S4 and S7 below exercise the refined interface.
