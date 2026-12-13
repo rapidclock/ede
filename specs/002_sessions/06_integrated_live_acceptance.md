@@ -1,7 +1,8 @@
 # 06 — Integrated live acceptance
 
 Final stage version `0.2.0-stage6`. Depends on [stages 01–05](overview.md#stages).
-Implementation branch `stage/sessions_live_acceptance` when authorized.
+Implementation branch `stage/sessions_live_acceptance`, started from
+`feat/sessions` at `ba06001` (`0.2.0-stage5`).
 
 ## Outcome
 
@@ -10,6 +11,10 @@ revision running in native terminals on the macOS host and Ubuntu 26.10 in the
 local UTM guest. The record covers native mouse and keyboard input, two-window
 behavior, durability, and the header layout. The public README describes the
 resulting behavior and commands as a self-contained usage guide.
+
+This stage also refines the header, the Sessions pane and the Tabs pane
+([R1–R4](#workspace-and-pane-refinements)) before the live run, so the
+acceptance evidence covers the final interface.
 
 ## Environments and fixtures
 
@@ -39,6 +44,105 @@ resulting behavior and commands as a self-contained usage guide.
   and report any remaining blocker with the affected scenario. PTY assertions
   supplement the live checks and use their own evidence entries.
 
+## Workspace and pane refinements
+
+*Amendment requested and approved by the human (2026-12-13). Implement before
+the live run.* These requirements supersede the header button and session-name
+placement in [Stage 01](01_workspace_layout.md) and
+[Stage 02](02_session_lifecycle_and_restoration.md), and the Tabs pane button
+set and labels in [Stage 04](04_move_tabs_between_sessions.md). Everything not
+named here keeps its earlier behavior.
+
+### R1 — Compact header
+
+- The Sessions button shows the active session's name followed by a down
+  arrow, for example `[Session 1 ▾]` or `[Work ▾]`. There is no separate
+  `Sessions` button or session-name text. Activating the button by click,
+  Enter or Space opens the existing Sessions pane, not a dropdown. The button
+  keeps its focus position before **Tabs**.
+- Header buttons are separated by one blank cell at every width. Order:
+  session button, **Tabs**, **Menu**, **Quit**.
+- The name is shown in full up to 20 cells. A longer name, or one that would
+  leave the tab strip fewer than 12 cells, is truncated with `…` before the
+  arrow. The truncated label keeps at least one name cell, as in `[W… ▾]`.
+  Control characters render as in the Sessions pane. The Sessions pane
+  continues to show the full name and marks the active session with `>`.
+- While no session is attached (startup, fallback in progress) the session
+  button is absent, as the Sessions button was before.
+- Rendering, focus traversal and hit targets use the same geometry. A click on
+  the gap cells between buttons does nothing.
+
+### R2 — Button color coding
+
+Buttons keep the `[Label]` form and the `>Label<` plus bold focus form. The
+label text is colored by role:
+
+| Role | Color | Buttons |
+| --- | --- | --- |
+| Header | Blue, cyan, magenta, red | Session button, **Tabs**, **Menu**, **Quit** respectively |
+| Go ahead | Green | Sessions **Switch**, **New**, **Move Here**; Tabs **Switch** |
+| Transfer | Yellow | Tabs **Move to another Session** |
+| Destructive | Red | Sessions **Close**; Tabs **Close Tab(s)** |
+| Neutral | Default foreground | **Rename**, **Details**, **Select All**, **Clear**, **Back**, paging |
+
+The Sessions pane (including the move and Move All destination chooser) draws
+its border and title in blue. The Tabs pane draws its border and title in
+cyan. Other panes keep their current colors. Color is never the only cue: the
+label and focus markers stay unchanged.
+
+### R3 — Sessions pane spacing
+
+Sessions pane buttons are separated by one blank cell: `[Switch] [New]
+[Rename] [Close]`, `[Move Here] [Back]`, and `[Prev] [Next]`. All available
+buttons stay on one row at 40×8 (31 cells within the 34-cell interior).
+Availability rules are unchanged.
+
+### R4 — Tabs pane layout and batch close
+
+- The first interior row holds **Select All** and **Clear**, left-aligned,
+  separated by one cell. They act only on the checkboxes. **Clear** is shown
+  only while at least one tab is marked.
+- Each list row shows its checkbox on the left, then the active-tab marker and
+  label: `[x] > a.txt *`. Clicking the checkbox toggles the mark. Clicking the
+  label highlights the row, and double-clicking it switches. Space toggles the
+  highlighted row's mark. The bottom border shows `N of M marked`.
+- The bottom row places **Back** at the left edge. The other buttons are
+  right-aligned, in this order from left to right: **Details**, **Switch**,
+  **Move to another Session**, **Close Tab(s)**. Focus traversal follows the
+  same visual order: Select All, Clear, list, Back, Details, Switch, Move,
+  Close.
+- If the full labels do not fit on one row, **Move to another Session** and
+  **Close Tab(s)** use the compact labels **Move** and **Close**. If they still
+  do not fit, the right-aligned group wraps onto a second row above, and
+  **Back** stays on the bottom row. At 40×8 the pane shows the selection row,
+  at least one list row and at most two button rows.
+- **Details** and **Switch** act on the highlighted row. **Move to another
+  Session** and **Close Tab(s)** act on the marked tabs, or on the highlighted
+  tab when none are marked. The old **Close Selected Tab** button is removed.
+  The `close_selected_tab` command activates **Close Tab(s)**.
+- Batch close processes its targets in tab order. Each target runs the existing
+  single-tab close: a tab that closes without a prompt today closes
+  immediately, and a tab that prompts today (unsaved named file, live stream,
+  and so on) shows the same Save, Discard and Cancel or stream confirmation. **Cancel**, Escape
+  or a failed save stops the batch. The tab being guarded and any later
+  targets stay open, and their marks are kept. Tabs already closed stay
+  closed. After the batch finishes or stops, the Tabs pane returns with the
+  nearest surviving row highlighted. Marks of closed tabs are removed.
+- A target that disappears during the batch (closed or moved by this or a
+  peer window) is skipped.
+
+### Acceptance
+
+| Check | Requirement | Evidence |
+| --- | --- | --- |
+| U1 | R1 header geometry at 80×24 and 40×8: label, truncation, gap cells, order, hit targets, and the Sessions pane opening from the button by click and keyboard | Unit layout tests and a PTY screen check |
+| U2 | R2 colors in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
+| U3 | R3 Sessions spacing and single-row fit at 40×8 | Unit layout test |
+| U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear visibility | Unit layout tests |
+| U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | Unit tests through the app and editor, and a PTY test |
+
+Live checks S1, S4 and S7 below exercise the refined interface.
+
 ## Live scenarios
 
 Run S1–S7 on **both** platforms. Where a control offers both input paths, use
@@ -47,13 +151,13 @@ validation record so another person can reproduce the checks.
 
 | Check | Required observations on each platform |
 | --- | --- |
-| S1 — Browse and manage sessions | Open Sessions using its button and keyboard route. Create unnamed and custom-named sessions and rename or clear a name. Check distinct numbers, max-plus-one including highest-number reuse, reserved `default`, and active session marking. Switch by Enter and double-click. Verify independent tab lists and compact controls at 40×8. |
+| S1 — Browse and manage sessions | Open Sessions using the session button (R1) and keyboard route. Create unnamed and custom-named sessions and rename or clear a name. Check distinct numbers, max-plus-one including highest-number reuse, reserved `default`, and active session marking. Switch by Enter and double-click. Verify independent tab lists, the session name in the header button and its truncation, button spacing and colors (R2, R3), and compact controls at 40×8. |
 | S2 — Launch and restore | Open a legacy fixture and verify one `default` with the expected text, order, empty scratch, and overflow. Start plain `ede`, file arguments, piped or redirected stdin, and Follow; check routing, stream state, and EOF scratch adoption. Quit and relaunch with several sessions. Compare the session list, tab order, retained text, saved files and initial focus with the expected state. |
 | S3 — Share and quit independently | Use two windows in one session with different tabs, carets, selections and viewport positions. Publish a named save and a scratch checkpoint while the peer is clean. Edit the same file and scratch in both windows and preserve both versions through the conflict actions, including **Open Saved Version**. Check shared membership, quit one window and continue in the other, then reopen after the last window quits. |
-| S4 — Move tabs | Move one scratch, one named tab with unsaved edits, and a mixed batch using the mouse checkboxes and Select All. Repeat using Space and the keyboard actions. Check off-screen marks, chooser cancellation, order, current edits, Undo, normal Save in the destination, and post-relaunch membership. Reject duplicate-path and capacity failures without partial moves. |
+| S4 — Move tabs | Move one scratch, one named tab with unsaved edits, and a mixed batch using the mouse checkboxes and Select All. Repeat using Space and the keyboard actions. Check off-screen marks, chooser cancellation, order, current edits, Undo, normal Save in the destination, and post-relaunch membership. Reject duplicate-path and capacity failures without partial moves. Verify the R4 layout, then close a marked batch containing a clean and a dirty tab: Cancel at the dirty tab keeps it and later tabs marked, and Discard continues. |
 | S5 — Close a session | Run Discard All, individual saves, and Move All on fresh fixtures. Check bytes, dirty named-file guards, recovery overflow, and quitting separately from session close. Cancel each route and cancel individual saving after a successful save. Use two windows to verify warning, cancel, confirmed fallback to `default`, and protection of unsaved peer work. |
 | S6 — Pane dismissal and activation | Click outside applicable panes and show that the gesture stops there. Exercise explicit cancellation of destructive confirmations and guarded Save As. Confirm complete double-click activation of current rows, reject stale clicks after scrolling or resizing, and descend into a directory and choose a file in the picker. |
-| S7 — Header and rules | At a normal size and 40×8, verify tab headings and close controls share the row with **Sessions**, **Tabs**, **Menu**, **Quit** above the rule. Inspect subtle vertical spacing around both dividers, full-width status text, Settings through Menu, and inert clicks on the rule rows. Edit, drag, scroll, resize, and use Find and Find & Replace with working caret and pointer mapping. |
+| S7 — Header and rules | At a normal size and 40×8, verify tab headings and close controls share the row with the session button, **Tabs**, **Menu**, **Quit** above the rule, with one-cell gaps and the R2 colors. Inspect subtle vertical spacing around both dividers, full-width status text, Settings through Menu, and inert clicks on the rule rows. Edit, drag, scroll, resize, and use Find and Find & Replace with working caret and pointer mapping. |
 
 ## Regression and handoff
 
@@ -66,8 +170,10 @@ validation record so another person can reproduce the checks.
 - Obtain independent review under [REVIEW.md](../../REVIEW.md), covering the
   integrated diff, destructive and concurrent paths, and the validation
   evidence. Resolve findings and have material fixes reviewed again.
-- After review and explicit human approval, finalize the Stage 06 PR at
-  `0.2.0-stage6`. Record `Cargo.toml`, the `ede` entry in `Cargo.lock`, and the
+- The human chose (2026-12-13) to keep the branch on
+  `0.2.0-stage6.dev.N` until the live checks pass in a local session.
+  After review, the live run and explicit human approval, finalize the Stage 06
+  PR at `0.2.0-stage6`. Record `Cargo.toml`, the `ede` entry in `Cargo.lock`, and the
   version reported by `ede --version` before merging it into `feat/sessions`.
   Record the exact accepted build commit on both platforms. If finalizing only
   the version changes the tested commit, verify the version and smoke-test
@@ -98,3 +204,7 @@ outstanding work here.
 | S5 | Pending | Pending |
 | S6 | Pending | Pending |
 | S7 | Pending | Pending |
+
+| Check | Result |
+| --- | --- |
+| U1–U5 | Pending |
