@@ -220,6 +220,9 @@ to 24 cells and dropped tabs that did not fit.
   moves to the heading at that end.
 - When the strip is too narrow for an arrow and a heading of at least three
   cells, the arrows are omitted and the active heading is shown truncated.
+  This is decided once for the strip's width, allowing two-digit counts on
+  both sides (11 cells with the slot), so arrows never come and go, and the
+  headings never move, while scrolling.
 - *Decision (human, 2026-12-13).* A divider separates the strip, arrows
   included, from the header buttons: `│` and a blank cell before the session
   button (amended: the blank before the divider was dropped, so the right
@@ -532,3 +535,15 @@ the leading divider when every tab fits. Checks:
   a divider between tabs from the last heading's own.
 
 fmt, Clippy and the full suite passed (528 passed, 18 ignored).
+
+The reviewer's recheck of `e2e8ea0` reran its geometry fuzz for the divider
+layout (11,745 cases; no overlap, no `││`, dividers on both sides of every
+heading, right arrow ending at the header divider). It found that on the
+narrowest strips (10 cells, with a long session name and many tabs) the
+arrows were dropped only while a count had two digits, so scrolling moved the
+headings between columns 2 and 5 and the counts vanished when most needed.
+The decision is now made once per strip width for two-digit counts. The
+assertion added to `tab_strip_divider_and_steady_left_slot` scrolls 13 long
+tabs at 40 to 42 columns with a long session name and requires a single
+heading column and arrow state; it failed before the fix.
+After the fix, fmt, Clippy and the full suite passed (528 passed, 18 ignored).

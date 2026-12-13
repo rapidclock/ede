@@ -42,6 +42,10 @@ const MIN_TAB_LABEL: u16 = 16;
 /// Cells reserved at the strip's left edge while tabs are hidden: `‹`, two
 /// digits (the tab limit is 64) and the first heading's left divider.
 const LEFT_ARROW_SLOT: u16 = 4;
+/// Widest right arrow: two digits and `›`.
+const MAX_ARROW: u16 = 3;
+/// Fewest heading cells (label and `×`) worth keeping arrows for.
+const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
@@ -1323,9 +1327,18 @@ impl LayoutSnapshot {
         self.add(Control::TabDivider, Rect::new(area.right(), area.y, 1, 1));
         let total = tabs.len();
         let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
-        // While any tab is hidden, the left arrow keeps a fixed slot.
-        let slot = strip_window(area.width, &natural, 0, false).end < total;
-        let fit = |start: usize| strip_window(area.width, &natural, start, slot);
+        // While any tab is hidden, the left arrow keeps a fixed slot. Whether
+        // the arrows fit is decided once, for two-digit counts on both sides,
+        // so the headings never jump as a count gains a digit.
+        let overflow = strip_window(area.width, &natural, 0, Arrows::Plain).end < total;
+        let arrows = if !overflow {
+            Arrows::Plain
+        } else if area.width >= LEFT_ARROW_SLOT + 1 + MAX_ARROW + MIN_ARROWED_HEADING {
+            Arrows::Slot
+        } else {
+            Arrows::None
+        };
+        let fit = |start: usize| strip_window(area.width, &natural, start, arrows);
         let active = tabs
             .iter()
             .position(|t| Some(t.id) == app.screen.tab)
@@ -1740,6 +1753,18 @@ fn strip_text(tab: &TabSummary, cells: u16) -> String {
     )
 }
 
+/// How a tab strip marks hidden tabs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Arrows {
+    /// Every tab fits, or is measured as if it might: arrows only for
+    /// hidden sides, no slot.
+    Plain,
+    /// Tabs are hidden and the arrows fit at any count: a fixed left slot.
+    Slot,
+    /// Tabs are hidden but the strip is too narrow for arrows.
+    None,
+}
+
 /// The headings a tab strip shows from one start, and their label widths.
 #[derive(Debug, Default)]
 struct StripWindow {
@@ -1773,9 +1798,8 @@ fn arrow_width(hidden: usize) -> u16 {
 /// so the headings keep their column while scrolling. Each heading is its
 /// label, its `×` and a right divider; the last right divider may fall on
 /// the header divider. The right arrow sits directly before the header
-/// divider. At least one heading is always shown. When an arrow would leave
-/// it fewer than three cells, the arrows and the slot are dropped.
-fn strip_window(width: u16, natural: &[u16], start: usize, slot: bool) -> StripWindow {
+/// divider. At least one heading is always shown.
+fn strip_window(width: u16, natural: &[u16], start: usize, arrows: Arrows) -> StripWindow {
     let total = natural.len();
     let least = |index: usize| natural[index].min(MIN_TAB_LABEL);
     // Cells outside the headings' labels and close targets.
@@ -1784,9 +1808,16 @@ fn strip_window(width: u16, natural: &[u16], start: usize, slot: bool) -> StripW
         left + count as u16 + next - u16::from(next == 0)
     };
     let arrows = |end: usize| {
-        let prev = arrow_width(start);
-        let next = arrow_width(total - end);
-        let left = if slot { LEFT_ARROW_SLOT } else { 1 };
+        let (prev, next) = if arrows == Arrows::None {
+            (0, 0)
+        } else {
+            (arrow_width(start), arrow_width(total - end))
+        };
+        let left = if arrows == Arrows::Slot {
+            LEFT_ARROW_SLOT
+        } else {
+            1
+        };
         (prev, next, left, frame(left, next, end - start))
     };
     let needed = |end: usize| -> u16 {
@@ -1797,14 +1828,9 @@ fn strip_window(width: u16, natural: &[u16], start: usize, slot: bool) -> StripW
         .find(|&end| needed(end) <= width)
         .unwrap_or(start + 1);
     let count = end - start;
-    let (mut prev, mut next, mut left, reserved) = arrows(end);
+    let (prev, next, left, reserved) = arrows(end);
     // Labels and close targets share what the dividers and arrows leave.
-    let mut room = width.saturating_sub(reserved);
-    if room < 3 {
-        (prev, next, left) = (0, 0, 1);
-        room = width.saturating_sub(frame(left, next, count));
-    }
-    let mut free = room.saturating_sub(count as u16);
+    let mut free = width.saturating_sub(reserved).saturating_sub(count as u16);
     let mut labels: Vec<u16> = (start..end).map(|index| least(index).min(free)).collect();
     free -= labels.iter().sum::<u16>().min(free);
     while free > 0 {
@@ -3609,6 +3635,31 @@ mod tests {
                     assert_eq!(next.right(), divider, "{width}: {header}");
                 }
             }
+        }
+
+        // On the narrowest strips the arrows are kept or dropped for the
+        // whole scroll, so the heading column never jumps as a count gains
+        // a digit.
+        for width in [40, 41, 42] {
+            let labels: Vec<String> = (1..=13)
+                .map(|n| format!("quarterly-release-planning-{n}.txt"))
+                .collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let mut app = workspace("a-very-long-session-name-here", &labels);
+            app.screen.tab = Some(TabId(1));
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..14 {
+                let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+                let scroll = layout.tab_scroll.unwrap();
+                let first = app.screen.tabs[scroll.start].id;
+                seen.insert((
+                    layout.target_area(Control::Tab(first)).unwrap().x,
+                    layout.contains(Control::TabStripNext)
+                        || layout.contains(Control::TabStripPrev),
+                ));
+                pointer(&mut app, &layout, MouseEventKind::ScrollDown, 1);
+            }
+            assert_eq!(seen.len(), 1, "{width}: {seen:?}");
         }
 
         // Two-digit counts fit the same slot.
