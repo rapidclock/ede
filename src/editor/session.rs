@@ -1145,6 +1145,11 @@ impl Coordinator {
             return Ok(());
         };
         let Some(state) = self.state(id) else {
+            // A close target that is already gone has nothing left to save
+            // here; answer the guard so the close, or a batch, continues.
+            if matches!(after, After::Close(_)) {
+                self.event(Event::Proceed(self.active_sequence, after));
+            }
             return Ok(());
         };
         if state.capability == crate::search::Capability::ReadOnly {

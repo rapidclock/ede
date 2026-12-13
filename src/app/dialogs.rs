@@ -609,6 +609,7 @@ impl AppState {
             remaining: targets,
             position: 1,
             total,
+            removing: None,
         });
         self.guard_return = Some(Modal::Tabs(Some(first)));
         self.capture = None;
@@ -885,6 +886,12 @@ mod tests {
             app.event(Event::Proceed(21, After::Close(TabId(3)))),
             Some(Intent::Editor(Action::RemoveTab(TabId(3))))
         ));
+        // The batch waits only for its final removal to land.
+        let batch = app.tab_close.as_ref().unwrap();
+        assert_eq!(batch.removing, Some(TabId(3)));
+        let mut screen = app.screen.clone();
+        screen.tabs = screen.tabs[..1].into();
+        app.update(screen, false);
         assert!(app.tab_close.is_none());
 
         let (mut app, layout) = tabs_app();
@@ -1128,6 +1135,70 @@ mod tests {
         app.event(Event::Failure("open failed".into()));
         app.command(Command::Cancel, &layout);
         assert!(app.modal.is_none());
+    }
+
+    /// U5. At 40×8 the batch progress and a long stream name share one line,
+    /// so the destructive warning stays fully visible.
+    #[test]
+    fn compact_stream_prompt_keeps_its_warning() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(110, After::Close(TabId(1)));
+        app.event(Event::StreamGuard(
+            110,
+            After::Close(TabId(1)),
+            "build-output-from-the-nightly-pipeline.log\n\
+             Stop capture and discard retained stream history?"
+                .into(),
+        ));
+        let area = Rect::new(0, 0, 40, 8);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for words in ["Close 1 of 2", "Stop capture", "discard", "history?"] {
+            assert!(screen.contains(words), "{words}: {screen}");
+        }
+    }
+
+    /// U5. When the last removal fails, dismissing the error still returns
+    /// to Tabs; once the removal lands, a later error does not.
+    #[test]
+    fn failed_final_removal_returns_to_tabs() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.insert(TabId(2));
+        press_close(&mut app, &layout);
+        app.expect_guard_for(100, After::Close(TabId(2)));
+        assert!(matches!(
+            app.event(Event::Proceed(100, After::Close(TabId(2)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(2))))
+        ));
+        app.event(Event::Failure("recovery checkpoint in progress".into()));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(2), &[TabId(2)]);
+
+        let (mut app, layout) = tabs_app();
+        press_close(&mut app, &layout);
+        app.expect_guard_for(101, After::Close(TabId(1)));
+        app.event(Event::Proceed(101, After::Close(TabId(1))));
+        let mut screen = app.screen.clone();
+        screen.tabs = screen.tabs[1..].into();
+        screen.tab = Some(TabId(2));
+        app.update(screen, false);
+        app.event(Event::Failure("open failed".into()));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
     /// Each intent that changes the selected target invalidates older in-flight replies.

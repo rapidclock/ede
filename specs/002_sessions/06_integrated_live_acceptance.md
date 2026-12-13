@@ -547,3 +547,21 @@ assertion added to `tab_strip_divider_and_steady_left_slot` scrolls 13 long
 tabs at 40 to 42 columns with a long session name and requires a single
 heading column and arrow state; it failed before the fix.
 After the fix, fmt, Clippy and the full suite passed (528 passed, 18 ignored).
+
+### External review findings (`ea8dac9`)
+
+The human forwarded seven findings from another AI review and asked for each
+to be checked before fixing. All seven were confirmed in the code and fixed,
+each with a test that failed first:
+
+| Finding | Confirmed cause | Fix and test |
+| --- | --- | --- |
+| Batch close stalls when a peer removes a scratch while its prompt is open and Save is pressed | `save_for_guard` returned without any event for a vanished tab (single close had the same gap). Cancel still worked, but the batch silently stopped | A close target that is gone answers the guard with `Proceed`, and the batch continues and skips it. `save_guard_for_a_vanished_tab_proceeds`. Proceeding before the tab check fails 4 existing tests, so the save path stays guarded |
+| A failed final removal loses the return to Tabs | `proceed` dropped the batch before requesting the last removal | The batch lingers, holding the last target, until a screen shows that tab gone. `failed_final_removal_returns_to_tabs`, including that a later error after the removal does not open Tabs |
+| The stream warning can be hidden at 40×8 | The `Close N of M` line plus a long source name used all three text rows | Progress and source share one line, truncated to the dialog width. `compact_stream_prompt_keeps_its_warning` |
+| Space does not activate the session button or arrows | Space reaches the app as text and was ignored on header controls | Space on a focused workspace control (header buttons, strip arrows and headings, welcome actions) acts like Enter. `space_activates_header_and_strip_controls`, through the real key mapping |
+| Clicking B then A quickly loses the A click | The early return for the active heading compared with the screen, which still showed A | The strip always sends its switch and marks it as its own, so it keeps its position; a refused one is dropped at the next screen. `tab_strip_pins_end_with_their_switch` |
+| A wide window keeps an obsolete scroll position | The position survived layouts where every tab fit | It is forgotten once every tab fits. Same test |
+| The Tabs highlight misses the checkbox | The bar was drawn over the label area only | The highlight style extends over the checkbox and gap. `buttons_borders_and_highlights_use_role_colors` |
+
+After these fixes, fmt, Clippy and the full suite passed (532 passed, 18 ignored).

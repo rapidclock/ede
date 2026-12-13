@@ -102,6 +102,10 @@ pub(crate) struct TabCloseBatch {
     pub(crate) position: usize,
     /// Number of tabs the batch started with.
     pub(crate) total: usize,
+    /// The last target, once its removal was requested. The batch lingers
+    /// until a screen shows the tab gone, so an error from the removal
+    /// still returns to Tabs.
+    pub(crate) removing: Option<TabId>,
 }
 /// Where the user scrolled the tab strip to.
 ///
@@ -119,6 +123,9 @@ pub(crate) struct TabStrip {
     from: Option<TabId>,
     /// The editor sequence of the heading's switch, once submitted.
     switch: Option<u64>,
+    /// A heading's switch was requested and not yet submitted, so the next
+    /// submitted switch is the strip's own.
+    requested: bool,
     /// The first visible tab.
     first: TabId,
 }
@@ -630,6 +637,15 @@ impl AppState {
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
         self.settle_tab_strip(None);
+        // Once every tab fits, a scroll position means nothing; keeping it
+        // would hide the active tab again after the window narrows.
+        if layout
+            .tab_scroll
+            .is_some_and(|scroll| scroll.last_start == 0)
+            && self.tab_strip.is_some_and(|strip| !strip.requested)
+        {
+            self.tab_strip = None;
+        }
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
@@ -817,6 +833,14 @@ impl AppState {
         }
         let acknowledged = screen.acknowledged;
         self.screen = screen;
+        if self.tab_close.as_ref().is_some_and(|batch| {
+            batch
+                .removing
+                .is_some_and(|tab| !self.screen.tabs.iter().any(|t| t.id == tab))
+        }) {
+            self.tab_close = None;
+            self.guard_return = None;
+        }
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
@@ -1092,7 +1116,11 @@ impl AppState {
             After::QuitTab(_) => self.next_quit_tab(),
             After::CloseSession(_) => self.close_step(),
             After::Close(tab) => {
-                let batch = self.tab_close.take();
+                // A batch already waiting on its final removal is finished.
+                let batch = self
+                    .tab_close
+                    .take()
+                    .filter(|batch| batch.removing.is_none());
                 self.abort_guard();
                 self.guard_return = None;
                 let remove = Intent::Editor(Action::RemoveTab(tab));
@@ -1103,6 +1131,9 @@ impl AppState {
                 let next = std::iter::from_fn(|| batch.remaining.pop_front())
                     .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
                 let Some(next) = next else {
+                    batch.removing = Some(tab);
+                    self.tab_close = Some(batch);
+                    self.guard_return = Some(Modal::Tabs(Some(tab)));
                     return Some(remove);
                 };
                 batch.position = batch.total - batch.remaining.len();
@@ -1158,6 +1189,10 @@ impl AppState {
     fn settle_tab_strip(&mut self, acknowledged: Option<u64>) {
         let active = self.screen.tab;
         match &mut self.tab_strip {
+            // A requested switch reaches the editor before the next screen;
+            // one still requested then was refused.
+            Some(strip) if strip.requested && acknowledged.is_none() => {}
+            Some(strip) if strip.requested => self.tab_strip = None,
             Some(strip) if strip.active == active => {
                 strip.from = active;
                 strip.switch = None;
@@ -1180,6 +1215,7 @@ impl AppState {
             active: Some(to),
             from: Some(from),
             switch: None,
+            requested: true,
             first: to,
         });
     }
@@ -1190,7 +1226,8 @@ impl AppState {
     /// editor handles it; any other switch forgets the position at once.
     pub(crate) fn tab_switch_submitted(&mut self, sequence: u64) {
         match &mut self.tab_strip {
-            Some(strip) if strip.active != strip.from && strip.switch.is_none() => {
+            Some(strip) if strip.requested => {
+                strip.requested = false;
                 strip.switch = Some(sequence);
             }
             _ => self.tab_strip = None,
@@ -1230,6 +1267,7 @@ impl AppState {
                 active,
                 from: self.screen.tab,
                 switch: None,
+                requested: false,
                 first: tab.id,
             });
             self.dirty = true;
@@ -1239,18 +1277,17 @@ impl AppState {
     /// Switch to a heading chosen in the strip without moving the strip.
     ///
     /// Nothing is pinned when every tab fits, so a later, narrower window
-    /// still follows the active tab. The active tab's own heading sends no
-    /// switch, which would otherwise forget a scrolled position.
+    /// still follows the active tab. The switch is always sent, even to the
+    /// tab shown as active, because an earlier switch may still be pending;
+    /// it is marked as the strip's own so it keeps the position.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
-        if self.screen.tab == Some(tab) {
-            // Already active: nothing to switch, and the strip stays put.
-            self.tab_change(Action::Switch(tab));
-            return None;
-        }
         if let Some(scroll) = layout.tab_scroll
             && (scroll.start > 0 || scroll.end < scroll.total)
         {
             self.pin_tab_strip(scroll.start, Some(tab));
+            if let Some(strip) = &mut self.tab_strip {
+                strip.requested = true;
+            }
         }
         self.tab_change(Action::Switch(tab))
     }
@@ -1416,6 +1453,28 @@ impl AppState {
                 {
                     self.toggle_mark(id);
                     return None;
+                }
+                // Space activates a focused workspace control, like Enter.
+                if text == " "
+                    && self.modal.is_none()
+                    && !self.help
+                    && matches!(
+                        self.focus,
+                        Some(
+                            Control::Sessions
+                                | Control::Tabs
+                                | Control::Menu
+                                | Control::Quit
+                                | Control::TabStripPrev
+                                | Control::TabStripNext
+                                | Control::Tab(_)
+                                | Control::TabClose(_)
+                                | Control::WelcomeOpen
+                                | Control::WelcomeNew
+                        )
+                    )
+                {
+                    return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
                     self.edit_field(FieldEdit::Text(text));

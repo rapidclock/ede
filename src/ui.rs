@@ -2220,12 +2220,16 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::Confirm(after, uncertain)) => {
                 if let Some(message) = &app.stream_confirmation {
-                    match &app.tab_close {
+                    // The source, with any batch progress, takes one line so
+                    // the warning below it stays visible at 40×8.
+                    let (source, warning) = message.split_once('\n').unwrap_or((message, ""));
+                    let source = match &app.tab_close {
                         Some(batch) if batch.total > 1 && matches!(after, After::Close(_)) => {
-                            format!("Close {} of {}\n{message}", batch.position, batch.total)
+                            format!("Close {} of {} — {source}", batch.position, batch.total)
                         }
-                        _ => message.clone(),
-                    }
+                        _ => source.to_owned(),
+                    };
+                    format!("{}\n{warning}", fit_cells(&source, inner.width))
                 } else {
                     let verb = if matches!(after, After::Close(_) | After::CloseSession(_)) {
                         "Close"
@@ -2666,6 +2670,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Style::default()
             };
             frame.render_widget(Paragraph::new(label).style(style), target.area);
+            // The Tabs bar spans the whole row, checkbox and gap included.
+            if let (true, Control::TabListRow(id)) = (focused, target.control)
+                && let Some(mark) = layout.target_area(Control::TabMark(id))
+            {
+                frame.buffer_mut().set_style(
+                    Rect::new(mark.x, target.area.y, target.area.x - mark.x, 1),
+                    HIGHLIGHT_STYLE,
+                );
+            }
             continue;
         }
         if matches!(
@@ -3369,7 +3382,8 @@ fn paint_syntax(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::After;
+    use crate::app::Intent;
+    use crate::editor::{Action, After};
     use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -3743,6 +3757,35 @@ mod tests {
         assert_eq!(app.focus, Some(Control::Tab(TabId(6))));
     }
 
+    /// U1, U6. Space activates a focused header button or strip control,
+    /// like Enter, through the real key mapping.
+    #[test]
+    fn space_activates_header_and_strip_controls() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let space =
+            || crate::input::Input::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let mut app = long_tabs();
+        let (layout, _) = draw(&mut app, WIDE);
+        app.focus = Some(Control::TabStripPrev);
+        assert!(app.input(space(), &layout).is_none());
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(layout.tab_scroll.unwrap().start, 3, "the strip scrolled");
+
+        app.focus = Some(Control::Tabs);
+        app.input(space(), &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(_))), "{:?}", app.modal);
+
+        let mut app = long_tabs();
+        let (layout, _) = draw(&mut app, WIDE);
+        app.focus = Some(Control::Sessions);
+        app.input(space(), &layout);
+        assert!(
+            matches!(app.modal, Some(Modal::Sessions(_))),
+            "{:?}",
+            app.modal
+        );
+    }
+
     /// U6. A heading switch keeps the strip only until the editor has
     /// handled it: a refused or no-op switch forgets the position, and any
     /// other switch request forgets a scroll even if the editor's screens
@@ -3791,7 +3834,8 @@ mod tests {
         let (layout, _) = draw(&mut app, WIDE);
         assert_eq!(layout.tab_scroll.unwrap().start, 3);
 
-        // Clicking the active heading in a scrolled strip changes nothing.
+        // Clicking the active heading in a scrolled strip keeps the strip:
+        // the switch it sends is the strip's own.
         let mut app = long_tabs();
         app.screen.tab = Some(TabId(5));
         let (layout, _) = draw(&mut app, WIDE);
@@ -3799,11 +3843,12 @@ mod tests {
         let (layout, _) = draw(&mut app, WIDE);
         let start = layout.tab_scroll.unwrap().start;
         let x = layout.target_area(Control::Tab(TabId(5))).unwrap().x;
+        let mut intents = Vec::new();
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
         ] {
-            let intent = app.input(
+            intents.push(app.input(
                 crate::input::Input::Pointer(crossterm::event::MouseEvent {
                     kind,
                     column: x,
@@ -3811,12 +3856,62 @@ mod tests {
                     modifiers: crossterm::event::KeyModifiers::NONE,
                 }),
                 &layout,
-            );
-            assert!(intent.is_none(), "no switch to the active tab");
+            ));
         }
+        assert!(matches!(
+            intents.as_slice(),
+            [None, Some(Intent::Editor(Action::Switch(TabId(5))))]
+        ));
+        app.tab_switch_submitted(20);
         screen(&mut app, 5, 20);
         let (layout, _) = draw(&mut app, WIDE);
         assert_eq!(layout.tab_scroll.unwrap().start, start);
+
+        // Clicking B and then A before B lands sends both switches, so A,
+        // the last click, wins.
+        let mut app = long_tabs();
+        app.screen.tab = Some(TabId(5));
+        let (layout, _) = draw(&mut app, WIDE);
+        let switch_to = |app: &mut AppState, tab: u64| {
+            let x = layout.target_area(Control::Tab(TabId(tab))).unwrap().x;
+            let mut last = None;
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                last = app.input(
+                    crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                        kind,
+                        column: x,
+                        row: 0,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    }),
+                    &layout,
+                );
+            }
+            last
+        };
+        assert!(matches!(
+            switch_to(&mut app, 4),
+            Some(Intent::Editor(Action::Switch(TabId(4))))
+        ));
+        app.tab_switch_submitted(30);
+        assert!(matches!(
+            switch_to(&mut app, 5),
+            Some(Intent::Editor(Action::Switch(TabId(5))))
+        ));
+
+        // A window wide enough for every tab forgets the scroll, so
+        // narrowing again shows the active tab.
+        let mut app = long_tabs();
+        for _ in 0..5 {
+            let (layout, _) = draw(&mut app, WIDE);
+            pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        }
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 260, 24));
+        assert_eq!(layout.tab_scroll.unwrap().last_start, 0, "every tab fits");
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(layout.target_area(Control::Tab(TabId(6))).is_some());
 
         // A switch requested elsewhere forgets a scroll at once, so a quick
         // away-and-back that the screens never show cannot restore it.
@@ -3953,6 +4048,11 @@ mod tests {
             (Color::Cyan, Color::Black),
             "full-width bar"
         );
+        // The bar also covers the checkbox and the gap before the label.
+        let mark = layout.target_area(Control::TabMark(TabId(2))).unwrap();
+        for x in mark.x..row.x {
+            assert_eq!(buffer[(x, row.y)].bg, Color::Cyan, "cell {x}");
+        }
         let other = layout.target_area(Control::TabListRow(TabId(1))).unwrap();
         assert_eq!(buffer[(other.x + 2, other.y)].bg, Color::Reset);
         assert!(line(&buffer, overlay.bottom() - 1).contains(" 1 of 2 marked "));
