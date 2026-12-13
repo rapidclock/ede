@@ -1825,4 +1825,155 @@ mod tests {
         assert!(error.contains("cannot be prepared"), "{error}");
         assert_eq!(sessions(&other).len(), 2, "the session stays open");
     }
+
+    /// Poll `local` until `done` holds, failing after ten seconds.
+    fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(local) {
+            assert!(Instant::now() < deadline, "the window did not settle");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Visit `target`, then park it by switching to `default`.
+    fn park(peer: &mut Coordinator, target: Id) {
+        peer.attach_session(Some(target)).unwrap();
+        settle(peer, |peer| !peer.tab.screen.loading);
+        peer.attach_session(None).unwrap();
+        assert!(peer.shared.as_ref().unwrap().focus.contains_key(&target));
+    }
+
+    /// Close `target` from `local`, which is not viewing it.
+    fn close_elsewhere(local: &mut Coordinator, inbox: &Receiver<Event>, choice: CloseChoice) {
+        let target = sessions(local)
+            .into_iter()
+            .find(|session| session.ordinal == 1)
+            .unwrap()
+            .id;
+        let summary = survey(local, inbox, target);
+        assert_eq!(summary.viewers, 0, "a parked session has no viewer");
+        local.close_command(CloseCommand::Choose(summary.plan, choice));
+        assert!(closed(local, inbox).is_ok());
+    }
+
+    /// Quit finishes when another window closed a parked session after this
+    /// window's last observation, so no refresh could release it first.
+    #[test]
+    fn quit_skips_a_parked_session_closed_after_the_last_observation() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.attach_session(None).unwrap();
+        let (mut peer, peer_inbox) = window(&options, false);
+        park(&mut peer, target);
+        // Hold back the peer's background observation so Quit meets the close first.
+        let shared = peer.shared.as_mut().unwrap();
+        shared.observation = None;
+        shared.due = Instant::now() + Duration::from_secs(3600);
+
+        close_elsewhere(&mut local, &inbox, CloseChoice::Close);
+        peer.action(Action::FinishQuit).unwrap();
+        let sequence = peer.active_sequence;
+        wait(&mut peer, &peer_inbox, |event| {
+            matches!(event, Event::QuitReady(ready) if ready == sequence).then_some(())
+        });
+        assert!(peer.quit_ready);
+        assert!(!peer.shared.as_ref().unwrap().focus.contains_key(&target));
+    }
+
+    /// A window releases the tabs and focus of a parked session that another
+    /// window closed, and then quits normally.
+    #[test]
+    fn a_parked_session_closed_elsewhere_releases_its_tabs() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let path = root.path().join("file.txt");
+        fs::write(&path, b"disk").unwrap();
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.attach_session(None).unwrap();
+        let (mut peer, peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        peer.action(Action::Open(path)).unwrap();
+        park(&mut peer, target);
+        assert_eq!(
+            peer.tabs
+                .iter()
+                .filter(|tab| tab.scope == Some(target))
+                .count(),
+            1
+        );
+
+        close_elsewhere(&mut local, &inbox, CloseChoice::Close);
+        settle(&mut peer, |peer| {
+            peer.tabs.iter().all(|tab| tab.scope != Some(target))
+        });
+        assert!(!peer.shared.as_ref().unwrap().focus.contains_key(&target));
+        assert_eq!(fs::read(root.path().join("file.txt")).unwrap(), b"disk");
+        peer.action(Action::FinishQuit).unwrap();
+        let sequence = peer.active_sequence;
+        wait(&mut peer, &peer_inbox, |event| {
+            matches!(event, Event::QuitReady(ready) if ready == sequence).then_some(())
+        });
+    }
+
+    /// A parked scratch that Move All sends to a session this window never
+    /// visited keeps its local tab, bound to the destination.
+    #[test]
+    fn a_parked_scratch_moved_elsewhere_follows_its_row() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("moved".into())).unwrap();
+        local.attach_session(None).unwrap();
+        let (destination_window, _destination_inbox) = window(&options, true);
+        let destination = destination_window.session_scope().unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        park(&mut peer, target);
+        let parked: Vec<_> = peer
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope == Some(target))
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(parked.len(), 1);
+
+        let membership = sessions(&local)
+            .into_iter()
+            .find(|session| session.id == destination)
+            .unwrap()
+            .membership;
+        close_elsewhere(
+            &mut local,
+            &inbox,
+            CloseChoice::MoveAll(destination, membership),
+        );
+        settle(&mut peer, |peer| {
+            peer.tabs.iter().all(|tab| tab.scope != Some(target))
+        });
+        assert!(!peer.shared.as_ref().unwrap().focus.contains_key(&target));
+        let kept = peer.tabs.iter().find(|tab| tab.id == parked[0]).unwrap();
+        assert_eq!(kept.scope, Some(destination));
+        peer.attach_session(Some(destination)).unwrap();
+        assert_eq!(peer.tab.screen.tab, Some(parked[0]));
+        // A rebound scratch reloads its new content in the background.
+        settle(&mut peer, |peer| {
+            peer.tabs
+                .iter()
+                .find(|tab| tab.id == parked[0])
+                .and_then(|tab| tab.shared.as_ref())
+                .is_some_and(|attached| {
+                    !attached.pending_load && attached.loaded == Some(attached.authority())
+                })
+        });
+        assert_eq!(contents(&mut peer), "moved");
+        drop(destination_window);
+    }
 }

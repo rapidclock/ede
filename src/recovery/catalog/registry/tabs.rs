@@ -223,6 +223,28 @@ impl Registry {
         Ok(rows)
     }
 
+    /// Report which of `sessions` no longer exist, and the current rows of
+    /// `ids` wherever they now are.
+    ///
+    /// A window uses this for sessions it has parked: another window can
+    /// close one without warning it. Session IDs are never reused, so an
+    /// absent session stays absent and the answer cannot go stale. A row
+    /// that Move All carried out of a closed session is still returned, with
+    /// its new session.
+    pub(crate) fn departed(&self, sessions: &[Id], ids: &[Id]) -> io::Result<(Vec<Id>, Vec<Tab>)> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let mut absent = sessions.to_vec();
+        let mut rows = Vec::new();
+        for row in Reader::open(&self.path())? {
+            match row? {
+                Record::Session(session) => absent.retain(|id| *id != session.id),
+                Record::Tab(tab) if ids.contains(&tab.id) => rows.push(tab),
+                _ => {}
+            }
+        }
+        Ok((absent, rows))
+    }
+
     /// Return the session allocated by this generation, even after a later rename.
     pub(crate) fn created_at(&self, generation: u64) -> io::Result<Id> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;

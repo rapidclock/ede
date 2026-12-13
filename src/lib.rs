@@ -122,7 +122,7 @@ pub fn run_launch(
     run_launch_with_config(paths, follow, executable, false)
 }
 
-/// Run the CLI, optionally disabling user configuration for the session.
+/// Run the CLI, optionally disabling user configuration for this run.
 #[doc(hidden)]
 pub fn run_launch_with_config(
     paths: Vec<PathBuf>,

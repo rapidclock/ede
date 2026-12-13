@@ -42,7 +42,7 @@ sessions. Long names are shortened there and shown in full in the Sessions
 list. **Back**, Escape, or a click outside closes the Sessions pane. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
 (Ctrl+N).
 
-Start with `--safe-config` to use bundled configuration for the session. The
+Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
 highlighting overrides and query files and disables Reload Highlighting. Press
 F1 to see the expected config path. Editing and scratch recovery work as usual.
@@ -233,8 +233,8 @@ underlying controls alone. Confirmations and guarded Save As require an explicit
 name in the header to switch or its × to close that tab. Each close uses the same
 save and discard checks as keyboard Close Tab.
 
-Copy retains the full selection for the session, including text outside the
-viewport. Copy and Cut use the desktop clipboard in an identified local GUI
+Copy retains the full selection in the window, including text outside the
+viewport. Each window keeps its own copied text across session switches. Copy and Cut use the desktop clipboard in an identified local GUI
 session. Cut waits for the desktop handoff before deleting the selection.
 Ctrl+V reads the current desktop clipboard on that route. Empty or unreadable
 clipboard data leaves the document intact.
@@ -305,11 +305,15 @@ offers **View → Allow Mouse Reporting**. Use **Cmd+V** or **Edit → Paste** t
 Mac clipboard text into ede.
 
 Save As creates a new destination; it does not overwrite an existing path. Normal
-Save checks the previously acknowledged destination for external changes. Editing
-can continue during saving; a save of older content leaves newer edits unsaved.
+Save checks the previously acknowledged destination for external changes. If the
+file changed on disk, Save stops with `NAME changed on disk. Your edits are
+still in this tab.` **Keep Editing** returns to the tab. **Open Saved Version**
+opens the disk version in a separate read-only tab for comparison. **Save As**
+writes your edits to a new file. Editing can continue during saving; a save of
+older content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in creation order. Canceling a later prompt keeps the session.
+modified named tabs in creation order. Canceling a later prompt cancels Quit.
 An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal

@@ -615,7 +615,21 @@ impl Coordinator {
             .map(|(id, tab)| (*id, *tab))
             .collect();
         for (parked, tab) in parked {
-            self.publish_session_view(parked, tab)?;
+            match self.publish_session_view(parked, tab) {
+                // Another window may have closed a parked session since the
+                // last observation. Skip it once the catalog confirms that.
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+                    let (absent, rows) = shared
+                        .profile
+                        .call(move |registry| registry.departed(&[parked], &[]))?;
+                    if absent.is_empty() {
+                        return Err(Error::Io(error));
+                    }
+                    self.release_departed(&absent, rows)?;
+                }
+                result => result?,
+            }
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;

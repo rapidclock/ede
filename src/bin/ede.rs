@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "--help" || arg == "-h" => {
             println!(
-                "ede {}\n\nUsage: ede [--safe-config] [--] [FILE ...]\n       producer | ede [--safe-config] [--] [FILE ...]\n       ede [--safe-config] [--] [FILE ...] < INPUT\n       ede [--safe-config] --follow FILE\n       ede --help | --version\n\nOpen UTF-8 files in tabs. Piped stdin needs a foreground tty and becomes\nan editable scratch at valid EOF. --follow requires terminal stdin and\nopens a read-only file follower. Interactive output needs a terminal.\n--safe-config uses bundled configuration for the session.\nF1: Help    F2: Actions    Ctrl+Q: Quit",
+                "ede {}\n\nUsage: ede [--safe-config] [--] [FILE ...]\n       producer | ede [--safe-config] [--] [FILE ...]\n       ede [--safe-config] [--] [FILE ...] < INPUT\n       ede [--safe-config] --follow FILE\n       ede --help | --version\n\nOpen UTF-8 files in tabs. Piped stdin needs a foreground tty and becomes\nan editable scratch at valid EOF. --follow requires terminal stdin and\nopens a read-only file follower. Interactive output needs a terminal.\n--safe-config uses bundled configuration for this run.\nF1: Help    F2: Actions    Ctrl+Q: Quit",
                 env!("CARGO_PKG_VERSION")
             );
             return ExitCode::SUCCESS;

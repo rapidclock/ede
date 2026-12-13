@@ -97,13 +97,22 @@ pub(super) enum NewMembership {
     Stream(StreamSource, String),
 }
 
+/// One background refresh of the catalog.
+struct Observation {
+    /// The viewed session when the catalog changed since the last observation.
+    view: Option<CatalogView>,
+    /// Parked sessions that no longer exist, and the current rows of their
+    /// local tabs. Only checked when the catalog changed.
+    departed: (Vec<Id>, Vec<CatalogTab>),
+}
+
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
     selected: Option<Session>,
     generation: Option<u64>,
     focus: HashMap<Id, Option<TabId>>,
-    observation: Option<Receiver<io::Result<Option<CatalogView>>>>,
+    observation: Option<Receiver<io::Result<Observation>>>,
     due: Instant,
     failures: u8,
     quitting: Option<u64>,
@@ -1031,8 +1040,12 @@ impl Coordinator {
         {
             shared.observation = None;
             match result {
-                Ok(view) => {
+                Ok(Observation {
+                    view,
+                    departed: (absent, rows),
+                }) => {
                     shared.failures = 0;
+                    changed |= self.release_departed(&absent, rows)?;
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {
@@ -1099,6 +1112,7 @@ impl Coordinator {
                     .as_ref()
                     .is_some_and(|attached| matches!(attached.row.kind, TabKind::Stream { .. }))
         });
+        let (parked, rows) = self.parked_rows();
         let shared = self.shared.as_mut().expect("the profile remains loaded");
         if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
             let generation = shared.generation;
@@ -1106,7 +1120,13 @@ impl Coordinator {
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
                 }
-                registry.snapshot(scope, generation)
+                let view = registry.snapshot(scope, generation)?;
+                let departed = if view.is_some() && !parked.is_empty() {
+                    registry.departed(&parked, &rows)?
+                } else {
+                    Default::default()
+                };
+                Ok(Observation { view, departed })
             })?);
             shared.due = Instant::now() + POLL;
         }
@@ -1116,6 +1136,88 @@ impl Coordinator {
                 | self.poll_checkpoints()?
                 | self.poll_close()?,
         )
+    }
+
+    /// Sessions this window keeps parked, through a focus entry or local tabs,
+    /// and the catalog rows of those tabs.
+    fn parked_rows(&self) -> (Vec<Id>, Vec<Id>) {
+        let current = self.session_scope();
+        let Some(shared) = &self.shared else {
+            return Default::default();
+        };
+        let mut parked: Vec<_> = shared.focus.keys().copied().collect();
+        parked.extend(self.tabs.iter().filter_map(|tab| tab.scope));
+        parked.retain(|id| Some(*id) != current);
+        parked.sort_unstable();
+        parked.dedup();
+        let rows = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.scope.is_some_and(|scope| parked.contains(&scope)))
+            .filter_map(|tab| Some(tab.shared.as_ref()?.row.id))
+            .collect();
+        (parked, rows)
+    }
+
+    /// Release what this window kept of parked sessions another window closed.
+    ///
+    /// A close needs no warning for a session this window only parked, so the
+    /// window learns of it here. Its focus entry and local tabs go, except
+    /// that a row Move All carried elsewhere follows its new session, and a
+    /// claimed or saving tab stays until a later observation. Returns whether
+    /// anything changed.
+    pub(super) fn release_departed(
+        &mut self,
+        absent: &[Id],
+        rows: Vec<CatalogTab>,
+    ) -> Result<bool, Error> {
+        let current = self.session_scope();
+        let gone =
+            |scope: Option<Id>| scope.is_some_and(|id| Some(id) != current && absent.contains(&id));
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let before = shared.focus.len();
+        shared.focus.retain(|id, _| !gone(Some(*id)));
+        let mut changed = shared.focus.len() != before;
+        let local: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| gone(tab.scope))
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.shared
+                        .as_ref()
+                        .map(|shared| (shared.row.id, shared.claim)),
+                )
+            })
+            .collect();
+        for (id, attached) in local {
+            match attached {
+                // A claim blocks every close, so this is unexpected; keep the text.
+                Some((_, true)) => continue,
+                Some((row, false)) => {
+                    if let Some(row) = rows.iter().find(|candidate| candidate.id == row) {
+                        let session = row.session;
+                        self.reconcile_existing(id, row.clone())?;
+                        if let Some(entry) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            entry.scope = Some(session);
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+                None => {}
+            }
+            if self.saving_for(id) || self.queued_for(id) {
+                continue;
+            }
+            self.remove_tab(id)?;
+            changed = true;
+        }
+        if changed {
+            self.search.invalidate_documents();
+        }
+        Ok(changed)
     }
 
     fn publish_session_view(&mut self, session: Id, active: Option<TabId>) -> Result<(), Error> {
