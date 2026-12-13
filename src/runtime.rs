@@ -500,6 +500,7 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
             next.document_generation = layout.document_generation;
         }
         app.preserve_search_press(layout, &next);
+        app.preserve_save_press(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -619,6 +620,13 @@ fn effect(
                 if matches!(action, Action::CancelActiveOpen(Some(_))) {
                     editor.cancel();
                 }
+                let close_step = matches!(
+                    action,
+                    Action::CloseSession(
+                        crate::editor::shared::CloseCommand::Choose(..)
+                            | crate::editor::shared::CloseCommand::Step(_)
+                    )
+                );
                 let move_gate = match &action {
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
@@ -629,6 +637,9 @@ fn effect(
                     }
                     if let Some(after) = guard {
                         app.expect_guard_for(editor.sequence(), after);
+                    } else if close_step {
+                        // Close guards and Save As events carry this action's sequence.
+                        app.expect_guard(editor.sequence());
                     }
                     if switching {
                         app.switching = Some(editor.sequence());
@@ -1216,6 +1227,79 @@ mod tests {
                 activates,
                 "{change}"
             );
+        }
+    }
+
+    /// A listing refresh during a Save click keeps the press; input or a moved target does not.
+    #[test]
+    fn save_click_survives_only_a_listing_refresh() {
+        use crate::{app::Modal, editor::TabId, ui::Control};
+        let area = Rect::new(0, 0, 40, 8);
+        for (change, activates) in [
+            ("listing", true),
+            ("request", false),
+            ("completion", false),
+            ("row", false),
+            ("resize", false),
+        ] {
+            let mut app = AppState::new();
+            app.screen.loading = false;
+            app.screen.tab = Some(TabId(1));
+            app.screen.document = Some(crate::document::DocumentId(1));
+            let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(Input::Command(Command::SaveAs), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            app.input(Input::Text("s1.txt".into()), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            let (column, row) = (0..area.height)
+                .flat_map(|row| (0..area.width).map(move |x| (x, row)))
+                .find(|&(x, y)| layout.hit(x, y) == Some(Control::PickerOpen))
+                .unwrap();
+            let mouse = |kind| {
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let left = crossterm::event::MouseButton::Left;
+            app.input(mouse(MouseEventKind::Down(left)), &layout);
+            let Some(Modal::Open(dialog)) = &mut app.modal else {
+                panic!("Save As is open");
+            };
+            // A lookup reply lists the directory: only the rows and highlight change.
+            let directory = dialog.directory.clone();
+            dialog.accept(
+                crate::picker::Page::files(directory, &["a.txt", "b.txt"]),
+                false,
+            );
+            dialog.highlight = 1;
+            match change {
+                "request" => dialog.generation = dialog.generation.wrapping_add(1),
+                "completion" => dialog.field.text.push_str(".bak"),
+                "row" => dialog.field_target = false,
+                _ => {}
+            }
+            let updated = if change == "resize" {
+                Rect::new(0, 0, 41, 8)
+            } else {
+                area
+            };
+            reconcile_layout(updated, &mut app, &mut layout);
+            let released = app.input(mouse(MouseEventKind::Up(left)), &layout);
+            // A kept press submits the field; a dropped one only focuses Save.
+            assert_eq!(released.is_some(), activates, "{change}");
+            if let Some(intent) = released {
+                assert!(
+                    matches!(
+                        &intent,
+                        Intent::Picker(request)
+                            if matches!(request.operation, crate::picker::Operation::Inspect { .. })
+                    ),
+                    "{change}"
+                );
+            }
         }
     }
 

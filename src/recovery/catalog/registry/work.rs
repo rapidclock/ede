@@ -22,19 +22,27 @@ pub(crate) enum Work {
     Transition(Id),
 }
 
+/// The session a live peer is viewing or switching to.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Presence {
+    pub(super) instance: Id,
+    pub(super) active: Option<Id>,
+    pub(super) attaching: Option<Id>,
+}
+
 #[derive(Clone)]
-struct Claim {
-    at: TabAuthority,
-    dirty: bool,
-    transition: Option<Id>,
+pub(super) struct Claim {
+    pub(super) at: TabAuthority,
+    pub(super) dirty: bool,
+    pub(super) transition: Option<Id>,
     destination: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct State {
-    active: Option<Id>,
+    pub(super) active: Option<Id>,
     attaching: Option<Id>,
-    claims: BTreeMap<Id, Claim>,
+    pub(super) claims: BTreeMap<Id, Claim>,
 }
 
 impl Registry {
@@ -268,6 +276,15 @@ impl Registry {
     }
 
     fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
+        self.scan_peers(|_| Ok(()), |_, claim| check(claim))
+    }
+
+    /// Visit each live peer's advertised presence and its protected claims.
+    pub(super) fn scan_peers(
+        &self,
+        mut presence: impl FnMut(Presence) -> io::Result<()>,
+        mut claims: impl FnMut(Id, Claim) -> io::Result<()>,
+    ) -> io::Result<()> {
         let instances = self.options.root.join("instances");
         for entry in fs::read_dir(&instances)? {
             let entry = entry?;
@@ -292,7 +309,12 @@ impl Registry {
             if &magic != MAGIC || read_id(&mut file)? != peer {
                 return Err(invalid("Invalid session instance state"));
             }
-            let _presence = (read_id(&mut file)?, read_id(&mut file)?);
+            let (active, attaching) = (read_id(&mut file)?, read_id(&mut file)?);
+            presence(Presence {
+                instance: peer,
+                active: (active != Id::default()).then_some(active),
+                attaching: (attaching != Id::default()).then_some(attaching),
+            })?;
             let mut count = [0; 4];
             file.read_exact(&mut count)?;
             let count = u32::from_le_bytes(count) as usize;
@@ -315,23 +337,26 @@ impl Registry {
                 }
                 let mut destination = vec![0; length];
                 file.read_exact(&mut destination)?;
-                check(Claim {
-                    at: TabAuthority {
-                        id: tab,
-                        session,
-                        membership: u64::from_le_bytes(revision),
+                claims(
+                    peer,
+                    Claim {
+                        at: TabAuthority {
+                            id: tab,
+                            session,
+                            membership: u64::from_le_bytes(revision),
+                        },
+                        dirty: dirty[0] != 0,
+                        transition: (transition != Id::default()).then_some(transition),
+                        destination: (length != 0)
+                            .then(|| PathBuf::from(std::ffi::OsString::from_vec(destination))),
                     },
-                    dirty: dirty[0] != 0,
-                    transition: (transition != Id::default()).then_some(transition),
-                    destination: (length != 0)
-                        .then(|| PathBuf::from(std::ffi::OsString::from_vec(destination))),
-                })?;
+                )?;
             }
         }
         Ok(())
     }
 
-    fn write_state(&self, state: &State) -> io::Result<()> {
+    pub(super) fn write_state(&self, state: &State) -> io::Result<()> {
         let directory = instance_directory(&self.options.root.join("instances"), self.instance);
         let mut file = tempfile::NamedTempFile::new_in(&directory)?;
         file.write_all(MAGIC)?;

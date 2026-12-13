@@ -207,6 +207,8 @@ pub(crate) enum After {
     Quit,
     QuitTab(TabId),
     Close(TabId),
+    /// One tab's guard while closing its whole session; Proceed continues the close plan.
+    CloseSession(TabId),
 }
 
 /// Exact working buffer offered the known-file-change actions.
@@ -270,6 +272,7 @@ pub(crate) enum Action {
     ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
     DismissSessions,
     MoveTabs(shared::MoveRequest),
+    CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
     RenameSession(crate::recovery::Id, Option<String>, String),
@@ -346,6 +349,7 @@ impl Action {
                             | Self::Open(_)
                             | Self::OpenSavedVersion(_)
                             | Self::MoveTabs(_)
+                            | Self::CloseSession(_)
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
                             | Self::FocusConflictTab(_)
@@ -390,6 +394,14 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 pub(crate) enum Event {
     MoveWaiting(Arc<shared::MoveGate>, String),
     Moved(Arc<shared::MoveGate>, Result<(), String>),
+    CloseSurvey(Arc<shared::CloseSummary>),
+    /// Open the guarded Save As picker for a scratch of the closing session.
+    CloseSaveAs(u64, TabId, String),
+    /// The close passed its final checks and is being published; it can no longer be canceled.
+    CloseCommitting(u64),
+    /// A published close is waiting for its sync to be confirmed.
+    CloseWaiting(u64, String),
+    Closed(u64, Result<String, shared::CloseFailure>),
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
@@ -1680,6 +1692,10 @@ impl Coordinator {
             ));
             return Ok(());
         }
+        if let Action::CloseSession(command) = action {
+            self.close_command(command);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -1792,7 +1808,9 @@ impl Coordinator {
                     self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
-            Action::MoveTabs(_) => unreachable!("handled before edit reconciliation"),
+            Action::MoveTabs(_) | Action::CloseSession(_) => {
+                unreachable!("handled before edit reconciliation")
+            }
             Action::ListSessions(after) => self.list_sessions(after)?,
             Action::DismissSessions => self.dismiss_sessions(),
             Action::SelectSession(id) => self.attach_session(Some(id))?,
@@ -2177,6 +2195,18 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
+    /// Serialize tests that run two or more windows in one test process.
+    ///
+    /// Every window here shares the process-wide limit of two live layouts in
+    /// [`crate::text`], which production spends on its single window. Two tests
+    /// that each keep one window's layout while waiting for another window to
+    /// render would otherwise wait for each other forever. Hold the guard for
+    /// the whole test: `let _windows = windows();`.
+    pub(super) fn windows() -> std::sync::MutexGuard<'static, ()> {
+        static WINDOWS: Mutex<()> = Mutex::new(());
+        WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         crate::provide_descriptor_headroom();
@@ -4022,6 +4052,7 @@ mod search_tests {
     /// Use the real bridge and event loop so a blocked coordinator cannot falsely pass.
     #[test]
     fn retired_generation_cleanup_never_blocks_foreground_editing() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let options = OpenOptions {
@@ -4359,6 +4390,7 @@ mod search_tests {
     /// Cancelling automatic navigation retains the replacement already acknowledged.
     #[test]
     fn replace_next_followup_cancellation_retains_committed_counts() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let fault = Arc::new(SearchGate {

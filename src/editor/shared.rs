@@ -12,6 +12,8 @@ use crate::recovery::{
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod closing;
+pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveGate, MoveRequest};
 mod refresh_scratch;
@@ -113,6 +115,11 @@ pub(super) struct Shared {
     scratch_refresh: Option<refresh_scratch::ScratchRefresh>,
     close_guard: Option<(TabId, LoadAuthority)>,
     sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
+    closing: Option<closing::ClosePlan>,
+    close_counter: u64,
+    /// Notice to show once a window that lost its closed session attaches `default`.
+    /// Set while that attach is being retried with backoff.
+    fallback: Option<String>,
 }
 
 struct Checkpoint {
@@ -145,6 +152,9 @@ impl Shared {
             scratch_refresh: None,
             close_guard: None,
             sessions_page: None,
+            closing: None,
+            close_counter: 0,
+            fallback: None,
         })
     }
 
@@ -166,6 +176,13 @@ impl Shared {
 }
 
 impl Coordinator {
+    /// The viewed session was closed and attaching `default` is still being retried.
+    pub(super) fn stranded(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.selected.is_none() && shared.fallback.is_some())
+    }
+
     pub(super) fn session_scope(&self) -> Option<Id> {
         self.shared
             .as_ref()?
@@ -382,6 +399,11 @@ impl Coordinator {
             if let Some(tab) = target {
                 self.switch_tab(tab)?;
             }
+        }
+        // Any successful attach ends a pending fallback and its backoff.
+        if let Some(shared) = &mut self.shared {
+            shared.fallback = None;
+            shared.failures = 0;
         }
         Ok(())
     }
@@ -887,6 +909,24 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Show the first row of `session` when this window shows no tab, so rows
+    /// that another window moved in replace `No open tabs` instead of waiting
+    /// for a tab switch. Attaching picks its own tab, so only polling calls this.
+    fn show_first_arrival(&mut self, session: Id) -> Result<(), Error> {
+        if self.tab.screen.tab.is_some() {
+            return Ok(());
+        }
+        let first = self
+            .tabs
+            .iter()
+            .find(|tab| tab.scope == Some(session) && tab.shared.is_some())
+            .map(|tab| tab.id);
+        match first {
+            Some(tab) => self.switch_tab(tab),
+            None => Ok(()),
+        }
+    }
+
     /// Keep the peer's private caret and history on a pure membership change.
     fn reconcile_existing(&mut self, id: TabId, row: CatalogTab) -> Result<(), Error> {
         let entry = self
@@ -974,6 +1014,7 @@ impl Coordinator {
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {
+                        let session = view.session.id;
                         match self.reconcile_shared(view) {
                             Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                                 self.shared
@@ -984,12 +1025,29 @@ impl Coordinator {
                             }
                             result => result?,
                         }
+                        self.show_first_arrival(session)?;
                         if let Some(after) =
                             self.shared.as_ref().and_then(|shared| shared.sessions_page)
                         {
                             self.list_sessions(after)?;
                         }
                         changed = true;
+                    }
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && shared.selected.is_some() =>
+                {
+                    match self.leave_closed_session() {
+                        Ok(()) => return Ok(true),
+                        // The session may still exist: keep the view and retry later.
+                        Err(error) => {
+                            let shared = self.shared.as_mut().expect("the profile remains loaded");
+                            shared.failures = shared.failures.saturating_add(1);
+                            shared.due = Instant::now()
+                                + Duration::from_millis(250 << shared.failures.min(6));
+                            self.tab.screen.message = format!("Session refresh failed: {error}");
+                            changed = true;
+                        }
                     }
                 }
                 Err(error) => {
@@ -1000,6 +1058,16 @@ impl Coordinator {
                     changed = true;
                 }
             }
+        }
+        // A window whose session was closed keeps retrying `default` until it attaches.
+        if let Some(shared) = &self.shared
+            && shared.fallback.is_some()
+            && shared.selected.is_none()
+            && shared.observation.is_none()
+            && Instant::now() >= shared.due
+        {
+            self.fall_back_to_default()?;
+            changed = true;
         }
         let scope = self.session_scope();
         let has_streams = self.tabs.iter().any(|tab| {
@@ -1020,7 +1088,12 @@ impl Coordinator {
             })?);
             shared.due = Instant::now() + POLL;
         }
-        Ok(changed | self.poll_scratch_refresh()? | self.poll_checkpoints()?)
+        Ok(
+            changed
+                | self.poll_scratch_refresh()?
+                | self.poll_checkpoints()?
+                | self.poll_close()?,
+        )
     }
 
     fn publish_session_view(&mut self, session: Id, active: Option<TabId>) -> Result<(), Error> {

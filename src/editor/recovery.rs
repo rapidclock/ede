@@ -891,6 +891,7 @@ pub(super) mod tests {
     /// A manually recovered overflow entry and automatic refill must have one owner.
     #[test]
     fn manual_recovery_and_startup_refill_keep_one_scratch_owner() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first
@@ -1622,6 +1623,7 @@ pub(super) mod tests {
     /// An accepted stored discard revokes Open before its catalog I/O can finish.
     #[test]
     fn stored_discard_blocks_concurrent_open() {
+        let _windows = crate::editor::tests::windows();
         for uncertain in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (mut first, _events) = coordinator(root.path(), None);
@@ -1802,6 +1804,7 @@ pub(super) mod tests {
     /// R01: view/order/history survive final flush, including a launch with named files active.
     #[test]
     fn scratch_views_and_remembered_active_survive_named_launch() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first.action(Action::New).unwrap();
@@ -1891,6 +1894,7 @@ pub(super) mod tests {
     /// R07: a malformed object keeps its entry, error, and actionable recovery location.
     #[test]
     fn failed_object_retains_diagnostic_and_recovery_location() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first.action(Action::Insert("text".into())).unwrap();

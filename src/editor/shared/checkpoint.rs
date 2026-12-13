@@ -15,6 +15,8 @@ pub(super) enum CheckpointKind {
 pub(super) struct PendingAcknowledgement {
     pub(super) tab: TabId,
     authority: TabAuthority,
+    /// The scratch content this checkpoint replaced, which the registry checked.
+    base: u64,
     mark: ContentMark,
     kind: CheckpointKind,
     request: Id,
@@ -364,6 +366,7 @@ impl Coordinator {
         let acknowledgement = PendingAcknowledgement {
             tab,
             authority,
+            base,
             mark,
             kind,
             request,
@@ -453,10 +456,14 @@ impl Coordinator {
         let PendingAcknowledgement {
             tab,
             authority,
+            base,
             mark,
             kind,
             ..
         } = work;
+        if matches!(kind, CheckpointKind::Publish) {
+            self.follow_own_checkpoint(base, &row);
+        }
         if let Some(attached) = self
             .tabs
             .iter_mut()

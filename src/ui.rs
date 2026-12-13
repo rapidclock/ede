@@ -65,6 +65,12 @@ pub(crate) enum Control {
     SessionSwitch,
     SessionNew,
     SessionRename,
+    SessionClose,
+    CloseDiscardAll,
+    CloseMoveAll,
+    CloseSaveEach,
+    CloseConfirm,
+    CloseCancel,
     SessionNext,
     SessionPrevious,
     Tab(TabId),
@@ -205,6 +211,12 @@ impl Control {
             Self::SessionSwitch => "Switch",
             Self::SessionNew => "New",
             Self::SessionRename => "Rename",
+            Self::SessionClose => "Close",
+            Self::CloseDiscardAll => "Discard All",
+            Self::CloseMoveAll => "Move All",
+            Self::CloseSaveEach => "Save Individually",
+            Self::CloseConfirm => "Confirm",
+            Self::CloseCancel => "Cancel",
             Self::SessionNext => "Next",
             Self::SessionPrevious => "Prev",
             Self::TabClose(_) => "×",
@@ -422,10 +434,17 @@ impl LayoutSnapshot {
                 20,
                 dialog.revision
                     ^ ((dialog.highlight as u64) << 32)
-                    ^ (u64::from(dialog.pending.is_some()) << 62)
+                    ^ (u64::from(dialog.busy()) << 62)
+                    ^ (u64::from(dialog.closing.is_some()) << 61)
                     ^ (u64::from(dialog.error.is_some()) << 63),
             ),
             Some(Modal::SessionName { .. }) => (21, 0),
+            Some(Modal::CloseSession(dialog)) => (
+                23,
+                dialog.summary.as_ref().map_or(0, |summary| summary.plan) << 2
+                    | dialog.stage as u64
+                    | u64::from(dialog.note.is_some()) << 63,
+            ),
             Some(Modal::Recovery(dialog)) => (8, dialog.revision),
             Some(Modal::DiscardRecovery(dialog, _)) => (9, dialog.revision),
             Some(Modal::Settings) => (
@@ -549,6 +568,15 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
+        } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
+            // Consent text must stay readable at 40×8: use every row for the dialog.
+            let width = result.overlay_rect(76, 22).width;
+            Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y,
+                width,
+                area.height,
+            )
         } else {
             result.overlay_rect(76, 22)
         };
@@ -753,9 +781,11 @@ impl LayoutSnapshot {
                 result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
             }
             Some(Modal::Sessions(dialog)) => {
-                let moving = dialog.moving.is_some();
-                let notice = u16::from(dialog.error.is_some() || dialog.pending.is_some());
-                let rows = overlay.height.saturating_sub(3 + notice);
+                let moving = dialog.choosing();
+                let notice = u16::from(dialog.error.is_some() || dialog.busy());
+                // Paging controls take their own row so Close fits at 40 columns.
+                let paging = u16::from(dialog.next.is_some() || !dialog.previous.is_empty());
+                let rows = overlay.height.saturating_sub(3 + notice + paging);
                 result.list_rows = rows;
                 result.add(
                     Control::SessionList,
@@ -786,9 +816,7 @@ impl LayoutSnapshot {
                         Control::MoveHere,
                         0,
                         11,
-                        moving
-                            && dialog.rows.get(dialog.highlight).is_some()
-                            && dialog.pending.is_none(),
+                        moving && dialog.rows.get(dialog.highlight).is_some() && !dialog.busy(),
                     ),
                     (Control::TabListBack, 12, 6, moving),
                     (
@@ -808,12 +836,47 @@ impl LayoutSnapshot {
                                 .get(dialog.highlight)
                                 .is_some_and(|row| !row.default),
                     ),
-                    (Control::SessionPrevious, 21, 6, !dialog.previous.is_empty()),
-                    (Control::SessionNext, 27, 6, dialog.next.is_some()),
+                    (
+                        Control::SessionClose,
+                        21,
+                        7,
+                        !moving
+                            && dialog
+                                .rows
+                                .get(dialog.highlight)
+                                .is_some_and(|row| !row.default),
+                    ),
                 ] {
                     if available && !dialog.loading {
                         result.add(control, Rect::new(overlay.x + 1 + start, y, width, 1));
                     }
+                }
+                for (control, start, available) in [
+                    (Control::SessionPrevious, 0, !dialog.previous.is_empty()),
+                    (Control::SessionNext, 6, dialog.next.is_some()),
+                ] {
+                    if available && !dialog.loading {
+                        result.add(control, Rect::new(overlay.x + 1 + start, y - 1, 6, 1));
+                    }
+                }
+            }
+            Some(Modal::CloseSession(dialog)) => {
+                // Two button rows at narrow widths keep every choice reachable at 40×8.
+                let controls = dialog.controls();
+                let mut x = overlay.x + 1;
+                let mut row = if controls.len() > 2 && overlay.width < 64 {
+                    y - 1
+                } else {
+                    y
+                };
+                for (index, control) in controls.iter().enumerate() {
+                    let width = control.label().width() as u16 + 2;
+                    if index == 2 && row < y {
+                        row = y;
+                        x = overlay.x + 1;
+                    }
+                    result.add(*control, Rect::new(x, row, width, 1));
+                    x += width + 1;
                 }
             }
             Some(Modal::Recovery(dialog)) => {
@@ -1642,6 +1705,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         let language_title = format!(" Language — {activate} to apply ");
         let theme_title = format!(" Syntax Theme — {activate} to apply ");
         let tabs_title = format!(" Tabs — {activate} to switch ");
+        let close_title = match &app.modal {
+            Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
+            _ => String::new(),
+        };
         let title = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
@@ -1656,6 +1723,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             },
             Some(Modal::Tabs(_)) => &tabs_title,
             Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
+            Some(Modal::Sessions(d)) if d.closing.is_some() => " Move scratches to ",
+            Some(Modal::CloseSession(d))
+                if d.stage == crate::app::closing::Stage::ConfirmDiscard =>
+            {
+                " Discard all scratches? "
+            }
+            Some(Modal::CloseSession(_)) => &close_title,
             Some(Modal::Sessions(_)) => " Sessions ",
             Some(Modal::SessionName {
                 session: Some(_), ..
@@ -1698,7 +1772,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 - u16::from(
                     (matches!(app.modal, Some(Modal::SaveConflict(..))) && overlay.width < 48)
                         || (matches!(app.modal, Some(Modal::ScratchConflict(..)))
-                            && overlay.width < 64),
+                            && overlay.width < 64)
+                        || matches!(&app.modal, Some(Modal::CloseSession(dialog))
+                            if dialog.controls().len() > 2 && overlay.width < 64),
                 ),
         );
         let text = match &app.modal {
@@ -1732,12 +1808,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     safe(error)
                 } else if dialog.pending.is_some() {
                     "Moving tabs…".into()
-                } else if dialog.moving.is_some() && dialog.rows.is_empty() {
+                } else if dialog.close_busy {
+                    "Moving scratches and closing…".into()
+                } else if dialog.choosing() && dialog.rows.is_empty() {
                     "No destination. Create a session.".into()
                 } else {
                     String::new()
                 }
             }
+            Some(Modal::CloseSession(dialog)) => dialog.text(),
             Some(Modal::Recovery(dialog)) => {
                 if dialog.loading {
                     "Loading retained scratches…".into()
@@ -1760,7 +1839,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 if let Some(message) = &app.stream_confirmation {
                     message.clone()
                 } else {
-                    let verb = if matches!(after, After::Close(_)) {
+                    let verb = if matches!(after, After::Close(_) | After::CloseSession(_)) {
                         "Close"
                     } else {
                         "Quit"
@@ -1888,8 +1967,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else if dialog.mode == Mode::Save
                 && let Some(label) = app.guarded_save_label()
             {
+                let prefix = app.close_progress.as_ref().map_or_else(
+                    || "Save ".to_owned(),
+                    |progress| format!("{progress}: Save "),
+                );
                 (
-                    format!("Save {}", tail_cells(label, width.saturating_sub(5))),
+                    format!(
+                        "{prefix}{}",
+                        tail_cells(label, width.saturating_sub(prefix.width() as u16))
+                    ),
                     Style::default(),
                 )
             } else {

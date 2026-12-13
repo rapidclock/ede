@@ -142,7 +142,7 @@ enum WaitForSave {
 impl After {
     pub(crate) fn target(self) -> Option<TabId> {
         match self {
-            Self::Close(tab) | Self::QuitTab(tab) => Some(tab),
+            Self::Close(tab) | Self::QuitTab(tab) | Self::CloseSession(tab) => Some(tab),
             Self::Quit => None,
         }
     }
@@ -177,6 +177,20 @@ fn tab_path_hint(path: &Path) -> Arc<str> {
 }
 
 impl Coordinator {
+    /// Forget a close guard that is still waiting, after its plan was canceled.
+    pub(super) fn drop_close_guards(&mut self) {
+        if self
+            .waiting_guard
+            .as_ref()
+            .is_some_and(|guard| matches!(guard.after, After::CloseSession(_)))
+        {
+            self.waiting_guard = None;
+        }
+        if matches!(self.stream_guard, Some(After::CloseSession(_))) {
+            self.stream_guard = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn open_and_switch(&mut self, path: &Path) -> Result<(), Error> {
         self.begin();
@@ -444,6 +458,11 @@ impl Coordinator {
         path: Option<PathBuf>,
         scope: Option<crate::recovery::Id>,
     ) -> Result<TabId, Error> {
+        // A window still switching to `default` after its session closed has no
+        // session to protect new work; refuse it until the attach succeeds.
+        if scope.is_none() && self.stranded() {
+            return Err(Error::Busy);
+        }
         if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
             return Err(Error::ResourceLimit("64 open tabs"));
         }
@@ -1477,6 +1496,7 @@ impl Coordinator {
             && let Some(state) = self.state(id)
         {
             if state.live.is_some() {
+                self.approve_close_guard(after);
                 self.event(Event::Guard(sequence, after, false));
                 return Ok(());
             }
@@ -1514,6 +1534,9 @@ impl Coordinator {
                 });
                 return Ok(());
             }
+        }
+        if !dirty {
+            self.approve_close_guard(after);
         }
         self.event(Event::Guard(sequence, after, dirty));
         Ok(())
@@ -1587,6 +1610,7 @@ impl Coordinator {
             if matches!(after, After::Close(_)) && self.retire_before_close(id, after, sequence) {
                 return;
             }
+            self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));
         }
     }

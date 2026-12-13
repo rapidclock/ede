@@ -2016,6 +2016,40 @@ impl PtyChild {
         }
     }
 
+    /// Press `keys` until the status row shows `text`.
+    ///
+    /// Use this only for a side-effect-free key whose notice is local to the
+    /// window, such as Save As on a read-only tab. Any editor publication, for
+    /// example from another window's background work, replaces such a notice on
+    /// the next frame, so a single press can be overwritten before it is read.
+    #[track_caller]
+    fn press_until_status(&mut self, keys: &[u8], text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.send(keys);
+            let retry = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < retry {
+                self.drain();
+                if self
+                    .parser
+                    .screen()
+                    .rows(0, 80)
+                    .last()
+                    .unwrap()
+                    .contains(text)
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing status {text:?}: {}",
+                self.parser.screen().contents()
+            );
+        }
+    }
+
     /// A resize can draw the new chrome before its document view becomes ready.
     #[track_caller]
     fn expect_visible_cursor(&mut self, position: (u16, u16)) {
@@ -3473,8 +3507,8 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.click_label("[Open Saved Version]", 1);
     second.expect_body("shared first base", TIMEOUT);
     second.expect_status("Ready");
-    second.send(b"\x1bOS"); // F4, Save As.
-    second.expect_status("Document is read-only");
+    // F4, Save As. Its notice is local and the peer may publish right after it.
+    second.press_until_status(b"\x1bOS", "Document is read-only");
     second.send(b"\x1b[18~");
     second.expect_body("second shared base", TIMEOUT);
     second.send(b"\x13");
@@ -6885,7 +6919,7 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     editor.expect_body("stays here", TIMEOUT);
     editor.expect_absent("notes.txt");
     peer.expect("notes.txt");
-    peer.send(b"\x1b[19~");
+    // An empty peer shows the first arriving row without a tab switch.
     peer.expect_body("base", TIMEOUT);
     peer.expect_status("Col 2");
     peer.expect_absent("local base");
@@ -7011,12 +7045,16 @@ fn move_tabs_stale_double_click_cannot_transfer() {
         Some(&profile),
     );
     editor.expect_status("No open tabs");
-    for name in [b"Blue\r".as_slice(), b"Red\r"] {
+    for name in ["Blue", "Red"] {
         editor.click_label("Sessions", 1);
         editor.click_label("[New]", 1);
         editor.expect("New session");
-        editor.send(name);
+        editor.send(format!("{name}\r").as_bytes());
         editor.expect_absent("New session");
+        // The status already read "No open tabs"; wait for the attach itself so
+        // the next click is not sent while the window is still switching.
+        editor.expect(name);
+        editor.expect_absent("| working");
         editor.expect_status("No open tabs");
     }
     editor.new_scratch();
@@ -7093,4 +7131,71 @@ fn move_tabs_private_comparison_rejected() {
     editor.expect_quit_confirmation("test.txt");
     editor.click_label("[Discard]", 1);
     assert!(editor.wait().success());
+}
+
+/// Q1/Q2: At 40×8, cancel a close, then Save Individually while a peer watches.
+#[test]
+fn close_session_compact_save_individually_moves_peer() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let saved = directory.path().join("draft.txt");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.resize(40, 8);
+    editor.click_label("Sessions", 1);
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Work\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"draft");
+    editor.expect_body("draft", TIMEOUT);
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    peer.choose_session("Work");
+    // The unsaved scratch text stays private to the editor until checkpointed.
+    peer.expect("Untitled 1");
+
+    editor.click_label("Sessions", 1);
+    editor.expect("[Close]");
+    editor.send(b"\x1b");
+    editor.expect_absent("[Close]");
+    editor.click_label("Sessions", 1);
+    editor.click_label("[Close]", 1);
+    // The peer warning leads the compact dialog; the name is in its title.
+    editor.expect("Close Work");
+    editor.expect("1 other window will switch to");
+    editor.expect("[Save Individually]");
+    // Cancel is focused first; Enter backs out and the peer stays.
+    editor.send(b"\r");
+    editor.expect_absent("[Save Individually]");
+    peer.expect("Untitled 1");
+
+    editor.click_label("Sessions", 1);
+    editor.click_label("[Close]", 1);
+    editor.click_label("[Save Individually]", 1);
+    editor.expect("1 of 1: Save");
+    editor.send(saved.as_os_str().as_encoded_bytes());
+    editor.send(b"\r");
+    editor.expect_status("Closed Work");
+    peer.expect_status("Work was closed. Switched to default.");
+    peer.expect_absent("Untitled 1");
+    assert_eq!(std::fs::read(&saved).unwrap(), b"draft");
+    editor.click_label("Sessions", 1);
+    editor.expect("> default");
+    // Only the permanent default remains, so Close is unavailable.
+    editor.expect_absent("[Close]");
+    editor.send(b"\x1b");
+    editor.expect_absent("[Switch]");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    peer.send(b"\x11");
+    assert!(peer.wait().success());
 }

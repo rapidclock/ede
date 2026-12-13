@@ -122,7 +122,7 @@ impl Default for Options {
 }
 
 impl Options {
-    fn object_path(&self, creator: Id, object: Id) -> PathBuf {
+    pub(crate) fn object_path(&self, creator: Id, object: Id) -> PathBuf {
         self.root
             .join("objects")
             .join(format!("{:032x}-{:032x}", creator.0, object.0))

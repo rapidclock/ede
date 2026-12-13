@@ -23,6 +23,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod menu;
 pub(crate) mod recovery;
@@ -105,6 +106,7 @@ pub(crate) enum Modal {
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
     Sessions(Box<sessions::Dialog>),
+    CloseSession(Box<closing::Dialog>),
     SessionName {
         session: Option<crate::editor::shared::SessionRow>,
         text: String,
@@ -140,6 +142,17 @@ struct Capture {
     x: u16,
     y: u16,
     click: bool,
+}
+
+/// The Save As submission a press on Save saw. A redraw before the release keeps
+/// the press only while the dialog would still submit exactly this field.
+struct SavePress {
+    /// The pointer press this belongs to, matching [`Capture::press`].
+    press: u64,
+    /// The picker request generation; any new field input or browse bumps it.
+    request: u64,
+    /// The path field text that Save would submit.
+    field: String,
 }
 
 /// Completed unmodified editor clicks at one terminal cell.
@@ -260,6 +273,7 @@ pub(crate) struct AppState {
     pub pending: bool,
     opener: Option<Control>,
     capture: Option<Capture>,
+    save_press: Option<SavePress>,
     editor_clicks: EditorClicks,
     pub(crate) marked_tabs: std::collections::HashSet<TabId>,
     tab_click: Option<(TabId, u16, Instant)>,
@@ -275,6 +289,10 @@ pub(crate) struct AppState {
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
     quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
+    /// The coordinator's close plan that guarded steps continue.
+    close_plan: Option<u64>,
+    /// Save Individually position, such as `2 of 4`, shown in the Save As picker.
+    pub(crate) close_progress: Option<String>,
     quit_target: Option<(TabId, Arc<str>)>,
     guard_busy: bool,
     pub switching: Option<u64>,
@@ -323,6 +341,7 @@ impl AppState {
             pending: false,
             opener: None,
             capture: None,
+            save_press: None,
             editor_clicks: EditorClicks::default(),
             marked_tabs: Default::default(),
             tab_click: None,
@@ -338,6 +357,8 @@ impl AppState {
             guard_focus: None,
             guard_return: None,
             quit_remaining: None,
+            close_plan: None,
+            close_progress: None,
             quit_target: None,
             guard_busy: false,
             switching: None,
@@ -620,6 +641,32 @@ impl AppState {
         }
     }
 
+    /// Keep a press on Save As's Save when only the listing or its highlight
+    /// redrew, such as a background lookup reply or checkpoint arriving between
+    /// press and release. The press survives only while Save still submits the
+    /// same field text from the same request, the terminal keeps its size, and
+    /// Save keeps its exact cells.
+    pub(crate) fn preserve_save_press(&mut self, previous: &LayoutSnapshot, next: &LayoutSnapshot) {
+        let (Some(capture), Some(Modal::Open(dialog)), Some(seen)) =
+            (&mut self.capture, &self.modal, &self.save_press)
+        else {
+            return;
+        };
+        if capture.control == Control::PickerOpen
+            && capture.generation == previous.generation
+            && seen.press == capture.press
+            && seen.request == dialog.generation
+            && seen.field == dialog.field.text
+            && dialog.field_target
+            && !dialog.field.native_only
+            && previous.area == next.area
+            && previous.target_area(Control::PickerOpen) == next.target_area(Control::PickerOpen)
+            && next.hit(capture.x, capture.y) == Some(Control::PickerOpen)
+        {
+            capture.generation = next.generation;
+        }
+    }
+
     /// Record display-safe bounded status and schedule a redraw.
     pub fn notify(&mut self, message: StatusMessage) {
         if self.status != message {
@@ -744,6 +791,13 @@ impl AppState {
                 }
             }
             Event::Moved(gate, result) => self.move_reply(&gate, result),
+            Event::CloseSurvey(summary) => self.close_survey(summary),
+            Event::CloseSaveAs(plan, tab, progress) => {
+                return self.close_save_as(plan, tab, progress);
+            }
+            Event::CloseCommitting(plan) => self.close_committing(plan),
+            Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
+            Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
@@ -796,9 +850,10 @@ impl AppState {
                 }
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
-            Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) => {
+            Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some() || d.closing.is_some()) => {
                 if let Some(Modal::Sessions(d)) = &mut self.modal {
                     d.loading = false;
+                    d.close_busy = false;
                     d.error = Some(message);
                     self.dirty = true;
                 }
@@ -980,6 +1035,7 @@ impl AppState {
         match after {
             After::Quit => Some(Intent::Quit),
             After::QuitTab(_) => self.next_quit_tab(),
+            After::CloseSession(_) => self.close_step(),
             After::Close(tab) => {
                 self.abort_guard();
                 self.guard_return = None;
@@ -1003,6 +1059,8 @@ impl AppState {
         self.save_dialog = None;
         self.quit_remaining = None;
         self.quit_target = None;
+        self.close_plan = None;
+        self.close_progress = None;
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
@@ -1540,6 +1598,18 @@ impl AppState {
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some()) {
                 return self.cancel_move();
             }
+            if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
+                return self.close_chooser_back();
+            }
+            // A close being published cannot be canceled; its reply is final.
+            if let Some(Modal::CloseSession(d)) = &self.modal
+                && d.stage == closing::Stage::Working
+            {
+                if d.committing {
+                    return None;
+                }
+                return self.cancel_working_close();
+            }
             if self.return_to_parent() {
                 return None;
             }
@@ -1605,6 +1675,9 @@ impl AppState {
         }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             return self.tabs_command(command, layout);
+        }
+        if matches!(self.modal, Some(Modal::CloseSession(_))) {
+            return self.close_command(command, layout);
         }
         if matches!(
             self.modal,
@@ -2391,6 +2464,20 @@ impl AppState {
                     y: mouse.row,
                     click: editor_click,
                 });
+                self.save_press = match &self.modal {
+                    Some(Modal::Open(dialog))
+                        if hit == Some(Control::PickerOpen)
+                            && dialog.field_target
+                            && !dialog.field.native_only =>
+                    {
+                        Some(SavePress {
+                            press: self.pointer_press,
+                            request: dialog.generation,
+                            field: dialog.field.text.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 if let Some(control) = hit.filter(|control| {
                     !matches!(
                         control,

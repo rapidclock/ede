@@ -15,11 +15,27 @@ pub(crate) struct Dialog {
     pub(crate) next: Option<Cursor>,
     pub(crate) previous: Vec<Option<Cursor>>,
     pub(crate) loading: bool,
-    current: Option<Cursor>,
+    pub(super) current: Option<Cursor>,
     pub(super) click: Option<(Id, u16, Instant)>,
     pub(crate) moving: Option<Selection>,
     pub(crate) pending: Option<Arc<MoveGate>>,
     pub(crate) error: Option<String>,
+    /// The close dialog this chooser returns to when choosing a Move All destination.
+    pub(crate) closing: Option<Box<super::closing::Dialog>>,
+    /// Move All was submitted and awaits the coordinator.
+    pub(crate) close_busy: bool,
+}
+
+impl Dialog {
+    /// The chooser lists destinations rather than sessions to switch to.
+    pub(crate) fn choosing(&self) -> bool {
+        self.moving.is_some() || self.closing.is_some()
+    }
+
+    /// A submitted move or close blocks further selection until it replies.
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some() || self.close_busy
+    }
 }
 
 /// Keep the original selection until success, even if a peer removes a row.
@@ -117,9 +133,14 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return;
         };
-        let rows = if dialog.moving.is_some() {
+        let excluded = match &dialog.closing {
+            Some(parent) => Some(parent.session),
+            None if dialog.moving.is_some() => self.screen.session.as_ref().map(|s| s.id),
+            None => None,
+        };
+        let rows = if dialog.choosing() {
             rows.iter()
-                .filter(|row| !self.screen.session.as_ref().is_some_and(|s| s.id == row.id))
+                .filter(|row| Some(row.id) != excluded)
                 .cloned()
                 .collect()
         } else {
@@ -138,7 +159,7 @@ impl AppState {
             dialog.rows.get(dialog.highlight).map(|row| row.id)
         };
         let position = rows.iter().position(|row| Some(row.id) == selected);
-        if dialog.moving.is_some()
+        if dialog.choosing()
             && !dialog.loading
             && position.is_none()
             && (selected.is_some() || dialog.error.is_some())
@@ -161,7 +182,7 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return None;
         };
-        if dialog.loading || dialog.pending.is_some() {
+        if dialog.loading || dialog.busy() {
             return None;
         }
         dialog.highlight = dialog.rows.iter().position(|row| row.id == id)?;
@@ -176,6 +197,12 @@ impl AppState {
     }
 
     fn select_session(&mut self, id: Id) -> Option<Intent> {
+        if let Some(Modal::Sessions(d)) = &self.modal
+            && d.closing.is_some()
+        {
+            let row = d.rows.iter().find(|r| r.id == id)?.clone();
+            return self.close_move_to(&row);
+        }
         if let Some(Modal::Sessions(d)) = &mut self.modal
             && let Some(selection) = &d.moving
         {
@@ -251,7 +278,7 @@ impl AppState {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
             return None;
         };
-        if dialog.loading || dialog.pending.is_some() {
+        if dialog.loading || dialog.busy() {
             return None;
         }
         match command {
@@ -276,7 +303,14 @@ impl AppState {
             Command::Activate | Command::Newline | Command::SelectRow => {
                 let row = dialog.rows.get(dialog.highlight).cloned();
                 match self.focus? {
+                    Control::TabListBack if dialog.closing.is_some() => {
+                        return self.close_chooser_back();
+                    }
                     Control::TabListBack => return self.cancel_move(),
+                    Control::SessionClose => {
+                        let row = row.filter(|row| !row.default)?;
+                        return self.open_close(&row);
+                    }
                     Control::SessionList | Control::SessionSwitch | Control::MoveHere => {
                         return self.select_session(row?.id);
                     }
