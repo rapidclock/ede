@@ -376,4 +376,9 @@ notices across background publications was tried and rejected:
 `clipboard_feedback_survives_newer_layout_ack` specify the current
 replacement.
 
+On `0ba057e`, after `cargo clean` freed the guest's `/tmp` quota held by an
+old build, the full locked suite passed on Ubuntu with no exceptions (504
+passed, 18 ignored), including the two `/tmp` tests listed above. macOS passed
+501 with 17 ignored.
+
 All four amendments are approved. The stage is finalized as `0.2.0-stage5`.
