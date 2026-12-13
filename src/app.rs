@@ -144,6 +144,17 @@ struct Capture {
     click: bool,
 }
 
+/// The Save As submission a press on Save saw. A redraw before the release keeps
+/// the press only while the dialog would still submit exactly this field.
+struct SavePress {
+    /// The pointer press this belongs to, matching [`Capture::press`].
+    press: u64,
+    /// The picker request generation; any new field input or browse bumps it.
+    request: u64,
+    /// The path field text that Save would submit.
+    field: String,
+}
+
 /// Completed unmodified editor clicks at one terminal cell.
 #[derive(Default)]
 struct EditorClicks(Option<(u16, u16, Instant, u8)>);
@@ -262,6 +273,7 @@ pub(crate) struct AppState {
     pub pending: bool,
     opener: Option<Control>,
     capture: Option<Capture>,
+    save_press: Option<SavePress>,
     editor_clicks: EditorClicks,
     pub(crate) marked_tabs: std::collections::HashSet<TabId>,
     tab_click: Option<(TabId, u16, Instant)>,
@@ -329,6 +341,7 @@ impl AppState {
             pending: false,
             opener: None,
             capture: None,
+            save_press: None,
             editor_clicks: EditorClicks::default(),
             marked_tabs: Default::default(),
             tab_click: None,
@@ -623,6 +636,32 @@ impl AppState {
             && capture.generation == previous.generation
             && previous.only_tab_label_widths_changed(next)
             && next.hit(capture.x, capture.y) == Some(capture.control)
+        {
+            capture.generation = next.generation;
+        }
+    }
+
+    /// Keep a press on Save As's Save when only the listing or its highlight
+    /// redrew, such as a background lookup reply or checkpoint arriving between
+    /// press and release. The press survives only while Save still submits the
+    /// same field text from the same request, the terminal keeps its size, and
+    /// Save keeps its exact cells.
+    pub(crate) fn preserve_save_press(&mut self, previous: &LayoutSnapshot, next: &LayoutSnapshot) {
+        let (Some(capture), Some(Modal::Open(dialog)), Some(seen)) =
+            (&mut self.capture, &self.modal, &self.save_press)
+        else {
+            return;
+        };
+        if capture.control == Control::PickerOpen
+            && capture.generation == previous.generation
+            && seen.press == capture.press
+            && seen.request == dialog.generation
+            && seen.field == dialog.field.text
+            && dialog.field_target
+            && !dialog.field.native_only
+            && previous.area == next.area
+            && previous.target_area(Control::PickerOpen) == next.target_area(Control::PickerOpen)
+            && next.hit(capture.x, capture.y) == Some(Control::PickerOpen)
         {
             capture.generation = next.generation;
         }
@@ -2425,6 +2464,20 @@ impl AppState {
                     y: mouse.row,
                     click: editor_click,
                 });
+                self.save_press = match &self.modal {
+                    Some(Modal::Open(dialog))
+                        if hit == Some(Control::PickerOpen)
+                            && dialog.field_target
+                            && !dialog.field.native_only =>
+                    {
+                        Some(SavePress {
+                            press: self.pointer_press,
+                            request: dialog.generation,
+                            field: dialog.field.text.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 if let Some(control) = hit.filter(|control| {
                     !matches!(
                         control,
