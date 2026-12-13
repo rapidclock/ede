@@ -758,6 +758,15 @@ impl Coordinator {
             {
                 self.switch_tab(next.id)?;
             }
+        } else if self.tab.screen.view.is_none()
+            && self.tab.screen.document.is_some()
+            && !self.tab.screen.loading
+        {
+            // Admitting this removal cancelled any layout still queued for the
+            // active tab, such as the resize after the Tabs pane closes.
+            // Removing another tab does not redraw this one, so lay it out
+            // again rather than leave it blank until the next input.
+            self.layout(false)?;
         }
         Ok(())
     }

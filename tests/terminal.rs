@@ -7221,6 +7221,39 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     assert!(editor.wait().success());
 }
 
+/// Closing an inactive tab from Tabs redraws the active document without
+/// further input. Found in the Stage 6 live run, where the editor stayed blank
+/// with `Ln …, Col …` until the next key.
+#[test]
+fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let files: Vec<_> = ["one.txt", "two.txt", "three.txt"]
+        .iter()
+        .map(|name| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, format!("{name} body")).unwrap();
+            path
+        })
+        .collect();
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &files);
+    editor.expect_body("one.txt body", TIMEOUT);
+    editor.expect_status("Ready");
+    editor.click_label("[Tabs]", 1);
+    editor.expect("Tabs — Enter to switch");
+    editor.expect(" 0 of 3 marked");
+    // The highlight starts on the active tab; move it to three.txt and mark it.
+    editor.send(b"\x1b[B\x1b[B ");
+    editor.expect(" 1 of 3 marked");
+    editor.click_label("[Close Tab(s)]", 1);
+    editor.expect_absent("Tabs — Enter to switch");
+    editor.expect_absent("three.txt");
+    // No further input: the active document must be drawn with its caret.
+    editor.expect_body("one.txt body", TIMEOUT);
+    editor.expect_status("Ln 1, Col 1");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+}
+
 /// M2. The last moved dirty file remains guarded even when the active session is empty.
 #[test]
 fn move_tabs_quit_guards_only_parked_file() {

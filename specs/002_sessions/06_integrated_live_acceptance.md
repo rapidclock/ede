@@ -578,6 +578,30 @@ any guarded target that is gone, matching how `check_guard` treats a missing
 target; `save_guard_for_a_vanished_tab_proceeds` covers all three.
 fmt, Clippy and the full suite passed (533 passed, 18 ignored).
 
+### Live defect: blank editor after Close Tab(s) (`0.2.0-stage6.dev.8`)
+
+Found during S1 on Ubuntu 26.10 in Ptyxis (`b48bed7`). In a session with
+twelve files, marking seven inactive tabs in **Tabs** and pressing **Close
+Tab(s)** closed them. The editor area was then blank, and the status showed
+`Ln …, Col …`, until the next key. Marking one inactive tab reproduced it.
+Closing an inactive tab with its `×` in the strip did not.
+
+Cause: when the pane closes, the runtime sends `Size` for the new layout
+generation. Admitting `RemoveTab` advances the layout epoch, which cancels
+that queued `Size` layout. Removing an inactive tab never laid the active tab
+out again, so it kept no view. A trace of the editor showed `Guard`, `Size`
+(cancelled), then `RemoveTab`, and every later screen had no view. `main`'s
+single close from Tabs (`Close Selected Tab`) took the same path, so the
+defect predates this stage. The strip's `×` sends no `Size` in between.
+
+Fix: `remove_tab` lays the active tab out again when it removes another tab
+and the active tab has a document, is not loading, and has no view. PTY test
+`close_tabs_of_inactive_tab_keeps_active_document_drawn` opens three files,
+marks the third in **Tabs** and closes it. It then expects the active text and
+`Ln 1, Col 1` without further input. It failed before the fix and passes
+after it. fmt, Clippy and the full suite passed on macOS (531 passed, 17
+ignored).
+
 ### Live-run preparation (`3e017ba`, `0.2.0-stage6.dev.7`)
 
 Regression checks on `3e017ba` (`0.2.0-stage6.dev.6`):
