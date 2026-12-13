@@ -577,3 +577,49 @@ applied to quitting a tab and closing a session. `save_for_guard` now answers
 any guarded target that is gone, matching how `check_guard` treats a missing
 target; `save_guard_for_a_vanished_tab_proceeds` covers all three.
 fmt, Clippy and the full suite passed (533 passed, 18 ignored).
+
+### Live-run preparation (`3e017ba`, `0.2.0-stage6.dev.7`)
+
+Regression checks on `3e017ba` (`0.2.0-stage6.dev.6`):
+
+| Platform | Result |
+| --- | --- |
+| Ubuntu 26.10 aarch64 UTM guest (`rt-mbp-ubu`), Rust 1.100.0 | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` passed with no failures. |
+| macOS 27.2.1 arm64, Rust 1.100.0 | fmt and Clippy passed. Four full runs of the terminal suite failed in two, once each in `mouse_tabs_overflow_and_stale_release` (at `Tabs — Enter to switch` after clicking **Tabs**) and in `close_tabs_batch_stops_on_cancel_and_continues_on_discard`. Both pass alone. Six more runs failed twice, both in `close_tabs_batch_stops_on_cancel_and_continues_on_discard`. |
+
+Cause of the `close_tabs_batch_stops_on_cancel_and_continues_on_discard`
+failures: the test, added in this stage, waits for `Ready` and then presses
+F8. Startup still loads the later files in the background after `Ready`. The
+loading tab shows a read-only preview with its text, and typing into it is
+ignored, as it has been since Stage 04 (`App::ready`). The test typed
+`edited ` as soon as the preview showed `two.txt`, and the editor dropped the
+first characters (`ited two.txt`) or all of them. A temporary trace at the
+drop site recorded `loading=true`, no document, and tab 2 for every dropped
+key. This is a test race, not a product change. The test now waits for the
+visible caret, which is drawn only once the tab has loaded and no edit is
+pending. Sixteen parallel copies of the test under load failed 13 of 48
+times before the change and 0 of 48 after it.
+
+`mouse_tabs_overflow_and_stale_release` did not fail again in 48 parallel
+runs or 10 full suite runs. Its failure message from the first run was not
+kept, so its cause is not confirmed. One of those 10 suite runs, made while
+the legacy fixture was being seeded, failed the earlier
+`settings_diagnostic_opens_and_returns_to_settings`, which this stage does
+not change. It clicks `[›]` right after `[Keys]` without waiting for the Keys
+page. Both are recorded as load-sensitive tests outside this stage's changes.
+
+Legacy fixture: Ede `0.1.8` built from `f94760d` in a separate worktree
+(`ede --version` reports `ede 0.1.8`). Two legacy instances ran at the same
+time on one isolated `EDE_STATE_DIR` (mode 0700) with an empty
+`XDG_CONFIG_HOME`. Owner A retained an EOF scratch with mixed line endings,
+`crlf line one\r\nlf line two\nmixed ü 界\r\nlast no newline` (bytes checked in
+the retained object), a Unicode scratch `Unicode: héllo 界 e◌́ Ω ü` (a
+combining acute), an empty scratch, the named file `legacy-named.txt` and 36
+filler scratches. Owner B retained 36 filler scratches. That is 75 retained
+scratches in all, more than 64. A first seeding attempt typed filler text
+too soon after Ctrl+N and left 24 scratches empty, for the same reason as
+above, so it was discarded and seeded again with a settle delay. A pristine
+copy is kept for each platform run.
+
+On `0.2.0-stage6.dev.7` on macOS, fmt, Clippy and the full suite passed
+(530 passed, 17 ignored; Linux runs three more tests).

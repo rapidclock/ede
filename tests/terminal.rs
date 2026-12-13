@@ -7194,6 +7194,9 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     editor.expect_status("Ready");
     editor.send(b"\x1b[19~"); // F8: next tab.
     editor.expect_body("two.txt", TIMEOUT);
+    // Startup loads continue after "Ready", and a loading tab shows a
+    // read-only preview that ignores typing. The caret appears once it loads.
+    editor.expect_visible_cursor((2, 0));
     editor.send(b"edited ");
     editor.expect_body("edited two.txt", TIMEOUT);
     editor.click_label("[Tabs]", 1);
