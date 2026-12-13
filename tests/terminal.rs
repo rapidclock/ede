@@ -4541,6 +4541,55 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.assert_restored();
 }
 
+/// Long headings truncate, hidden tabs are counted by arrows, and arrow
+/// clicks and the wheel (vertical and horizontal) scroll the strip without
+/// switching tabs. Switching tabs brings the active tab back into view.
+#[test]
+fn tab_strip_overflow_arrows_and_wheel() {
+    let directory = tempfile::tempdir().unwrap();
+    let names: Vec<_> = (0..7)
+        .map(|n| {
+            directory
+                .path()
+                .join(format!("release-notes-for-quarter-{n}.md"))
+        })
+        .collect();
+    for (n, path) in names.iter().enumerate() {
+        std::fs::write(path, format!("body-{n}")).unwrap();
+    }
+    let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &names);
+    process.expect_body("body-0", TIMEOUT);
+    process.expect_status("Ready");
+    process.expect_absent("↓");
+    process.expect(" 5›");
+    process.expect("release-notes-for");
+    assert!(!process.parser.screen().contents().contains('‹'));
+    // Wheel down, then right, over the strip each show one later tab.
+    process.send(b"\x1b[<65;10;1M");
+    process.expect("‹1 ");
+    process.expect(" 4›");
+    process.send(b"\x1b[<67;10;1M");
+    process.expect("‹2 ");
+    process.expect(" 3›");
+    process.expect_body("body-0", TIMEOUT);
+    // Wheel up and the left arrow each show one earlier tab.
+    process.send(b"\x1b[<64;10;1M");
+    process.expect("‹1 ");
+    process.click_label("‹1", 1);
+    process.expect_absent("‹");
+    process.expect(" 5›");
+    // Clicking the right arrow scrolls; switching tabs shows the new active tab.
+    process.click_label("5›", 1);
+    process.expect("‹1 ");
+    process.send(b"\x1b[18~");
+    process.expect_body("body-6", TIMEOUT);
+    process.expect("‹5 ");
+    process.expect_absent(" 4›");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// A real interactive shell owns job control: suspend returns cooked mode and fg resumes safely.
 #[test]
 fn suspend_and_resume_under_job_control() {

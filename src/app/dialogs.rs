@@ -941,6 +941,156 @@ mod tests {
         assert!(app.marked_tabs.contains(&TabId(1)) && app.marked_tabs.contains(&TabId(2)));
     }
 
+    /// Assert the Tabs pane is back with `tab` highlighted, Close focused and
+    /// the marks kept.
+    fn assert_back_in_tabs(app: &AppState, tab: TabId, marks: &[TabId]) {
+        assert!(
+            matches!(app.modal, Some(Modal::Tabs(Some(id))) if id == tab),
+            "{:?}",
+            app.modal
+        );
+        assert_eq!(app.focus, Some(Control::TabListClose));
+        assert!(marks.iter().all(|id| app.marked_tabs.contains(id)));
+        assert!(app.tab_close.is_none());
+    }
+
+    /// Start a two-tab batch and fail the first tab's guarded save.
+    fn failed_batch_save() -> (AppState, LayoutSnapshot) {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(50, After::Close(TabId(1)));
+        app.event(Event::Guard(50, After::Close(TabId(1)), true));
+        assert!(matches!(
+            app.event(Event::Saved(
+                TabId(1),
+                crate::editor::SaveResult::Failed,
+                "disk full".into()
+            )),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::SaveError(_))));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+        app.sync_layout(&layout);
+        (app, layout)
+    }
+
+    /// U5. Dismissing a save error that stopped a batch, by Escape or its
+    /// Cancel button, returns to Tabs with the stopped tab highlighted.
+    #[test]
+    fn dismissing_a_close_error_returns_to_tabs() {
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+
+        let (mut app, layout) = failed_batch_save();
+        app.focus = Some(Control::PathCancel);
+        app.command(Command::Activate, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+
+        // Save As continues the error's own flow and does not reopen Tabs.
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::SaveAs, &layout);
+        assert!(matches!(app.modal, Some(Modal::Open(_))));
+        app.command(Command::Cancel, &layout);
+        assert!(!matches!(app.modal, Some(Modal::Tabs(_))));
+
+        // A single close from Tabs returns the same way.
+        let (mut app, layout) = tabs_app();
+        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
+            *highlight = Some(TabId(3));
+        }
+        press_close(&mut app, &layout);
+        app.expect_guard_for(60, After::Close(TabId(3)));
+        app.event(Event::PersistenceFailed(
+            TabId(3),
+            After::Close(TabId(3)),
+            "recovery store unavailable".into(),
+        ));
+        assert!(matches!(app.modal, Some(Modal::PersistenceError(_))));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 3);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::RecoveryErrorCancel);
+        app.command(Command::Activate, &layout);
+        assert_back_in_tabs(&app, TabId(3), &[]);
+
+        // Retry continues the close instead of reopening Tabs.
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 4);
+        app.sync_layout(&layout);
+        assert!(matches!(
+            press_close(&mut app, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(3)))))
+        ));
+        app.expect_guard_for(61, After::Close(TabId(3)));
+        app.event(Event::PersistenceFailed(
+            TabId(3),
+            After::Close(TabId(3)),
+            "recovery store unavailable".into(),
+        ));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 5);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::RecoveryErrorRetry);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(3)))))
+        ));
+        assert!(app.modal.is_none());
+        // A later, unrelated error does not reopen Tabs.
+        app.event(Event::OpenFailed("missing.txt was removed".into()));
+        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// U5. A busy refusal in the middle of a batch is shown as an error, and
+    /// dismissing it returns to Tabs. An error unrelated to a Tabs close
+    /// does not open Tabs.
+    #[test]
+    fn busy_refusal_in_a_batch_returns_to_tabs_and_other_errors_do_not() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(70, After::Close(TabId(1)));
+        app.event(Event::Proceed(70, After::Close(TabId(1))));
+        app.event(Event::Failure(
+            "Busy: input rejected; retry when ready".into(),
+        ));
+        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(2), &[TabId(1), TabId(2)]);
+
+        // Keep Editing on a scratch conflict returns too; Keep Separate
+        // Scratch continues its own flow.
+        for (choice, back) in [
+            (Control::KeepEditing, true),
+            (Control::KeepSeparateScratch, false),
+        ] {
+            let (mut app, layout) = tabs_app();
+            app.marked_tabs.insert(TabId(2));
+            press_close(&mut app, &layout);
+            app.expect_guard_for(80, After::Close(TabId(2)));
+            let conflict = crate::editor::NamedConflict::sample(TabId(2));
+            app.event(Event::ScratchConflict(conflict, "changed on disk".into()));
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            app.focus = Some(choice);
+            app.command(Command::Activate, &layout);
+            assert_eq!(
+                matches!(app.modal, Some(Modal::Tabs(_))),
+                back,
+                "{choice:?}"
+            );
+            if back {
+                assert_back_in_tabs(&app, TabId(2), &[TabId(2)]);
+            }
+        }
+
+        let mut app = AppState::new();
+        app.event(Event::Failure("open failed".into()));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none());
+    }
+
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]
     fn picker_edits_selection_and_reopening_revoke_deferred_work() {

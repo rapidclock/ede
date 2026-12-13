@@ -107,6 +107,13 @@ Tab details** opens details for the active tab. Dividers separate tabs in the st
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
+Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
+all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
+counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
+Click an arrow, or turn the mouse wheel over the strip, to scroll it one tab
+at a time without switching tabs. Switching tabs brings the active tab back
+into view.
+
 In **Tabs**, press Space or click the checkbox at the start of a row to mark a
 tab. **Select All** and **Clear Selection** include rows outside the visible
 list. Enter or a double-click on a label opens that tab. **Move to another
@@ -116,7 +123,8 @@ tab if none are marked. Narrow windows label them **Move** and **Close**.
 **Close Tab(s)** closes its tabs in order with the normal close checks. An
 unsaved tab asks Save / Discard / Cancel and shows progress such as
 `Close 2 of 3`. Cancel stops there: that tab and the later ones stay open and
-marked.
+marked. If a save fails, dismissing the error returns to **Tabs** with the
+marks intact.
 
 **Move to another Session** transfers its tabs. Choose another session and
 press Enter, double-click its name, or click **Move Here**. Escape, **Back**, and an outside click return

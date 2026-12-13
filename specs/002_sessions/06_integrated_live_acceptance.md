@@ -13,7 +13,7 @@ behavior, durability, and the header layout. The public README describes the
 resulting behavior and commands as a self-contained usage guide.
 
 This stage also refines the header, the Sessions pane and the Tabs pane
-([R1–R4](#workspace-and-pane-refinements)) before the live run, so the
+([R1–R5](#workspace-and-pane-refinements)) before the live run, so the
 acceptance evidence covers the final interface.
 
 ## Environments and fixtures
@@ -71,12 +71,7 @@ named here keeps its earlier behavior.
   button is absent, as the Sessions button was before.
 - Rendering, focus traversal and hit targets use the same geometry. A click on
   the gap cells between buttons does nothing.
-- *Implementation amendment (2026-12-13, pending human approval).* The extra
-  room let the tab strip fit more tabs at 80 columns, but each heading was
-  then clipped, including the active one (`~Untitled 64` showed as
-  `~Untitled 6`). The strip now shows the largest number of tabs, up to one
-  per 12 cells, whose whole headings fit around the active tab. Only when even
-  the active heading alone does not fit is it clipped, as before.
+- The tab strip follows [R5](#r5--tab-strip-truncation-and-scrolling).
 
 ### R2 — Button color coding
 
@@ -115,8 +110,8 @@ Otherwise its trailing buttons stay beside the dismiss button and the earlier
 ones wrap right-aligned onto the rows above. Paging (**Prev**, **Next**) stays
 on its own row above the buttons, left-aligned.
 
-*Implementation amendment (2026-12-13, pending human approval).* A button that
-does not apply to the highlighted row keeps its slot empty instead of letting
+*Implementation amendment (2026-12-13, approved by the human 2026-12-13).* A
+button that does not apply to the highlighted row keeps its slot empty instead of letting
 the others slide. For example, highlighting `default` hides **Rename** and
 **Close**, and **New** and **Switch** stay where they were. Without this, a
 click aimed at **Switch** just after changing the highlight could land on a
@@ -171,13 +166,45 @@ reachable.
   targets stay open, and their marks are kept. Tabs already closed stay
   closed. When Cancel or Escape stops the batch, the Tabs pane returns with the
   stopped tab highlighted and focus on **Close Tab(s)**. When an error stops it
-  (a failed save, a persistence failure, a scratch conflict, or the editor
-  refusing a step as busy), the error is shown as for a single close and the
-  pane does not return. *Implementation amendment (2026-12-13, pending human
-  approval): this matches the existing single-tab close.* When every target has closed, the
+  (a failed save, a persistence failure or a scratch conflict), the error is
+  shown as for a single close. *Decision (human, 2026-12-13):* dismissing that
+  error (**Cancel**, **Close**, **Keep Editing** or Escape) returns to the
+  Tabs pane with the stopped tab highlighted, focus on **Close Tab(s)** and the
+  marks kept. This applies to a single close started from the Tabs pane too.
+  Choices that continue the error's own flow (**Save As**, **Retry**, **Keep
+  Separate Scratch** and similar) proceed as before and do not reopen the pane.
+  When the editor refuses a later batch step as busy, the refusal is shown as
+  an error, and dismissing it returns to the pane with the tab the batch would
+  have guarded next highlighted. When every target has closed, the
   pane closes as a single close did before. Marks of closed tabs are removed.
 - A target that disappears during the batch (closed or moved by this or a
   peer window) is skipped.
+
+### R5 — Tab strip truncation and scrolling
+
+*Decision (human, 2026-12-13).* Replaces the earlier rule that clipped headings
+to 24 cells and dropped tabs that did not fit.
+
+- A heading's label (markers and name, with its trailing space) is shown in full
+  up to 30 cells, followed by its `×` close target. A longer label is truncated
+  with `…`.
+- When the headings do not all fit, labels shrink toward 16 cells (or their
+  full width if shorter) before any tab is hidden. Spare cells go back to the
+  shrunk labels evenly.
+- When tabs are still hidden, an arrow with a count marks each side that has
+  hidden tabs: `‹2` at the left edge, `3›` at the right edge of the strip,
+  each separated from the headings by one blank cell. A side with no hidden
+  tabs has no arrow.
+- Clicking an arrow shifts the strip by one tab in that direction. The mouse
+  wheel over the strip (vertical or horizontal) does the same, one tab per
+  notch: up or left shows earlier tabs, down or right shows later ones. The
+  strip never scrolls past the point where the last tab is visible.
+- By default the strip ends with the active tab, as before. Switching to a
+  different tab (by any means) returns the strip to that default, so the
+  active tab is visible. Scrolling does not change the active tab.
+- The arrows are focusable in visual order and activate with Enter or Space.
+- When the strip is too narrow for an arrow and a heading of at least three
+  cells, the arrows are omitted and the active heading is shown truncated.
 
 ### Acceptance
 
@@ -187,7 +214,8 @@ reachable.
 | U2 | R2 colors and the shared row highlight in the header, Sessions pane, chooser and Tabs pane, unchanged focus markers | Unit render tests on buffer cell styles |
 | U3 | R3 spacing, alignment, order and focus order in each listed dialog at 80×24 and 40×8 | Unit layout tests |
 | U4 | R4 Tabs layout at 80×24 and 40×8, compact labels, wrap, focus order, Clear Selection visibility | Unit layout tests |
-| U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks | App unit tests with simulated guard replies, a runtime unit test for stopping a sequence, and a PTY test through the editor |
+| U5 | R4 batch close: clean tabs close, a dirty tab prompts, Cancel stops and keeps later tabs and marks, Discard continues, highlighted-only fallback with no marks; dismissing an error after a stopped close returns to Tabs | App unit tests with simulated guard replies, a runtime unit test for stopping a sequence, and a PTY test through the editor |
+| U6 | R5 truncation, shrinking, arrows with counts, arrow clicks, wheel scrolling, bounds, return to the active tab on switch | Unit layout and app tests and a PTY test |
 
 Live checks S1, S4 and S7 below exercise the refined interface.
 
@@ -199,10 +227,10 @@ validation record so another person can reproduce the checks.
 
 | Check | Required observations on each platform |
 | --- | --- |
-| S1 — Browse and manage sessions | Open Sessions using the session button (R1) and keyboard route. Create unnamed and custom-named sessions and rename or clear a name. Check distinct numbers, max-plus-one including highest-number reuse, reserved `default`, and active session marking. Switch by Enter and double-click. Verify independent tab lists, the session name in the header button and its truncation, button spacing and colors (R2, R3), and compact controls at 40×8. |
+| S1 — Browse and manage sessions | Open Sessions using the session button (R1) and keyboard route. Create unnamed and custom-named sessions and rename or clear a name. Check distinct numbers, max-plus-one including highest-number reuse, reserved `default`, and active session marking. Switch by Enter and double-click. Verify independent tab lists, the session name in the header button and its truncation, button spacing and colors (R2, R3), and compact controls at 40×8. Open more tabs than fit at 80 columns and check heading truncation, the overflow arrows and counts, arrow clicks, wheel scrolling over the strip in both directions, and that switching tabs brings the active tab back into view (R5). |
 | S2 — Launch and restore | Open a legacy fixture and verify one `default` with the expected text, order, empty scratch, and overflow. Start plain `ede`, file arguments, piped or redirected stdin, and Follow; check routing, stream state, and EOF scratch adoption. Quit and relaunch with several sessions. Compare the session list, tab order, retained text, saved files and initial focus with the expected state. |
 | S3 — Share and quit independently | Use two windows in one session with different tabs, carets, selections and viewport positions. Publish a named save and a scratch checkpoint while the peer is clean. Edit the same file and scratch in both windows and preserve both versions through the conflict actions, including **Open Saved Version**. Check shared membership, quit one window and continue in the other, then reopen after the last window quits. |
-| S4 — Move tabs | Move one scratch, one named tab with unsaved edits, and a mixed batch using the mouse checkboxes and Select All. Repeat using Space and the keyboard actions. Check off-screen marks, chooser cancellation, order, current edits, Undo, normal Save in the destination, and post-relaunch membership. Reject duplicate-path and capacity failures without partial moves. Verify the R4 layout, then close a marked batch containing a clean and a dirty tab: Cancel at the dirty tab keeps it and later tabs marked, and Discard continues. |
+| S4 — Move tabs | Move one scratch, one named tab with unsaved edits, and a mixed batch using the mouse checkboxes and Select All. Repeat using Space and the keyboard actions. Check off-screen marks, chooser cancellation, order, current edits, Undo, normal Save in the destination, and post-relaunch membership. Reject duplicate-path and capacity failures without partial moves. Verify the R4 layout, then close a marked batch containing a clean and a dirty tab: Cancel at the dirty tab keeps it and later tabs marked, and Discard continues. Make a save fail during a batch close and check that dismissing the error returns to the Tabs pane with the marks kept. |
 | S5 — Close a session | Run Discard All, individual saves, and Move All on fresh fixtures. Check bytes, dirty named-file guards, recovery overflow, and quitting separately from session close. Cancel each route and cancel individual saving after a successful save. Use two windows to verify warning, cancel, confirmed fallback to `default`, and protection of unsaved peer work. |
 | S6 — Pane dismissal and activation | Click outside applicable panes and show that the gesture stops there. Exercise explicit cancellation of destructive confirmations and guarded Save As. Confirm complete double-click activation of current rows, reject stale clicks after scrolling or resizing, and descend into a directory and choose a file in the picker. |
 | S7 — Header and rules | At a normal size and 40×8, verify tab headings and close controls share the row with the session button, **Tabs**, **Menu**, **Quit** above the rule, with one-cell gaps and the R2 colors. Inspect subtle vertical spacing around both dividers, full-width status text, Settings through Menu, and inert clicks on the rule rows. Edit, drag, scroll, resize, and use Find and Find & Replace with working caret and pointer mapping. |
@@ -293,8 +321,9 @@ off-pane targets. Its findings were fixed:
 - A live stream's confirmation inside a batch did not show progress. It now
   starts with `Close N of M`, and Escape stops the batch like Cancel
   (`close_tabs_escape_stops_and_stream_prompt_shows_progress`).
-- Errors that stop a batch do not bring back the Tabs pane. The spec now
-  records this as matching a single close.
+- Errors that stop a batch did not bring back the Tabs pane. This was first
+  recorded as matching a single close; the human then decided that dismissing
+  the error returns to Tabs (R4, checked below).
 - Added the chooser row highlight and border, and the close dialog's
   no-scratch, Discard All confirmation and blocked layouts
   (`close_dialog_other_stages_keep_cancel_left`).
@@ -330,3 +359,32 @@ Session]`, `[Close Tab(s)]`, `Clear Selection`), positions, focus order and the
 `N of M marked` footer. The test helpers now open Sessions with the session
 button and click Sessions rows below the header, because the header can show
 the same session name.
+
+### Tab strip and error return checks (`0.2.0-stage6.dev.2`)
+
+After the human's decisions on R4 (dismissing an error returns to Tabs) and R5
+(tab strip truncation and scrolling), on the same container: `cargo fmt
+--check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test
+--locked` passed (523 passed, 18 ignored).
+
+| Check | Evidence |
+| --- | --- |
+| U5 (error return) | `dismissing_a_close_error_returns_to_tabs`: a failed save in a two-tab batch, dismissed by Escape or **Cancel**, returns to Tabs with the stopped tab highlighted, **Close Tab(s)** focused, the batch dropped and both marks kept; **Save As** opens the save picker and canceling it does not reopen Tabs; a persistence failure in a single close from Tabs returns the same way from **Cancel**; **Retry** continues the close, and a later unrelated open error does not reopen Tabs. `busy_refusal_in_a_batch_returns_to_tabs_and_other_errors_do_not`: a busy refusal after the first close returns to Tabs with the next target highlighted; **Keep Editing** on a scratch conflict returns, **Keep Separate Scratch** does not; an error outside a Tabs close leaves no pane. |
+| U6 | `tab_strip_truncates_and_marks_hidden_tabs`: a 32-character name shows as `quarterly-release-planning-1… ×` in a 30-cell label; six such tabs at 80×24 show `‹4` and two shrunk headings of 16 to 29 cells, no right arrow, and the arrow first in focus order; at 40×8 `‹5` and one truncated heading with its `×`. `tab_strip_scrolls_by_arrow_wheel_and_keyboard`: a left arrow click shows `‹3 … 1›` without switching; wheel up and left each move one tab and stop at the first tab; wheel right stops at the last tab, the stored position survives a narrower window, and one notch back moves; Enter on a focused arrow scrolls; clicking a visible heading keeps the strip; a switch made elsewhere shows the active tab with `4›`. PTY `tab_strip_overflow_arrows_and_wheel`: `5›` at startup, SGR wheel down and right, wheel up, arrow clicks on `‹1` and `5›`, and F7 to the last tab showing `‹5`, with the active document unchanged while scrolling. |
+
+The strip keeps one blank cell before the header buttons; previously a full
+strip could touch the session button.
+
+Mutation checks in an isolated copy, each failing its intended assertion:
+
+- Never remembering the Tabs return failed the first return assertion.
+- Keeping the return after **Retry** failed the unrelated-error assertion. The
+  first version of the test pressed Close against a stale layout, so its Retry
+  case never started from Tabs and this mutation passed; the test now rebuilds
+  the layout and asserts the guard.
+- Not clamping a scroll past the end failed the narrower-window assertion
+  (added after this mutation first passed: the layout clamps the window too).
+- Applying a scroll after the active tab changed failed the active-tab
+  assertion.
+- Not keeping the strip on a heading click failed the visible-heading
+  assertion.

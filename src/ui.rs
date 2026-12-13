@@ -35,6 +35,10 @@ const WORKSPACE_BUTTONS: [Control; 4] = [
 ];
 /// Leave room for a heading and close target before using normal button spacing.
 const MIN_TAB_STRIP_WIDTH: u16 = 12;
+/// Widest tab heading label, including its markers and trailing space.
+const MAX_TAB_LABEL: u16 = 30;
+/// Narrowest a heading label shrinks before tabs are hidden behind arrows.
+const MIN_TAB_LABEL: u16 = 16;
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
 
 /// Stable visible control; text byte positions live in the prepared document view.
@@ -78,6 +82,10 @@ pub(crate) enum Control {
     Tab(TabId),
     TabClose(TabId),
     TabDivider,
+    /// `‹N`: shift the tab strip one tab toward the start.
+    TabStripPrev,
+    /// `N›`: shift the tab strip one tab toward the end.
+    TabStripNext,
     TabList,
     TabListRow(TabId),
     TabMark(TabId),
@@ -141,7 +149,9 @@ impl Control {
             | Self::PaneOutside
             | Self::SearchSurface
             | Self::TabClose(_)
-            | Self::TabDivider => None,
+            | Self::TabDivider
+            | Self::TabStripPrev
+            | Self::TabStripNext => None,
             Self::UseDefaults => Some(Command::Cancel),
             Self::Search(0 | 1) => None,
             Self::Search(_) | Self::SearchList | Self::SearchResult(_) => Some(Command::Activate),
@@ -223,6 +233,8 @@ impl Control {
             Self::SessionPrevious => "Prev",
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
+            Self::TabStripPrev => "‹",
+            Self::TabStripNext => "›",
             Self::PaneOutside => "",
             Self::TabAll => "Select All",
             Self::TabClear => "Clear Selection",
@@ -282,6 +294,23 @@ pub(crate) struct Signature {
     settings_save_state: Option<crate::settings::SaveState>,
     /// The session button's width follows the active session's name.
     session: Option<String>,
+    /// First tab of a scrolled tab strip; `None` follows the active tab.
+    strip_first: Option<TabId>,
+}
+
+/// The tab strip's visible window, kept for scrolling and arrow labels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TabScroll {
+    /// The strip's cells; the wheel scrolls it anywhere inside.
+    pub(crate) area: Rect,
+    /// Index of the first visible tab; this many are hidden on the left.
+    pub(crate) start: usize,
+    /// One past the last visible tab.
+    pub(crate) end: usize,
+    /// Tab count; `total - end` are hidden on the right.
+    pub(crate) total: usize,
+    /// The largest useful `start`: the one that just shows the last tab.
+    pub(crate) last_start: usize,
 }
 /// Immutable frame geometry; hidden surfaces have no hit targets.
 #[derive(Clone, Debug)]
@@ -301,6 +330,8 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) search_details_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
+    /// The tab strip's window, when the workspace shows one.
+    pub(crate) tab_scroll: Option<TabScroll>,
 }
 impl LayoutSnapshot {
     /// The non-modal window covers part of the editor's otherwise full viewport.
@@ -395,6 +426,7 @@ impl LayoutSnapshot {
             search_list: None,
             search_details_scroll_limit: 0,
             dialog_button_rows: 1,
+            tab_scroll: None,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -505,6 +537,7 @@ impl LayoutSnapshot {
                 .session
                 .as_ref()
                 .map(|session| session.label.clone()),
+            strip_first: app.strip_first(),
         }
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
@@ -1233,9 +1266,16 @@ impl LayoutSnapshot {
         rows
     }
 
-    /// Allocate a compact first-row strip around the active tab.
+    /// Lay out the first-row tab strip left of the header buttons.
+    ///
+    /// Headings get their label (at most [`MAX_TAB_LABEL`] cells), a `×`
+    /// close target and, between tabs, a divider. When they do not all fit,
+    /// labels shrink toward [`MIN_TAB_LABEL`] cells first; then a window of
+    /// tabs is shown with a counted arrow (`‹N`, `N›`) on each side that hides
+    /// tabs. The window starts at [`AppState::strip_first`] when the strip was
+    /// scrolled, and otherwise ends with the active tab. Spare cells go back
+    /// to shrunk labels evenly.
     fn add_tab_strip(&mut self, app: &AppState) {
-        let area = self.area;
         let tabs = &app.screen.tabs;
         let strip_right = self
             .target_area(Control::Sessions)
@@ -1245,47 +1285,61 @@ impl LayoutSnapshot {
         if tabs.is_empty() {
             return;
         }
+        // One blank cell separates the strip from the header buttons.
+        let area = Rect::new(
+            self.area.x,
+            self.area.y,
+            (strip_right - self.area.x).saturating_sub(BUTTON_GAP),
+            1,
+        );
+        let total = tabs.len();
+        let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
+        let fit = |start: usize| strip_window(area.width, &natural, start);
         let active = tabs
             .iter()
             .position(|t| Some(t.id) == app.screen.tab)
             .unwrap_or_default();
-        let width = strip_right - area.x;
-        let window = |count: usize| {
-            let start = active.saturating_sub(count - 1).min(tabs.len() - count);
-            (start, &tabs[start..start + count])
-        };
-        // Prefer fewer tabs with whole headings over more clipped ones. Each
-        // heading needs its label, its close target and, between tabs, a divider.
-        let most = usize::from(width / MIN_TAB_STRIP_WIDTH)
-            .max(1)
-            .min(tabs.len());
-        let count = (1..=most)
-            .rev()
-            .find(|&count| {
-                let needed: u16 = window(count)
-                    .1
-                    .iter()
-                    .map(|tab| tab_label_width(tab) + 2)
-                    .sum();
-                needed - 1 <= width
-            })
-            .unwrap_or(1);
-        let (start, _) = window(count);
+        let last_start = (0..total).find(|&s| fit(s).end == total).unwrap_or(0);
+        let start = app
+            .strip_first()
+            .and_then(|first| tabs.iter().position(|t| t.id == first))
+            .map(|first| first.min(last_start))
+            .unwrap_or_else(|| {
+                (0..=active)
+                    .find(|&s| fit(s).end > active)
+                    .unwrap_or(active)
+            });
+        let window = fit(start);
+        self.tab_scroll = Some(TabScroll {
+            area,
+            start,
+            end: window.end,
+            total,
+            last_start,
+        });
         let mut x = area.x;
-        let mut available = width - (count as u16 - 1);
-        let visible = &tabs[start..start + count];
-        for (index, tab) in visible.iter().enumerate() {
-            let remaining = (count - index) as u16;
-            let cells = (tab_label_width(tab) + 1).min(available / remaining);
-            self.add(Control::Tab(tab.id), Rect::new(x, area.y, cells - 1, 1));
-            x += cells - 1;
+        if window.prev > 0 {
+            self.add(Control::TabStripPrev, Rect::new(x, area.y, window.prev, 1));
+            x += window.prev + 1;
+        }
+        let count = window.labels.len();
+        for (index, (tab, label)) in tabs[start..window.end]
+            .iter()
+            .zip(window.labels)
+            .enumerate()
+        {
+            self.add(Control::Tab(tab.id), Rect::new(x, area.y, label, 1));
+            x += label;
             self.add(Control::TabClose(tab.id), Rect::new(x, area.y, 1, 1));
             x += 1;
-            available -= cells;
-            if remaining > 1 {
+            if index + 1 < count {
                 self.add(Control::TabDivider, Rect::new(x, area.y, 1, 1));
                 x += 1;
             }
+        }
+        if window.next > 0 {
+            let x = area.right() - window.next;
+            self.add(Control::TabStripNext, Rect::new(x, area.y, window.next, 1));
         }
     }
 
@@ -1636,8 +1690,101 @@ fn strip_label(tab: &TabSummary) -> String {
     format!("{} ", tab_text(tab, false).trim_start())
 }
 
+/// A heading label's natural width: markers, name and trailing space, capped
+/// at [`MAX_TAB_LABEL`] cells.
 fn tab_label_width(tab: &TabSummary) -> u16 {
-    strip_label(tab).width().min(24) as u16
+    strip_label(tab).width().min(usize::from(MAX_TAB_LABEL)) as u16
+}
+
+/// A heading label fitted to `cells`: truncated with `…` and still followed
+/// by the space before its `×`.
+fn strip_text(tab: &TabSummary, cells: u16) -> String {
+    let label = strip_label(tab);
+    if label.width() <= usize::from(cells) {
+        return label;
+    }
+    format!(
+        "{} ",
+        fit_cells(label.trim_end(), cells.saturating_sub(1).max(1))
+    )
+}
+
+/// The headings a tab strip shows from one start, and their label widths.
+#[derive(Debug, Default)]
+struct StripWindow {
+    /// One past the last visible tab.
+    end: usize,
+    /// Label cells of each visible tab, from `start` to `end`.
+    labels: Vec<u16>,
+    /// Width of the `‹N` arrow, or 0 when there is none.
+    prev: u16,
+    /// Width of the `N›` arrow, or 0 when there is none.
+    next: u16,
+}
+
+/// Cells a counted arrow uses.
+fn arrow_width(hidden: usize) -> u16 {
+    if hidden == 0 {
+        0
+    } else {
+        hidden.to_string().len() as u16 + 1
+    }
+}
+
+/// Fit as many headings from `start` as their shrunk labels allow in
+/// `width` cells, keeping room for the arrows of hidden tabs.
+///
+/// Each arrow takes its width and a gap toward the headings. At least one heading is always shown. When an arrow would leave it
+/// fewer than three cells, the arrows are dropped.
+fn strip_window(width: u16, natural: &[u16], start: usize) -> StripWindow {
+    let total = natural.len();
+    let least = |index: usize| natural[index].min(MIN_TAB_LABEL);
+    let arrows = |end: usize| {
+        let prev = arrow_width(start);
+        let next = arrow_width(total - end);
+        (
+            prev,
+            next,
+            prev + u16::from(prev > 0) + next + u16::from(next > 0),
+        )
+    };
+    // Each heading needs its label, its close target and, after the first, a divider.
+    let needed = |end: usize| -> u16 {
+        (start..end).map(|index| least(index) + 2).sum::<u16>() - 1 + arrows(end).2
+    };
+    let end = (start + 1..=total)
+        .rev()
+        .find(|&end| needed(end) <= width)
+        .unwrap_or(start + 1);
+    let (mut prev, mut next, reserved) = arrows(end);
+    let mut room = width.saturating_sub(reserved);
+    if room < 3 {
+        (prev, next, room) = (0, 0, width);
+    }
+    let count = end - start;
+    // Labels, close targets and dividers share the room.
+    let mut free = room.saturating_sub(2 * count as u16 - 1);
+    let mut labels: Vec<u16> = (start..end).map(|index| least(index).min(free)).collect();
+    free -= labels.iter().sum::<u16>().min(free);
+    while free > 0 {
+        let mut grew = false;
+        for (offset, label) in labels.iter_mut().enumerate() {
+            if free > 0 && *label < natural[start + offset] {
+                *label += 1;
+                free -= 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    StripWindow {
+        end,
+        labels,
+        prev,
+        next,
+    }
 }
 
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
@@ -2265,13 +2412,28 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             frame.render_widget(Paragraph::new("│"), target.area);
             continue;
         }
+        if let (Control::TabStripPrev | Control::TabStripNext, Some(scroll)) =
+            (target.control, layout.tab_scroll)
+        {
+            let label = if target.control == Control::TabStripPrev {
+                format!("‹{}", scroll.start)
+            } else {
+                format!("{}›", scroll.total - scroll.end)
+            };
+            let mut style = Style::default().add_modifier(Modifier::BOLD);
+            if app.focus == Some(target.control) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            frame.render_widget(Paragraph::new(label).style(style), target.area);
+            continue;
+        }
         if let Control::Tab(id) | Control::TabClose(id) = target.control {
             if let Some(tab) = app.screen.tabs.iter().find(|tab| tab.id == id) {
                 let active = app.screen.tab == Some(id);
                 let label = if target.control == Control::TabClose(id) {
                     "×".to_owned()
                 } else {
-                    strip_label(tab)
+                    strip_text(tab, target.area.width)
                 };
                 let mut style = if active {
                     Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -3140,6 +3302,7 @@ fn paint_syntax(
 mod tests {
     use super::*;
     use crate::editor::After;
+    use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
 
     const WIDE: Rect = Rect::new(0, 0, 80, 24);
@@ -3186,6 +3349,165 @@ mod tests {
             x += (symbol.width() as u16).max(1);
         }
         text
+    }
+
+    /// Six tabs whose names exceed the 30-cell heading limit, the last active.
+    fn long_tabs() -> AppState {
+        let labels: Vec<String> = (1..=6)
+            .map(|n| format!("quarterly-release-planning-{n}.txt"))
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let mut app = workspace("Work", &labels);
+        app.screen.tab = Some(TabId(6));
+        app
+    }
+
+    fn pointer(app: &mut AppState, layout: &LayoutSnapshot, kind: MouseEventKind, x: u16) {
+        app.input(
+            crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                kind,
+                column: x,
+                row: 0,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            }),
+            layout,
+        );
+    }
+
+    fn click(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> u16 {
+        let x = layout.target_area(control).expect("visible control").x;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            pointer(app, layout, kind, x);
+        }
+        x
+    }
+
+    /// U6. Headings show up to 30 cells and truncate with an ellipsis; when
+    /// tabs do not fit, headings shrink toward 16 cells and counted arrows
+    /// mark the hidden sides.
+    #[test]
+    fn tab_strip_truncates_and_marks_hidden_tabs() {
+        let mut app = long_tabs();
+        app.screen.tabs = app.screen.tabs[..1].into();
+        app.screen.tab = Some(TabId(1));
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let header = line(&buffer, 0);
+        assert!(
+            header.starts_with("quarterly-release-planning-1… ×"),
+            "{header}"
+        );
+        assert_eq!(
+            layout.target_area(Control::Tab(TabId(1))).unwrap().width,
+            30
+        );
+
+        let mut app = long_tabs();
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let header = line(&buffer, 0);
+        assert!(header.starts_with("‹4 quarterly-"), "{header}");
+        assert!(!header.contains('›'), "{header}");
+        for id in [5, 6] {
+            let area = layout.target_area(Control::Tab(TabId(id))).unwrap();
+            assert!((16..30).contains(&area.width), "{id}: {area:?}");
+        }
+        assert!(layout.target_area(Control::Tab(TabId(4))).is_none());
+        assert!(layout.target_area(Control::TabStripNext).is_none());
+        let order: Vec<_> = layout.targets.iter().map(|t| t.control).collect();
+        let prev = order
+            .iter()
+            .position(|&c| c == Control::TabStripPrev)
+            .unwrap();
+        let first = order
+            .iter()
+            .position(|&c| c == Control::Tab(TabId(5)))
+            .unwrap();
+        assert!(
+            prev < first,
+            "the left arrow precedes the headings in focus order"
+        );
+
+        // The arrow keeps at least three heading cells at 40 columns.
+        let mut app = long_tabs();
+        let (layout, buffer) = draw(&mut app, COMPACT);
+        let header = line(&buffer, 0);
+        assert!(header.starts_with("‹5 "), "{header}");
+        assert!(layout.target_area(Control::Tab(TabId(6))).unwrap().width >= 2);
+        assert!(header.contains('×'), "{header}");
+    }
+
+    /// U6. Arrows, the wheel and keyboard activation shift the strip by one
+    /// tab within bounds; clicking a visible heading keeps the strip in place,
+    /// and a switch from elsewhere brings the active tab back into view.
+    #[test]
+    fn tab_strip_scrolls_by_arrow_wheel_and_keyboard() {
+        let mut app = long_tabs();
+        let (layout, _) = draw(&mut app, WIDE);
+        click(&mut app, &layout, Control::TabStripPrev);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let header = line(&buffer, 0);
+        assert!(header.starts_with("‹3 quarterly-"), "{header}");
+        assert!(header.contains(" 1›"), "{header}");
+        assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
+        assert_eq!(
+            app.screen.tab,
+            Some(TabId(6)),
+            "scrolling keeps the active tab"
+        );
+
+        // Wheel up or left shows earlier tabs; down or right later ones.
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollLeft] {
+            let (layout, _) = draw(&mut app, WIDE);
+            pointer(&mut app, &layout, kind, 20);
+        }
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(line(&buffer, 0).starts_with("‹1 "), "{}", line(&buffer, 0));
+        pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(!line(&buffer, 0).contains('‹'), "{}", line(&buffer, 0));
+        pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(
+            layout.target_area(Control::Tab(TabId(1))).is_some(),
+            "stops at the first tab"
+        );
+        for _ in 0..6 {
+            let (layout, _) = draw(&mut app, WIDE);
+            pointer(&mut app, &layout, MouseEventKind::ScrollRight, 20);
+        }
+        let (_, buffer) = draw(&mut app, WIDE);
+        assert!(line(&buffer, 0).starts_with("‹4 "), "stops at the last tab");
+        // The stored position is the clamped one, so a narrower window keeps it.
+        let (_, buffer) = draw(&mut app, COMPACT);
+        assert!(line(&buffer, 0).starts_with("‹4 "), "{}", line(&buffer, 0));
+        let (layout, _) = draw(&mut app, WIDE);
+        // Scrolling past the end is not remembered: one notch back moves.
+        pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(line(&buffer, 0).starts_with("‹3 "), "{}", line(&buffer, 0));
+        pointer(&mut app, &layout, MouseEventKind::ScrollDown, 20);
+        let (layout, _) = draw(&mut app, WIDE);
+
+        // Enter on a focused arrow shifts the strip too.
+        app.focus = Some(Control::TabStripPrev);
+        app.input(crate::input::Input::Command(Command::Activate), &layout);
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
+
+        // Clicking a visible heading switches without moving the strip.
+        click(&mut app, &layout, Control::Tab(TabId(4)));
+        app.screen.tab = Some(TabId(4));
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
+        assert!(layout.target_area(Control::Tab(TabId(5))).is_some());
+
+        // A switch made elsewhere returns the strip to show the active tab.
+        app.screen.tab = Some(TabId(1));
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(layout.target_area(Control::Tab(TabId(1))).is_some());
+        assert!(line(&buffer, 0).contains(" 4›"), "{}", line(&buffer, 0));
     }
 
     /// U1. The session button carries the name, truncates to keep 12 tab-strip

@@ -219,6 +219,18 @@ pub(crate) struct NamedConflict {
     revision: document::Revision,
 }
 
+#[cfg(test)]
+impl NamedConflict {
+    /// A conflict on `tab` for app-level tests that never reach the editor.
+    pub(crate) fn sample(tab: TabId) -> Self {
+        Self {
+            tab,
+            document: DocumentId(0),
+            revision: document::Revision(0),
+        }
+    }
+}
+
 /// Ordered intent submitted by the terminal shell.
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
