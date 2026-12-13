@@ -309,13 +309,13 @@ outstanding work here.
 
 | Check | macOS | Ubuntu 26.10 UTM |
 | --- | --- | --- |
-| S1 | Pending | Pending (partial run on `b48bed7`, see below) |
-| S2 | Pending | Pending |
-| S3 | Pending | Pending |
-| S4 | Pending | Pending |
-| S5 | Pending | Pending |
-| S6 | Pending | Pending |
-| S7 | Pending | Pending |
+| S1 | Partial, see live observations below | Partial, see live observations below |
+| S2 | Partial, see live observations below | Partial, see live observations below |
+| S3 | Partial, see live observations below | Partial, see live observations below |
+| S4 | Partial, see live observations below | Partial, see live observations below |
+| S5 | Partial, see live observations below | Partial, see live observations below |
+| S6 | Partial, see live observations below | Partial, see live observations below |
+| S7 | Partial, see live observations below | Partial, see live observations below |
 
 *Status (human decision, 2026-12-12):* the live run S1–S7 was stopped for lack
 of time after the blank-editor defect was fixed. No scenario has passed on
@@ -719,7 +719,7 @@ the pending save can promote the destination scratch and the old close can
 remove it. The close must advance without creating a file, discarding the
 scratch, or removing it from the destination. The same rule applies if the
 peer moves the scratch before the source presses Discard or before the final
-removal runs. Validation pending.
+removal runs. Regression and mutation results appear below.
 
 Re-review of the first fix reproduced a second queued-save failure. After
 a cancelled guard, a peer can move the scratch away and back before a new
@@ -728,3 +728,52 @@ Save As.
 
 Independent re-review confirmed that quitting can also wait on an obsolete
 queued save. The quit guard must resume when that save is skipped.
+
+
+### December 13 live observations
+
+Native sessions ran on macOS 27.2.1 arm64 in Terminal 2.15 and Ubuntu 26.10
+aarch64 in Ptyxis 50.1 with VTE 0.84.1 in the UTM guest. Both used Rust
+1.100.0 and isolated copies of the test state and files. The native UI work
+used `b00ba0d` for the first session and overflow checks, `b0e661a` for the
+macOS follow-up and guest startup routes, and `0800bb3` for later guest
+checks. Terminal and Ptyxis both received native keyboard input. macOS used
+the host accessibility input and guest keys entered through the guest input
+device. The UTM console delivered a host mouse click to the Sessions button.
+Guest wheel and stale pointer gestures still need verification.
+
+| Check | macOS observations | Ubuntu observations | Remaining live evidence |
+| --- | --- | --- | --- |
+| S1 | The session button opened by click and Space. Created a long name and saw `Long Session Name F…` in the header and the full name in the pane. Double-click switched to Session 1. At 80×24, twelve long tabs showed `10›`. Wheel input changed the counts to `‹3` and `7›` while the active document stayed on long tab 01. Closing the renamed highest session and creating an unnamed session reused Session 2. | Opened Sessions by click and Space, created the long custom name and verified its header truncation and full pane label. Switched by arrow and Enter to the independent list containing long tab 01 and overflow. | Complete reserved-name and rename checks, native arrow and wheel directions, guest double-click in this run and remaining compact controls. |
+| S2 | Plain startup attached to `default`. File arguments, pipe, redirected input and Follow attached to Session 1 in fresh roots. The named and redirected fixture showed the expected four lines and `mixed ü 界`. The pipe showed both lines and changed to `Editable scratch`. Follow showed waiting, read-only state. The legacy fixture restored `default` with B filler 36 active and an overflowed strip. | Same fresh-root launch routing, pipe conversion, mixed text display and read-only Follow. The transferred legacy copy initially stopped on an invalid owner name. The copy included macOS `._*` metadata beside the owner files. Recopying with only those transfer artifacts excluded restored `default` with B filler 36 active. | Enumerate retained overflow and verify the expected legacy order and empty scratch. Compare the full multi-session state and focus after relaunch. |
+| S3 | Both native windows attached to the same `default`. They showed the shared named file after a save, and the second window showed `checkpoint host` after the background checkpoint. The peer stayed open after Quit in the first window. | A second native window showed the shared named save and `checkpoint guest` on switching to the scratch. Quitting it left the first window on that scratch. | Independent carets, selections and viewports, both conflict routes and reopen after the last window quits. |
+| S4 | Select All marked twelve named tabs. Cancelling the chooser kept all marks. A keyboard move to the named destination emptied Session 1 and the destination showed the first moved file. In a separate batch, the clean first tab closed and the scratch prompted at `Close 2 of 2`. Escape returned to Tabs with `1 of 1 marked` and Discard completed it. | The same clean-first and guarded second-tab batch returned to Tabs with `1 of 1 marked` after Escape. Discard finished the batch. | Native mixed and single-tab moves, mouse checkbox route, Undo and Save, destination capacity and duplicate rejection, failed-save return, and relaunch verification. |
+| S5 | A scratch survived cancelling the Discard All confirmation. Confirming Discard All on a second attempt showed the closed-session status and the `default` fallback. | An isolated scratch survived cancelling Discard All. Confirming it showed `Closed Session 1` and the `default` fallback. | Individual save and Move All paths, their cancel paths and bytes, dirty named-file guards, overflow and the two-window close warning and protection. |
+| S6 | The native picker descended into `picker/alpha/beta` and opened `chosen.txt`. Escape cancelled a marked close guard and a session discard confirmation. | The same picker path and file opened, and Escape cancelled both confirmations. | Outside-click consumption, current-row and stale gestures, and guarded Save As cancellation. |
+| S7 | The normal and 40×8 displays showed the shared header, dividers and status. Opened Find and Find & Replace from the keyboard and checked the compact layout during resize. | Ptyxis with an isolated larger font reported an actual 8-row, 40-column terminal. The display showed the shortened session label, spaced buttons and both rule rows. Find at 46×13 reached the Unicode match at line 3. | Complete native color, pointer and caret checks with drag, wheel and rule clicks, both Settings routes, and guest Find & Replace. |
+
+Acceptance stays pending. PTY and unit checks exercise several remaining
+paths and are recorded separately from the native observations.
+
+### Guard regressions and CI
+
+The guarded close changes are in `b0e661a`, `0800bb3` and `cdf7274`.
+Independent review confirmed the final fixes. The tests cover a peer move
+during Save As and Discard, a move away and back, a skipped target advancing
+without removal, a failed removal returning to the correct row, a vanished
+target in the save queue, a cancelled queued save remaining bound to its
+source, a new close getting its own Save As, and Quit resuming when a stale
+save drops. The Quit test forces both orderings around guard admission.
+Isolated mutations failed the intended assertions when source membership,
+queue handling, the skipped-close response, failure-row selection, or the
+stale-save retry and quit checks were removed.
+
+On `cdf7274`, Ubuntu 26.10 passed fmt, Clippy and the locked suite with 542
+passing tests and 18 ignored. The macOS CI job on that commit failed
+`move_tabs_duplicate_keeps_marks_across_resize_and_dismissal` while waiting
+for the duplicate-path rejection. The trace still showed the original
+destination highlight. The test now waits for the previous chooser to close
+and for the intended destination's cyan highlight after Down before
+submitting the move. The original passed 48 local stress attempts, so the
+specific timing of the CI failure remains unconfirmed. The revised check
+passed alone and on all 48 runs with up to 16 concurrent copies.

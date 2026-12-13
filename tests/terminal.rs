@@ -7162,10 +7162,21 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.expect("[Move Here]");
     editor.click_label("[Back]", 1);
     editor.expect(" 5 of ");
+    editor.expect_absent("Move to session");
     // From the list: Back, Details, Switch, then Move to another Session.
     editor.send(b"\t\t\t\t\r");
+    editor.expect("Move to session");
     editor.expect("[Move Here]");
-    editor.send(b"\x1b[B\r");
+    let (row, column) = editor.label_position("Session 1");
+    editor.send(b"\x1b[B");
+    // Wait for the navigation to appear on screen before submitting the move.
+    background_color(
+        &mut editor,
+        (row - 1) as u16,
+        (column - 1) as u16,
+        vt100::Color::Idx(6),
+    );
+    editor.send(b"\r");
     editor.expect("Path already open in destination");
     editor.click_label("[Back]", 1);
     editor.expect(" 5 of ");
