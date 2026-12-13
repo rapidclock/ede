@@ -1688,7 +1688,34 @@ impl Coordinator {
         self.layout(true)
     }
     /// Handle one ordered user intention, leaving state intact on a failed edit.
+    ///
+    /// Admitting `Guard`, `Switch`, `CycleTab` or `RemoveTab` advances the
+    /// layout epoch (see [`Editor::submit`]), which cancels a layout still
+    /// queued for the active tab, such as the resize after a pane closes.
+    /// These actions lay the active tab out only when they change it, so
+    /// afterwards a loaded active tab without a view is laid out again rather
+    /// than left blank until the next input.
     fn action(&mut self, action: Action) -> Result<(), Error> {
+        let inner = match &action {
+            Action::ForTab(_, inner) => inner,
+            action => action,
+        };
+        let restore_view = matches!(
+            inner,
+            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+        );
+        self.dispatch(action)?;
+        if restore_view
+            && self.tab.screen.view.is_none()
+            && self.tab.screen.document.is_some()
+            && !self.tab.screen.loading
+        {
+            self.layout(false)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, action: Action) -> Result<(), Error> {
         if let Action::ApplySettings(values, generation) = action {
             self.settings_generation = generation;
             self.default_line_ending = values.default_line_ending();
@@ -3860,6 +3887,82 @@ mod ordering_tests {
         worker.action(new.action.clone()).unwrap();
         assert_ne!(worker.tab.screen.document, original);
     }
+    /// A coordinator sharing `editor`'s cancellation state, as the worker does.
+    fn view_worker(editor: &Editor) -> Coordinator {
+        let (events, _) = mpsc::sync_channel(64);
+        let (_, receiver) = mpsc::sync_channel(256);
+        let mut worker = Coordinator::new(
+            StorageService::new(OpenOptions::default()).unwrap(),
+            receiver,
+            events,
+            Arc::new(Mutex::new(None)),
+            editor.stop.clone(),
+            editor.activity.clone(),
+            editor.view_cancel.clone(),
+        );
+        worker.begin();
+        worker
+    }
+
+    /// Run every admitted action in order, as the worker loop does.
+    fn run_admitted(worker: &mut Coordinator, inbox: &Receiver<Envelope>) {
+        while let Ok(envelope) = inbox.try_recv() {
+            worker.begin_envelope(&envelope);
+            worker.action(envelope.action.clone()).unwrap();
+        }
+    }
+
+    /// An action admitted after a resize cancels the resize's layout. When the
+    /// action leaves the active tab unchanged, the tab is laid out again rather
+    /// than left without a view (blank until the next input).
+    #[test]
+    fn actions_after_a_resize_keep_the_active_view() {
+        type Case = fn(&[TabId]) -> Vec<Action>;
+        let cases: [(&str, usize, Case); 6] = [
+            ("remove an inactive tab", 2, |ids| {
+                vec![Action::RemoveTab(ids[1])]
+            }),
+            ("remove, then guard the next batch target", 3, |ids| {
+                vec![
+                    Action::RemoveTab(ids[1]),
+                    Action::Guard(After::Close(ids[2])),
+                ]
+            }),
+            ("switch to the active tab", 2, |ids| {
+                vec![Action::Switch(ids[0])]
+            }),
+            ("cycle a single tab", 1, |_| vec![Action::CycleTab(false)]),
+            ("guard, then cancel", 2, |ids| {
+                vec![Action::Guard(After::Close(ids[1])), Action::CancelGuard]
+            }),
+            ("remove a missing tab", 1, |_| {
+                vec![Action::RemoveTab(TabId(999))]
+            }),
+        ];
+        for (name, tabs, actions) in cases {
+            let (mut editor, inbox) = bridge();
+            let mut worker = view_worker(&editor);
+            for _ in 0..tabs {
+                worker.add_new().unwrap();
+            }
+            let ids: Vec<_> = worker.tabs.iter().map(|tab| tab.id).collect();
+            worker.action(Action::Switch(ids[0])).unwrap();
+            assert!(editor.submit(Action::Size {
+                width: 40,
+                height: 6,
+                generation: 5,
+                search_cover: 0,
+            }));
+            for action in actions(&ids) {
+                assert!(editor.submit(action), "{name}: admitted");
+            }
+            run_admitted(&mut worker, &inbox);
+            assert_eq!(worker.tab.screen.tab, Some(ids[0]), "{name}: active tab");
+            let view = worker.tab.screen.view.as_ref();
+            assert_eq!(view.map(|view| view.generation), Some(5), "{name}: view");
+        }
+    }
+
     /// A later resize preserves ordered navigation, while a guard cancels a not-yet-started seek.
     #[test]
     fn view_generations_cancel_future_reads_without_losing_navigation() {

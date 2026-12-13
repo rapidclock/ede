@@ -7238,6 +7238,9 @@ fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
     let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &files);
     editor.expect_body("one.txt body", TIMEOUT);
     editor.expect_status("Ready");
+    // The other startup loads can still change the header after "Ready".
+    editor.expect_absent("↓");
+    editor.expect_absent("…");
     editor.click_label("[Tabs]", 1);
     editor.expect("Tabs — Enter to switch");
     editor.expect(" 0 of 3 marked");

@@ -309,13 +309,35 @@ outstanding work here.
 
 | Check | macOS | Ubuntu 26.10 UTM |
 | --- | --- | --- |
-| S1 | Pending | Pending |
+| S1 | Pending | Pending (partial run on `b48bed7`, see below) |
 | S2 | Pending | Pending |
 | S3 | Pending | Pending |
 | S4 | Pending | Pending |
 | S5 | Pending | Pending |
 | S6 | Pending | Pending |
 | S7 | Pending | Pending |
+
+*Status (human decision, 2026-12-12):* the live run S1–S7 was stopped for lack
+of time after the blank-editor defect was fixed. No scenario has passed on
+either platform. Observed on Ubuntu 26.10 in Ptyxis 50.1 at 80×24 and 40×8
+on `b48bed7`, with keys and mouse sent through the UTM window:
+- The native mouse path worked: click, double-click and drag. Synthetic wheel
+  events did not reach the guest.
+- Session lifecycle: unnamed and named sessions, ordinals continuing past a
+  renamed session, clearing a name back to `Session 2`, rejection of
+  `default` and `Session 9`, highest-number reuse after a close, and switching
+  by Enter and by double-click.
+- Header: the truncated session name, colors and one-cell gaps.
+- Sessions pane: layout at 80×24 and 40×8, including the compact Close and
+  Back.
+- Tab strip: arrows with counts, the fixed left slot, arrow click and
+  Enter/Space activation, F8 bringing the active tab into view, and 30-cell
+  headings once all tabs fit.
+
+The S1 wheel check, the rest of S1 and all of S2–S7 remain pending on both
+platforms. The macOS route needs the human to type, because the agent can
+only click in Terminal. On the guest, the agent has to send one key at a time,
+and `.` does not arrive.
 
 ### Refinement checks
 
@@ -578,7 +600,7 @@ any guarded target that is gone, matching how `check_guard` treats a missing
 target; `save_guard_for_a_vanished_tab_proceeds` covers all three.
 fmt, Clippy and the full suite passed (533 passed, 18 ignored).
 
-### Live defect: blank editor after Close Tab(s) (`0.2.0-stage6.dev.8`)
+### Live defect: blank editor after Close Tab(s) (`0.2.0-stage6.dev.8`, `dev.9`)
 
 Found during S1 on Ubuntu 26.10 in Ptyxis (`b48bed7`). In a session with
 twelve files, marking seven inactive tabs in **Tabs** and pressing **Close
@@ -594,13 +616,34 @@ out again, so it kept no view. A trace of the editor showed `Guard`, `Size`
 single close from Tabs (`Close Selected Tab`) took the same path, so the
 defect predates this stage. The strip's `×` sends no `Size` in between.
 
-Fix: `remove_tab` lays the active tab out again when it removes another tab
-and the active tab has a document, is not loading, and has no view. PTY test
-`close_tabs_of_inactive_tab_keeps_active_document_drawn` opens three files,
-marks the third in **Tabs** and closes it. It then expects the active text and
-`Ln 1, Col 1` without further input. It failed before the fix and passes
-after it. fmt, Clippy and the full suite passed on macOS (531 passed, 17
-ignored).
+Fix in `dev.8` (`4948971`): `remove_tab` laid the active tab out again
+after removing another tab. Independent review under `REVIEW.md` confirmed
+the cause and that fix. It also found the same blank view after other actions
+whose admission advances the layout epoch but which leave the active tab
+unchanged:
+- `Switch` to the active tab, which a click on the active heading sends after
+  a resize;
+- `CycleTab` with one tab;
+- `RemoveTab` of a missing id;
+- `RemoveTab` followed by the next batch `Guard`;
+- `Guard` followed by `CancelGuard`.
+
+The review also found that the PTY test could click **Tabs** before the other
+startup loads finished (3 of 28 runs).
+
+Fix in `dev.9`: `Coordinator::action` now wraps the dispatch. After `Guard`,
+`Switch`, `CycleTab` or `RemoveTab`, a loaded active tab with no view is laid
+out again. The `remove_tab` branch was removed.
+- Unit test `actions_after_a_resize_keep_the_active_view` covers all six
+  cases. With the relayout disabled it fails at the first case with no view.
+- The PTY test `close_tabs_of_inactive_tab_keeps_active_document_drawn` now
+  waits until no tab shows `↓` or `…`. It passed 32 of 32 parallel runs under
+  load.
+- fmt, Clippy and the full suite passed on macOS (532 passed, 17 ignored).
+
+Accepted limitation: the relayout uses a plain layout. When the cancelled
+`Size` would have kept a current search match above an expanded search
+window, that placement is not restored until the next view request.
 
 ### Live-run preparation (`3e017ba`, `0.2.0-stage6.dev.7`)
 
