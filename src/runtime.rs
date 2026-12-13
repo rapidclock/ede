@@ -800,6 +800,43 @@ mod tests {
         }
     }
 
+    /// A busy editor that refuses a batch's removal never receives the next
+    /// tab's guard, so no guard is expected and the batch is dropped.
+    #[test]
+    fn refused_batch_removal_does_not_guard_the_next_tab() {
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        editor.set_queue_full(true);
+        let batch = Intent::Sequence(vec![
+            Intent::Editor(Action::RemoveTab(crate::editor::TabId(1))),
+            Intent::Editor(Action::Guard(After::Close(crate::editor::TabId(2)))),
+        ]);
+        assert!(!effect(batch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
+        assert!(app.tab_close.is_none());
+        editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
     /// Settings and suspension can overtake a Copy held inside a real storage read.
     #[test]
     fn held_copy_respects_settings_and_suspension_at_delivery() {

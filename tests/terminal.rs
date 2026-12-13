@@ -2146,11 +2146,27 @@ impl PtyChild {
     /// The button sits immediately left of **Tabs**, separated by one cell.
     #[track_caller]
     fn open_sessions(&mut self) {
-        self.expect(" [Tabs]");
-        let header = self.parser.screen().rows(0, 80).next().unwrap();
-        let tabs = header.find("Tabs").expect("Tabs button");
-        // 1-based column of the session button's closing bracket.
-        let column = unicode_width::UnicodeWidthStr::width(&header[..tabs]) - 2;
+        // The button appears only once a session is attached, so wait for its
+        // closing bracket (or focus marker) next to Tabs rather than for Tabs.
+        let deadline = Instant::now() + TIMEOUT;
+        let column = loop {
+            self.drain();
+            let header = self.parser.screen().rows(0, 80).next().unwrap();
+            if let Some(tabs) = header.find("Tabs")
+                && let Some(before) = header[..tabs].strip_suffix(|c| c == '[' || c == '>')
+                && let Some(button) = before.strip_suffix(' ')
+                && (button.ends_with(']') || button.ends_with('<'))
+            {
+                // 1-based column of the session button's closing bracket.
+                break unicode_width::UnicodeWidthStr::width(button);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no session button: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
         self.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
     }
 

@@ -698,6 +698,13 @@ impl Editor {
             worker: Some(worker),
         })
     }
+    /// Fill or empty the admission budget so tests can force a busy rejection.
+    #[cfg(test)]
+    pub(crate) fn set_queue_full(&self, full: bool) {
+        self.used
+            .entries
+            .store(if full { 256 } else { 0 }, Ordering::Release);
+    }
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
         let charge = action.bytes();

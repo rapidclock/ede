@@ -258,7 +258,7 @@ outstanding work here.
 Branch `stage/sessions_live_acceptance`, version `0.2.0-stage6.dev.1`, on this
 Linux container (Rust 1.100.0). `cargo fmt --check`, `cargo clippy --locked
 --all-targets -- -D warnings` and `cargo test --locked` passed (514 passed,
-18 ignored), and again after the review fixes (517 passed, 18 ignored). CI and the live run are recorded below when done.
+18 ignored), and again after the review fixes (518 passed, 18 ignored). CI and the live run are recorded below when done.
 
 The unit tests were written with the implementation rather than before it,
 because the layout helpers they exercise did not exist yet. To show that the
@@ -298,6 +298,22 @@ off-pane targets. Its findings were fixed:
 - Added the chooser row highlight and border, and the close dialog's
   no-scratch, Discard All confirmation and blocked layouts
   (`close_dialog_other_stages_keep_cancel_left`).
+
+The reviewer rechecked `abbe185` and confirmed each fix. It noted that removing
+the rejection counter left every test passing. The runtime test
+`refused_batch_removal_does_not_guard_the_next_tab` now saturates a real
+editor's queue and runs the two-step batch through `effect`. Removing the
+counter fails it with 0 rejections, and continuing past a rejection fails it
+with 2.
+
+CI on `abbe185` passed on macOS and failed once on Ubuntu in
+`safe_config_stdin_becomes_recoverable_scratch`. The test helper
+`open_sessions` clicked as soon as **Tabs** was drawn. During startup no session
+is attached, so the session button did not exist yet and the click landed on
+the empty header. The `[default]` button then appeared unclicked. This matches
+R1, which has no button while no session is attached, so the fault was in the
+helper. It now waits for the session button's closing bracket beside **Tabs**.
+The terminal suite then passed 3 of 3 full runs locally.
 
 Existing PTY tests were updated for the new labels (`[Move to another
 Session]`, `[Close Tab(s)]`, `Clear Selection`), positions, focus order and the
