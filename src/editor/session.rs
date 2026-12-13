@@ -1225,12 +1225,14 @@ impl Coordinator {
                     guard.sequence == sequence && guard.tab == intent.tab
                 })
             {
+                self.resume_guard_after_skipped_save(intent.tab)?;
                 continue;
             }
             let Some(document) = self
                 .state(intent.tab)
                 .and_then(|state| state.screen.document)
             else {
+                self.resume_guard_after_skipped_save(intent.tab)?;
                 continue;
             };
             let target = intent
@@ -1292,6 +1294,20 @@ impl Coordinator {
                         release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
                             |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer a guard even when the queue drained without starting its save.
+    fn resume_guard_after_skipped_save(&mut self, id: TabId) -> Result<(), Error> {
+        if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
+            match guard.decision {
+                WaitForSave::Clean => self.check_guard(guard.after, guard.sequence)?,
+                WaitForSave::Save => self.event(Event::GuardSaveStopped(guard.sequence)),
+                WaitForSave::Discard(acknowledged) => {
+                    self.finish_discard(guard.after, id, guard.sequence, acknowledged);
                 }
             }
         }

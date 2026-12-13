@@ -616,4 +616,72 @@ mod tests {
         assert!(!copy.exists());
         assert!(events.try_iter().any(|event| matches!(event, Event::NeedGuardSaveAs(11, target, tab) if target == after && tab == id)));
     }
+
+    /// Quitting still completes if an obsolete queued save is skipped.
+    #[test]
+    fn quit_guard_rechecks_a_stale_queued_save() {
+        for move_before_guard in [true, false] {
+            quit_after_queued_save_moves(move_before_guard);
+        }
+    }
+
+    fn quit_after_queued_save_moves(move_before_guard: bool) {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let gate = SaveGate::pause_publication();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let named = root.path().join("named");
+        std::fs::write(&named, "named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        let copy = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(copy.clone())))
+            .unwrap();
+        assert!(local.queued_for(id));
+        local.action(Action::CancelGuard).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        local.active_sequence = 11;
+        if !move_before_guard {
+            local.action(Action::Guard(After::QuitTab(id))).unwrap();
+            assert!(events.try_recv().is_err(), "quit waits for the queued save");
+        }
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        if move_before_guard {
+            local.action(Action::Guard(After::QuitTab(id))).unwrap();
+        }
+        gate.release();
+        saved(&mut local);
+        assert!(!copy.exists());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::Guard(11,After::QuitTab(t),false) if t==id)),
+            "quit must receive a reply"
+        );
+    }
 }

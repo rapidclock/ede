@@ -725,3 +725,6 @@ Re-review of the first fix reproduced a second queued-save failure. After
 a cancelled guard, a peer can move the scratch away and back before a new
 close. The stale queued save must not prevent the new guard from showing
 Save As.
+
+Independent re-review confirmed that quitting can also wait on an obsolete
+queued save. The quit guard must resume when that save is skipped.
