@@ -1151,6 +1151,11 @@ impl Coordinator {
         if self.skip_departed_close(after, self.active_sequence) {
             return Ok(());
         }
+        if let After::CloseSession(tab) = after
+            && self.refuse_changed_close_save(tab)
+        {
+            return Ok(());
+        }
         // A cancelled close may have left a save queued for an old
         // membership. It cannot satisfy this guard or suppress its picker.
         let membership = self.tab_membership(id);
@@ -1216,6 +1221,13 @@ impl Coordinator {
                 && self.skip_departed_close(after, sequence)
             {
                 self.waiting_guard = None;
+                continue;
+            }
+            // Recheck a Save Individually picker's scratch at admission.
+            if self.waiting_guard.as_ref().is_some_and(|guard| {
+                guard.tab == intent.tab && matches!(guard.after, After::CloseSession(_))
+            }) && self.refuse_changed_close_save(intent.tab)
+            {
                 continue;
             }
             if let Some((sequence, at)) = intent.close_membership

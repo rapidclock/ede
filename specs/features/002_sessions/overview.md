@@ -453,3 +453,37 @@ by a new test that failed before its fix and passes after it.
 On Linux x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the
 locked test suite passed (549 passed, 18 ignored). These fixes were not
 rerun natively on macOS or Ubuntu.
+
+A second review at `721656b` reported three issues in the session-close
+workflow. Each was reproduced by a new test that failed before its fix.
+
+- **High, fixed: Save Individually could save a different revision or
+  convert a scratch in another session.** The picker carried only a local
+  tab id, which survives a peer's move and a newer checkpoint, so a
+  submitted path wrote the moved scratch in `default` or the peer's newer
+  text. The picker is now bound to the scratch's row, session, membership
+  and content and to the local revision when it opens. Its path and its
+  queued save are both rechecked before any file is created or row
+  converted, and a change fails the close with `Review Close again`. This
+  window's own idle checkpoint advances the binding, as it does the survey.
+  Regressions `save_individually_refuses_a_scratch_moved_while_the_picker_is_open`,
+  `save_individually_refuses_a_scratch_changed_while_the_picker_is_open`,
+  `save_individually_rechecks_a_queued_save_at_admission` and
+  `save_individually_follows_its_own_checkpoint_while_the_picker_is_open`.
+- **Medium, fixed: Move All could leave a scratch stuck loading.** A moved
+  row with unchanged content was marked loaded even when its first load was
+  still running, and that load was then refused for the old membership.
+  An unfinished load now reloads from the moved row. Regression
+  `move_all_reloads_a_scratch_whose_load_was_in_flight`.
+- **Low, fixed: Save Individually showed `2 of 1`.** Any guarded tab that was
+  not a scratch counted as saved, including a named file. Only an offered
+  scratch that Save As converts counts now. Regression
+  `save_individually_progress_skips_a_guarded_named_file`.
+
+In an isolated copy, each deliberate break failed its intended assertion:
+disabling the recheck, the admission recheck alone, the checkpoint follow,
+the in-flight reload or the offer-only count. With only the picker-time
+recheck disabled, the admission recheck still stopped both reproductions.
+On Linux x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the
+locked test suite passed (555 passed, 18 ignored). These fixes were not
+rerun natively on macOS or Ubuntu.

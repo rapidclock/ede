@@ -87,8 +87,24 @@ pub(super) struct ClosePlan {
     approved: HashMap<TabId, Option<document::Revision>>,
     /// A Save As target that is still loading.
     waiting: Option<TabId>,
+    /// The scratch whose Save As picker is open, as the user reviewed it.
+    offer: Option<CloseOffer>,
+    /// Scratches converted by Save As so far.
     saved: usize,
     total: usize,
+}
+
+/// The scratch a Save Individually picker offers, bound when the picker opens.
+///
+/// The picker carries only a local tab id, which survives a peer's move or a
+/// newer checkpoint. The save may proceed only while the row is in the same
+/// session and membership with the same content and the local buffer is at
+/// the same revision.
+#[derive(Clone, Copy)]
+struct CloseOffer {
+    tab: TabId,
+    at: LoadAuthority,
+    revision: Option<document::Revision>,
 }
 
 impl Coordinator {
@@ -215,6 +231,7 @@ impl Coordinator {
                 guarding: None,
                 approved: HashMap::new(),
                 waiting: None,
+                offer: None,
                 saved: 0,
                 total: scratches,
             });
@@ -305,6 +322,11 @@ impl Coordinator {
         else {
             return;
         };
+        if let Some(offer) = plan.offer.as_mut().filter(|offer| {
+            offer.at.0.id == row.id && offer.at.0.session == row.session && offer.at.1 == Some(base)
+        }) {
+            offer.at = LoadAuthority(TabAuthority::from(row), content_of(row));
+        }
         if let Some(observed) = plan.survey.tabs.iter_mut().find(|old| {
             old.id == row.id
                 && old.session == row.session
@@ -322,12 +344,15 @@ impl Coordinator {
             if !current.approved.contains_key(&tab) {
                 return Err(io::Error::other("The close step was not completed").into());
             }
-            let converted = self
-                .tabs
-                .iter()
-                .find(|entry| entry.id == tab)
-                .and_then(|entry| entry.shared.as_ref())
-                .is_some_and(|shared| !shared.is_scratch());
+            // Only an offered scratch counts; a guarded named file was never one.
+            let offered = current.offer.take().is_some_and(|offer| offer.tab == tab);
+            let converted = offered
+                && self
+                    .tabs
+                    .iter()
+                    .find(|entry| entry.id == tab)
+                    .and_then(|entry| entry.shared.as_ref())
+                    .is_some_and(|shared| !shared.is_scratch());
             let current = self.close_plan_mut(plan)?;
             if current.choice == Some(CloseChoice::SaveIndividually) && converted {
                 current.saved += 1;
@@ -460,10 +485,58 @@ impl Coordinator {
             }
             return Ok(());
         }
-        self.close_plan_mut(plan)?.waiting = None;
+        let revision = state.info.as_ref().map(|info| info.revision);
+        let at = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab && entry.scope == Some(current.survey.session.id))
+            .and_then(|entry| entry.shared.as_ref())
+            .filter(|attached| attached.is_scratch())
+            .map(AttachedTab::authority)
+            .ok_or_else(|| io::Error::other("Session changed. Review Close again."))?;
+        let current = self.close_plan_mut(plan)?;
+        current.waiting = None;
+        current.offer = Some(CloseOffer { tab, at, revision });
         self.switch_tab(tab)?;
         self.event(Event::CloseSaveAs(plan, tab, progress));
         Ok(())
+    }
+
+    /// Stop a Save Individually save whose scratch changed after its picker opened.
+    ///
+    /// Called when the picker's path arrives and again when the queued save is
+    /// admitted, before any file is created or row converted. A peer may have
+    /// moved the scratch to another session or replaced its content, or the
+    /// local buffer may have changed. Any of these fails the close so the user
+    /// reviews it again. Returns whether the save was stopped.
+    pub(in crate::editor) fn refuse_changed_close_save(&mut self, tab: TabId) -> bool {
+        let Some(plan) = self.close_plan() else {
+            return false;
+        };
+        let Some(offer) = plan.offer.filter(|offer| offer.tab == tab) else {
+            return false;
+        };
+        let target = plan.survey.session.id;
+        let id = plan.id;
+        let current = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab && entry.scope == Some(target))
+            .and_then(|entry| entry.shared.as_ref())
+            .is_some_and(|attached| {
+                attached.authority() == offer.at && attached.loaded == Some(offer.at)
+            })
+            && self.state(tab).is_some_and(|state| {
+                state.info.as_ref().map(|info| info.revision) == offer.revision
+            });
+        if current {
+            return false;
+        }
+        self.drop_close_guards();
+        let error =
+            io::Error::other("A scratch changed while Save As was open. Review Close again.");
+        self.fail_close(id, &error.into());
+        true
     }
 
     /// Resume a Save Individually step whose scratch finished loading.
@@ -727,9 +800,9 @@ impl Coordinator {
     /// Rebind moved scratches and drop every other local view of the closed session.
     ///
     /// `captured` names the rows whose text this window published in the
-    /// close, so its buffer is current. Any other moved row whose content
-    /// differs from the loaded buffer holds a peer's newer checkpoint and
-    /// reloads instead.
+    /// close, so its buffer is current. Any other moved row reloads when its
+    /// content differs from the loaded buffer, because it holds a peer's newer
+    /// checkpoint, or when its load had not finished.
     fn release_closed_tabs(
         &mut self,
         target: Id,
@@ -753,7 +826,10 @@ impl Coordinator {
                 && let Some(row) = moved.iter().find(|row| row.id == attached.row.id)
             {
                 entry.scope = Some(row.session);
-                if !captured.contains(&row.id) && attached.content() != content_of(row) {
+                // An unfinished load answers to the old row and would be refused.
+                let loaded = attached.loaded == Some(attached.authority());
+                if !captured.contains(&row.id) && (!loaded || attached.content() != content_of(row))
+                {
                     self.configure_shared_row(id, row.clone(), false)?;
                     continue;
                 }
@@ -2118,5 +2194,386 @@ mod tests {
         assert!(error.contains("changed in another window"), "{error}");
         assert_eq!(sessions(&local).len(), 2, "the session stays open");
         assert_eq!(catalog_content(&local, target), published);
+    }
+
+    /// Save Individually counts only converted scratches, so a named file
+    /// guarded first does not advance the progress shown for the scratches.
+    #[test]
+    fn save_individually_progress_skips_a_guarded_named_file() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let path = root.path().join("named.txt");
+        fs::write(&path, b"disk").unwrap();
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("scratch".into())).unwrap();
+        local.action(Action::Open(path.clone())).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edit ".into())).unwrap();
+        let file = local.tab.screen.tab.unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!((summary.scratches, summary.files), (1, 1));
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), true) if id == file)
+                .then_some(())
+        });
+        local
+            .action(Action::Discard(After::CloseSession(file), None))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
+        });
+        local.close_command(CloseCommand::Step(summary.plan));
+        let progress = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, _, progress) => Some(progress),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(progress, "1 of 1");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"disk",
+            "the discarded edit stays unsaved"
+        );
+    }
+
+    /// Move All of a scratch whose first load is still running in the closing
+    /// window reloads it in the destination, so it shows the moved text.
+    #[test]
+    fn move_all_reloads_a_scratch_whose_load_was_in_flight() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, _inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        own_checkpoint(&mut local);
+        local.attach_session(None).unwrap();
+        let (mut peer, peer_inbox) = window(&options, false);
+        let default = sessions(&peer)[0].clone();
+        assert_ne!(peer.session_scope(), Some(target));
+        let summary = survey(&mut peer, &peer_inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        // The load starts here and completes only after the close commits.
+        peer.attach_session(Some(target)).unwrap();
+        let moved = peer.tab.screen.tab.unwrap();
+        peer.poll_opens().unwrap();
+        assert!(
+            peer.tab.screen.loading
+                && peer
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == moved)
+                    .and_then(|tab| tab.shared.as_ref())
+                    .is_some_and(|attached| !attached.pending_load),
+            "the first load is in flight"
+        );
+        peer.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        assert!(closed(&mut peer, &peer_inbox).is_ok());
+        assert_eq!(
+            peer.tabs.iter().find(|tab| tab.id == moved).unwrap().scope,
+            Some(default.id)
+        );
+        peer.switch_tab(moved).unwrap();
+        settle(&mut peer, |peer| {
+            !peer.tab.screen.loading && peer.tab.screen.document.is_some()
+        });
+        assert_eq!(contents(&mut peer), "base");
+    }
+
+    /// Open Save Individually in `local` for the single checkpointed scratch
+    /// of a session that `peer` also views. Returns the plan, target and tab.
+    fn picker_with_viewer(
+        options: &Options,
+    ) -> (
+        Coordinator,
+        Receiver<Event>,
+        Coordinator,
+        Receiver<Event>,
+        u64,
+        Id,
+        TabId,
+    ) {
+        let (mut local, inbox) = window(options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        own_checkpoint(&mut local);
+        let (mut peer, peer_inbox) = window(options, false);
+        peer.attach_session(Some(target)).unwrap();
+        settle(&mut peer, |peer| {
+            !peer.tab.screen.loading && peer.tab.screen.document.is_some()
+        });
+        let summary = survey(&mut local, &inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        (local, inbox, peer, peer_inbox, summary.plan, target, tab)
+    }
+
+    /// Submit the picker's path, then return the close result, if any.
+    fn submit_picker(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        tab: TabId,
+        path: &Path,
+    ) -> Result<String, String> {
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.to_path_buf()),
+            ))
+            .unwrap();
+        closed(local, inbox)
+    }
+
+    /// The Save Individually picker refuses to save or convert a scratch that
+    /// another window moved out of the closing session while it was open.
+    #[test]
+    fn save_individually_refuses_a_scratch_moved_while_the_picker_is_open() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox, mut peer, _peer_inbox, _plan, target, tab) =
+            picker_with_viewer(&options);
+        let all = sessions(&peer);
+        let source = all.iter().find(|session| session.id == target).unwrap();
+        let default = all.iter().find(|session| session.id != target).unwrap();
+        let moving = peer.tab.screen.tab.unwrap();
+        peer.move_tabs(&MoveRequest {
+            source: (source.id, source.membership),
+            destination: (default.id, default.membership),
+            tabs: vec![moving],
+            gate: Arc::default(),
+        })
+        .unwrap();
+        settle(&mut peer, |peer| {
+            peer.tabs
+                .iter()
+                .find(|tab| tab.id == moving)
+                .is_some_and(|tab| tab.scope == Some(default.id))
+        });
+        settle(&mut local, |local| {
+            local
+                .tabs
+                .iter()
+                .find(|entry| entry.id == tab)
+                .is_some_and(|entry| entry.scope == Some(default.id))
+        });
+
+        let path = root.path().join("moved.txt");
+        let error = submit_picker(&mut local, &inbox, tab, &path).unwrap_err();
+        assert!(error.contains("Review Close again"), "{error}");
+        assert!(!path.exists(), "no file is created");
+        assert!(
+            catalog_scratch(&local, default.id),
+            "the moved row stays a scratch"
+        );
+        assert_eq!(sessions(&local).len(), 2, "the session stays open");
+    }
+
+    /// The Save Individually picker refuses to save a scratch revision that
+    /// arrived from another window after the picker opened.
+    #[test]
+    fn save_individually_refuses_a_scratch_changed_while_the_picker_is_open() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox, mut peer, _peer_inbox, _plan, target, tab) =
+            picker_with_viewer(&options);
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        own_checkpoint(&mut peer);
+        let published = catalog_content(&local, target);
+        settle(&mut local, |local| {
+            local
+                .tabs
+                .iter()
+                .find(|entry| entry.id == tab)
+                .and_then(|entry| entry.shared.as_ref())
+                .is_some_and(|attached| {
+                    attached.content() == published && attached.loaded == Some(attached.authority())
+                })
+        });
+        assert_eq!(
+            contents(&mut local),
+            "basepeer ",
+            "the new revision arrived"
+        );
+
+        let path = root.path().join("changed.txt");
+        let error = submit_picker(&mut local, &inbox, tab, &path).unwrap_err();
+        assert!(error.contains("Review Close again"), "{error}");
+        assert!(!path.exists(), "no file is created");
+        assert!(catalog_scratch(&local, target), "the row stays a scratch");
+        assert_eq!(sessions(&local).len(), 2, "the session stays open");
+    }
+
+    /// Whether `session` still holds a scratch row.
+    fn catalog_scratch(local: &Coordinator, session: Id) -> bool {
+        local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(move |registry| registry.snapshot(Some(session), None))
+            .unwrap()
+            .unwrap()
+            .tabs
+            .iter()
+            .any(|row| matches!(row.kind, TabKind::Scratch { .. }))
+    }
+
+    /// This window's own idle checkpoint while the picker is open publishes
+    /// the text the user is saving, so the save still proceeds.
+    #[test]
+    fn save_individually_follows_its_own_checkpoint_while_the_picker_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("draft".into())).unwrap();
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        let before = catalog_content(&local, target);
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        own_checkpoint(&mut local);
+        assert_ne!(
+            catalog_content(&local, target),
+            before,
+            "the checkpoint published"
+        );
+
+        let path = root.path().join("draft.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| match event {
+            Event::Guard(_, After::CloseSession(id), false) if id == tab => Some(()),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"draft");
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert!(closed(&mut local, &inbox).is_ok());
+    }
+
+    /// A Save Individually save queued behind another save rechecks its
+    /// scratch at admission, so a move after the path was chosen still stops it.
+    #[test]
+    fn save_individually_rechecks_a_queued_save_at_admission() {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let gate = SaveGate::pause_publication();
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        own_checkpoint(&mut local);
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        settle(&mut peer, |peer| {
+            !peer.tab.screen.loading && peer.tab.screen.document.is_some()
+        });
+        // Hold a save of a file in `default` so the picker's save queues.
+        local.attach_session(None).unwrap();
+        let named = root.path().join("named.txt");
+        fs::write(&named, b"named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let summary = survey(&mut local, &inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        let path = root.path().join("queued.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        assert!(local.queued_for(tab), "the save waits behind the held save");
+
+        let all = sessions(&peer);
+        let source = all.iter().find(|session| session.id == target).unwrap();
+        let default = all.iter().find(|session| session.id != target).unwrap();
+        let moving = peer.tab.screen.tab.unwrap();
+        peer.move_tabs(&MoveRequest {
+            source: (source.id, source.membership),
+            destination: (default.id, default.membership),
+            tabs: vec![moving],
+            gate: Arc::default(),
+        })
+        .unwrap();
+        let observation = Instant::now() + Duration::from_secs(10);
+        while local
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .is_none_or(|entry| entry.scope != Some(default.id))
+        {
+            assert!(Instant::now() < observation, "the move was not observed");
+            local.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(local.queued_for(tab), "the save is still queued");
+
+        gate.release();
+        saved(&mut local);
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Review Close again"), "{error}");
+        assert!(!path.exists(), "no file is created");
+        assert!(
+            catalog_scratch(&local, default.id),
+            "the moved row stays a scratch"
+        );
+        assert_eq!(fs::read(&named).unwrap(), b"edited named");
     }
 }
