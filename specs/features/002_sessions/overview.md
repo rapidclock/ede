@@ -53,7 +53,7 @@ Draw matching thin rules across the full width, one below the header and one
 above the status row. Center each rule in its own terminal row so there is a
 small amount of space above and below the stroke within that row. Keep the
 existing full-width status text. The centered footer rule supersedes the
-lower-edge placement in [Document information A6](../improvements/document-information.md#status-bar-divider).
+lower-edge placement in [Document information A6](../../improvements/document-information.md#status-bar-divider).
 Neither rule creates a document or control hit target.
 
 Keep the header compact at 40×8 by reducing button gaps to one cell if needed
@@ -202,12 +202,12 @@ unrelated input invalidate stale clicks.
 
 | Area | Current behavior and consequence |
 | --- | --- |
-| [Runtime](../../src/runtime.rs) and [editor](../../src/editor.rs) | One TTY creates one Editor and one Coordinator. The Coordinator has one active tab and output screen, with tab state parked in a single list. Input epochs authorize queued mutations. Preserve each process's view geometry, active tab, caret, selection, clipboard, and search when introducing the shared tab list. |
-| [Tab lifecycle](../../src/editor/session.rs), [refresh](../../src/editor/refresh.rs), and [save](../../src/document/save.rs) | Tab IDs are process-local. Opening the exact same native path spelling focuses an existing ordinary tab. A clean named tab refreshes after an external save. A dirty tab keeps its local edits, and Save checks the current file against its acknowledged baseline. Use a stable tab ID for membership and reuse refresh and save conflict checks for independently edited copies. Cooperating `ede` processes can serialize publication to the same destination and recheck the baseline under that serialization. |
-| [Persistent scratches](../../src/recovery.rs) and [restore](../../src/editor/recovery.rs) | Each process holds a live owner lock and claims retired owners' scratches on startup. The store checkpoints immutable objects and atomically rewrites the catalog. Startup admits CLI tabs first, restores scratches in remembered order, and leaves overflow in the recovery list. The ownership model and scope supersede the live-instance isolation described in [MVP Stage 05](../001_initial_mvp/05_scratch_recovery.md#instance-ownership). |
-| [Panes](../../src/app/dialogs.rs), [layout](../../src/ui.rs), and [input routing](../../src/app.rs) | Tabs has one highlighted row and separate switch, close, and details controls. Layout generates both render and hit targets and already wraps controls. The file picker validates a second click against row, position, revision and the 400 ms interval. Share applicable primitives with Sessions and the destination chooser. Keep focus and hit targets valid at 40×8. |
-| [Workspace geometry](../../src/ui.rs) and [search layout](../../src/ui/search.rs) | The document origin is currently one row below the header, and the footer already reserves a row for its rule. Move document row offsets to the shared content rectangle so the new divider changes rendering, caret, pointer and floating search geometry together. The current tab-strip width is anchored to the standalone Settings button. Anchor it to the Sessions control in the new header. |
-| [Launch](../../src/lib.rs), [streams](../../src/editor/streams.rs), and [search](../../src/editor/search.rs) | The frontend validates its controlling TTY and takes ownership of piped stdin. EOF can turn the same tab into an editable scratch. Keep stream capture with the initiating process, and preserve descriptor ownership, EOF promotion, and signal and TTY cleanup. Session switches revoke stale actions and make **All open tabs** mean tabs in the current session. |
+| [Runtime](../../../src/runtime.rs) and [editor](../../../src/editor.rs) | One TTY creates one Editor and one Coordinator. The Coordinator has one active tab and output screen, with tab state parked in a single list. Input epochs authorize queued mutations. Preserve each process's view geometry, active tab, caret, selection, clipboard, and search when introducing the shared tab list. |
+| [Tab lifecycle](../../../src/editor/session.rs), [refresh](../../../src/editor/refresh.rs), and [save](../../../src/document/save.rs) | Tab IDs are process-local. Opening the exact same native path spelling focuses an existing ordinary tab. A clean named tab refreshes after an external save. A dirty tab keeps its local edits, and Save checks the current file against its acknowledged baseline. Use a stable tab ID for membership and reuse refresh and save conflict checks for independently edited copies. Cooperating `ede` processes can serialize publication to the same destination and recheck the baseline under that serialization. |
+| [Persistent scratches](../../../src/recovery.rs) and [restore](../../../src/editor/recovery.rs) | Each process holds a live owner lock and claims retired owners' scratches on startup. The store checkpoints immutable objects and atomically rewrites the catalog. Startup admits CLI tabs first, restores scratches in remembered order, and leaves overflow in the recovery list. The ownership model and scope supersede the live-instance isolation described in [MVP Stage 05](../001_initial_mvp/05_scratch_recovery.md#instance-ownership). |
+| [Panes](../../../src/app/dialogs.rs), [layout](../../../src/ui.rs), and [input routing](../../../src/app.rs) | Tabs has one highlighted row and separate switch, close, and details controls. Layout generates both render and hit targets and already wraps controls. The file picker validates a second click against row, position, revision and the 400 ms interval. Share applicable primitives with Sessions and the destination chooser. Keep focus and hit targets valid at 40×8. |
+| [Workspace geometry](../../../src/ui.rs) and [search layout](../../../src/ui/search.rs) | The document origin is currently one row below the header, and the footer already reserves a row for its rule. Move document row offsets to the shared content rectangle so the new divider changes rendering, caret, pointer and floating search geometry together. The current tab-strip width is anchored to the standalone Settings button. Anchor it to the Sessions control in the new header. |
+| [Launch](../../../src/lib.rs), [streams](../../../src/editor/streams.rs), and [search](../../../src/editor/search.rs) | The frontend validates its controlling TTY and takes ownership of piped stdin. EOF can turn the same tab into an editable scratch. Keep stream capture with the initiating process, and preserve descriptor ownership, EOF promotion, and signal and TTY cleanup. Session switches revoke stale actions and make **All open tabs** mean tabs in the current session. |
 
 ### Shared state and process model
 
@@ -292,7 +292,7 @@ after its separate final review and explicit approval, before merging into
 
 ### Implementer handoff
 
-Read [AGENTS.md](../../AGENTS.md), this overview, the assigned stage, and the
+Read [AGENTS.md](../../../AGENTS.md), this overview, the assigned stage, and the
 validation records of its dependencies. Start from `feat/sessions` after the
 preceding stages have merged. Stage 01 can start once implementation is
 authorized. Keep the work and review scoped to the assigned stage. Use its
@@ -338,7 +338,7 @@ native macOS Terminal or iTerm and in Ptyxis in the local Ubuntu 26.10 UTM guest
 Use two real terminal windows for concurrent cases. Repeat the keyboard and
 mouse routes on each OS, including native mouse delivery, and record the
 revision, terminal, inputs, visible results, file bytes where relevant, and any
-blocked case. PTY automation complements these checks. Prior [mouse validation](../improvements/mouse-selection.md#live-terminals)
+blocked case. PTY automation complements these checks. Prior [mouse validation](../../improvements/mouse-selection.md#live-terminals)
 recorded graphical targeting failures in both environments. Plan a working
 guest-local input route and verify gesture delivery before relying on it.
 

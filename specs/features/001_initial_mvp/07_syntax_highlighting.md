@@ -156,7 +156,7 @@ keys, language IDs and how to obtain the bundled queries as starting points.
   names and `#RRGGBB` foreground values for documented capture categories.
   Unspecified categories inherit the base. Explicit broader colors supply
   unspecified Markdown categories as documented in the
-  [theme guide](../../README.md#syntax-highlighting). Reject duplicate or
+  [theme guide](../../../README.md#syntax-highlighting). Reject duplicate or
   reserved theme names and unknown categories. The F2 choice lasts for the session and the
   file supplies the persistent default. On reload, retain an explicit session
   choice that still exists. Otherwise use the file's default or Dark.
@@ -383,7 +383,7 @@ checks ignored). `cargo build --release --offline --locked --bin ede`
 passed and `target/release/ede --version` printed `ede 0.0.1-dev.7`.
 These runs exercise the merged runtime with the updated Cargo settings.
 
-Independent design review followed [REVIEW.md](../../REVIEW.md) against
+Independent design review followed [REVIEW.md](../../../REVIEW.md) against
 `9714b09`. Review findings on snapshot admission, validation of worker spans,
 job-control suspension, and overlapping highlight/search measurements were
 addressed and re-reviewed. No actionable findings remained in the initial draft.

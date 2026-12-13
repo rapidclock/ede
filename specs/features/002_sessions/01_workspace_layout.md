@@ -25,7 +25,7 @@ dividers and the complete editing surface fit at 40×8.
   gaps above and below both strokes come from the stroke within the row. At
   40×8, reserve one header row, one top rule, four document rows, one bottom
   rule, and one full-width status row. The bottom rule supersedes the
-  lower-edge placement in [Document information A6](../improvements/document-information.md#status-bar-divider).
+  lower-edge placement in [Document information A6](../../improvements/document-information.md#status-bar-divider).
 - Share one content rectangle for renderer, caret, pointer selection and
   autoscroll, view preparation, and occlusion. Clicking a rule during ordinary
   editing leaves caret and selection intact. Floating Find and Find & Replace
@@ -35,7 +35,7 @@ dividers and the complete editing surface fit at 40×8.
 
 ## Layout design
 
-- In [LayoutSnapshot](../../src/ui.rs), derive the header row, upper rule,
+- In [LayoutSnapshot](../../../src/ui.rs), derive the header row, upper rule,
   content rectangle, lower rule and status row from the same terminal rect.
   With offsets relative to the terminal, they begin at `y = 0`, `1`, `2`,
   `height - 2`, and `height - 1`. Content height is `height - 4`. Render both
@@ -49,9 +49,9 @@ dividers and the complete editing surface fit at 40×8.
   visible controls and restore Menu focus after dismissal when Menu was the
   opener. Render welcome controls inside the content rectangle.
 - Use `content.y` for document glyphs, selection, preview, caret and screen to
-  document conversions in [mouse routing](../../src/app.rs). Use the content
-  bounds for autoscroll and [resize requests](../../src/runtime.rs). The
-  [expanded search window](../../src/ui/search.rs) ends immediately above the
+  document conversions in [mouse routing](../../../src/app.rs). Use the content
+  bounds for autoscroll and [resize requests](../../../src/runtime.rs). The
+  [expanded search window](../../../src/ui/search.rs) ends immediately above the
   lower rule and leaves one document row above it when only four content rows
   fit. At that height, show one paged form or result row between the search
   title and bottom border. Reuse the existing form navigation and results

@@ -82,8 +82,8 @@ session without losing scratches.
 
 ### Catalog and objects
 
-Extend the existing [recovery store](../../src/recovery.rs) and its bounded
-[worker](../../src/recovery/service.rs). Each `ede` process has its own editor
+Extend the existing [recovery store](../../../src/recovery.rs) and its bounded
+[worker](../../../src/recovery/service.rs). Each `ede` process has its own editor
 coordinator and storage service. Processes exchange metadata and immutable
 scratch objects through the state directory. The existing `registry.lock`
 serializes profile metadata changes. Keep its inode for the life of the
@@ -206,7 +206,7 @@ or invalid, so other valid rows can restore normally.
 ### Legacy upgrade
 
 Use the existing bootstrap lock, catalog pathname and legacy owner lease
-protocol together. In [the legacy startup path](../../src/recovery.rs), an
+protocol together. In [the legacy startup path](../../../src/recovery.rs), an
 owner is registered and locked under `registry.lock` before the process first
 reads the catalog. Hold that same registry lock from upgrade admission through
 publication. Scan the complete legacy `owners/` directory and try each valid

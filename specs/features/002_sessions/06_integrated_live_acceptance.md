@@ -39,7 +39,7 @@ acceptance evidence covers the final interface.
   Verify a click, double-click, wheel scroll, and drag in each terminal. Prior
   design checks reached the UTM lock screen. The configured SSH attempt timed
   out and UTM reported the guest agent unavailable. Earlier
-  [mouse validation](../improvements/mouse-selection.md#live-terminals) also
+  [mouse validation](../../improvements/mouse-selection.md#live-terminals) also
   recorded graphical targeting limits. Establish a working guest input route
   and report any remaining blocker with the affected scenario. PTY assertions
   supplement the live checks and use their own evidence entries.
@@ -279,7 +279,7 @@ validation record so another person can reproduce the checks.
   and record results and platforms. Verify deterministic concurrency tests and
   the recorded mutation evidence for data guards. Recheck after substantive
   fixes.
-- Obtain independent review under [REVIEW.md](../../REVIEW.md), covering the
+- Obtain independent review under [REVIEW.md](../../../REVIEW.md), covering the
   integrated diff, destructive and concurrent paths, and the validation
   evidence. Resolve findings and have material fixes reviewed again.
 - The human chose (2026-12-13) to keep the branch on

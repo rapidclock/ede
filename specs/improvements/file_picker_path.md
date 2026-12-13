@@ -18,9 +18,9 @@ Use the same path and list interaction for all four dialogs, including Save As
 from an unnamed buffer, a save error, and a guarded close or quit. Open and
 Follow select existing files. Save As and Export select new destination paths.
 This supersedes the affected path-entry, focus, and Save As behavior in
-[Stage 04](../001_initial_mvp/04_tabs_and_file_picker.md#open-dialog) and the
+[Stage 04](../features/001_initial_mvp/04_tabs_and_file_picker.md#open-dialog) and the
 destination entry for retained export in
-[Stage 08](../001_initial_mvp/08_pipes_and_follow.md).
+[Stage 08](../features/001_initial_mvp/08_pipes_and_follow.md).
 
 ## Path field and listing
 

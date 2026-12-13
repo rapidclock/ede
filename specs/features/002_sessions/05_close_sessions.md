@@ -146,7 +146,7 @@ These notes record how the candidate implements the design above. Items under
 approval before this stage is finalized.
 
 - The registry adds `close_survey`, `Change::Close` and `finish_close`
-  ([`registry/closing.rs`](../../src/recovery/catalog/registry/closing.rs)).
+  ([`registry/closing.rs`](../../../src/recovery/catalog/registry/closing.rs)).
   The survey reads rows, live peer presence (`active` and `attaching`) and peer
   claims without reserving anything. The commit names the membership revision,
   every row's authority and scratch content revision, and the warned viewer
@@ -156,7 +156,7 @@ approval before this stage is finalized.
   scratches count against the destination's 64 slots. Discarded objects are
   reclaimed under the existing cleanup rules.
 - The coordinator keeps one close plan
-  ([`shared/closing.rs`](../../src/editor/shared/closing.rs)). The plan is bound
+  ([`shared/closing.rs`](../../../src/editor/shared/closing.rs)). The plan is bound
   to the survey and a plan number that the UI echoes in every command.
   Dirty named files and live streams use the ordinary guards through
   `After::CloseSession`. The covered document revision is recorded when the
@@ -210,7 +210,7 @@ approval before this stage is finalized.
   and **Cancel**. Below 64 columns it uses two button rows, and below 12 rows it
   uses the full terminal height. The text lists the peer warning first, then
   unsaved files, then scratch counts, so the warnings stay visible at 40×8
-  ([`app/closing.rs`](../../src/app/closing.rs)). Cancel has the initial focus. The
+  ([`app/closing.rs`](../../../src/app/closing.rs)). Cancel has the initial focus. The
   dialog and the Discard All confirmation ignore outside clicks. The Move All
   chooser reuses the Sessions list without the closing session. Escape, Back
   or an outside click return to the dialog. A full destination keeps the
@@ -218,7 +218,7 @@ approval before this stage is finalized.
   row so **Close** fits at 40 columns.
 - A window that shows no tab selects the first row that arrives in its
   session, for example after another window's Move All into `default`, so the
-  body matches the tab bar ([`editor/shared.rs`](../../src/editor/shared.rs)).
+  body matches the tab bar ([`editor/shared.rs`](../../../src/editor/shared.rs)).
   Only catalog polling does this; attaching a session keeps choosing its own
   remembered tab.
   Before this, such a peer kept `No open tabs` until the user switched tabs.
@@ -227,7 +227,7 @@ approval before this stage is finalized.
   the listing or highlight changed, such as a background lookup reply or a
   checkpoint. It survives only while Save would submit the same path field
   from the same picker request, the terminal keeps its size and Save keeps its
-  cells ([`app.rs`](../../src/app.rs)). Any other change still drops the press
+  cells ([`app.rs`](../../../src/app.rs)). Any other change still drops the press
   and only focuses Save, as before.
 
 ### Proposed amendments

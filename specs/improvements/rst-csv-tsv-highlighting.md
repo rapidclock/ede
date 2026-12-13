@@ -7,7 +7,7 @@
 
 Auto treats reStructuredText, CSV, and TSV files as plain text. Add all three
 to the bundled languages described in
-[Stage 07](../001_initial_mvp/07_syntax_highlighting.md).
+[Stage 07](../features/001_initial_mvp/07_syntax_highlighting.md).
 Keep the existing worker limits, failure handling, and theme behavior.
 
 ## Acceptance criteria

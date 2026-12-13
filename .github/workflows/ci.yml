@@ -1,10 +1,38 @@
 name: Rust CI
 
+# Run only when a change can affect the build, its tests, or this workflow.
+# Specs, AGENTS.md, REVIEW.md and other workflows skip it. README.md stays:
+# the crate ships it and a unit test checks its keymap table. For a pull
+# request, GitHub matches these paths against the whole PR diff. If this check
+# becomes required on `main`, replace this filter with a job-level skip, since
+# a workflow skipped by paths leaves a required check pending.
 on:
   push:
     branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "benches/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "README.md"
+      - ".github/workflows/ci.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "benches/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "README.md"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 permissions:

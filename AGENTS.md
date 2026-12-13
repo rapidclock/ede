@@ -33,6 +33,35 @@ target release version.
 
 ## Specification Documents
 
+### Layout
+
+```text
+specs/
+├── features/
+│   └── NNN_project_name/
+│       ├── overview.md
+│       └── NN_stage_name.md
+├── defects/
+│   └── NAME.md
+└── improvements/
+    └── NAME.md
+```
+
+- `specs/features/` holds one directory per feature project. `NNN` is a
+  three-digit sequence number and `project_name` is a short snake_case name.
+  Each directory holds the feature's `overview.md` and one `NN_stage_name.md`
+  per stage, numbered in implementation order. The overview's stage table
+  links to every stage file and its `Validation record`.
+- `specs/defects/` and `specs/improvements/` hold one file per defect or
+  small improvement.
+- To find the spec for a branch, map `feat/PROJECT_NAME` to
+  `specs/features/NNN_project_name/`, `bug/NAME` to `specs/defects/NAME.md`,
+  and `enhance/NAME` to `specs/improvements/NAME.md`.
+- Link between specs with relative paths. Check that each link resolves
+  after moving or renaming a spec.
+
+### General rules
+
 - A specification governs the work it describes while that work is active.
   Edit only the specifications for the work in scope. Update them as decisions
   change and distinguish requirements, proposals, open questions, and approved
@@ -53,11 +82,23 @@ target release version.
 
 ### Features
 
-- Start each feature project at `specs/NNN_project_name/overview.md`. Capture the
-  complete functional scope, constraints, and unresolved decisions at a high
-  level first.
-- Obtain explicit user approval of the overview before breaking down the entire project into self-contained stages.
-- Then describe the observable outcome expected at the end of each stage in the overview, and elaborate stage details in `NN_stage_name.md` files.
+To begin a new feature:
+
+1. Confirm the project name and the minor or major version target with the
+   human, and record both in the overview.
+2. Create `feat/PROJECT_NAME` from `main`.
+3. Pick `NNN` as one more than the highest number in `specs/features/`, and
+   create `specs/features/NNN_project_name/overview.md`. Capture the complete
+   functional scope, constraints, and unresolved decisions at a high level
+   first.
+4. Obtain explicit user approval of the overview before breaking down the
+   entire project into self-contained stages.
+5. Describe the observable outcome expected at the end of each stage in the
+   overview's stage table, and elaborate stage details in `NN_stage_name.md`
+   files in the same directory, starting at `01`.
+
+Feature and stage specifications:
+
 - Keep stage specifications concise, clear, and self-contained. Specify behavior,
   interfaces, failure cases, and acceptance criteria in enough detail for a human
   to implement the stage without relying on chat history.
