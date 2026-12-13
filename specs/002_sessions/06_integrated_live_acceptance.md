@@ -221,16 +221,23 @@ to 24 cells and dropped tabs that did not fit.
 - When the strip is too narrow for an arrow and a heading of at least three
   cells, the arrows are omitted and the active heading is shown truncated.
 - *Decision (human, 2026-12-13).* A divider separates the strip, arrows
-  included, from the header buttons: a blank cell, `│`, and a blank cell
-  before the session button. The strip's 12-cell minimum (R1) includes it.
+  included, from the header buttons: `│` and a blank cell before the session
+  button (amended: the blank before the divider was dropped, so the right
+  arrow reads `2›│ [Work]`). The strip's 12-cell minimum (R1) includes it.
   It is shown whenever the strip has tabs.
+- *Decision (human, 2026-12-13).* Every visible heading has a divider on
+  both sides: `│a.txt ×│b.txt ×│`. When the last heading's right divider
+  would fall in the header divider's column, the two share one `│`; when it
+  would fall right beside it, that cell is left blank (`× │`), so a doubled
+  `││` never appears.
 - *Decision (human, 2026-12-13).* While any tab is hidden, the left edge of
-  the strip keeps a fixed four-cell slot for the left arrow (`‹` with up to
-  two digits, then a blank), whether or not the arrow is shown, so the
-  headings do not shift when it appears or disappears while scrolling. Two
-  digits cover the 64-tab limit. When every tab fits there is no slot and
-  the headings start at the left edge. When the arrows are omitted for lack
-  of room, so is the slot.
+  the strip keeps a fixed four-cell slot: the left arrow (`‹` with up to two
+  digits) and the first heading's left divider in the fourth cell, for
+  example `‹3 │` and `‹10│`. The headings do not shift when the arrow
+  appears or disappears while scrolling. Two digits cover the 64-tab limit.
+  When every tab fits there is no slot, and the first heading's left divider
+  is at the left edge. When the arrows are omitted for lack of room, so is
+  the slot. The right arrow sits directly before the header divider.
 
 ### Acceptance
 
@@ -502,3 +509,26 @@ the fix. A second click before the first switch lands can briefly show the
 first tab's default window; both clicked tabs stay visible, so this is
 accepted.
 After the fix, fmt, Clippy and the full suite passed (528 passed, 18 ignored).
+
+### Tab dividers on both sides (`0.2.0-stage6.dev.5`)
+
+The human asked to drop the blank before the header divider and to give
+every visible heading a divider on both sides (R5). The slot keeps four
+cells, now holding the arrow and the first heading's left divider (`‹3 │`,
+`‹10│`), so headings keep column 5 while tabs are hidden, or column 2 with
+the leading divider when every tab fits. Checks:
+- `tab_strip_divider_and_steady_left_slot`: `│notes.md ×│todo.txt ×│` with
+  `│ [Work]` after it, the header divider's cell is a divider target and the
+  blank after it hits nothing; the heading column stays fixed while
+  scrolling; `‹18│` fits the slot; and over widths 40 to 120 with one to six
+  long tabs, no `││` appears and the right arrow ends at the header divider.
+  Letting the last divider sit beside the header divider fails the `││`
+  assertion.
+- The earlier strip tests now expect `‹4 │quarterly-` and `1›│ [Work]`.
+- PTY: `workspace_header_buttons_are_spaced_colored_and_reachable` finds the
+  left divider in column 1 and the active heading after it;
+  `tab_strip_overflow_arrows_and_wheel` expects `5›│ [Session 1]`, `‹1 │` and
+  the other counts; `tab_strip_closes_inactive_tab_by_id` counts `×│` to tell
+  a divider between tabs from the last heading's own.
+
+fmt, Clippy and the full suite passed (528 passed, 18 ignored).

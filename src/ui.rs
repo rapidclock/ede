@@ -40,10 +40,10 @@ const MAX_TAB_LABEL: u16 = 30;
 /// Narrowest a heading label shrinks before tabs are hidden behind arrows.
 const MIN_TAB_LABEL: u16 = 16;
 /// Cells reserved at the strip's left edge while tabs are hidden: `‹`, two
-/// digits (the tab limit is 64) and a blank.
+/// digits (the tab limit is 64) and the first heading's left divider.
 const LEFT_ARROW_SLOT: u16 = 4;
-/// Cells between the strip and the header buttons: blank, `│`, blank.
-const STRIP_DIVIDER: u16 = 3;
+/// Cells between the strip and the header buttons: `│` and a blank.
+const STRIP_DIVIDER: u16 = 2;
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
 
 /// Stable visible control; text byte positions live in the prepared document view.
@@ -1312,18 +1312,15 @@ impl LayoutSnapshot {
         if tabs.is_empty() {
             return;
         }
-        // A blank cell, a divider and a blank cell separate the strip from
-        // the header buttons.
+        // A divider and a blank cell separate the strip from the header
+        // buttons. The last heading's right divider may share the divider.
         let area = Rect::new(
             self.area.x,
             self.area.y,
             (strip_right - self.area.x).saturating_sub(STRIP_DIVIDER),
             1,
         );
-        self.add(
-            Control::TabDivider,
-            Rect::new(area.right() + 1, area.y, 1, 1),
-        );
+        self.add(Control::TabDivider, Rect::new(area.right(), area.y, 1, 1));
         let total = tabs.len();
         let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
         // While any tab is hidden, the left arrow keeps a fixed slot.
@@ -1357,21 +1354,19 @@ impl LayoutSnapshot {
                 Rect::new(area.x, area.y, window.prev, 1),
             );
         }
+        // The first heading's left divider ends the arrow slot.
         let mut x = area.x + window.left;
-        let count = window.labels.len();
-        for (index, (tab, label)) in tabs[start..window.end]
-            .iter()
-            .zip(window.labels)
-            .enumerate()
-        {
+        self.add(Control::TabDivider, Rect::new(x - 1, area.y, 1, 1));
+        for (tab, label) in tabs[start..window.end].iter().zip(window.labels) {
             self.add(Control::Tab(tab.id), Rect::new(x, area.y, label, 1));
             x += label;
             self.add(Control::TabClose(tab.id), Rect::new(x, area.y, 1, 1));
             x += 1;
-            if index + 1 < count {
+            // A right divider beside or on the header divider would double it.
+            if x + 1 < area.right() {
                 self.add(Control::TabDivider, Rect::new(x, area.y, 1, 1));
-                x += 1;
             }
+            x += 1;
         }
         if window.next > 0 {
             let x = area.right() - window.next;
@@ -1772,39 +1767,44 @@ fn arrow_width(hidden: usize) -> u16 {
 /// Fit as many headings from `start` as their shrunk labels allow in
 /// `width` cells, keeping room for the arrows of hidden tabs.
 ///
-/// Each arrow takes its width and a gap toward the headings. With `slot`,
-/// the left arrow's room is the fixed [`LEFT_ARROW_SLOT`] whether or not it
-/// is shown, so the headings keep their column while scrolling. At least one heading is always shown. When an arrow would leave it
-/// fewer than three cells, the arrows are dropped.
+/// The strip is `width` cells followed by the header divider. Headings start
+/// after a left divider: at the left edge, or with `slot` after the fixed
+/// [`LEFT_ARROW_SLOT`] that holds the left arrow whether or not it is shown,
+/// so the headings keep their column while scrolling. Each heading is its
+/// label, its `×` and a right divider; the last right divider may fall on
+/// the header divider. The right arrow sits directly before the header
+/// divider. At least one heading is always shown. When an arrow would leave
+/// it fewer than three cells, the arrows and the slot are dropped.
 fn strip_window(width: u16, natural: &[u16], start: usize, slot: bool) -> StripWindow {
     let total = natural.len();
     let least = |index: usize| natural[index].min(MIN_TAB_LABEL);
+    // Cells outside the headings' labels and close targets.
+    let frame = |left: u16, next: u16, count: usize| {
+        // Right dividers, less the last one when it can share the header divider.
+        left + count as u16 + next - u16::from(next == 0)
+    };
     let arrows = |end: usize| {
         let prev = arrow_width(start);
         let next = arrow_width(total - end);
-        let left = if slot {
-            LEFT_ARROW_SLOT
-        } else {
-            prev + u16::from(prev > 0)
-        };
-        (prev, next, left, left + next + u16::from(next > 0))
+        let left = if slot { LEFT_ARROW_SLOT } else { 1 };
+        (prev, next, left, frame(left, next, end - start))
     };
-    // Each heading needs its label, its close target and, after the first, a divider.
     let needed = |end: usize| -> u16 {
-        (start..end).map(|index| least(index) + 2).sum::<u16>() - 1 + arrows(end).3
+        (start..end).map(|index| least(index) + 1).sum::<u16>() + arrows(end).3
     };
     let end = (start + 1..=total)
         .rev()
         .find(|&end| needed(end) <= width)
         .unwrap_or(start + 1);
+    let count = end - start;
     let (mut prev, mut next, mut left, reserved) = arrows(end);
+    // Labels and close targets share what the dividers and arrows leave.
     let mut room = width.saturating_sub(reserved);
     if room < 3 {
-        (prev, next, left, room) = (0, 0, 0, width);
+        (prev, next, left) = (0, 0, 1);
+        room = width.saturating_sub(frame(left, next, count));
     }
-    let count = end - start;
-    // Labels, close targets and dividers share the room.
-    let mut free = room.saturating_sub(2 * count as u16 - 1);
+    let mut free = room.saturating_sub(count as u16);
     let mut labels: Vec<u16> = (start..end).map(|index| least(index).min(free)).collect();
     free -= labels.iter().sum::<u16>().min(free);
     while free > 0 {
@@ -3438,7 +3438,7 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
         assert!(
-            header.starts_with("quarterly-release-planning-1… ×"),
+            header.starts_with("│quarterly-release-planning-1… ×│"),
             "{header}"
         );
         assert_eq!(
@@ -3449,7 +3449,7 @@ mod tests {
         let mut app = long_tabs();
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹4  quarterly-"), "{header}");
+        assert!(header.starts_with("‹4 │quarterly-"), "{header}");
         assert!(!header.contains('›'), "{header}");
         for id in [5, 6] {
             let area = layout.target_area(Control::Tab(TabId(id))).unwrap();
@@ -3475,7 +3475,7 @@ mod tests {
         let mut app = long_tabs();
         let (layout, buffer) = draw(&mut app, COMPACT);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹5  "), "{header}");
+        assert!(header.starts_with("‹5 │"), "{header}");
         assert!(layout.target_area(Control::Tab(TabId(6))).unwrap().width >= 2);
         assert!(header.contains('×'), "{header}");
     }
@@ -3490,8 +3490,8 @@ mod tests {
         click(&mut app, &layout, Control::TabStripPrev);
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹3  quarterly-"), "{header}");
-        assert!(header.contains(" 1›"), "{header}");
+        assert!(header.starts_with("‹3 │quarterly-"), "{header}");
+        assert!(header.contains("1›│ [Work]"), "{header}");
         assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
         assert_eq!(
             app.screen.tab,
@@ -3505,7 +3505,7 @@ mod tests {
             pointer(&mut app, &layout, kind, 20);
         }
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹1  "), "{}", line(&buffer, 0));
+        assert!(line(&buffer, 0).starts_with("‹1 │"), "{}", line(&buffer, 0));
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(!line(&buffer, 0).contains('‹'), "{}", line(&buffer, 0));
@@ -3521,17 +3521,17 @@ mod tests {
         }
         let (_, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹4  "),
+            line(&buffer, 0).starts_with("‹4 │"),
             "stops at the last tab"
         );
         // The stored position is the clamped one, so a narrower window keeps it.
         let (_, buffer) = draw(&mut app, COMPACT);
-        assert!(line(&buffer, 0).starts_with("‹4  "), "{}", line(&buffer, 0));
+        assert!(line(&buffer, 0).starts_with("‹4 │"), "{}", line(&buffer, 0));
         let (layout, _) = draw(&mut app, WIDE);
         // Scrolling past the end is not remembered: one notch back moves.
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹3  "), "{}", line(&buffer, 0));
+        assert!(line(&buffer, 0).starts_with("‹3 │"), "{}", line(&buffer, 0));
         pointer(&mut app, &layout, MouseEventKind::ScrollDown, 20);
         let (layout, _) = draw(&mut app, WIDE);
 
@@ -3552,7 +3552,11 @@ mod tests {
         app.screen.tab = Some(TabId(1));
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(layout.target_area(Control::Tab(TabId(1))).is_some());
-        assert!(line(&buffer, 0).contains(" 4›"), "{}", line(&buffer, 0));
+        assert!(
+            line(&buffer, 0).contains("4›│ [Work]"),
+            "{}",
+            line(&buffer, 0)
+        );
     }
 
     /// U6. A divider separates the strip from the header buttons, and while
@@ -3563,11 +3567,13 @@ mod tests {
         let mut app = workspace("Work", &["notes.md", "todo.txt"]);
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("notes.md ×│todo.txt ×"), "{header}");
+        assert!(header.starts_with("│notes.md ×│todo.txt ×│ "), "{header}");
         assert!(header.contains(" │ [Work]"), "{header}");
-        assert_eq!(layout.target_area(Control::Tab(TabId(1))).unwrap().x, 0);
         let button = layout.target_area(Control::Sessions).unwrap().x;
-        assert_eq!(layout.tab_scroll.unwrap().area.right(), button - 3);
+        assert_eq!(layout.tab_scroll.unwrap().area.right(), button - 2);
+        assert_eq!(layout.hit(button - 2, 0), Some(Control::TabDivider));
+        assert_eq!(layout.hit(button - 1, 0), None);
+        assert_eq!(layout.target_area(Control::Tab(TabId(1))).unwrap().x, 1);
 
         let mut app = long_tabs();
         let mut columns = Vec::new();
@@ -3577,7 +3583,7 @@ mod tests {
             let first = app.screen.tabs[scroll.start].id;
             columns.push(layout.target_area(Control::Tab(first)).unwrap().x);
             assert!(
-                line(&buffer, 0).contains(" │ [Work]"),
+                line(&buffer, 0).contains("│ [Work]"),
                 "{}",
                 line(&buffer, 0)
             );
@@ -3588,6 +3594,23 @@ mod tests {
         }
         assert!(columns.iter().all(|&x| x == 4), "{columns:?}");
 
+        // The last heading's divider and the header divider never double up,
+        // and the right arrow sits directly before the header divider.
+        for width in 40..=120 {
+            for count in 1..=6 {
+                let mut app = long_tabs();
+                app.screen.tabs = app.screen.tabs[..count].into();
+                app.screen.tab = Some(TabId(count as u64));
+                let (layout, buffer) = draw(&mut app, Rect::new(0, 0, width, 8));
+                let header = line(&buffer, 0);
+                assert!(!header.contains("││"), "{width}: {header}");
+                if let Some(next) = layout.target_area(Control::TabStripNext) {
+                    let divider = layout.tab_scroll.unwrap().area.right();
+                    assert_eq!(next.right(), divider, "{width}: {header}");
+                }
+            }
+        }
+
         // Two-digit counts fit the same slot.
         let labels: Vec<String> = (1..=20)
             .map(|n| format!("quarterly-release-planning-{n}.txt"))
@@ -3597,7 +3620,7 @@ mod tests {
         app.screen.tab = Some(TabId(20));
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹18 quarterly-"),
+            line(&buffer, 0).starts_with("‹18│quarterly-"),
             "{}",
             line(&buffer, 0)
         );

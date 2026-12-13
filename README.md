@@ -110,7 +110,8 @@ video marks the active tab. The strip also marks modified (`*`), waiting (`…`)
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
 counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
-A divider separates the strip from the header buttons.
+Dividers mark both sides of every tab heading and separate the strip from
+the header buttons.
 Click an arrow, or turn the mouse wheel over the strip, to scroll it one tab
 at a time without switching tabs. Switching tabs brings the active tab back
 into view.
