@@ -216,6 +216,19 @@ approval before this stage is finalized.
   or an outside click return to the dialog. A full destination keeps the
   chooser open with the reason. Sessions paging controls moved to their own
   row so **Close** fits at 40 columns.
+- A window that shows no tab selects the first row that arrives in its
+  session, for example after another window's Move All into `default`, so the
+  body matches the tab bar ([`editor/shared.rs`](../../src/editor/shared.rs)).
+  Only catalog polling does this; attaching a session keeps choosing its own
+  remembered tab.
+  Before this, such a peer kept `No open tabs` until the user switched tabs.
+  The behavior dates from Stage 03 and was fixed here at the human's request.
+- A press on **Save** in Save As survives a redraw before its release when only
+  the listing or highlight changed, such as a background lookup reply or a
+  checkpoint. It survives only while Save would submit the same path field
+  from the same picker request, the terminal keeps its size and Save keeps its
+  cells ([`app.rs`](../../src/app.rs)). Any other change still drops the press
+  and only focuses Save, as before.
 
 ### Proposed amendments
 
@@ -298,14 +311,34 @@ systems. `peer_work_and_late_checkpoints_refuse_discard` still refuses a peer's
 newer checkpoint.
 
 Once on macOS, the first click on Save in Save As only focused the button and
-a second click saved. It did not recur in two attempts with the same steps on
-macOS or on Ubuntu. A checkpoint redraw arrived at that moment, which matches
-the existing stale-click protection.
+a second click saved. A later macOS run reproduced it every time by typing a
+file name and clicking Save at once. The picker's reply to the typed name
+redrew the listing between press and release, so the layout generation
+changed and the release was dropped. A 0.3 s pause before the click saved
+normally. `save_click_survives_only_a_listing_refresh` failed on the listing
+case before the fix and passes after it. Deliberately removing each new check
+(same press, same request, same field text, field target, same terminal size)
+fails its own case. After the fix, typing a name and clicking at once saved
+`s1.txt` as `alpha one` and `s2.txt` as `beta two` with one click each.
 
-Outside this stage: a peer viewing a session with no selected tab keeps
-the empty-session screen and `No open tabs` while the tab bar lists tabs
-that arrived from another window. This also happens without Close, for
-example after Move All into `default`.
+A peer viewing a session with no selected tab kept the empty-session screen
+and `No open tabs` while the tab bar listed tabs that arrived from another
+window, for example after Move All into `default`. This dated from Stage 03
+and was fixed in this stage at the human's request.
+`an_empty_peer_selects_a_tab_that_arrives` failed with no active tab before
+the fix and passes after it. `move_tabs_mixed_peer_save_and_relaunch` had
+pressed F8 to show the first arrival; it now expects the arrival to show
+without F8, and fails on that expectation without the fix. Live on macOS,
+window B in an empty `default` showed `gamma three` as soon as A moved it in.
+
+That fix exposed a test-only deadlock. All windows in one test process share
+the process-wide limit of two live layouts, which production spends on its
+single window. Now that a peer renders the rows it receives, two parallel
+multi-window unit tests could each hold one window's layout while waiting for
+their other window to render. Two of five library runs hung with every stuck
+thread in `LayoutLease::acquire`. The 13 unit tests that run two or more
+windows now hold a shared test lock (`editor::tests::windows`), so only one of
+them runs at a time. The production limit is unchanged.
 
 On macOS 27.2 arm64 with Rust 1.100.0, formatting, all-target Clippy with
 warnings denied and the locked suite passed (499 passed, 17 ignored). On
@@ -317,5 +350,17 @@ at its user quota from earlier runs. Both pass on macOS. A private `/tmp` mount
 was not possible without privileges, so they were not rerun on Ubuntu. The
 Ubuntu desktop stayed locked, so the Ptyxis windows were driven and read
 through their tmux clients but not inspected on screen.
+
+After the peer, Save click and test-lock fixes, formatting and all-target
+Clippy with warnings denied passed on both systems. On macOS the full locked
+suite passed 10 consecutive times (501 passed, 17 ignored each) with no hang.
+On Ubuntu six full runs showed no hang and 501 or 502 passed with 18 ignored.
+Every run failed the same two `/tmp`-quota tests. The first two runs also
+failed `sixty_four_highlighted_tabs_keep_foreground_budget` on its 5 s load
+timeout while the host ran the macOS loop and the guest disk was full. With
+the host idle and disk space freed, that test passed 10 of 10 times on both
+`f81ef3a` and the fixed tree. A final idle run passed 502 tests, failing only
+the two `/tmp`-quota tests. The peer change does not reach that test, whose
+window has no shared session.
 
 All four amendments are approved. The stage is finalized as `0.2.0-stage5`.
