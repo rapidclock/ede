@@ -26,14 +26,14 @@ struct Observation {
 
 /// All view work is completed before the owner may publish a replacement.
 #[derive(Clone, Copy)]
-struct RefreshView {
+pub(super) struct RefreshView {
     before: Position,
     position: Position,
     cursor: Option<(u64, u64)>,
     top: u64,
     left: u64,
     preferred: Option<u64>,
-    publication: u64,
+    pub(super) publication: u64,
 }
 
 enum PreparedStage {
@@ -127,7 +127,7 @@ impl Drop for Monitor {
 }
 
 /// Fallible reads, grapheme mapping, and source validation all precede publication.
-fn map_view(
+pub(super) fn map_view(
     prepared: &mut document::PreparedRefresh,
     mut view: RefreshView,
     admitted: Arc<AtomicU64>,
@@ -174,6 +174,9 @@ impl Coordinator {
     }
 
     pub(super) fn retry_refresh(&mut self, tab: TabId) -> Result<(), Error> {
+        if self.retry_shared_open(tab) {
+            return Ok(());
+        }
         let state = self.state_mut(tab).ok_or(Error::Closed)?;
         if state.screen.path.is_none() || state.live.is_some() {
             return Ok(());
@@ -211,7 +214,7 @@ impl Coordinator {
                 .is_some_and(|save| save.intent.tab == preparing.tab)
     }
 
-    fn refresh_view(&self, tab: TabId) -> Result<RefreshView, Error> {
+    pub(super) fn refresh_view(&self, tab: TabId) -> Result<RefreshView, Error> {
         let state = self.state(tab).ok_or(Error::Closed)?;
         Ok(RefreshView {
             before: state.screen.position,
@@ -426,7 +429,10 @@ impl Coordinator {
                     .iter()
                     .filter_map(|tab| {
                         let state = self.state(tab.id)?;
-                        if state.screen.loading || state.live.is_some() {
+                        if state.screen.loading
+                            || state.live.is_some()
+                            || state.capability == crate::search::Capability::ReadOnly
+                        {
                             return None;
                         }
                         Some(Target {
@@ -547,7 +553,7 @@ impl Coordinator {
     }
 
     /// The owner returns exact prepared metadata; all coordinator updates are infallible.
-    fn commit_refresh(
+    pub(super) fn commit_refresh(
         &mut self,
         tab: TabId,
         document: DocumentId,
@@ -604,7 +610,7 @@ impl Coordinator {
     }
 
     /// A view failure after a successful handoff cannot leave stale revisions/history behind.
-    fn render_refreshed(&mut self) {
+    pub(super) fn render_refreshed(&mut self) {
         let foreground = std::mem::take(&mut self.cancel);
         let result = self.layout(false);
         self.cancel = foreground;

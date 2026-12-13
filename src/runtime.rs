@@ -143,7 +143,7 @@ impl Host for TerminalHost<'_> {
 pub(crate) struct Launch {
     pub directory: PathBuf,
     pub documents: crate::stream::Startup,
-    pub recovery: crate::recovery::Store,
+    pub recovery: crate::recovery::Options,
     pub syntax_program: Option<PathBuf>,
     pub desktop_clipboard: Option<Arc<crate::clipboard::Backend>>,
     pub config: crate::settings::Location,
@@ -283,6 +283,9 @@ fn event_loop_impl(
                 let Ok(event) = bridge.events.try_recv() else {
                     break;
                 };
+                if let crate::editor::Event::ProfileUnavailable(message) = event {
+                    return Err(io::Error::other(message));
+                }
                 let had_surface = app.modal.is_some() || app.help;
                 let intent = app.event(event);
                 if !had_surface && (app.modal.is_some() || app.help) {
@@ -358,11 +361,14 @@ fn event_loop_impl(
         // A timer can submit a pasted path and close its dialog. Reconcile that
         // change before drawing or reading another key, just like input effects.
         reconcile_layout(area, app, &mut layout);
+        let content = layout.content();
         let geometry = (
-            area.width,
-            layout.content_height(),
+            content.width,
+            content.height,
             layout.document_generation,
-            layout.search_bounds().map_or(0, |window| window.height),
+            layout
+                .search_bounds()
+                .map_or(0, |window| content.bottom() - window.y),
         );
         if requested_geometry != Some(geometry) {
             if let Some(bridge) = editor.as_deref_mut() {
@@ -488,12 +494,13 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         if layout.area == area
-            && layout.content_height() == next.content_height()
+            && layout.content() == next.content()
             && layout.overlay.is_some() == next.overlay.is_some()
         {
             next.document_generation = layout.document_generation;
         }
         app.preserve_search_press(layout, &next);
+        app.preserve_save_press(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -516,6 +523,21 @@ fn effect(
         intent
     };
     match intent {
+        Intent::Sequence(intents) => {
+            let mut editor = editor;
+            return apply_sequence(intents, |intent| {
+                let rejections = app.editor_rejections;
+                Ok(
+                    if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                        Applied::Quit
+                    } else if app.editor_rejections != rejections {
+                        Applied::Rejected
+                    } else {
+                        Applied::Continue
+                    },
+                )
+            });
+        }
         Intent::Quit => {
             if let Some(editor) = editor {
                 if editor.submit(Action::FinishQuit) {
@@ -597,6 +619,8 @@ fn effect(
                     action,
                     Action::New
                         | Action::Open(_)
+                        | Action::SelectSession(_)
+                        | Action::NewSession(_)
                         | Action::Follow(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
@@ -608,12 +632,36 @@ fn effect(
                     _ => None,
                 };
                 let find = matches!(&action, Action::Search(request) if request.operation == crate::editor::search::Operation::First);
+                if matches!(action, Action::CancelActiveOpen(Some(_))) {
+                    editor.cancel();
+                }
+                let close_step = matches!(
+                    action,
+                    Action::CloseSession(
+                        crate::editor::shared::CloseCommand::Choose(..)
+                            | crate::editor::shared::CloseCommand::Step(_)
+                    )
+                );
+                let move_gate = match &action {
+                    Action::MoveTabs(request) => Some(request.gate.clone()),
+                    _ => None,
+                };
+                let tab_switch = matches!(
+                    action,
+                    Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
+                );
                 if editor.submit(action) {
+                    if tab_switch {
+                        app.tab_switch_submitted(editor.sequence());
+                    }
                     if find {
                         app.expect_find_focus(editor.sequence());
                     }
                     if let Some(after) = guard {
                         app.expect_guard_for(editor.sequence(), after);
+                    } else if close_step {
+                        // Close guards and Save As events carry this action's sequence.
+                        app.expect_guard(editor.sequence());
                     }
                     if switching {
                         app.switching = Some(editor.sequence());
@@ -627,15 +675,49 @@ fn effect(
                     if let Some(request) = search_page {
                         app.search_page_rejected(request);
                     }
+                    app.editor_rejections = app.editor_rejections.wrapping_add(1);
                     let message = "Busy: input rejected; retry when ready";
                     // Keep rejection visible even when a pending worker immediately
                     // replaces the status row with its next ordinary completion.
-                    app.event(crate::editor::Event::Failure(message.into()));
+                    if let Some(gate) = move_gate {
+                        app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else {
+                        app.event(crate::editor::Event::Failure(message.into()));
+                    }
                     app.notify(StatusMessage::new(Severity::Warning, message));
                 }
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+/// How one step of an [`Intent::Sequence`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Applied {
+    Continue,
+    /// The step ended the run.
+    Quit,
+    /// The editor refused the step; later steps depend on it and are dropped.
+    Rejected,
+}
+
+/// Apply a sequence in order, stopping at the first step that quits or is rejected.
+///
+/// Later steps of a sequence assume the earlier ones took effect, as when a
+/// batch close removes one tab and then guards the next. Returns whether the
+/// run should end.
+fn apply_sequence(
+    intents: Vec<Intent>,
+    mut apply: impl FnMut(Intent) -> io::Result<Applied>,
+) -> io::Result<bool> {
+    for intent in intents {
+        match apply(intent)? {
+            Applied::Continue => {}
+            Applied::Quit => return Ok(true),
+            Applied::Rejected => break,
         }
     }
     Ok(false)
@@ -655,6 +737,9 @@ fn draw(
     rendered: &mut Option<u64>,
     last_draw: &mut Option<Duration>,
 ) -> io::Result<()> {
+    if layout.area.width >= 40 && layout.area.height >= 8 {
+        app.present_export_feedback();
+    }
     host.draw(app, layout)?;
     app.dirty = false;
     *rendered = Some(layout.generation);
@@ -700,6 +785,109 @@ mod tests {
     use crate::{command::Command, status};
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use std::{cell::Cell, collections::VecDeque};
+
+    /// A sequence stops at the first rejected or quitting step, so a batch
+    /// close never guards the next tab after the previous removal was refused.
+    #[test]
+    fn sequence_stops_at_the_first_rejected_or_quitting_step() {
+        for (outcomes, applied, quit) in [
+            (vec![Applied::Continue, Applied::Continue], 2, false),
+            (vec![Applied::Rejected, Applied::Continue], 1, false),
+            (vec![Applied::Continue, Applied::Rejected], 2, false),
+            (vec![Applied::Quit, Applied::Continue], 1, true),
+        ] {
+            let mut steps = outcomes.into_iter();
+            let mut count = 0;
+            let result = apply_sequence(vec![Intent::DismissSearch, Intent::DismissSearch], |_| {
+                count += 1;
+                Ok(steps.next().unwrap())
+            })
+            .unwrap();
+            assert_eq!((count, result), (applied, quit));
+        }
+    }
+
+    /// A busy editor that refuses a batch's removal never receives the next
+    /// tab's guard, so no guard is expected and the batch is dropped.
+    #[test]
+    fn refused_batch_removal_does_not_guard_the_next_tab() {
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        editor.set_queue_full(true);
+        let batch = Intent::Sequence(vec![
+            Intent::Editor(Action::RemoveTab(crate::editor::TabId(1))),
+            Intent::Editor(Action::Guard(After::Close(crate::editor::TabId(2)))),
+        ]);
+        assert!(!effect(batch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
+        assert!(app.tab_close.is_none());
+        editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// The strip's heading switch is tied to the sequence the editor
+    /// accepted, so its position survives screens sent before the editor
+    /// handles it; any other switch forgets the position.
+    #[test]
+    fn submitted_tab_switches_reach_the_strip() {
+        use crate::editor::TabId;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        app.screen.tabs = [1, 2]
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), "t.txt"))
+            .into();
+        app.pin_strip_switch(TabId(1), TabId(2));
+        let switch = Intent::Editor(Action::Switch(TabId(2)));
+        assert!(!effect(switch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        // A screen sent before the editor handles the switch keeps the strip.
+        let mut screen = app.screen.clone();
+        screen.acknowledged = editor.sequence() - 1;
+        app.update(screen, true);
+        assert_eq!(app.strip_first(), Some(TabId(2)));
+        // Any other switch request forgets it.
+        let cycle = Intent::Editor(Action::CycleTab(true));
+        assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.strip_first(), None);
+        editor.shutdown().unwrap().join().unwrap();
+    }
 
     /// Settings and suspension can overtake a Copy held inside a real storage read.
     #[test]
@@ -1197,6 +1385,79 @@ mod tests {
         }
     }
 
+    /// A listing refresh during a Save click keeps the press; input or a moved target does not.
+    #[test]
+    fn save_click_survives_only_a_listing_refresh() {
+        use crate::{app::Modal, editor::TabId, ui::Control};
+        let area = Rect::new(0, 0, 40, 8);
+        for (change, activates) in [
+            ("listing", true),
+            ("request", false),
+            ("completion", false),
+            ("row", false),
+            ("resize", false),
+        ] {
+            let mut app = AppState::new();
+            app.screen.loading = false;
+            app.screen.tab = Some(TabId(1));
+            app.screen.document = Some(crate::document::DocumentId(1));
+            let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(Input::Command(Command::SaveAs), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            app.input(Input::Text("s1.txt".into()), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            let (column, row) = (0..area.height)
+                .flat_map(|row| (0..area.width).map(move |x| (x, row)))
+                .find(|&(x, y)| layout.hit(x, y) == Some(Control::PickerOpen))
+                .unwrap();
+            let mouse = |kind| {
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let left = crossterm::event::MouseButton::Left;
+            app.input(mouse(MouseEventKind::Down(left)), &layout);
+            let Some(Modal::Open(dialog)) = &mut app.modal else {
+                panic!("Save As is open");
+            };
+            // A lookup reply lists the directory: only the rows and highlight change.
+            let directory = dialog.directory.clone();
+            dialog.accept(
+                crate::picker::Page::files(directory, &["a.txt", "b.txt"]),
+                false,
+            );
+            dialog.highlight = 1;
+            match change {
+                "request" => dialog.generation = dialog.generation.wrapping_add(1),
+                "completion" => dialog.field.text.push_str(".bak"),
+                "row" => dialog.field_target = false,
+                _ => {}
+            }
+            let updated = if change == "resize" {
+                Rect::new(0, 0, 41, 8)
+            } else {
+                area
+            };
+            reconcile_layout(updated, &mut app, &mut layout);
+            let released = app.input(mouse(MouseEventKind::Up(left)), &layout);
+            // A kept press submits the field; a dropped one only focuses Save.
+            assert_eq!(released.is_some(), activates, "{change}");
+            if let Some(intent) = released {
+                assert!(
+                    matches!(
+                        &intent,
+                        Intent::Picker(request)
+                            if matches!(request.operation, crate::picker::Operation::Inspect { .. })
+                    ),
+                    "{change}"
+                );
+            }
+        }
+    }
+
     /// Scripted runtime advances virtual time during polls; no sleeps or real terminal needed.
     struct Fake {
         now: Cell<Duration>,
@@ -1296,6 +1557,33 @@ mod tests {
         /// Nothing to clear on the fake renderer.
         fn clear(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Export feedback waits for a usable footer and survives intervening worker screens.
+    #[test]
+    fn export_feedback_reaches_the_first_supported_frame() {
+        for subsequent_status in ["Following | Incomplete capture", "Reloaded from disk"] {
+            let outcome = "Exported retained copy";
+            let mut host = Fake::new(vec![]);
+            let mut app = AppState::new();
+            let mut rendered = None;
+            let mut last_draw = None;
+            let small = LayoutSnapshot::new(Rect::new(0, 0, 39, 7), false, 1);
+            let ready = LayoutSnapshot::new(Rect::new(0, 0, 40, 8), false, 2);
+            let mut screen = app.screen.clone();
+            screen.message = subsequent_status.into();
+
+            app.event(crate::editor::Event::Exported(outcome.into()));
+            app.update(screen.clone(), false);
+            draw(&mut host, &mut app, &small, &mut rendered, &mut last_draw).unwrap();
+            app.update(screen.clone(), false);
+            draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), outcome);
+
+            app.update(screen, false);
+            draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), subsequent_status);
         }
     }
 

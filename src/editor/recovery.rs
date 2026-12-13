@@ -467,6 +467,7 @@ impl Coordinator {
 
     /// Yield a background lease before compaction rather than rejecting the accepted edit.
     pub(super) fn yield_checkpoint(&mut self, tab: TabId) -> Result<(), Error> {
+        self.cancel_shared_checkpoint(tab);
         if let Some(retention) = &mut self.retention
             && retention.pending.as_ref().is_some_and(|(_, pending)| matches!(pending, Pending::Checkpoint { tab: current, .. } if *current == tab))
         {
@@ -890,6 +891,7 @@ pub(super) mod tests {
     /// A manually recovered overflow entry and automatic refill must have one owner.
     #[test]
     fn manual_recovery_and_startup_refill_keep_one_scratch_owner() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first
@@ -1621,6 +1623,7 @@ pub(super) mod tests {
     /// An accepted stored discard revokes Open before its catalog I/O can finish.
     #[test]
     fn stored_discard_blocks_concurrent_open() {
+        let _windows = crate::editor::tests::windows();
         for uncertain in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (mut first, _events) = coordinator(root.path(), None);
@@ -1801,6 +1804,7 @@ pub(super) mod tests {
     /// R01: view/order/history survive final flush, including a launch with named files active.
     #[test]
     fn scratch_views_and_remembered_active_survive_named_launch() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first.action(Action::New).unwrap();
@@ -1890,6 +1894,7 @@ pub(super) mod tests {
     /// R07: a malformed object keeps its entry, error, and actionable recovery location.
     #[test]
     fn failed_object_retains_diagnostic_and_recovery_location() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first.action(Action::Insert("text".into())).unwrap();
@@ -1898,17 +1903,21 @@ pub(super) mod tests {
             worker.retention.as_ref().unwrap().quitting.is_none()
         });
         shutdown(first);
+        // coordinator() submits the first restore before it returns. Corrupt the
+        // published object before that reader can observe the original bytes.
+        let options = recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..recovery::Options::default()
+        };
+        let (entry, path) = {
+            let store = recovery::Store::open(options.clone()).unwrap();
+            let entry = store.page(None).unwrap().remove(0);
+            let path = store.object_path(&entry);
+            std::fs::write(&path, b"\xffbad").unwrap();
+            (entry, path)
+        };
         let (mut worker, events) = coordinator(root.path(), None);
-        let (entry, path) = worker
-            .tab
-            .scratch
-            .as_ref()
-            .unwrap()
-            .restore
-            .as_ref()
-            .unwrap()
-            .clone();
-        std::fs::write(&path, b"\xffbad").unwrap();
         finish_opens(&mut worker);
         let diagnostics: Vec<_> = events.try_iter().collect();
         assert!(diagnostics.iter().any(|event| matches!(event, Event::OpenFailed(message) if message.contains(&*path.to_string_lossy()))), "failed restore lost object path: {diagnostics:?}");
@@ -1941,12 +1950,7 @@ pub(super) mod tests {
             worker.retention.as_ref().unwrap().quitting.is_none()
         });
         shutdown(worker);
-        let store = recovery::Store::open(recovery::Options {
-            root: root.path().join("state"),
-            reserve_bytes: 0,
-            ..recovery::Options::default()
-        })
-        .unwrap();
+        let store = recovery::Store::open(options).unwrap();
         let restored = store.page(None).unwrap();
         assert_eq!(
             restored

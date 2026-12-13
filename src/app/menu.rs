@@ -59,6 +59,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::MouseCapture,
         ],
     ),
+    ("Sessions", &[Command::Sessions]),
     ("Help", &[Command::Help, Command::About, Command::Suspend]),
 ];
 

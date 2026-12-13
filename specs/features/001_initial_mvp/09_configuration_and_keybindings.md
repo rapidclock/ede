@@ -374,7 +374,7 @@ Use reducer and service tests for deterministic ordering and real files and
 PTYs for publication, input delivery and terminal behavior. Write or extend
 focused tests before implementation. Use explicit barriers for races and
 verify changed guards with deliberate mutations in isolated copies per
-[AGENTS.md](../../AGENTS.md).
+[AGENTS.md](../../../AGENTS.md).
 
 | ID | Observable evidence required |
 | --- | --- |

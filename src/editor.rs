@@ -31,6 +31,7 @@ mod refresh;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod session;
+pub(crate) mod shared;
 mod streams;
 pub(crate) use streams::StreamStatus;
 #[path = "editor/syntax.rs"]
@@ -206,7 +207,30 @@ pub(crate) enum After {
     Quit,
     QuitTab(TabId),
     Close(TabId),
+    /// One tab's guard while closing its whole session; Proceed continues the close plan.
+    CloseSession(TabId),
 }
+
+/// Exact working buffer offered the known-file-change actions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NamedConflict {
+    pub(crate) tab: TabId,
+    document: DocumentId,
+    revision: document::Revision,
+}
+
+#[cfg(test)]
+impl NamedConflict {
+    /// A conflict on `tab` for app-level tests that never reach the editor.
+    pub(crate) fn sample(tab: TabId) -> Self {
+        Self {
+            tab,
+            document: DocumentId(0),
+            revision: document::Revision(0),
+        }
+    }
+}
+
 /// Ordered intent submitted by the terminal shell.
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -257,6 +281,13 @@ pub(crate) enum Action {
         cursor: Option<(u64, crate::recovery::Id)>,
         previous: bool,
     },
+    ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
+    DismissSessions,
+    MoveTabs(shared::MoveRequest),
+    CloseSession(shared::CloseCommand),
+    SelectSession(crate::recovery::Id),
+    NewSession(String),
+    RenameSession(crate::recovery::Id, Option<String>, String),
     OpenRetained {
         generation: u64,
         scratch: crate::recovery::Id,
@@ -266,6 +297,11 @@ pub(crate) enum Action {
         scratch: crate::recovery::Id,
     },
     ForTab(TabId, Box<Action>),
+    OpenSavedVersion(NamedConflict),
+    SaveConflictCopy(NamedConflict, PathBuf),
+    KeepSeparateScratch(NamedConflict),
+    DiscardScratchEdits(NamedConflict),
+    FocusConflictTab(TabId),
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
@@ -323,6 +359,12 @@ impl Action {
                             | Self::RemoveTab(_)
                             | Self::New
                             | Self::Open(_)
+                            | Self::OpenSavedVersion(_)
+                            | Self::MoveTabs(_)
+                            | Self::CloseSession(_)
+                            | Self::SelectSession(_)
+                            | Self::NewSession(_)
+                            | Self::FocusConflictTab(_)
                             | Self::Follow(_)
                             | Self::CancelActiveOpen(_)
                             | Self::CancelOpen(_)
@@ -339,9 +381,15 @@ impl Action {
                 request.query.literal.capacity() + request.replacement.capacity()
             }
             Self::Insert(text) => text.capacity(),
-            Self::Open(path) | Self::Save(Some(path)) | Self::SaveGuard(_, Some(path)) => {
-                path.capacity()
+            Self::MoveTabs(request) => request.tabs.capacity() * size_of::<TabId>(),
+            Self::NewSession(name) => name.capacity(),
+            Self::RenameSession(_, previous, name) => {
+                previous.as_ref().map_or(0, String::capacity) + name.capacity()
             }
+            Self::Open(path)
+            | Self::Save(Some(path))
+            | Self::SaveConflictCopy(_, path)
+            | Self::SaveGuard(_, Some(path)) => path.capacity(),
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
@@ -356,15 +404,30 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 /// UI-facing asynchronous control event, kept separate from the replaceable screen slot.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    MoveWaiting(Arc<shared::MoveGate>, String),
+    Moved(Arc<shared::MoveGate>, Result<(), String>),
+    CloseSurvey(Arc<shared::CloseSummary>),
+    /// Open the guarded Save As picker for a scratch of the closing session.
+    CloseSaveAs(u64, TabId, String),
+    /// The close passed its final checks and is being published; it can no longer be canceled.
+    CloseCommitting(u64),
+    /// A published close is waiting for its sync to be confirmed.
+    CloseWaiting(u64, String),
+    Closed(u64, Result<String, shared::CloseFailure>),
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
-    QuitTabs(u64, Vec<TabId>),
+    QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
+    /// A close target left its original session before the decision completed.
+    CloseSkipped(u64, TabId),
     NeedSaveAs(u64, TabId),
     NeedGuardSaveAs(u64, After, TabId),
     GuardSaveStopped(u64),
     Saved(TabId, SaveResult, String),
+    /// A submitted removal failed while closing this tab.
+    RemoveFailed(TabId, String),
+    RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
     Uncertain(u64, After, JobId),
@@ -372,6 +435,12 @@ pub(crate) enum Event {
     QuitReady(u64),
     PersistenceFailed(TabId, After, String),
     RecoveryPage(u64, Arc<RecoveryPage>),
+    Sessions(
+        Arc<[shared::SessionRow]>,
+        Option<crate::recovery::catalog::registry::Cursor>,
+    ),
+    ProfileUnavailable(String),
+    ScratchConflict(NamedConflict, String),
 }
 /// Save outcomes that require different handling while a discard is pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -379,11 +448,13 @@ pub(crate) enum SaveResult {
     Saved,
     Cancelled,
     Failed,
+    Conflict(NamedConflict),
     Uncertain,
 }
 /// Most recent document state plus prepared immutable viewport.
 #[derive(Clone)]
 pub(crate) struct Screen {
+    pub(crate) session: Option<shared::SessionRow>,
     pub stream: Option<StreamStatus>,
     pub exporting: bool,
     pub syntax_language: syntax::Choice,
@@ -423,6 +494,7 @@ impl Default for Screen {
     /// Pending startup is visibly distinct from a ready empty buffer.
     fn default() -> Self {
         Self {
+            session: None,
             stream: None,
             exporting: false,
             syntax_language: syntax::Choice::Auto,
@@ -543,7 +615,7 @@ impl Editor {
     pub fn new(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
-        recovery: crate::recovery::Store,
+        recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
     ) -> std::io::Result<Self> {
@@ -561,7 +633,7 @@ impl Editor {
     pub(crate) fn with_options(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
-        recovery: crate::recovery::Store,
+        recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
         options: OpenOptions,
@@ -579,10 +651,12 @@ impl Editor {
         let output = screen.clone();
         let stopping = stop.clone();
         let active = activity.clone();
+        let recovery = recovery.into();
+        let save_profile = Some(Arc::from(recovery.root()));
         let worker = thread::Builder::new()
             .name("ede-editor".into())
-            .spawn(
-                move || match StorageService::with_stop_flag(options, stopping.clone()) {
+            .spawn(move || {
+                match StorageService::with_stop_flag(options, stopping.clone(), save_profile) {
                     Ok(service) => {
                         let mut coordinator = Coordinator::new(
                             service,
@@ -592,8 +666,28 @@ impl Editor {
                             stopping,
                             active,
                             view_cancellation,
-                        )
-                        .with_retention(recovery);
+                        );
+                        match recovery {
+                            crate::recovery::Startup::Legacy(store) => {
+                                coordinator = coordinator.with_retention(store);
+                            }
+                            crate::recovery::Startup::Profile(options) => {
+                                match shared::Shared::new(options) {
+                                    Ok(shared) => coordinator.shared = Some(shared),
+                                    Err(error) => {
+                                        coordinator
+                                            .event(Event::ProfileUnavailable(error.to_string()));
+                                        coordinator.stop.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                                if let Err(error) = coordinator.start_file_monitor() {
+                                    coordinator.event(Event::ProfileUnavailable(error.to_string()));
+                                    coordinator.stop.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
+                        }
                         coordinator.syntax = syntax_state::State::new(syntax_config_directory);
                         coordinator.run(launch_directory, startup);
                     }
@@ -606,8 +700,8 @@ impl Editor {
                             });
                         }
                     }
-                },
-            )?;
+                }
+            })?;
         Ok(Self {
             sender: Some(sender),
             events,
@@ -620,6 +714,13 @@ impl Editor {
             sequence: 0,
             worker: Some(worker),
         })
+    }
+    /// Fill or empty the admission budget so tests can force a busy rejection.
+    #[cfg(test)]
+    pub(crate) fn set_queue_full(&self, full: bool) {
+        self.used
+            .entries
+            .store(if full { 256 } else { 0 }, Ordering::Release);
     }
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
@@ -888,6 +989,7 @@ struct Coordinator {
     summaries: Arc<[TabSummary]>,
     parked_action: bool,
     retention: Option<Retention>,
+    shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
     clipboard: Option<Arc<Spool>>,
     cut_clipboard: Option<Arc<Spool>>,
@@ -917,6 +1019,11 @@ enum Replacement<'a> {
 }
 
 impl Coordinator {
+    fn start_file_monitor(&mut self) -> Result<(), Error> {
+        self.monitor = Some(Monitor::new(self.service.reserve_interaction(1 << 20)?)?);
+        Ok(())
+    }
+
     /// Initialize empty interaction metadata; storage owns document contents.
     fn new(
         service: StorageService,
@@ -954,6 +1061,7 @@ impl Coordinator {
             summaries: Arc::default(),
             parked_action: false,
             retention: None,
+            shared: None,
             monitor: None,
             clipboard: None,
             cut_clipboard: None,
@@ -979,6 +1087,13 @@ impl Coordinator {
     /// Process lifecycle commands and asynchronous results in admission order.
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
+        if let Err(error) =
+            self.attach_startup(startup.source.is_some() || !startup.paths.is_empty())
+        {
+            self.event(Event::ProfileUnavailable(error.to_string()));
+            self.stop.store(true, Ordering::Release);
+            return;
+        }
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
@@ -1049,6 +1164,10 @@ impl Coordinator {
                     // Move the admitted payload; cloning would retain an extra
                     // uncharged String while the active envelope still owns it.
                     let action = std::mem::replace(&mut envelope.action, Action::ClearSelection);
+                    let removing = match action {
+                        Action::RemoveTab(tab) => Some(tab),
+                        _ => None,
+                    };
                     let result = if envelope.reject_read_only {
                         Err(Error::ReadOnly)
                     } else {
@@ -1063,7 +1182,11 @@ impl Coordinator {
                             error.to_string()
                         };
                         if !matches!(error, Error::Cancelled | Error::ReadOnly) {
-                            self.event(Event::Failure(self.tab.screen.message.clone()));
+                            let message = self.tab.screen.message.clone();
+                            self.event(match removing {
+                                Some(tab) => Event::RemoveFailed(tab, message),
+                                None => Event::Failure(message),
+                            });
                         }
                     }
                     let storage_available = self.poll_background();
@@ -1089,6 +1212,9 @@ impl Coordinator {
             let _ = worker.join();
         }
         let _ = shutdown.wait();
+        if let Some(shared) = self.shared.take() {
+            shared.shutdown();
+        }
     }
     /// Install a new cancellation token for exactly one foreground operation.
     fn begin(&mut self) {
@@ -1116,6 +1242,7 @@ impl Coordinator {
     }
     /// Coalesce screen updates; two bounded layouts at most are retained across the bridge.
     fn publish(&mut self) {
+        self.tab.screen.session = self.session_row();
         self.syntax.screen(&mut self.tab.screen);
         self.tab.screen.settings_generation = self.settings_generation;
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
@@ -1325,6 +1452,7 @@ impl Coordinator {
         let result = (|| {
             let changed = self.settle_completions()?
                 | self.receive()?
+                | self.poll_shared()?
                 | self.poll_streams()?
                 | self.poll_export()?
                 | self.poll_opens()?
@@ -1367,6 +1495,7 @@ impl Coordinator {
             return Err(Error::ReadOnly);
         }
         if let Some(tab) = self.tab.screen.tab {
+            self.admit_shared_edit(tab)?;
             self.yield_refresh_for_edit(tab)?;
         }
         if self
@@ -1572,7 +1701,34 @@ impl Coordinator {
         self.layout(true)
     }
     /// Handle one ordered user intention, leaving state intact on a failed edit.
+    ///
+    /// Admitting `Guard`, `Switch`, `CycleTab` or `RemoveTab` advances the
+    /// layout epoch (see [`Editor::submit`]), which cancels a layout still
+    /// queued for the active tab, such as the resize after a pane closes.
+    /// These actions lay the active tab out only when they change it, so
+    /// afterwards a loaded active tab without a view is laid out again rather
+    /// than left blank until the next input.
     fn action(&mut self, action: Action) -> Result<(), Error> {
+        let inner = match &action {
+            Action::ForTab(_, inner) => inner,
+            action => action,
+        };
+        let restore_view = matches!(
+            inner,
+            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+        );
+        self.dispatch(action)?;
+        if restore_view
+            && self.tab.screen.view.is_none()
+            && self.tab.screen.document.is_some()
+            && !self.tab.screen.loading
+        {
+            self.layout(false)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, action: Action) -> Result<(), Error> {
         if let Action::ApplySettings(values, generation) = action {
             self.settings_generation = generation;
             self.default_line_ending = values.default_line_ending();
@@ -1580,10 +1736,23 @@ impl Coordinator {
             if let Some(retention) = &mut self.retention {
                 retention.set_interval(Instant::now(), values.checkpoint());
             }
+            self.set_shared_interval(values.checkpoint());
             if self.syntax.set_limits(values.syntax()) {
                 self.tab.screen.syntax_projection = None;
                 self.tab.screen.syntax_status = syntax::Status::Preparing;
             }
+            return Ok(());
+        }
+        if let Action::MoveTabs(request) = &action {
+            let result = self.move_tabs(request);
+            self.event(Event::Moved(
+                request.gate.clone(),
+                result.map_err(|e| e.to_string()),
+            ));
+            return Ok(());
+        }
+        if let Action::CloseSession(command) = action {
+            self.close_command(command);
             return Ok(());
         }
         if let Some(export) = &mut self.export {
@@ -1694,16 +1863,38 @@ impl Coordinator {
             } => {
                 if let Some(retention) = &mut self.retention {
                     retention.request_page(generation, cursor, previous);
+                } else if self.shared.is_some() {
+                    self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
+            Action::MoveTabs(_) | Action::CloseSession(_) => {
+                unreachable!("handled before edit reconciliation")
+            }
+            Action::ListSessions(after) => self.list_sessions(after)?,
+            Action::DismissSessions => self.dismiss_sessions(),
+            Action::SelectSession(id) => self.attach_session(Some(id))?,
+            Action::NewSession(name) => self.create_session(name)?,
+            Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::OpenRetained {
                 generation,
                 scratch,
-            } => self.open_retained(generation, scratch)?,
+            } => {
+                if self.shared.is_some() {
+                    self.open_shared_retained(generation, scratch)?;
+                } else {
+                    self.open_retained(generation, scratch)?;
+                }
+            }
             Action::DiscardRetained {
                 generation,
                 scratch,
-            } => self.discard_retained(generation, scratch)?,
+            } => {
+                if self.shared.is_some() {
+                    self.discard_shared_retained(generation, scratch)?;
+                } else {
+                    self.discard_retained(generation, scratch)?;
+                }
+            }
             Action::FieldPaste(paste, generation) => {
                 // Field length is independently bounded; document paste has no size cutoff.
                 let result = (|| -> Result<String, Error> {
@@ -1741,6 +1932,15 @@ impl Coordinator {
                     self.active_open_admission = Some((tab, self.active_sequence));
                 }
             }
+            Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
+            Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
+            Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,
+            Action::DiscardScratchEdits(conflict) => {
+                let authority = self.authorize_scratch_conflict(conflict)?;
+                self.focus_conflict_tab(conflict.tab)?;
+                self.resolve_scratch_copy(conflict.tab, authority)?;
+            }
+            Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
             Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
             Action::RetryFinish(tab) => self.retry_stream_finish(tab)?,
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
@@ -1771,17 +1971,26 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
-            Action::RemoveTab(tab) => self.remove_tab(tab)?,
+            Action::RemoveTab(tab) if self.close_target_present(tab) => {
+                self.settle_pending_save(tab, false)?;
+                self.retire_shared_tab(tab)?;
+                self.remove_tab(tab)?;
+            }
+            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
+                self.cancel_shared_quit();
+                self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
-                if self.retention.is_some() {
+                if self.shared.is_some() {
+                    self.begin_shared_quit(self.active_sequence);
+                } else if self.retention.is_some() {
                     self.cancel_retained_close()?;
                     self.begin_retained_quit(self.active_sequence);
                 } else {
@@ -2008,6 +2217,9 @@ impl Coordinator {
                     self.replace(Replacement::Text(String::new()), range)?;
                 }
                 Command::Undo | Command::Redo => {
+                    if let Some(tab) = self.tab.screen.tab {
+                        self.admit_shared_edit(tab)?;
+                    }
                     let expected = self.tab.info.as_ref().ok_or(Error::Busy)?.revision;
                     let document = self.document()?;
                     let response = self.call(if command == Command::Undo {
@@ -2043,6 +2255,18 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
+    /// Serialize tests that run two or more windows in one test process.
+    ///
+    /// Every window here shares the process-wide limit of two live layouts in
+    /// [`crate::text`], which production spends on its single window. Two tests
+    /// that each keep one window's layout while waiting for another window to
+    /// render would otherwise wait for each other forever. Hold the guard for
+    /// the whole test: `let _windows = windows();`.
+    pub(super) fn windows() -> std::sync::MutexGuard<'static, ()> {
+        static WINDOWS: Mutex<()> = Mutex::new(());
+        WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         crate::provide_descriptor_headroom();
@@ -2110,7 +2334,7 @@ mod tests {
         *authority.lock().unwrap() = 2;
     }
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
-    fn saved(worker: &mut Coordinator) {
+    pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while worker.saving.is_some() || worker.completed_save.is_some() {
             worker.receive().unwrap();
@@ -2119,6 +2343,47 @@ mod tests {
         }
     }
 
+    /// An absent target must answer its guard when the queued save is reached.
+    #[test]
+    fn guarded_close_skips_tab_removed_while_save_was_queued() {
+        let gate = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::Publish, 1)
+        });
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("first");
+        std::fs::write(&path, "first").unwrap();
+        worker.open_and_switch(&path).unwrap();
+        let first = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Insert("edit".into())).unwrap();
+        worker.action(Action::New).unwrap();
+        worker.action(Action::Insert("scratch".into())).unwrap();
+        let second = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Switch(first)).unwrap();
+        worker.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let (sender, events) = mpsc::sync_channel(16);
+        worker.events = sender;
+        let after = After::Close(second);
+        worker.action(Action::Guard(after)).unwrap();
+        worker
+            .action(Action::SaveGuard(after, Some(root.path().join("copy"))))
+            .unwrap();
+        assert!(worker.queued_for(second));
+        worker.remove_tab(second).unwrap();
+        gate.release();
+        saved(&mut worker);
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::CloseSkipped(_, tab) if tab == second)),
+            "vanished target should answer the guard"
+        );
+    }
     /// A close's Save decision must survive acknowledgement of an older revision.
     #[test]
     fn guarded_save_waits_for_newer_queued_revision() {
@@ -2471,7 +2736,7 @@ mod tests {
     }
     /// Block publication or directory sync until the test has issued cancellation.
     #[derive(Debug)]
-    struct SaveGate {
+    pub(super) struct SaveGate {
         point: document::IoPoint,
         state: Mutex<(usize, bool)>,
         wake: std::sync::Condvar,
@@ -2480,6 +2745,14 @@ mod tests {
     }
 
     impl SaveGate {
+        /// Pause a successful save at publication until the test releases it.
+        pub(super) fn pause_publication() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::Publish, 1)
+            })
+        }
+
         fn new(point: document::IoPoint, block_on: usize) -> Self {
             Self {
                 point,
@@ -2490,7 +2763,7 @@ mod tests {
             }
         }
 
-        fn wait_until_blocked(&self) {
+        pub(super) fn wait_until_blocked(&self) {
             let (state, _) = self
                 .wake
                 .wait_timeout_while(
@@ -2502,7 +2775,7 @@ mod tests {
             assert_eq!(state.0, self.block_on);
         }
 
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.state.lock().unwrap().1 = true;
             self.wake.notify_all();
         }
@@ -2547,6 +2820,400 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// Old displayed bytes cannot gain write authority for a newer peer revision.
+    #[test]
+    fn gated_peer_refresh_cannot_authorize_old_scratch_text() {
+        use crate::recovery::{
+            Id, Options,
+            catalog::{
+                TabKind,
+                registry::{Change, NewTab, Registry, TabAuthority, TabChange},
+            },
+            profile::transact,
+        };
+        use std::io::Read;
+
+        #[derive(Debug)]
+        struct RestoreGate {
+            armed: AtomicBool,
+            gate: SaveGate,
+        }
+        impl document::FaultInjector for RestoreGate {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Read
+                    && thread::current().name() == Some("ede-open")
+                    && self.armed.swap(false, Ordering::AcqRel)
+                {
+                    return self.gate.check(point);
+                }
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut peer = Registry::open(options.clone()).unwrap();
+        let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+        let id = Id::fresh().unwrap();
+        let scratch = |registry: &Registry, text: &str| {
+            let mut doc = document::Document::new(OpenOptions::default()).unwrap();
+            let cancel = Cancellation::default();
+            doc.apply(
+                doc.revision(),
+                [document::Edit {
+                    range: document::TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &cancel,
+            )
+            .unwrap();
+            registry
+                .writer()
+                .prepare(Some(&doc.snapshot().unwrap()), &cancel)
+                .unwrap()
+        };
+        let base = scratch(&peer, "base");
+        let revision = transact(
+            &mut peer,
+            Change::Tab(TabChange::Add {
+                session,
+                id,
+                kind: NewTab::Scratch(base, Default::default()),
+            }),
+        )
+        .unwrap();
+        let at = TabAuthority::from(&peer.snapshot(Some(session), None).unwrap().unwrap().tabs[0]);
+        let gate = Arc::new(RestoreGate {
+            armed: AtomicBool::new(false),
+            gate: SaveGate {
+                fail: false,
+                ..SaveGate::new(document::IoPoint::Read, 1)
+            },
+        });
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(shared::Shared::new(options).unwrap());
+        local.attach_startup(false).unwrap();
+        let wait = |local: &mut Coordinator, until: fn(&Coordinator) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !until(local) {
+                local.poll_shared().unwrap();
+                local.poll_opens().unwrap();
+                local.receive().unwrap();
+                assert!(Instant::now() < deadline, "condition did not arrive");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut local, |local| local.tab.screen.document.is_some());
+        assert_eq!(contents(&mut local), "base");
+        gate.armed.store(true, Ordering::Release);
+        let new = scratch(&peer, "peer");
+        transact(
+            &mut peer,
+            Change::Tab(TabChange::Checkpoint {
+                at,
+                base: revision,
+                object: Some(new),
+                view: Default::default(),
+            }),
+        )
+        .unwrap();
+        wait(&mut local, |local| local.opening.is_some());
+        gate.gate.wait_until_blocked();
+        let edit = local.action(Action::Insert("local ".into()));
+        gate.gate.release();
+        wait(&mut local, |local| local.opening.is_none());
+        if edit.is_err() {
+            wait(&mut local, |local| {
+                local.tab.screen.message == "Refreshed from session"
+            });
+            assert_eq!(contents(&mut local), "peer");
+            local.action(Action::Command(Command::Undo)).unwrap();
+            assert_eq!(contents(&mut local), "base");
+            local.action(Action::Command(Command::Redo)).unwrap();
+            assert_eq!(contents(&mut local), "peer");
+        }
+        local.begin_shared_quit(1);
+        wait(&mut local, |local| local.quit_ready);
+        let snapshot = peer.snapshot(Some(session), None).unwrap().unwrap();
+        let row = &snapshot.tabs[0];
+        let TabKind::Scratch { content, .. } = row.kind else {
+            panic!("expected scratch")
+        };
+        let mut file = peer
+            .pin_scratch(TabAuthority::from(row), content)
+            .unwrap()
+            .0;
+        let mut saved = String::new();
+        file.read_to_string(&mut saved).unwrap();
+        assert_eq!(
+            saved, "peer",
+            "peer's committed contents were overwritten; edit {edit:?}"
+        );
+        assert!(matches!(edit, Err(Error::Busy)));
+    }
+
+    /// The Close decision remains bound to the scratch version shown before the prompt.
+    #[test]
+    fn scratch_close_prompt_cannot_discard_a_later_peer_checkpoint() {
+        use crate::recovery::{
+            Options,
+            catalog::{
+                TabKind,
+                registry::{Change, Registry, TabAuthority, TabChange},
+            },
+            profile::transact,
+        };
+        use std::io::Read;
+
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(shared::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false).unwrap();
+        local.action(Action::New).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        local.action(Action::Guard(After::Close(tab))).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let row = peer.snapshot(None, None).unwrap().unwrap().tabs.remove(0);
+        let at = TabAuthority::from(&row);
+        let TabKind::Scratch { content: base, .. } = row.kind else {
+            panic!("expected a scratch")
+        };
+        let mut document = document::Document::new(OpenOptions::default()).unwrap();
+        let cancel = Cancellation::default();
+        document
+            .apply(
+                document.revision(),
+                [document::Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text: "new peer data",
+                }],
+                &cancel,
+            )
+            .unwrap();
+        let object = peer
+            .writer()
+            .prepare(Some(&document.snapshot().unwrap()), &cancel)
+            .unwrap();
+        let content = transact(
+            &mut peer,
+            Change::Tab(TabChange::Checkpoint {
+                at,
+                base,
+                object: Some(object),
+                view: Default::default(),
+            }),
+        )
+        .unwrap();
+
+        // Reconciliation may finish while the original confirmation is still on screen.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while local.tab.screen.message != "Refreshed from session" {
+            local.poll_shared().unwrap();
+            local.poll_opens().unwrap();
+            local.receive().unwrap();
+            assert!(Instant::now() < deadline, "peer refresh did not complete");
+            thread::sleep(Duration::from_millis(2));
+        }
+        local
+            .action(Action::Discard(After::Close(tab), None))
+            .unwrap();
+        let result = local.action(Action::RemoveTab(tab));
+        assert!(
+            matches!(result, Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::AlreadyExists),
+            "unexpected close result: {result:?}"
+        );
+        let mut bytes = String::new();
+        peer.pin_scratch(at, content)
+            .unwrap()
+            .0
+            .read_to_string(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, "new peer data");
+        assert_eq!(contents(&mut local), "new peer data");
+    }
+
+    /// A failed release keeps the exact Save As token available to its next retry.
+    #[test]
+    fn failed_save_as_release_does_not_strand_the_destination() {
+        use crate::recovery::{
+            Options,
+            catalog::registry::{Change, NewTab, Registry, TabChange},
+            profile::transact,
+        };
+
+        for close_clean_tab in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let profile = directory.path().join("state");
+            let options = Options {
+                root: profile.clone(),
+                ..Default::default()
+            };
+            let destination = directory.path().join("first.txt");
+            let gate = Arc::new(SaveGate::new(document::IoPoint::Publish, 1));
+            let mut worker = coordinator(OpenOptions {
+                faults: Some(gate.clone()),
+                ..Default::default()
+            });
+            worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
+            worker.attach_startup(false).unwrap();
+            let original = directory.path().join("original.txt");
+            if close_clean_tab {
+                std::fs::write(&original, b"kept").unwrap();
+                worker.open_and_switch(&original).unwrap();
+            } else {
+                worker.action(Action::New).unwrap();
+                worker.action(Action::Insert("kept".into())).unwrap();
+            }
+            worker
+                .action(Action::Save(Some(destination.clone())))
+                .unwrap();
+            gate.wait_until_blocked();
+
+            let instance = std::fs::read_dir(profile.join("instances"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let state = instance.join("state");
+            let backup = instance.join("original-state");
+            std::fs::rename(&state, &backup).unwrap();
+            std::fs::create_dir(&state).unwrap();
+            gate.release();
+            saved(&mut worker);
+            assert!(
+                worker
+                    .tab
+                    .screen
+                    .message
+                    .contains("reservation release pending")
+            );
+            std::fs::remove_dir(&state).unwrap();
+            std::fs::rename(&backup, &state).unwrap();
+
+            if close_clean_tab {
+                let tab = worker.tab.screen.tab.unwrap();
+                worker.action(Action::Guard(After::Close(tab))).unwrap();
+                worker.action(Action::RemoveTab(tab)).unwrap();
+                assert_eq!(std::fs::read(&original).unwrap(), b"kept");
+            } else {
+                worker
+                    .action(Action::Save(Some(directory.path().join("second.txt"))))
+                    .unwrap();
+                saved(&mut worker);
+                assert_eq!(contents(&mut worker), "kept");
+            }
+            assert!(!destination.exists());
+            let mut peer = Registry::open(options).unwrap();
+            let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+            transact(
+                &mut peer,
+                Change::Tab(TabChange::Add {
+                    session,
+                    id: crate::recovery::Id::fresh().unwrap(),
+                    kind: NewTab::Named(destination),
+                }),
+            )
+            .unwrap();
+        }
+    }
+
+    /// The named save owns the profile lock through acknowledgement of its published bytes.
+    #[test]
+    fn shared_profile_lock_covers_named_save_acknowledgement() {
+        use nix::fcntl::{Flock, FlockArg};
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("state");
+        let path = directory.path().join("report.txt");
+        std::fs::write(&path, b"base").unwrap();
+        let gate = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::DirectorySync, 1)
+        });
+        let competing = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::Publish, 1)
+        });
+        let launch = |faults: Option<Arc<dyn document::FaultInjector>>| {
+            Editor::with_options(
+                directory.path().to_path_buf(),
+                crate::stream::Startup {
+                    paths: vec![path.clone()],
+                    source: None,
+                },
+                crate::recovery::Store::open(crate::recovery::Options {
+                    root: profile.clone(),
+                    ..Default::default()
+                })
+                .unwrap(),
+                None,
+                None,
+                OpenOptions {
+                    faults,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut first = launch(Some(gate.clone()));
+        let mut second = launch(Some(competing.clone()));
+        let wait_for = |editor: &Editor, predicate: fn(&Screen) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !editor.screen().is_some_and(|screen| predicate(&screen)) {
+                assert!(
+                    Instant::now() < deadline,
+                    "editor did not reach expected state"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for (editor, text) in [(&mut first, "first "), (&mut second, "second ")] {
+            wait_for(editor, |screen| {
+                !screen.loading && screen.document.is_some()
+            });
+            assert!(editor.submit(Action::Insert(text.into())));
+            wait_for(editor, |screen| screen.modified);
+        }
+
+        // Both saves have read the old bytes before the winner's rename.
+        assert!(second.submit(Action::Save(None)));
+        competing.wait_until_blocked();
+        assert!(first.submit(Action::Save(None)));
+        gate.wait_until_blocked();
+        let lock = std::fs::File::open(profile.join("file-save.lock"));
+        let held = lock.map(|file| {
+            matches!(
+                Flock::lock(file, FlockArg::LockExclusiveNonblock),
+                Err((_, nix::errno::Errno::EWOULDBLOCK))
+            )
+        });
+        competing.release();
+        gate.release();
+
+        let outcome = |editor: &Editor| loop {
+            let event = editor.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Event::Saved(_, result, _) = event {
+                break result;
+            }
+        };
+        assert_eq!(outcome(&first), SaveResult::Saved);
+        assert!(matches!(outcome(&second), SaveResult::Conflict(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first base");
+        assert!(held.expect("the save worker must open the profile's file-save.lock"));
+        first.shutdown().unwrap().join().unwrap();
+        second.shutdown().unwrap().join().unwrap();
     }
 
     /// The retry publishes after an older warning was shown and needs its own acknowledgement.
@@ -2694,6 +3361,7 @@ mod tests {
                 ..OpenOptions::default()
             },
             stop.clone(),
+            None,
         )
         .unwrap();
         let (_, inbox) = mpsc::sync_channel(1);
@@ -2758,6 +3426,28 @@ mod tests {
             events.try_recv(),
             Ok(Event::Guard(3, After::Quit, false))
         ));
+    }
+    /// Saving a guarded target that has already gone (closed or moved by a
+    /// peer) has nothing to save, so the close or quit proceeds instead of
+    /// waiting for a save that never starts.
+    #[test]
+    fn save_guard_for_a_vanished_tab_proceeds() {
+        let mut worker = coordinator(OpenOptions::default());
+        let (sender, events) = mpsc::sync_channel(16);
+        worker.events = sender;
+        worker.active_sequence = 5;
+        let gone = TabId(999);
+        worker
+            .action(Action::SaveGuard(After::Close(gone), None))
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(5, id)) if id == gone));
+        for after in [After::QuitTab(gone), After::CloseSession(gone)] {
+            worker.action(Action::SaveGuard(after, None)).unwrap();
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Proceed(5, answered)) if answered == after),
+                "{after:?} is answered"
+            );
+        }
     }
     /// Reversing at EOF must move up even when preceding layouts were skipped.
     #[test]
@@ -3260,6 +3950,82 @@ mod ordering_tests {
         worker.action(new.action.clone()).unwrap();
         assert_ne!(worker.tab.screen.document, original);
     }
+    /// A coordinator sharing `editor`'s cancellation state, as the worker does.
+    fn view_worker(editor: &Editor) -> Coordinator {
+        let (events, _) = mpsc::sync_channel(64);
+        let (_, receiver) = mpsc::sync_channel(256);
+        let mut worker = Coordinator::new(
+            StorageService::new(OpenOptions::default()).unwrap(),
+            receiver,
+            events,
+            Arc::new(Mutex::new(None)),
+            editor.stop.clone(),
+            editor.activity.clone(),
+            editor.view_cancel.clone(),
+        );
+        worker.begin();
+        worker
+    }
+
+    /// Run every admitted action in order, as the worker loop does.
+    fn run_admitted(worker: &mut Coordinator, inbox: &Receiver<Envelope>) {
+        while let Ok(envelope) = inbox.try_recv() {
+            worker.begin_envelope(&envelope);
+            worker.action(envelope.action.clone()).unwrap();
+        }
+    }
+
+    /// An action admitted after a resize cancels the resize's layout. When the
+    /// action leaves the active tab unchanged, the tab is laid out again rather
+    /// than left without a view (blank until the next input).
+    #[test]
+    fn actions_after_a_resize_keep_the_active_view() {
+        type Case = fn(&[TabId]) -> Vec<Action>;
+        let cases: [(&str, usize, Case); 6] = [
+            ("remove an inactive tab", 2, |ids| {
+                vec![Action::RemoveTab(ids[1])]
+            }),
+            ("remove, then guard the next batch target", 3, |ids| {
+                vec![
+                    Action::RemoveTab(ids[1]),
+                    Action::Guard(After::Close(ids[2])),
+                ]
+            }),
+            ("switch to the active tab", 2, |ids| {
+                vec![Action::Switch(ids[0])]
+            }),
+            ("cycle a single tab", 1, |_| vec![Action::CycleTab(false)]),
+            ("guard, then cancel", 2, |ids| {
+                vec![Action::Guard(After::Close(ids[1])), Action::CancelGuard]
+            }),
+            ("remove a missing tab", 1, |_| {
+                vec![Action::RemoveTab(TabId(999))]
+            }),
+        ];
+        for (name, tabs, actions) in cases {
+            let (mut editor, inbox) = bridge();
+            let mut worker = view_worker(&editor);
+            for _ in 0..tabs {
+                worker.add_new().unwrap();
+            }
+            let ids: Vec<_> = worker.tabs.iter().map(|tab| tab.id).collect();
+            worker.action(Action::Switch(ids[0])).unwrap();
+            assert!(editor.submit(Action::Size {
+                width: 40,
+                height: 6,
+                generation: 5,
+                search_cover: 0,
+            }));
+            for action in actions(&ids) {
+                assert!(editor.submit(action), "{name}: admitted");
+            }
+            run_admitted(&mut worker, &inbox);
+            assert_eq!(worker.tab.screen.tab, Some(ids[0]), "{name}: active tab");
+            let view = worker.tab.screen.view.as_ref();
+            assert_eq!(view.map(|view| view.generation), Some(5), "{name}: view");
+        }
+    }
+
     /// A later resize preserves ordered navigation, while a guard cancels a not-yet-started seek.
     #[test]
     fn view_generations_cancel_future_reads_without_losing_navigation() {
@@ -3493,6 +4259,7 @@ mod search_tests {
     /// Use the real bridge and event loop so a blocked coordinator cannot falsely pass.
     #[test]
     fn retired_generation_cleanup_never_blocks_foreground_editing() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let options = OpenOptions {
@@ -3830,6 +4597,7 @@ mod search_tests {
     /// Cancelling automatic navigation retains the replacement already acknowledged.
     #[test]
     fn replace_next_followup_cancellation_retains_committed_counts() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let fault = Arc::new(SearchGate {

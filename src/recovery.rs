@@ -29,9 +29,38 @@ pub(crate) const PAGE_ENTRIES: usize = 128;
 
 mod service;
 pub(crate) use service::{Request, Service, Value};
+pub(crate) mod catalog;
+pub(crate) mod profile;
+
+/// Production sessions use the V2 profile worker. Legacy fixtures exercise the old store.
+pub(crate) enum Startup {
+    Profile(Options),
+    Legacy(Store),
+}
+
+impl Startup {
+    pub(crate) fn root(&self) -> &Path {
+        match self {
+            Self::Profile(options) => &options.root,
+            Self::Legacy(store) => store.profile_root(),
+        }
+    }
+}
+
+impl From<Options> for Startup {
+    fn from(options: Options) -> Self {
+        Self::Profile(options)
+    }
+}
+
+impl From<Store> for Startup {
+    fn from(store: Store) -> Self {
+        Self::Legacy(store)
+    }
+}
 
 /// Opaque persistent identity, unrelated to process-local document counters.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Id(u128);
 
 impl Id {
@@ -93,6 +122,31 @@ impl Default for Options {
 }
 
 impl Options {
+    pub(crate) fn object_path(&self, creator: Id, object: Id) -> PathBuf {
+        self.root
+            .join("objects")
+            .join(format!("{:032x}-{:032x}", creator.0, object.0))
+    }
+
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        self.faults
+            .as_ref()
+            .map_or(Ok(()), |faults| faults.check(point))
+    }
+
+    fn reserve(&self, file: &File, bytes: u64) -> io::Result<()> {
+        let stat = nix::sys::statvfs::fstatvfs(file).map_err(io::Error::from)?;
+        #[cfg(target_os = "macos")]
+        let blocks = u64::from(stat.blocks_available());
+        #[cfg(target_os = "linux")]
+        let blocks = stat.blocks_available();
+        if blocks.saturating_mul(stat.fragment_size()) < bytes.saturating_add(self.reserve_bytes) {
+            Err(io::Error::other("Insufficient recovery disk space"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Resolve a profile once; a missing persistent location is never replaced by /tmp.
     pub(crate) fn environment() -> io::Result<Self> {
         let root = if let Some(root) = env::var_os("EDE_STATE_DIR") {
@@ -140,8 +194,14 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// Validate the state root and atomically claim scratches of every retired owner.
-    pub(crate) fn open(options: Options) -> io::Result<Self> {
+    /// Private state directory shared by the editor's recovery and save workers.
+    pub(crate) fn profile_root(&self) -> &Path {
+        &self.options.root
+    }
+
+    /// Claim a lease under the bootstrap lock before looking for a catalog.
+    #[cfg(test)]
+    fn register(options: Options) -> io::Result<Self> {
         if !options.root.is_absolute() || options.interval.is_zero() {
             return Err(invalid(
                 "Recovery requires an absolute root and positive interval",
@@ -169,13 +229,19 @@ impl Store {
             return Err(invalid("New recovery owner lock was already held"));
         }
         drop(bootstrap);
-        let store = Self {
+        Ok(Self {
             options,
             owner,
             owner_lock,
             registry,
             maintenance: Mutex::new(None),
-        };
+        })
+    }
+
+    /// Validate the state root and atomically claim scratches of every retired owner.
+    #[cfg(test)]
+    pub(crate) fn open(options: Options) -> io::Result<Self> {
+        let store = Self::register(options)?;
         let cancel = Cancellation::default();
         let _guard = store.lock(&cancel)?;
         let catalog_path = store.options.root.join("catalog");
@@ -232,7 +298,7 @@ impl Store {
                 }
                 for mut entry in page {
                     after = Some((entry.view.order, entry.id));
-                    entry.owner = owner;
+                    entry.owner = store.owner;
                     entry.group = next;
                     entry.view.order = order;
                     entry.view.active &= first_group;
@@ -334,10 +400,7 @@ impl Store {
 
     /// Return the immutable object path without admitting it as a named-file destination.
     pub(crate) fn object_path(&self, entry: &Entry) -> PathBuf {
-        self.options
-            .root
-            .join("objects")
-            .join(format!("{:032x}-{:032x}", entry.creator.0, entry.object.0))
+        self.options.object_path(entry.creator, entry.object)
     }
 
     /// Publish exact captured contents, or only update metadata when bytes are unchanged.
@@ -561,6 +624,7 @@ impl Store {
 
     /// Freeze liveness once per startup claim, even if an owner exits during a scan.
     /// The temporary disk table bounds memory when many retired owners are present.
+    #[cfg(test)]
     fn classified_owner(&self, owners: &mut File, owner: Id) -> io::Result<bool> {
         owners.rewind()?;
         let length = owners.metadata()?.len();
@@ -709,25 +773,11 @@ impl Store {
     }
 
     fn check(&self, point: IoPoint) -> io::Result<()> {
-        self.options
-            .faults
-            .as_ref()
-            .map_or(Ok(()), |faults| faults.check(point))
+        self.options.check(point)
     }
 
     fn reserve(&self, file: &File, bytes: u64) -> io::Result<()> {
-        let stat = nix::sys::statvfs::fstatvfs(file).map_err(io::Error::from)?;
-        #[cfg(target_os = "macos")]
-        let blocks = u64::from(stat.blocks_available());
-        #[cfg(target_os = "linux")]
-        let blocks = stat.blocks_available();
-        if blocks.saturating_mul(stat.fragment_size())
-            < bytes.saturating_add(self.options.reserve_bytes)
-        {
-            Err(io::Error::other("Insufficient recovery disk space"))
-        } else {
-            Ok(())
-        }
+        self.options.reserve(file, bytes)
     }
 }
 
@@ -738,9 +788,16 @@ impl Drop for Store {
     }
 }
 
-/// File-descriptor-scoped registry lock; never unlink the lock inode.
-struct Lock<'a>(&'a File);
-fn lock_file<'a>(file: &'a File, cancel: &Cancellation) -> io::Result<Lock<'a>> {
+/// Open the profile's separate publication lock without acquiring the registry lock.
+pub(crate) fn open_file_save_lock(profile: &Path) -> io::Result<File> {
+    private_open(&profile.join("file-save.lock"), true)
+}
+
+/// File-descriptor-scoped exclusive lock. The lock inode remains on disk.
+pub(crate) struct Lock<'a>(&'a File);
+
+/// Wait for exclusive ownership, with bounded cancellation latency.
+pub(crate) fn lock_file<'a>(file: &'a File, cancel: &Cancellation) -> io::Result<Lock<'a>> {
     loop {
         check_cancel(cancel)?;
         if try_lock(file)? {

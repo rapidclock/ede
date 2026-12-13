@@ -54,8 +54,10 @@ impl LayoutSnapshot {
         let rows = app.search.current_rows(&app.screen.search.rows);
         let limit = app.settings.applied.values.get(Scalar::FindMatchRows);
         let desired_results = rows.map_or(0, |rows| rows.count.min(limit) as u16);
-        // Leave two document rows above the window and allow for both borders.
-        let body_limit = self.content_height() - 4;
+        let content = self.content();
+        // Leave one document row at minimum height and two when there is room.
+        let clearance = if content.height == 4 { 1 } else { 2 };
+        let body_limit = content.height - clearance - 2;
         let compact = form_rows + u16::from(desired_results > 0) > body_limit;
         let list_only = compact && app.search.list_open && desired_results > 0;
         let shown_form = if list_only {
@@ -74,8 +76,8 @@ impl LayoutSnapshot {
         let navigation_gap = u16::from(spare > list_gap + options_gap);
         let height = 2 + shown_form + shown_results + list_gap + options_gap + navigation_gap;
         let window = Rect::new(
-            self.area.right() - width,
-            self.status_bar_top() - height,
+            content.right() - width,
+            content.bottom() - height,
             width,
             height,
         );
@@ -133,18 +135,19 @@ impl LayoutSnapshot {
         let width = self.area.width.min(MAX_WINDOW_WIDTH);
         let bar = Rect::new(
             self.area.right() - width,
-            self.status_bar_top() - 1,
+            self.content().bottom() - 1,
             width,
             1,
         );
+        self.search_bar = Some(bar);
+        let viewport = self.content();
         if let Some(content) = self
             .targets
             .iter_mut()
             .find(|target| target.control == Control::Content)
         {
-            content.area.height -= 1;
+            content.area = viewport;
         }
-        self.search_bar = Some(bar);
         self.add(Control::SearchSurface, bar);
         self.add_search_title_actions(app, bar, RESTORE);
     }

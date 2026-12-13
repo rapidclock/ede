@@ -21,7 +21,7 @@ The diagnostic did not include owner or tty fields.
 Separately, ede skips external requests above 8,192 UTF-8 bytes before
 trying tmux or preparing OSC 52. This work supersedes the fixed limit in
 [the previous tmux defect](../defects/tmux-clipboard.md) and
-[the clipboard requirements](../001_initial_mvp/11_extras.md).
+[the clipboard requirements](../features/001_initial_mvp/11_extras.md).
 
 ## Requirements and acceptance criteria
 

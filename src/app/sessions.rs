@@ -1,0 +1,602 @@
+//! The Sessions picker and create/rename field use ordinary editor intents.
+
+use super::*;
+use crate::{
+    editor::shared::{MoveGate, MoveRequest, SessionRow},
+    recovery::{Id, catalog::registry::Cursor},
+};
+
+/// A bounded page with stable row selection and complete-click tracking.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Dialog {
+    pub(crate) rows: Arc<[SessionRow]>,
+    pub(crate) highlight: usize,
+    pub(crate) revision: u64,
+    pub(crate) next: Option<Cursor>,
+    pub(crate) previous: Vec<Option<Cursor>>,
+    pub(crate) loading: bool,
+    pub(super) current: Option<Cursor>,
+    pub(super) click: Option<(Id, u16, Instant)>,
+    pub(crate) moving: Option<Selection>,
+    pub(crate) pending: Option<Arc<MoveGate>>,
+    pub(crate) error: Option<String>,
+    /// The close dialog this chooser returns to when choosing a Move All destination.
+    pub(crate) closing: Option<Box<super::closing::Dialog>>,
+    /// Move All was submitted and awaits the coordinator.
+    pub(crate) close_busy: bool,
+}
+
+impl Dialog {
+    /// The chooser lists destinations rather than sessions to switch to.
+    pub(crate) fn choosing(&self) -> bool {
+        self.moving.is_some() || self.closing.is_some()
+    }
+
+    /// A submitted move or close blocks further selection until it replies.
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some() || self.close_busy
+    }
+}
+
+/// Keep the original selection until success, even if a peer removes a row.
+#[derive(Clone, Debug)]
+pub(crate) struct Selection {
+    highlight: TabId,
+    tabs: Vec<TabId>,
+}
+
+impl AppState {
+    pub(super) fn open_move(&mut self, highlight: TabId) -> Option<Intent> {
+        self.screen.session.as_ref()?;
+        let tabs = self
+            .screen
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| {
+                if self.marked_tabs.is_empty() {
+                    *id == highlight
+                } else {
+                    self.marked_tabs.contains(id)
+                }
+            })
+            .collect();
+        self.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection { highlight, tabs }),
+            loading: true,
+            ..Default::default()
+        })));
+        self.focus = Some(Control::SessionList);
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::ListSessions(None)))
+    }
+
+    pub(super) fn cancel_move(&mut self) -> Option<Intent> {
+        let Some(Modal::Sessions(d)) = &self.modal else {
+            return None;
+        };
+        if d.pending.as_ref().is_some_and(|gate| !gate.dismiss()) {
+            return None;
+        }
+        let id = d.moving.as_ref()?.highlight;
+        let highlight = self
+            .screen
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.screen.tabs.first())
+            .map(|t| t.id);
+        self.modal = Some(Modal::Tabs(highlight));
+        self.focus = Some(Control::TabList);
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::DismissSessions))
+    }
+
+    pub(super) fn move_reply(&mut self, gate: &Arc<MoveGate>, result: Result<(), String>) {
+        let Some(Modal::Sessions(d)) = &mut self.modal else {
+            return;
+        };
+        if !d.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, gate)) {
+            return;
+        }
+        self.capture = None;
+        self.dirty = true;
+        if let Err(error) = result {
+            d.pending = None;
+            d.error = Some(error);
+            d.click = None;
+            self.focus = Some(Control::SessionList);
+        } else {
+            self.modal = None;
+            self.opener = None;
+            self.marked_tabs.clear();
+            self.focus = Some(Control::Content);
+        }
+    }
+
+    pub(super) fn open_sessions(&mut self) -> Option<Intent> {
+        self.screen.session.as_ref()?;
+        self.opener = self.focus;
+        self.focus = Some(Control::SessionList);
+        self.modal = Some(Modal::Sessions(Box::new(Dialog {
+            loading: true,
+            ..Default::default()
+        })));
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::ListSessions(None)))
+    }
+
+    pub(super) fn sessions_reply(&mut self, rows: Arc<[SessionRow]>, next: Option<Cursor>) {
+        let Some(Modal::Sessions(dialog)) = &mut self.modal else {
+            return;
+        };
+        let excluded = match &dialog.closing {
+            Some(parent) => Some(parent.session),
+            None if dialog.moving.is_some() => self.screen.session.as_ref().map(|s| s.id),
+            None => None,
+        };
+        let rows = if dialog.choosing() {
+            rows.iter()
+                .filter(|row| Some(row.id) != excluded)
+                .cloned()
+                .collect()
+        } else {
+            rows
+        };
+        if !dialog.loading && dialog.rows == rows && dialog.next == next {
+            return;
+        }
+        let selected = if dialog.loading {
+            dialog
+                .current
+                .is_none()
+                .then(|| self.screen.session.as_ref().map(|row| row.id))
+                .flatten()
+        } else {
+            dialog.rows.get(dialog.highlight).map(|row| row.id)
+        };
+        let position = rows.iter().position(|row| Some(row.id) == selected);
+        if dialog.choosing()
+            && !dialog.loading
+            && position.is_none()
+            && (selected.is_some() || dialog.error.is_some())
+        {
+            dialog.error = Some("Destination gone. Choose again.".into());
+            dialog.highlight = rows.len();
+        } else {
+            dialog.highlight = position.unwrap_or_default();
+        }
+        dialog.rows = rows;
+        dialog.next = next;
+        dialog.loading = false;
+        dialog.click = None;
+        dialog.revision = dialog.revision.wrapping_add(1);
+        self.capture = None;
+        self.dirty = true;
+    }
+
+    pub(super) fn session_click(&mut self, id: Id, line: u16) -> Option<Intent> {
+        let Some(Modal::Sessions(dialog)) = &mut self.modal else {
+            return None;
+        };
+        if dialog.loading || dialog.busy() {
+            return None;
+        }
+        dialog.highlight = dialog.rows.iter().position(|row| row.id == id)?;
+        let now = Instant::now();
+        let double = dialog.click.is_some_and(|(old, row, at)| {
+            old == id && row == line && now.duration_since(at) <= CLICK_INTERVAL
+        });
+        dialog.click = (!double).then_some((id, line, now));
+        self.focus = Some(Control::SessionList);
+        self.dirty = true;
+        double.then(|| self.select_session(id)).flatten()
+    }
+
+    fn select_session(&mut self, id: Id) -> Option<Intent> {
+        if let Some(Modal::Sessions(d)) = &self.modal
+            && d.closing.is_some()
+        {
+            let row = d.rows.iter().find(|r| r.id == id)?.clone();
+            return self.close_move_to(&row);
+        }
+        if let Some(Modal::Sessions(d)) = &mut self.modal
+            && let Some(selection) = &d.moving
+        {
+            let row = d.rows.iter().find(|r| r.id == id)?;
+            let source = self.screen.session.as_ref()?;
+            let gate = Arc::new(MoveGate::default());
+            let request = MoveRequest {
+                source: (source.id, source.membership),
+                destination: (row.id, row.membership),
+                tabs: selection.tabs.clone(),
+                gate: gate.clone(),
+            };
+            d.pending = Some(gate);
+            d.error = None;
+            d.click = None;
+            self.capture = None;
+            self.dirty = true;
+            self.revoke_clipboard_target();
+            return Some(Intent::Editor(Action::MoveTabs(request)));
+        }
+        self.modal = None;
+        self.close_search();
+        self.revoke_clipboard_target();
+        self.tab_change(Action::SelectSession(id))
+    }
+
+    pub(super) fn sessions_command(
+        &mut self,
+        command: Command,
+        layout: &LayoutSnapshot,
+    ) -> Option<Intent> {
+        layout.overlay?;
+        if matches!(
+            command,
+            Command::Tab | Command::FocusNext | Command::FocusPrevious
+        ) {
+            self.focus = layout.next(self.focus, command == Command::FocusPrevious);
+            self.dirty = true;
+            return None;
+        }
+        if let Some(Modal::SessionName { session, text }) = &mut self.modal {
+            match command {
+                Command::Backspace if self.focus == Some(Control::PathField) => {
+                    self.edit_field(FieldEdit::Backspace)
+                }
+                Command::SelectAll if self.focus == Some(Control::PathField) => {
+                    text.clear();
+                    self.dirty = true;
+                }
+                Command::Activate | Command::Newline
+                    if matches!(self.focus, Some(Control::PathField | Control::PathSubmit)) =>
+                {
+                    if let Some(paste) = &mut self.field_paste {
+                        paste.submit = true;
+                        return None;
+                    }
+                    let name = text.clone();
+                    let action = match session.take() {
+                        Some(row) => Action::RenameSession(row.id, row.name, name),
+                        None => {
+                            self.close_search();
+                            self.revoke_clipboard_target();
+                            Action::NewSession(name)
+                        }
+                    };
+                    self.modal = None;
+                    return self.tab_change(action);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        let Some(Modal::Sessions(dialog)) = &mut self.modal else {
+            return None;
+        };
+        if dialog.loading || dialog.busy() {
+            return None;
+        }
+        match command {
+            Command::Move(movement, _) => {
+                dialog.error = None;
+                let rows = layout.list_rows() as isize;
+                let delta = match movement {
+                    Movement::Up => -1,
+                    Movement::Down => 1,
+                    Movement::PageUp => -rows,
+                    Movement::PageDown => rows,
+                    _ => return None,
+                };
+                dialog.highlight = dialog
+                    .highlight
+                    .saturating_add_signed(delta)
+                    .min(dialog.rows.len().saturating_sub(1));
+                dialog.click = None;
+                self.focus = Some(Control::SessionList);
+                self.dirty = true;
+            }
+            Command::Activate | Command::Newline | Command::SelectRow => {
+                let row = dialog.rows.get(dialog.highlight).cloned();
+                match self.focus? {
+                    Control::TabListBack if dialog.closing.is_some() => {
+                        return self.close_chooser_back();
+                    }
+                    Control::TabListBack => return self.cancel_move(),
+                    Control::SessionBack => return self.command(Command::Cancel, layout),
+                    Control::SessionClose => {
+                        let row = row.filter(|row| !row.default)?;
+                        return self.open_close(&row);
+                    }
+                    Control::SessionList | Control::SessionSwitch | Control::MoveHere => {
+                        return self.select_session(row?.id);
+                    }
+                    Control::SessionNew | Control::SessionRename => {
+                        let session = if self.focus == Some(Control::SessionRename) {
+                            Some(row.filter(|row| !row.default)?)
+                        } else {
+                            None
+                        };
+                        let text = session
+                            .as_ref()
+                            .and_then(|row| row.name.clone())
+                            .unwrap_or_default();
+                        self.reset_path_field();
+                        self.modal = Some(Modal::SessionName { session, text });
+                        self.focus = Some(Control::PathField);
+                        self.dirty = true;
+                    }
+                    Control::SessionNext | Control::SessionPrevious => {
+                        if self.focus == Some(Control::SessionNext) {
+                            let next = dialog.next?;
+                            dialog.previous.push(dialog.current);
+                            dialog.current = Some(next);
+                        } else {
+                            dialog.current = dialog.previous.pop()?;
+                        }
+                        dialog.loading = true;
+                        dialog.error = None;
+                        self.focus = Some(Control::SessionList);
+                        self.dirty = true;
+                        return Some(Intent::Editor(Action::ListSessions(dialog.current)));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn session_row(name: &str, default: bool) -> SessionRow {
+        SessionRow {
+            id: Id::fresh().unwrap(),
+            membership: 1,
+            label: name.into(),
+            name: (!default).then(|| name.into()),
+            default,
+        }
+    }
+
+    fn render(app: &mut AppState, area: Rect) -> (LayoutSnapshot, ratatui::buffer::Buffer) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let layout = LayoutSnapshot::for_app(area, app, 1);
+        app.sync_layout(&layout);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, &layout))
+            .unwrap();
+        (layout, terminal.backend().buffer().clone())
+    }
+
+    /// U2, U3. Back sits at the bottom left; the actions are right-aligned
+    /// with one-cell gaps and keep their places when the highlight hides
+    /// Rename and Close Session, which shrinks to Close at 40×8.
+    #[test]
+    fn sessions_buttons_are_right_aligned_colored_and_stable() {
+        use ratatui::style::Color;
+        let rows = vec![session_row("default", true), session_row("Work", false)];
+        for (area, close, above) in [
+            (Rect::new(0, 0, 80, 24), "Close Session", 0),
+            (Rect::new(0, 0, 40, 8), "Close", 1),
+        ] {
+            let mut app = AppState::new();
+            app.screen.session = Some(rows[1].clone());
+            app.modal = Some(Modal::Sessions(Box::default()));
+            app.sessions_reply(rows.clone().into(), None);
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 1;
+            }
+            app.focus = Some(Control::SessionList);
+            let (layout, buffer) = render(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let right = overlay.right() - 1;
+            let bottom = overlay.bottom() - 2;
+            assert_eq!(
+                layout.target_area(Control::SessionBack),
+                Some(Rect::new(overlay.x + 1, bottom, 6, 1)),
+                "Back at {area:?}"
+            );
+            assert_eq!(buffer[(overlay.x + 2, bottom)].symbol(), "B");
+            assert_eq!(buffer[(overlay.x + 2, bottom)].fg, Color::Reset, "Back");
+            let close_width = close.len() as u16 + 2;
+            let y = bottom - above;
+            let mut x = right - (5 + 8 + 8 + close_width + 3);
+            let mut places = Vec::new();
+            for (control, width, color) in [
+                (Control::SessionNew, 5, Color::Green),
+                (Control::SessionRename, 8, Color::Yellow),
+                (Control::SessionSwitch, 8, Color::Cyan),
+                (Control::SessionClose, close_width, Color::Red),
+            ] {
+                assert_eq!(
+                    layout.target_area(control),
+                    Some(Rect::new(x, y, width, 1)),
+                    "{control:?} at {area:?}"
+                );
+                assert_eq!(buffer[(x + 1, y)].fg, color, "{control:?}");
+                places.push((control, x));
+                x += width + 1;
+            }
+            assert_eq!(x - 1, right, "right-aligned at {area:?}");
+            let shown: String = (right - close_width..right)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            assert_eq!(shown, format!("[{close}]"));
+            assert!(layout.list_rows() >= 1, "a list row stays at {area:?}");
+            assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+            let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
+            let cell = &buffer[(row.right() - 1, row.y)];
+            assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
+            for pair in [
+                Control::SessionList,
+                Control::SessionBack,
+                Control::SessionNew,
+                Control::SessionRename,
+                Control::SessionSwitch,
+                Control::SessionClose,
+            ]
+            .windows(2)
+            {
+                assert_eq!(layout.next(Some(pair[0]), false), Some(pair[1]));
+            }
+
+            // `default` hides Rename and Close; the others stay where they were.
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 0;
+            }
+            let (layout, _) = render(&mut app, area);
+            assert!(!layout.contains(Control::SessionRename));
+            assert!(!layout.contains(Control::SessionClose));
+            for (control, x) in places {
+                if let Some(target) = layout.target_area(control) {
+                    assert_eq!(target.x, x, "{control:?} moved");
+                }
+            }
+            assert!(layout.contains(Control::SessionSwitch));
+
+            // Back dismisses the pane like Escape.
+            app.focus = Some(Control::SessionBack);
+            assert!(matches!(
+                app.command(Command::Activate, &layout),
+                Some(Intent::Editor(Action::DismissSessions))
+            ));
+            assert!(app.modal.is_none());
+        }
+    }
+
+    /// U3. At 40×8 with a notice and paging the list would lose its last
+    /// row, so Back is left out; Escape still dismisses the pane.
+    #[test]
+    fn sessions_back_yields_the_last_list_row() {
+        let rows = vec![session_row("default", true), session_row("Work", false)];
+        let mut app = AppState::new();
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.sessions_reply(rows.into(), Some(Cursor::sample()));
+        if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+            dialog.error = Some("Busy: input rejected; retry when ready".into());
+        }
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 40, 8));
+        assert!(!layout.contains(Control::SessionBack));
+        assert_eq!(layout.list_rows(), 1);
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(layout.contains(Control::SessionBack));
+    }
+
+    /// U3. The destination chooser and the name dialog put Back or Cancel at
+    /// the left and the confirming button at the right.
+    #[test]
+    fn chooser_and_name_dialog_put_dismissal_left() {
+        use ratatui::style::Color;
+        let source = session_row("Source", false);
+        let target = session_row("Target", false);
+        let tab = TabId(3);
+        let mut app = AppState::new();
+        app.screen.session = Some(source.clone());
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            rows: vec![target].into(),
+            ..Default::default()
+        })));
+        app.focus = Some(Control::SessionList);
+        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+            let (layout, buffer) = render(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let bottom = overlay.bottom() - 2;
+            assert_eq!(
+                layout.target_area(Control::TabListBack),
+                Some(Rect::new(overlay.x + 1, bottom, 6, 1))
+            );
+            let here = layout.target_area(Control::MoveHere).unwrap();
+            assert_eq!((here.right(), here.y), (overlay.right() - 1, bottom));
+            assert_eq!(buffer[(here.x + 1, bottom)].fg, Color::Green);
+            assert_eq!(
+                buffer[(overlay.x, overlay.y)].fg,
+                Color::Blue,
+                "chooser border"
+            );
+            let row = layout.target_area(Control::SessionList).unwrap();
+            let cell = &buffer[(row.right() - 1, row.y)];
+            assert_eq!(
+                (cell.bg, cell.fg),
+                (Color::Cyan, Color::Black),
+                "chooser row bar"
+            );
+            assert_eq!(
+                layout.next(Some(Control::TabListBack), false),
+                Some(Control::MoveHere)
+            );
+        }
+
+        app.modal = Some(Modal::SessionName {
+            session: None,
+            text: String::new(),
+        });
+        app.focus = Some(Control::PathField);
+        let (layout, buffer) = render(&mut app, Rect::new(0, 0, 40, 8));
+        let overlay = layout.overlay.unwrap();
+        let bottom = overlay.bottom() - 2;
+        assert_eq!(
+            layout.target_area(Control::PathCancel),
+            Some(Rect::new(overlay.x + 1, bottom, 8, 1))
+        );
+        let ok = layout.target_area(Control::PathSubmit).unwrap();
+        assert_eq!(ok, Rect::new(overlay.right() - 5, bottom, 4, 1));
+        assert_eq!(buffer[(ok.x + 1, bottom)].fg, Color::Green);
+        assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue);
+    }
+
+    /// A deleted destination and a replacement with the same name have different IDs.
+    #[test]
+    fn move_tabs_lost_destination_requires_fresh_selection() {
+        let row = |name: &str| SessionRow {
+            id: Id::fresh().unwrap(),
+            membership: 1,
+            label: name.into(),
+            name: Some(name.into()),
+            default: false,
+        };
+        let mut app = AppState::new();
+        app.screen.session = Some(row("Source"));
+        let old = row("Target");
+        let replacement = row("Target");
+        let tab = TabId(7);
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            rows: vec![old.clone()].into(),
+            ..Default::default()
+        })));
+        let area = Rect::new(0, 0, 40, 8);
+        assert!(app.session_click(old.id, 2).is_none());
+        app.sessions_reply(Arc::from([]), None);
+        app.sessions_reply(vec![replacement.clone()].into(), None);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::MoveHere));
+        assert!(app.sessions_command(Command::Activate, &layout).is_none());
+        assert!(app.session_click(replacement.id, 2).is_none());
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        let Some(Intent::Editor(Action::MoveTabs(request))) =
+            app.sessions_command(Command::Activate, &layout)
+        else {
+            panic!("explicit selection must enable Move")
+        };
+        assert_eq!(request.destination.0, replacement.id);
+        assert_eq!(request.tabs, [tab]);
+    }
+}

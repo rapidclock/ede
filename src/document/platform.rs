@@ -49,11 +49,16 @@ pub(crate) struct Version {
     pub uid: u32,
     pub gid: u32,
     pub links: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
+    pub(super) modified: (i64, i64),
+    pub(super) changed: (i64, i64),
     flags: u32,
 }
 impl Version {
+    /// A pinned immutable object may be unlinked after another checkpoint wins.
+    pub(super) fn same_immutable_content(&self, prior: &Self) -> bool {
+        self.same_object(prior) && self.len == prior.len && self.modified == prior.modified
+    }
+
     /// Capture nanosecond version information without relying on atime.
     pub fn of(metadata: &Metadata) -> Self {
         Self {

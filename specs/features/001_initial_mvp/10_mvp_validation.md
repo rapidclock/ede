@@ -425,7 +425,7 @@ coverage change before stage acceptance.
 
 ## Performance and resource checks
 
-Reuse the release probes listed in the [README](../../README.md#development-and-benchmarks).
+Reuse the release probes listed in the [README](../../../README.md#development-and-benchmarks).
 Run the executable through a real PTY for measured local input and rendering.
 Use storage and coordinator probes for phase timing and managed allocations.
 Keep per-run output and label the scope of each observation.
@@ -571,7 +571,7 @@ shortcuts in the earlier terminal checks with enhancements disabled.
    README version against that candidate. Record evidence against the exact
    final executable inputs. Rerun checks affected by later changes before
    recording completion.
-5. Have an independent reviewer follow [REVIEW.md](../../REVIEW.md) against
+5. Have an independent reviewer follow [REVIEW.md](../../../REVIEW.md) against
    the candidate and feature base. Supply acceptance traces, test output,
    benchmark conditions, and guard-mutation evidence when applicable. Fix
    findings and have the reviewer inspect material fixes.
@@ -642,7 +642,7 @@ writes. With separate deadlines the maximum selection survived the pause.
 Five isolated guard mutations produced the intended assertion failures for
 stale Cut retirement, clipboard configuration revocation, output after
 incomplete OSC, writer admission after revocation, and slot recovery after
-startup cancellation. Independent review followed [REVIEW.md](../../REVIEW.md)
+startup cancellation. Independent review followed [REVIEW.md](../../../REVIEW.md)
 against stage design head `e42ad16` and feature baseline `dfacfe2`. Findings
 were fixed and reviewed again. The reviewer also ran a 17 MiB search fixture
 with a marker in the final partial stride.
@@ -812,7 +812,7 @@ A piped-input check also inherited personal settings, which clipped its
 expected coordinates behind the footer control. Its default test profile is
 now isolated. Both full suites were rerun after these fixture corrections.
 
-The final independent reviewer followed [REVIEW.md](../../REVIEW.md) against
+The final independent reviewer followed [REVIEW.md](../../../REVIEW.md) against
 `a76fa83`, inspected the six fixes and the fixture corrections, ran focused
 clipboard and recovery checks, and independently verified the first-write
 guard mutation. No actionable findings remained. Earlier frontend and release

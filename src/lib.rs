@@ -122,7 +122,7 @@ pub fn run_launch(
     run_launch_with_config(paths, follow, executable, false)
 }
 
-/// Run the CLI, optionally disabling user configuration for the session.
+/// Run the CLI, optionally disabling user configuration for this run.
 #[doc(hidden)]
 pub fn run_launch_with_config(
     paths: Vec<PathBuf>,
@@ -231,7 +231,7 @@ fn run_validated(
     safe: bool,
 ) -> Result<Exit, Failure> {
     let launch_directory = std::env::current_dir()?;
-    let recovery = recovery::Store::open(recovery::Options::environment()?)?;
+    let recovery = recovery::Options::environment()?;
     let desktop_clipboard = if safe {
         None
     } else {

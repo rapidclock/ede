@@ -47,6 +47,26 @@ pub(crate) struct Page {
     pub prefix: Option<String>,
 }
 
+#[cfg(test)]
+impl Page {
+    /// A complete one-page listing of plain files, for tests outside this module.
+    pub(crate) fn files(directory: PathBuf, names: &[&str]) -> Self {
+        Self {
+            directory,
+            entries: names
+                .iter()
+                .map(|name| Entry {
+                    file: true,
+                    name: name.into(),
+                })
+                .collect(),
+            previous: false,
+            next: false,
+            prefix: None,
+        }
+    }
+}
+
 /// A directory scan begins at an exclusive native filename boundary.
 #[derive(Clone, Debug)]
 pub(crate) enum Browse {

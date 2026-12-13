@@ -400,6 +400,15 @@ impl State {
     pub(super) fn busy(&self) -> bool {
         self.run.is_some() || self.pending.is_some() || self.maintaining.is_some()
     }
+
+    /// Revoke a document-dependent search without creating idle status text.
+    pub(super) fn invalidate_documents(&mut self) {
+        let idle = !self.busy() && self.status.message.is_empty();
+        self.cancel(true);
+        if idle {
+            self.status.message.clear();
+        }
+    }
     pub(super) fn cancel(&mut self, invalidate: bool) {
         if invalidate {
             self.stream_anchor = None;
@@ -523,6 +532,7 @@ impl State {
                 owner
                     .tabs
                     .iter()
+                    .filter(|tab| tab.scope == owner.session_scope())
                     .map(|tab| tab.id)
                     .filter(|id| request.all || Some(*id) == active)
                     .collect()
@@ -532,6 +542,12 @@ impl State {
                     .tabs
                     .iter()
                     .map(|(tab, _)| *tab)
+                    .filter(|id| {
+                        owner
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.id == *id && tab.scope == owner.session_scope())
+                    })
                     .filter(|id| request.all || Some(*id) == active)
                     .collect()
             },
@@ -1446,7 +1462,9 @@ impl State {
                     }
                     let document = prepared.before().document();
                     let expected = prepared.before().revision();
-                    let result = owner.call_background(Request::FinishEdit { document, prepared });
+                    let result = owner.admit_shared_edit(tab).and_then(|()| {
+                        owner.call_background(Request::FinishEdit { document, prepared })
+                    });
                     let report = match result {
                         Ok(Response::Edited(report)) => report,
                         Ok(_) => return Err(Error::CorruptStorage),

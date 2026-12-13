@@ -19,7 +19,7 @@ Replace the dock with two entry points into a shared non-modal search window.
 field and replacement actions. Both modes search the current document or all
 open tabs, including unsaved text. Keep literal matching, existing shortcuts
 and remaps, session field retention, cancellation, and replacement safeguards.
-This supersedes the dock and control-navigation design in [Stage 06](../001_initial_mvp/06_search_and_replace.md#commands-and-interaction).
+This supersedes the dock and control-navigation design in [Stage 06](../features/001_initial_mvp/06_search_and_replace.md#commands-and-interaction).
 The [Minimize addendum](#minimize-addendum) updates the window controls and
 search command routes for the same release.
 
