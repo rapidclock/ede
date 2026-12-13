@@ -581,6 +581,68 @@ mod tests {
             .join(" ")
     }
 
+    /// U3. Cancel sits at the left; the choices are right-aligned with Discard
+    /// All at the edge, wrapping above Cancel at 40×8.
+    #[test]
+    fn close_dialog_buttons_put_cancel_left() {
+        let mut app = AppState::new();
+        let session = Id::fresh().unwrap();
+        app.modal = Some(Modal::CloseSession(Box::new(Dialog {
+            session,
+            label: "Work".into(),
+            summary: Some(summary(session, 2, 0)),
+            stage: Stage::Review,
+            note: None,
+            committing: false,
+        })));
+        app.focus = Some(Control::CloseCancel);
+        let wide = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        let overlay = wide.overlay.unwrap();
+        let bottom = overlay.bottom() - 2;
+        let mut x = overlay.right() - 1 - 44;
+        assert_eq!(
+            wide.target_area(Control::CloseCancel),
+            Some(Rect::new(overlay.x + 1, bottom, 8, 1))
+        );
+        for (control, width) in [
+            (Control::CloseSaveEach, 19),
+            (Control::CloseMoveAll, 10),
+            (Control::CloseDiscardAll, 13),
+        ] {
+            assert_eq!(
+                wide.target_area(control),
+                Some(Rect::new(x, bottom, width, 1))
+            );
+            x += width + 1;
+        }
+        for pair in [
+            Control::CloseCancel,
+            Control::CloseSaveEach,
+            Control::CloseMoveAll,
+            Control::CloseDiscardAll,
+        ]
+        .windows(2)
+        {
+            assert_eq!(wide.next(Some(pair[0]), false), Some(pair[1]));
+        }
+
+        let compact = LayoutSnapshot::for_app(COMPACT, &app, 2);
+        let overlay = compact.overlay.unwrap();
+        let bottom = overlay.bottom() - 2;
+        let right = overlay.right() - 1;
+        assert_eq!(compact.target_area(Control::CloseCancel).unwrap().y, bottom);
+        assert_eq!(
+            compact.target_area(Control::CloseDiscardAll),
+            Some(Rect::new(right - 13, bottom, 13, 1))
+        );
+        assert_eq!(
+            compact.target_area(Control::CloseSaveEach),
+            Some(Rect::new(right - 19, bottom - 1, 19, 1))
+        );
+        let text = rendered(&mut app);
+        assert!(text.contains("2 scratches"), "{text}");
+    }
+
     /// Q1. At 40×8 the peer and unsaved-file warnings stay visible in every consent stage.
     #[test]
     fn compact_close_dialog_keeps_warnings_visible() {
@@ -614,7 +676,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Discard All") && text.contains("[Cancel]"),
+            text.contains("[Discard All]") && text.contains("Cancel<"),
             "{text}"
         );
         if let Some(Modal::CloseSession(dialog)) = &mut app.modal {

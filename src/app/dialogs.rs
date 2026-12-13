@@ -584,6 +584,38 @@ impl AppState {
         }
     }
 
+    /// Close the marked tabs, or the highlighted one when none are marked.
+    ///
+    /// Each tab goes through the ordinary close guard in tab order. Cancel
+    /// returns to Tabs with the remaining tabs and their marks intact.
+    fn close_tabs(&mut self, highlight: TabId) -> Option<Intent> {
+        let mut targets: std::collections::VecDeque<_> = self
+            .screen
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| {
+                if self.marked_tabs.is_empty() {
+                    *id == highlight
+                } else {
+                    self.marked_tabs.contains(id)
+                }
+            })
+            .collect();
+        let total = targets.len();
+        let first = targets.pop_front()?;
+        self.modal = None;
+        self.tab_close = Some(super::TabCloseBatch {
+            remaining: targets,
+            position: 1,
+            total,
+        });
+        self.guard_return = Some(Modal::Tabs(Some(first)));
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::Guard(After::Close(first))))
+    }
+
     pub(super) fn tab_label_click(
         &mut self,
         id: TabId,
@@ -671,13 +703,16 @@ impl AppState {
                         if target == Control::TabAll {
                             self.marked_tabs
                                 .extend(self.screen.tabs.iter().map(|tab| tab.id));
+                        } else {
+                            // Clear Selection disappears once nothing is marked.
+                            self.focus = Some(Control::TabAll);
                         }
                         self.dirty = true;
                         return None;
                     }
                     Control::TabMove => return self.open_move(id),
                     Control::TabList | Control::TabListSwitch => Action::Switch(id),
-                    Control::TabListClose => Action::Guard(After::Close(id)),
+                    Control::TabListClose => return self.close_tabs(id),
                     Control::TabListDetails => {
                         self.open_tab_details(Some(id), true);
                         return None;
@@ -685,12 +720,6 @@ impl AppState {
                     _ => return None,
                 };
                 self.modal = None;
-                if let Action::Guard(After::Close(id)) = action {
-                    self.guard_return = Some(Modal::Tabs(Some(id)));
-                    self.capture = None;
-                    self.dirty = true;
-                    return Some(Intent::Editor(action));
-                }
                 return self.tab_change(action);
             }
             _ => {}
@@ -750,6 +779,128 @@ impl AppState {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    /// Three clean tabs with the first one highlighted in Tabs.
+    fn tabs_app() -> (AppState, LayoutSnapshot) {
+        let mut app = AppState::new();
+        app.screen.tabs = (1..=3)
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.txt")))
+            .collect();
+        app.screen.tab = Some(TabId(1));
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.sync_layout(&layout);
+        (app, layout)
+    }
+
+    fn press_close(app: &mut AppState, layout: &LayoutSnapshot) -> Option<Intent> {
+        app.focus = Some(Control::TabListClose);
+        app.command(Command::Activate, layout)
+    }
+
+    /// U5. Close Tab(s) closes the marked tabs in order through the normal
+    /// guard. Cancel stops the batch and returns to Tabs with later marks kept.
+    #[test]
+    fn close_tabs_runs_the_marked_batch_and_stops_on_cancel() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(3), TabId(1), TabId(2)]);
+        let Some(Intent::Editor(Action::Guard(After::Close(first)))) =
+            press_close(&mut app, &layout)
+        else {
+            panic!("the first marked tab is guarded");
+        };
+        assert_eq!(first, TabId(1));
+        app.expect_guard_for(10, After::Close(first));
+        let Some(Intent::Sequence(steps)) = app.event(Event::Proceed(10, After::Close(first)))
+        else {
+            panic!("a clean tab closes and the next one is guarded");
+        };
+        assert!(matches!(
+            steps.as_slice(),
+            [
+                Intent::Editor(Action::RemoveTab(TabId(1))),
+                Intent::Editor(Action::Guard(After::Close(TabId(2)))),
+            ]
+        ));
+        let batch = app.tab_close.as_ref().unwrap();
+        assert_eq!((batch.position, batch.total), (2, 3));
+
+        // The second tab has unsaved edits: the normal prompt shows progress.
+        app.screen.tabs = app.screen.tabs[1..].into();
+        app.expect_guard_for(11, After::Close(TabId(2)));
+        assert!(
+            app.event(Event::Guard(11, After::Close(TabId(2)), true))
+                .is_none()
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm(After::Close(TabId(2)), None))
+        ));
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Close 2 of 3 — t2.txt"), "{screen}");
+
+        app.focus = Some(Control::ConfirmCancel);
+        app.command(Command::Activate, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(2))))));
+        assert!(app.tab_close.is_none(), "Cancel abandons the rest");
+        assert!(app.marked_tabs.contains(&TabId(2)) && app.marked_tabs.contains(&TabId(3)));
+    }
+
+    /// U5. Discard continues the batch, a vanished target is skipped, and the
+    /// last close ends it. With no marks only the highlighted tab closes.
+    #[test]
+    fn close_tabs_skips_vanished_targets_and_defaults_to_the_highlight() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2), TabId(3)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(20, After::Close(TabId(1)));
+        // A peer moved t2 away while t1 was being closed.
+        app.screen.tabs = [app.screen.tabs[0].clone(), app.screen.tabs[2].clone()].into();
+        let Some(Intent::Sequence(steps)) = app.event(Event::Proceed(20, After::Close(TabId(1))))
+        else {
+            panic!("the batch continues");
+        };
+        assert!(matches!(
+            steps.as_slice(),
+            [_, Intent::Editor(Action::Guard(After::Close(TabId(3))))]
+        ));
+        assert_eq!(app.tab_close.as_ref().unwrap().position, 3);
+        // Discarding the last one finishes: only the removal remains.
+        app.expect_guard_for(21, After::Close(TabId(3)));
+        assert!(matches!(
+            app.event(Event::Proceed(21, After::Close(TabId(3)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(3))))
+        ));
+        assert!(app.tab_close.is_none());
+
+        let (mut app, layout) = tabs_app();
+        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
+            *highlight = Some(TabId(2));
+        }
+        assert!(matches!(
+            press_close(&mut app, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(30, After::Close(TabId(2)));
+        assert!(matches!(
+            app.event(Event::Proceed(30, After::Close(TabId(2)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(2))))
+        ));
+    }
 
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]

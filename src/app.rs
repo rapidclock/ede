@@ -81,12 +81,27 @@ pub(crate) enum Intent {
     Suspend,
     MouseCapture(bool),
     Editor(Action),
-    CancelWork { keep_search: bool },
+    CancelWork {
+        keep_search: bool,
+    },
     Picker(picker::Request),
     CancelPicker,
     CancelGuardedPicker,
     DismissSearch,
     MinimizeSearch,
+    /// Apply several intents in order, stopping at the first that ends the run.
+    Sequence(Vec<Intent>),
+}
+/// Tabs chosen with **Close Tab(s)**, closed one at a time through the
+/// ordinary single-tab guard. Stopping a guard abandons the rest.
+#[derive(Clone, Debug)]
+pub(crate) struct TabCloseBatch {
+    /// Later targets in tab order. Ones that disappear are skipped.
+    remaining: std::collections::VecDeque<TabId>,
+    /// One-based position of the tab being closed now.
+    pub(crate) position: usize,
+    /// Number of tabs the batch started with.
+    pub(crate) total: usize,
 }
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
@@ -288,6 +303,8 @@ pub(crate) struct AppState {
     conflict_copy: Option<NamedConflict>,
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
+    /// Remaining work of a Tabs pane Close Tab(s) request.
+    pub(crate) tab_close: Option<TabCloseBatch>,
     quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
     /// The coordinator's close plan that guarded steps continue.
     close_plan: Option<u64>,
@@ -356,6 +373,7 @@ impl AppState {
             conflict_copy: None,
             guard_focus: None,
             guard_return: None,
+            tab_close: None,
             quit_remaining: None,
             close_plan: None,
             close_progress: None,
@@ -1037,9 +1055,26 @@ impl AppState {
             After::QuitTab(_) => self.next_quit_tab(),
             After::CloseSession(_) => self.close_step(),
             After::Close(tab) => {
+                let batch = self.tab_close.take();
                 self.abort_guard();
                 self.guard_return = None;
-                Some(Intent::Editor(Action::RemoveTab(tab)))
+                let remove = Intent::Editor(Action::RemoveTab(tab));
+                let Some(mut batch) = batch else {
+                    return Some(remove);
+                };
+                let tabs = &self.screen.tabs;
+                let next = std::iter::from_fn(|| batch.remaining.pop_front())
+                    .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
+                let Some(next) = next else {
+                    return Some(remove);
+                };
+                batch.position = batch.total - batch.remaining.len();
+                self.tab_close = Some(batch);
+                self.guard_return = Some(Modal::Tabs(Some(next)));
+                Some(Intent::Sequence(vec![
+                    remove,
+                    Intent::Editor(Action::Guard(After::Close(next))),
+                ]))
             }
         }
     }
@@ -1064,6 +1099,7 @@ impl AppState {
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
+        self.tab_close = None;
         self.focus = self.guard_focus.take().or(self.focus);
     }
 

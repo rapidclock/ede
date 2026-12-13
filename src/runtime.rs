@@ -523,6 +523,14 @@ fn effect(
         intent
     };
     match intent {
+        Intent::Sequence(intents) => {
+            let mut editor = editor;
+            for intent in intents {
+                if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                    return Ok(true);
+                }
+            }
+        }
         Intent::Quit => {
             if let Some(editor) = editor {
                 if editor.submit(Action::FinishQuit) {

@@ -357,6 +357,150 @@ mod tests {
     use super::*;
     use ratatui::layout::Rect;
 
+    fn session_row(name: &str, default: bool) -> SessionRow {
+        SessionRow {
+            id: Id::fresh().unwrap(),
+            membership: 1,
+            label: name.into(),
+            name: (!default).then(|| name.into()),
+            default,
+        }
+    }
+
+    fn render(app: &mut AppState, area: Rect) -> (LayoutSnapshot, ratatui::buffer::Buffer) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let layout = LayoutSnapshot::for_app(area, app, 1);
+        app.sync_layout(&layout);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, &layout))
+            .unwrap();
+        (layout, terminal.backend().buffer().clone())
+    }
+
+    /// U2, U3. Sessions buttons are right-aligned with one-cell gaps and keep
+    /// their places when the highlight hides Rename and Close.
+    #[test]
+    fn sessions_buttons_are_right_aligned_colored_and_stable() {
+        use ratatui::style::Color;
+        let rows = vec![session_row("default", true), session_row("Work", false)];
+        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+            let mut app = AppState::new();
+            app.screen.session = Some(rows[1].clone());
+            app.modal = Some(Modal::Sessions(Box::default()));
+            app.sessions_reply(rows.clone().into(), None);
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 1;
+            }
+            app.focus = Some(Control::SessionList);
+            let (layout, buffer) = render(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let right = overlay.right() - 1;
+            let bottom = overlay.bottom() - 2;
+            let mut x = right - 31;
+            let mut places = Vec::new();
+            for (control, width, color) in [
+                (Control::SessionNew, 5, Color::Green),
+                (Control::SessionRename, 8, Color::Yellow),
+                (Control::SessionSwitch, 8, Color::Cyan),
+                (Control::SessionClose, 7, Color::Red),
+            ] {
+                assert_eq!(
+                    layout.target_area(control),
+                    Some(Rect::new(x, bottom, width, 1)),
+                    "{control:?} at {area:?}"
+                );
+                assert_eq!(buffer[(x + 1, bottom)].fg, color, "{control:?}");
+                places.push((control, x));
+                x += width + 1;
+            }
+            assert_eq!(x - 1, right, "right-aligned at {area:?}");
+            assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+            let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
+            let cell = &buffer[(row.right() - 1, row.y)];
+            assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
+            for pair in [
+                Control::SessionList,
+                Control::SessionNew,
+                Control::SessionRename,
+                Control::SessionSwitch,
+                Control::SessionClose,
+            ]
+            .windows(2)
+            {
+                assert_eq!(layout.next(Some(pair[0]), false), Some(pair[1]));
+            }
+
+            // `default` hides Rename and Close; New and Switch stay where they were.
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 0;
+            }
+            let (layout, _) = render(&mut app, area);
+            assert!(!layout.contains(Control::SessionRename));
+            assert!(!layout.contains(Control::SessionClose));
+            for (control, x) in places {
+                if let Some(target) = layout.target_area(control) {
+                    assert_eq!(target.x, x, "{control:?} moved");
+                }
+            }
+            assert!(layout.contains(Control::SessionSwitch));
+        }
+    }
+
+    /// U3. The destination chooser and the name dialog put Back or Cancel at
+    /// the left and the confirming button at the right.
+    #[test]
+    fn chooser_and_name_dialog_put_dismissal_left() {
+        use ratatui::style::Color;
+        let source = session_row("Source", false);
+        let target = session_row("Target", false);
+        let tab = TabId(3);
+        let mut app = AppState::new();
+        app.screen.session = Some(source.clone());
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            rows: vec![target].into(),
+            ..Default::default()
+        })));
+        app.focus = Some(Control::SessionList);
+        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+            let (layout, buffer) = render(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let bottom = overlay.bottom() - 2;
+            assert_eq!(
+                layout.target_area(Control::TabListBack),
+                Some(Rect::new(overlay.x + 1, bottom, 6, 1))
+            );
+            let here = layout.target_area(Control::MoveHere).unwrap();
+            assert_eq!((here.right(), here.y), (overlay.right() - 1, bottom));
+            assert_eq!(buffer[(here.x + 1, bottom)].fg, Color::Green);
+            assert_eq!(
+                layout.next(Some(Control::TabListBack), false),
+                Some(Control::MoveHere)
+            );
+        }
+
+        app.modal = Some(Modal::SessionName {
+            session: None,
+            text: String::new(),
+        });
+        app.focus = Some(Control::PathField);
+        let (layout, buffer) = render(&mut app, Rect::new(0, 0, 40, 8));
+        let overlay = layout.overlay.unwrap();
+        let bottom = overlay.bottom() - 2;
+        assert_eq!(
+            layout.target_area(Control::PathCancel),
+            Some(Rect::new(overlay.x + 1, bottom, 8, 1))
+        );
+        let ok = layout.target_area(Control::PathSubmit).unwrap();
+        assert_eq!(ok, Rect::new(overlay.right() - 5, bottom, 4, 1));
+        assert_eq!(buffer[(ok.x + 1, bottom)].fg, Color::Green);
+        assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue);
+    }
+
     /// A deleted destination and a replacement with the same name have different IDs.
     #[test]
     fn move_tabs_lost_destination_requires_fresh_selection() {

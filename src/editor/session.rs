@@ -60,6 +60,33 @@ pub(crate) struct TabSummary {
     pub parked_cursor: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
+impl TabSummary {
+    /// A clean, loaded named tab for layout and interaction tests.
+    pub(crate) fn sample(id: TabId, label: &str) -> Self {
+        Self {
+            id,
+            label: Arc::from(label),
+            path_hint: None,
+            modified: false,
+            waiting: false,
+            loading: false,
+            saving: false,
+            queued_save: false,
+            attention: false,
+            scratch: false,
+            retention: "",
+            warning: None,
+            language: None,
+            language_auto: true,
+            line_ending: LineEndingStatus::Hidden,
+            counts: None,
+            stream: None,
+            parked_cursor: None,
+        }
+    }
+}
+
 /// The active or a parked document's editor state. Only the active tab has a layout.
 #[derive(Default)]
 pub(super) struct TabState {

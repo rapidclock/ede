@@ -71,6 +71,12 @@ named here keeps its earlier behavior.
   button is absent, as the Sessions button was before.
 - Rendering, focus traversal and hit targets use the same geometry. A click on
   the gap cells between buttons does nothing.
+- *Implementation amendment (2026-12-13, pending human approval).* The extra
+  room let the tab strip fit more tabs at 80 columns, but each heading was
+  then clipped, including the active one (`~Untitled 64` showed as
+  `~Untitled 6`). The strip now shows the largest number of tabs, up to one
+  per 12 cells, whose whole headings fit around the active tab. Only when even
+  the active heading alone does not fit is it clipped, as before.
 
 ### R2 — Button color coding
 
@@ -91,8 +97,9 @@ destination chooser and the Tabs pane: a full-width cyan background with bold
 dark text. The `>` marker keeps its meaning (this window's session in Sessions,
 the active tab in Tabs) and is independent of the highlight.
 
-The Sessions pane (including the move and Move All destination chooser) draws
-its border and title in blue. The Tabs pane draws its border and title in
+The Sessions pane (including the move and Move All destination chooser), the
+New and Rename session dialog and the close session dialogs draw their border
+and title in blue. The Tabs pane draws its border and title in
 cyan. Other panes keep their current colors. Color is never the only cue: the
 label and focus markers stay unchanged.
 
@@ -102,9 +109,18 @@ Buttons are separated by one blank cell. The Sessions pane, the destination
 chooser, the session name dialog, the close dialog and its Discard All
 confirmation share the Tabs pane's alignment (R4): the dismiss button
 (**Back** or **Cancel**) sits at the left edge of the bottom row, and the other
-buttons are right-aligned in the order below. If a group does not fit beside
-the dismiss button, it wraps right-aligned onto the row above. Paging
-(**Prev**, **Next**) stays on its own row, left-aligned.
+buttons are right-aligned in the order below. A group that does not fit beside
+the dismiss button moves whole to the row above when it fits on one row.
+Otherwise its trailing buttons stay beside the dismiss button and the earlier
+ones wrap right-aligned onto the rows above. Paging (**Prev**, **Next**) stays
+on its own row above the buttons, left-aligned.
+
+*Implementation amendment (2026-12-13, pending human approval).* A button that
+does not apply to the highlighted row keeps its slot empty instead of letting
+the others slide. For example, highlighting `default` hides **Rename** and
+**Close**, and **New** and **Switch** stay where they were. Without this, a
+click aimed at **Switch** just after changing the highlight could land on a
+different button.
 
 | Dialog | Left | Right-aligned, left to right |
 | --- | --- | --- |
@@ -115,7 +131,8 @@ the dismiss button, it wraps right-aligned onto the row above. Paging
 | Close session, no scratches, or Discard All confirmation | **Cancel** | **Confirm** |
 | Close session, blocked | **Cancel** | — |
 
-Focus traversal follows the visual order. Initial focus and availability rules
+Focus traversal visits the dismiss button first and then the group from left
+to right. Initial focus and availability rules
 are unchanged: the list in Sessions and the chooser, the field in the name
 dialog, and **Cancel** in the close dialogs. At 40×8 the Sessions buttons fit
 on one row (31 of 34 interior cells), and every close dialog choice remains
@@ -137,9 +154,9 @@ reachable.
   Close.
 - If the full labels do not fit on one row, **Move to another Session** and
   **Close Tab(s)** use the compact labels **Move** and **Close**. If they still
-  do not fit, the right-aligned group wraps onto a second row above, and
-  **Back** stays on the bottom row. At 40×8 the pane shows the selection row,
-  at least one list row and at most two button rows.
+  do not fit, the group wraps as in R3, and **Back** stays on the bottom row.
+  At 40×8 the pane shows the selection row, one list row, the group on one row
+  and **Back** below it.
 - **Details** and **Switch** act on the highlighted row. **Move to another
   Session** and **Close Tab(s)** act on the marked tabs, or on the highlighted
   tab when none are marked. The old **Close Selected Tab** button is removed.
@@ -152,8 +169,9 @@ reachable.
   `Close 2 of 3 — notes.md`. **Cancel**, Escape
   or a failed save stops the batch. The tab being guarded and any later
   targets stay open, and their marks are kept. Tabs already closed stay
-  closed. After the batch finishes or stops, the Tabs pane returns with the
-  nearest surviving row highlighted. Marks of closed tabs are removed.
+  closed. When the batch stops, the Tabs pane returns with the stopped tab
+  highlighted and focus on **Close Tab(s)**. When every target has closed, the
+  pane closes as a single close did before. Marks of closed tabs are removed.
 - A target that disappears during the batch (closed or moved by this or a
   peer window) is skipped.
 
@@ -231,6 +249,34 @@ outstanding work here.
 | S6 | Pending | Pending |
 | S7 | Pending | Pending |
 
-| Check | Result |
+### Refinement checks
+
+Branch `stage/sessions_live_acceptance`, version `0.2.0-stage6.dev.1`, on this
+Linux container (Rust 1.100.0). `cargo fmt --check`, `cargo clippy --locked
+--all-targets -- -D warnings` and `cargo test --locked` passed (514 passed,
+18 ignored). CI and the live run are recorded below when done.
+
+The unit tests were written with the implementation rather than before it,
+because the layout helpers they exercise did not exist yet. To show that the
+tests catch the behavior, three guards were broken one at a time in an
+isolated copy and each failed its intended assertion:
+
+- Batch close issuing `RemoveTab` instead of the normal guard for the next tab
+  failed both U5 unit tests at the guard assertion.
+- Not clearing the batch when a guard is canceled failed
+  `Cancel abandons the rest`.
+- Laying out only the available Sessions buttons failed `SessionNew moved`.
+
+| Check | Evidence |
 | --- | --- |
-| U1–U5 | Pending |
+| U1 | `session_button_shows_and_fits_the_session_name`: `[Session 1]`, a 36-cell name as `[Quarterly planning …]` at 80×24, and `[Sess…]`, `[Work]`, `[Quar…]` at 40×8. The tab strip keeps at least 12 cells, buttons are right-aligned with one-cell gaps, and each gap hits nothing. `session_button_opens_the_sessions_pane`: click and Enter both open Sessions. PTY `workspace_header_buttons_are_spaced_colored_and_reachable`: the same header at 80×24 and 40×8, colors, inert gap clicks, F6 focus `>Session 1<`, and a click on the button opens the pane. |
+| U2 | `buttons_borders_and_highlights_use_role_colors`: header blue, cyan, magenta and red; Tabs border cyan; Switch cyan, Move yellow, Close red, the rest default; the highlighted row is a full-width cyan bar with black text and other rows are unchanged; footer `1 of 2 marked`. `sessions_buttons_are_right_aligned_colored_and_stable`: New green, Rename yellow, Switch cyan, Close red, blue border and the same row bar. PTY tests check the cyan bar in Tabs (`tabs_details_preserves_active_document`) and the compact action colors (`real_mouse_overlay_and_resize`). |
+| U3 | `sessions_buttons_are_right_aligned_colored_and_stable` at 80×24 and 40×8: exact positions, focus order, and stable slots when `default` hides Rename and Close. `chooser_and_name_dialog_put_dismissal_left`: Back and Cancel at the left, Move Here and OK at the right edge, green. `close_dialog_buttons_put_cancel_left`: Cancel left and first in focus, then Save Individually, Move All and Discard All; at 40×8 Save Individually wraps above. `compact_close_dialog_keeps_warnings_visible` still passes. |
+| U4 | `tabs_pane_layout_and_focus_order`: Select All on the top row, Clear Selection only while marked, checkboxes at the left, Back at the bottom left, the four actions right-aligned with full labels at 80×24, compact labels on the row above Back at 40×8 with one list row, and focus order Select All, Clear Selection, list, Back, Details, Switch, Move, Close. |
+| U5 | `close_tabs_runs_the_marked_batch_and_stops_on_cancel`: marked tabs close in tab order through `Guard(After::Close)`; the dirty tab prompts `Close 2 of 3 — t2.txt`; Cancel returns to Tabs with the stopped tab highlighted, the batch dropped and later marks kept. `close_tabs_skips_vanished_targets_and_defaults_to_the_highlight`: a target removed by a peer is skipped, the last close ends the batch, and with no marks only the highlighted tab closes. PTY `close_tabs_batch_stops_on_cancel_and_continues_on_discard`: Cancel at `Close 2 of 3` keeps `2 of 2 marked`; Discard at `Close 1 of 2` closes the rest; all three files keep their bytes. |
+
+Existing PTY tests were updated for the new labels (`[Move to another
+Session]`, `[Close Tab(s)]`, `Clear Selection`), positions, focus order and the
+`N of M marked` footer. The test helpers now open Sessions with the session
+button and click Sessions rows below the header, because the header can show
+the same session name.

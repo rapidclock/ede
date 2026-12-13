@@ -22,8 +22,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod search;
 
-/// Blank terminal cells between adjacent workspace buttons.
-const WORKSPACE_BUTTON_GAP: u16 = 2;
+/// Blank terminal cells between adjacent buttons in the header and dialogs.
+const BUTTON_GAP: u16 = 1;
+/// The session button shows at most this many cells of the session name.
+const SESSION_LABEL_MAX: u16 = 20;
 /// Display and focus order for the right-hand header cluster.
 const WORKSPACE_BUTTONS: [Control; 4] = [
     Control::Sessions,
@@ -223,10 +225,10 @@ impl Control {
             Self::TabDivider => "│",
             Self::PaneOutside => "",
             Self::TabAll => "Select All",
-            Self::TabClear => "Clear",
-            Self::TabMove => "Move",
+            Self::TabClear => "Clear Selection",
+            Self::TabMove => "Move to another Session",
             Self::MoveHere => "Move Here",
-            Self::TabListClose => "Close Selected Tab",
+            Self::TabListClose => "Close Tab(s)",
             Self::TabListBack => "Back",
             Self::TabListSwitch => "Switch",
             Self::TabListDetails => "Details",
@@ -278,6 +280,8 @@ pub(crate) struct Signature {
     settings_page: u64,
     settings_starting: bool,
     settings_save_state: Option<crate::settings::SaveState>,
+    /// The session button's width follows the active session's name.
+    session: Option<String>,
 }
 /// Immutable frame geometry; hidden surfaces have no hit targets.
 #[derive(Clone, Debug)]
@@ -295,6 +299,8 @@ pub(crate) struct LayoutSnapshot {
     search_bar: Option<Rect>,
     search_list: Option<Rect>,
     pub(crate) search_details_scroll_limit: u16,
+    /// Rows used by the bottom button group of a dialog that wraps its buttons.
+    dialog_button_rows: u16,
 }
 impl LayoutSnapshot {
     /// The non-modal window covers part of the editor's otherwise full viewport.
@@ -388,6 +394,7 @@ impl LayoutSnapshot {
             search_bar: None,
             search_list: None,
             search_details_scroll_limit: 0,
+            dialog_button_rows: 1,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -400,7 +407,7 @@ impl LayoutSnapshot {
             result.add(Control::HelpSuspend, Rect::new(overlay.x + 9, y, 11, 1));
             result.add(Control::HelpClose, Rect::new(overlay.x + 22, y, 9, 1));
         } else {
-            result.add_workspace_buttons(false);
+            result.add_workspace_buttons(None);
             result.add(Control::Content, result.content());
         }
         result
@@ -429,7 +436,10 @@ impl LayoutSnapshot {
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
-            Some(Modal::Tabs(tab)) => (7, tab.map_or(0, |tab| tab.0)),
+            Some(Modal::Tabs(tab)) => (
+                7,
+                tab.map_or(0, |tab| tab.0) << 1 | u64::from(!app.marked_tabs.is_empty()),
+            ),
             Some(Modal::Sessions(dialog)) => (
                 20,
                 dialog.revision
@@ -490,6 +500,11 @@ impl LayoutSnapshot {
             settings_page: app.settings_ui.as_ref().map_or(0, |draft| draft.generation),
             settings_starting: app.settings.starting,
             settings_save_state: app.settings_save_state,
+            session: app
+                .screen
+                .session
+                .as_ref()
+                .map(|session| session.label.clone()),
         }
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
@@ -516,7 +531,12 @@ impl LayoutSnapshot {
                     target.control != Control::Content
                         && !WORKSPACE_BUTTONS.contains(&target.control)
                 });
-                result.add_workspace_buttons(app.screen.session.is_some());
+                result.add_workspace_buttons(
+                    app.screen
+                        .session
+                        .as_ref()
+                        .map(|session| session.label.as_str()),
+                );
                 result.add_tab_strip(app);
                 if result.signature.welcome {
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
@@ -777,15 +797,61 @@ impl LayoutSnapshot {
                     Control::PathField,
                     Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
                 );
-                result.add(Control::PathSubmit, Rect::new(overlay.x + 1, y, 8, 1));
-                result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
+                result.add_dialog_buttons(
+                    overlay,
+                    Some(Control::PathCancel),
+                    &[button(Control::PathSubmit)],
+                );
             }
             Some(Modal::Sessions(dialog)) => {
                 let moving = dialog.choosing();
+                let ready = !dialog.loading;
+                let highlighted = dialog.rows.get(dialog.highlight);
+                let regular = highlighted.is_some_and(|row| !row.default);
+                // Every slot is laid out, available or not, so a button never moves
+                // when the highlight changes which buttons apply.
+                let (dismiss, slots) = if moving {
+                    (
+                        Some(Control::TabListBack),
+                        vec![(Control::MoveHere, highlighted.is_some() && !dialog.busy())],
+                    )
+                } else {
+                    (
+                        None,
+                        vec![
+                            (Control::SessionNew, true),
+                            (Control::SessionRename, regular),
+                            (Control::SessionSwitch, !dialog.rows.is_empty()),
+                            (Control::SessionClose, regular),
+                        ],
+                    )
+                };
+                let group: Vec<_> = slots.iter().map(|&(control, _)| button(control)).collect();
                 let notice = u16::from(dialog.error.is_some() || dialog.busy());
-                // Paging controls take their own row so Close fits at 40 columns.
+                // Paging controls take their own row above the buttons.
                 let paging = u16::from(dialog.next.is_some() || !dialog.previous.is_empty());
-                let rows = overlay.height.saturating_sub(3 + notice + paging);
+                // Lay out the buttons first so the list knows how many rows remain.
+                let (buttons, button_rows) = if ready {
+                    dialog_buttons(
+                        Rect::new(overlay.x + 1, overlay.y, overlay.width - 2, overlay.height),
+                        y,
+                        dismiss.map(button),
+                        &group,
+                    )
+                } else {
+                    (Vec::new(), 1)
+                };
+                let buttons: Vec<_> = buttons
+                    .into_iter()
+                    .filter(|(control, _)| {
+                        slots
+                            .iter()
+                            .all(|&(slot, available)| slot != *control || available)
+                    })
+                    .collect();
+                let rows = overlay
+                    .height
+                    .saturating_sub(2 + button_rows + notice + paging);
                 result.list_rows = rows;
                 result.add(
                     Control::SessionList,
@@ -811,73 +877,39 @@ impl LayoutSnapshot {
                         ),
                     );
                 }
-                for (control, start, width, available) in [
-                    (
-                        Control::MoveHere,
-                        0,
-                        11,
-                        moving && dialog.rows.get(dialog.highlight).is_some() && !dialog.busy(),
-                    ),
-                    (Control::TabListBack, 12, 6, moving),
-                    (
-                        Control::SessionSwitch,
-                        0,
-                        8,
-                        !moving && !dialog.rows.is_empty(),
-                    ),
-                    (Control::SessionNew, 8, 5, !moving),
-                    (
-                        Control::SessionRename,
-                        13,
-                        8,
-                        !moving
-                            && dialog
-                                .rows
-                                .get(dialog.highlight)
-                                .is_some_and(|row| !row.default),
-                    ),
-                    (
-                        Control::SessionClose,
-                        21,
-                        7,
-                        !moving
-                            && dialog
-                                .rows
-                                .get(dialog.highlight)
-                                .is_some_and(|row| !row.default),
-                    ),
-                ] {
-                    if available && !dialog.loading {
-                        result.add(control, Rect::new(overlay.x + 1 + start, y, width, 1));
-                    }
+                for (control, area) in buttons {
+                    result.add(control, area);
                 }
+                result.dialog_button_rows = button_rows;
+                let paging_y = y + 1 - button_rows;
                 for (control, start, available) in [
                     (Control::SessionPrevious, 0, !dialog.previous.is_empty()),
-                    (Control::SessionNext, 6, dialog.next.is_some()),
+                    (Control::SessionNext, 7, dialog.next.is_some()),
                 ] {
-                    if available && !dialog.loading {
-                        result.add(control, Rect::new(overlay.x + 1 + start, y - 1, 6, 1));
+                    if available && ready {
+                        result.add(
+                            control,
+                            Rect::new(overlay.x + 1 + start, paging_y - 1, 6, 1),
+                        );
                     }
                 }
             }
             Some(Modal::CloseSession(dialog)) => {
-                // Two button rows at narrow widths keep every choice reachable at 40×8.
-                let controls = dialog.controls();
-                let mut x = overlay.x + 1;
-                let mut row = if controls.len() > 2 && overlay.width < 64 {
-                    y - 1
-                } else {
-                    y
-                };
-                for (index, control) in controls.iter().enumerate() {
-                    let width = control.label().width() as u16 + 2;
-                    if index == 2 && row < y {
-                        row = y;
-                        x = overlay.x + 1;
-                    }
-                    result.add(*control, Rect::new(x, row, width, 1));
-                    x += width + 1;
-                }
+                let group: Vec<_> = [
+                    Control::CloseSaveEach,
+                    Control::CloseMoveAll,
+                    Control::CloseDiscardAll,
+                    Control::CloseConfirm,
+                ]
+                .into_iter()
+                .filter(|control| dialog.controls().contains(control))
+                .map(button)
+                .collect();
+                let dismiss = dialog
+                    .controls()
+                    .contains(&Control::CloseCancel)
+                    .then_some(Control::CloseCancel);
+                result.add_dialog_buttons(overlay, dismiss, &group);
             }
             Some(Modal::Recovery(dialog)) => {
                 let rows = overlay.height.saturating_sub(4);
@@ -929,22 +961,45 @@ impl LayoutSnapshot {
                     .tabs
                     .iter()
                     .position(|tab| Some(tab.id) == *selected);
-                let actions = [
-                    Control::TabListClose,
-                    Control::TabListBack,
-                    Control::TabListSwitch,
-                    Control::TabListDetails,
-                ];
-                let buttons_width: u16 = actions
-                    .iter()
-                    .map(|control| control.label().width() as u16 + 3)
-                    .sum();
-                let wrap = highlight.is_some() && buttons_width - 1 > overlay.width - 2;
-                let rows = overlay.height - 4 - u16::from(wrap);
+                let x = overlay.x + 1;
+                let inner = Rect::new(x, overlay.y, overlay.width - 2, overlay.height);
+                let group = if highlight.is_some() {
+                    let full = [
+                        Control::TabListDetails,
+                        Control::TabListSwitch,
+                        Control::TabMove,
+                        Control::TabListClose,
+                    ]
+                    .map(button);
+                    let back = button(Control::TabListBack).1;
+                    let one_row = full
+                        .iter()
+                        .map(|(_, width)| width + BUTTON_GAP)
+                        .sum::<u16>()
+                        + back
+                        <= inner.width;
+                    if one_row {
+                        full.to_vec()
+                    } else {
+                        full.map(|(control, width)| (control, compact_width(control, width)))
+                            .to_vec()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let (buttons, button_rows) =
+                    dialog_buttons(inner, y, Some(button(Control::TabListBack)), &group);
+                let rows = overlay.height.saturating_sub(3 + button_rows);
                 result.list_rows = rows;
+                if highlight.is_some() {
+                    result.add(Control::TabAll, Rect::new(x, overlay.y + 1, 12, 1));
+                    if !app.marked_tabs.is_empty() {
+                        result.add(Control::TabClear, Rect::new(x + 13, overlay.y + 1, 17, 1));
+                    }
+                }
                 result.add(
                     Control::TabList,
-                    Rect::new(overlay.x + 1, overlay.y + 1, overlay.width - 2, rows),
+                    Rect::new(x, overlay.y + 2, overlay.width - 2, rows),
                 );
                 for (row, tab) in app
                     .screen
@@ -954,42 +1009,17 @@ impl LayoutSnapshot {
                     .take(rows as usize)
                     .enumerate()
                 {
-                    result.add(
-                        Control::TabMark(tab.id),
-                        Rect::new(overlay.right() - 4, overlay.y + 1 + row as u16, 3, 1),
-                    );
+                    let y = overlay.y + 2 + row as u16;
+                    result.add(Control::TabMark(tab.id), Rect::new(x, y, 3, 1));
                     result.add(
                         Control::TabListRow(tab.id),
-                        Rect::new(
-                            overlay.x + 1,
-                            overlay.y + 1 + row as u16,
-                            overlay.width - 6,
-                            1,
-                        ),
+                        Rect::new(x + 4, y, overlay.width - 6, 1),
                     );
                 }
-                if highlight.is_none() {
-                    result.add(Control::TabListBack, Rect::new(overlay.x + 1, y, 6, 1));
-                } else {
-                    let mut x = overlay.x + 1;
-                    for (index, control) in actions.into_iter().enumerate() {
-                        let row = if wrap && index == 0 { y - 1 } else { y };
-                        if wrap && index == 1 {
-                            x = overlay.x + 1;
-                        }
-                        let width = control.label().width() as u16 + 2;
-                        result.add(control, Rect::new(x, row, width, 1));
-                        x += width + 1;
-                    }
-                    let row = y - 1 - u16::from(wrap);
-                    for (control, start, width) in [
-                        (Control::TabAll, 0, 12),
-                        (Control::TabClear, 13, 7),
-                        (Control::TabMove, 21, 6),
-                    ] {
-                        result.add(control, Rect::new(overlay.x + 1 + start, row, width, 1));
-                    }
+                for (control, area) in buttons {
+                    result.add(control, area);
                 }
+                result.dialog_button_rows = button_rows;
             }
             Some(Modal::Open(dialog)) => {
                 let rows = overlay.height.saturating_sub(5);
@@ -1152,32 +1182,53 @@ impl LayoutSnapshot {
         }
     }
 
-    /// Right-align the visible buttons, adding their targets in display order.
-    fn add_workspace_buttons(&mut self, sessions: bool) {
-        let controls = if sessions {
-            &WORKSPACE_BUTTONS[..]
-        } else {
-            &WORKSPACE_BUTTONS[1..]
-        };
-        let widths = controls
+    /// Right-align the header buttons, adding their targets in display order.
+    ///
+    /// The session button carries the active session's name. It shrinks, down
+    /// to one name cell and an ellipsis, so the tab strip keeps
+    /// `MIN_TAB_STRIP_WIDTH` cells.
+    fn add_workspace_buttons(&mut self, session: Option<&str>) {
+        let mut buttons: Vec<(Control, u16)> = WORKSPACE_BUTTONS[1..]
             .iter()
-            .map(|control| control.label().width() as u16 + 2);
-        let buttons: u16 = widths.clone().sum();
-        let gaps = (controls.len() - 1) as u16;
-        let gap = if buttons + gaps * WORKSPACE_BUTTON_GAP + MIN_TAB_STRIP_WIDTH <= self.area.width
-        {
-            WORKSPACE_BUTTON_GAP
-        } else {
-            1
-        };
+            .map(|&control| (control, control.label().width() as u16 + 2))
+            .collect();
+        if let Some(name) = session {
+            let others = buttons
+                .iter()
+                .map(|(_, width)| width + BUTTON_GAP)
+                .sum::<u16>();
+            let room = self.area.width.saturating_sub(others + MIN_TAB_STRIP_WIDTH);
+            let name = (safe(name).width() as u16).clamp(1, SESSION_LABEL_MAX);
+            buttons.insert(0, (Control::Sessions, (name + 2).min(room).max(4)));
+        }
         let mut right = self.area.right();
         let start = self.targets.len();
-        for (&control, width) in controls.iter().zip(widths).rev() {
-            let x = right - width;
+        for &(control, width) in buttons.iter().rev() {
+            let x = right.saturating_sub(width);
             self.add(control, Rect::new(x, self.area.y, width, 1));
-            right = x.saturating_sub(gap);
+            right = x.saturating_sub(BUTTON_GAP);
         }
         self.targets[start..].reverse();
+    }
+
+    /// Add a dialog's bottom buttons and record how many rows they use.
+    ///
+    /// See [`dialog_buttons`] for the placement. Targets are added in focus
+    /// order: `dismiss` first, then `group` left to right.
+    fn add_dialog_buttons(
+        &mut self,
+        overlay: Rect,
+        dismiss: Option<Control>,
+        group: &[(Control, u16)],
+    ) -> u16 {
+        let inner = Rect::new(overlay.x + 1, overlay.y, overlay.width - 2, overlay.height);
+        let dismiss = dismiss.map(|control| (control, control.label().width() as u16 + 2));
+        let (targets, rows) = dialog_buttons(inner, overlay.bottom() - 2, dismiss, group);
+        for (control, area) in targets {
+            self.add(control, area);
+        }
+        self.dialog_button_rows = rows;
+        rows
     }
 
     /// Allocate a compact first-row strip around the active tab.
@@ -1197,10 +1248,27 @@ impl LayoutSnapshot {
             .position(|t| Some(t.id) == app.screen.tab)
             .unwrap_or_default();
         let width = strip_right - area.x;
-        let count = usize::from(width / MIN_TAB_STRIP_WIDTH)
+        let window = |count: usize| {
+            let start = active.saturating_sub(count - 1).min(tabs.len() - count);
+            (start, &tabs[start..start + count])
+        };
+        // Prefer fewer tabs with whole headings over more clipped ones. Each
+        // heading needs its label, its close target and, between tabs, a divider.
+        let most = usize::from(width / MIN_TAB_STRIP_WIDTH)
             .max(1)
             .min(tabs.len());
-        let start = active.saturating_sub(count - 1).min(tabs.len() - count);
+        let count = (1..=most)
+            .rev()
+            .find(|&count| {
+                let needed: u16 = window(count)
+                    .1
+                    .iter()
+                    .map(|tab| tab_label_width(tab) + 2)
+                    .sum();
+                needed - 1 <= width
+            })
+            .unwrap_or(1);
+        let (start, _) = window(count);
         let mut x = area.x;
         let mut available = width - (count as u16 - 1);
         let visible = &tabs[start..start + count];
@@ -1429,6 +1497,113 @@ fn menu_columns(overlay: Rect) -> (Rect, Rect) {
     )
 }
 
+/// Place a dialog's bottom buttons within `inner`'s columns.
+///
+/// `dismiss` (Back or Cancel) sits at the left edge of the `bottom` row. The
+/// `group` is right-aligned in the given order beside it. A group that does
+/// not fit there moves whole to the row above when it fits on one row.
+/// Otherwise its trailing buttons share the bottom row and the rest wrap
+/// right-aligned onto the rows above. Returns the targets in focus order
+/// (dismiss, then the group in order) and the number of rows used.
+fn dialog_buttons(
+    inner: Rect,
+    bottom: u16,
+    dismiss: Option<(Control, u16)>,
+    group: &[(Control, u16)],
+) -> (Vec<(Control, Rect)>, u16) {
+    // Fill rows from the bottom so the fewest rows are used.
+    let span = |buttons: &[(Control, u16)]| {
+        buttons
+            .iter()
+            .map(|(_, width)| width + BUTTON_GAP)
+            .sum::<u16>()
+            .saturating_sub(BUTTON_GAP)
+    };
+    let beside = inner
+        .width
+        .saturating_sub(dismiss.map_or(0, |(_, width)| width + BUTTON_GAP));
+    let whole_above = dismiss.is_some() && span(group) > beside && span(group) <= inner.width;
+    let mut rows: Vec<Vec<(Control, u16)>> = vec![Vec::new()];
+    if whole_above {
+        rows.push(Vec::new());
+    }
+    let mut capacity = if whole_above { inner.width } else { beside };
+    let mut used = 0;
+    for &(control, width) in group.iter().rev() {
+        let needed = width + if used == 0 { 0 } else { BUTTON_GAP };
+        if used > 0 && used + needed > capacity {
+            rows.push(Vec::new());
+            capacity = inner.width;
+            used = 0;
+        }
+        used += width + if used == 0 { 0 } else { BUTTON_GAP };
+        rows.last_mut()
+            .expect("current row")
+            .insert(0, (control, width));
+    }
+    let mut placed = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let y = bottom.saturating_sub(index as u16);
+        let width: u16 = row.iter().map(|(_, width)| width + BUTTON_GAP).sum();
+        let mut x = inner
+            .right()
+            .saturating_sub(width.saturating_sub(BUTTON_GAP));
+        for &(control, width) in row {
+            placed.push((control, Rect::new(x, y, width, 1)));
+            x += width + BUTTON_GAP;
+        }
+    }
+    // Rows were placed bottom first; report the group in its own order.
+    placed.sort_by_key(|(control, _)| {
+        group
+            .iter()
+            .position(|(candidate, _)| candidate == control)
+            .unwrap_or(usize::MAX)
+    });
+    let mut targets: Vec<_> = dismiss
+        .map(|(control, width)| (control, Rect::new(inner.x, bottom, width, 1)))
+        .into_iter()
+        .collect();
+    targets.extend(placed);
+    (targets, rows.len() as u16)
+}
+
+/// Narrow layouts use a short label for the two long Tabs pane actions.
+fn compact_label(control: Control) -> Option<&'static str> {
+    match control {
+        Control::TabMove => Some("Move"),
+        Control::TabListClose => Some("Close"),
+        _ => None,
+    }
+}
+
+/// Width of a button using its compact label, if it has one.
+fn compact_width(control: Control, width: u16) -> u16 {
+    compact_label(control).map_or(width, |label| label.width() as u16 + 2)
+}
+
+/// Button width for a label: the text plus its two bracket cells.
+fn button(control: Control) -> (Control, u16) {
+    (control, control.label().width() as u16 + 2)
+}
+
+/// Fit `text` into `cells`, replacing its tail with `…` when it is too wide.
+fn fit_cells(text: &str, cells: u16) -> String {
+    let cells = usize::from(cells);
+    if text.width() <= cells {
+        return text.to_owned();
+    }
+    let mut fitted = String::new();
+    for grapheme in text.graphemes(true) {
+        if fitted.width() + grapheme.width() + 1 > cells {
+            break;
+        }
+        fitted.push_str(grapheme);
+    }
+    fitted.push('…');
+    fitted
+}
+
 fn list_start(highlight: usize, rows: u16) -> usize {
     highlight.saturating_sub(rows.saturating_sub(1) as usize)
 }
@@ -1522,26 +1697,6 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }),
             Rect::new(area.x, area.y, button.x - area.x, 1),
         );
-    }
-    if let Some(session) = &app.screen.session
-        && let Some(button) = layout.target_area(Control::Sessions)
-    {
-        let label = safe(&session.label);
-        let used = layout
-            .targets
-            .iter()
-            .filter_map(|target| {
-                matches!(target.control, Control::TabClose(_)).then_some(target.area.right())
-            })
-            .max()
-            .unwrap_or_else(|| area.x + 19);
-        let width = label.width() as u16;
-        if used.saturating_add(width).saturating_add(2) <= button.x {
-            frame.render_widget(
-                Paragraph::new(label),
-                Rect::new(button.x - width - 2, area.y, width, 1),
-            );
-        }
     }
     if app.switching.is_some() {
         frame.render_widget(
@@ -1756,7 +1911,18 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
         if matches!(app.modal, Some(Modal::Tabs(_))) {
-            block = block.title_bottom(format!(" {} marked ", app.marked_tabs.len()));
+            block = block
+                .title_bottom(format!(
+                    " {} of {} marked ",
+                    app.marked_tabs.len(),
+                    app.screen.tabs.len()
+                ))
+                .border_style(Style::default().fg(Color::Cyan));
+        } else if matches!(
+            app.modal,
+            Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
+        ) {
+            block = block.border_style(Style::default().fg(Color::Blue));
         }
         frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
@@ -1773,8 +1939,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     (matches!(app.modal, Some(Modal::SaveConflict(..))) && overlay.width < 48)
                         || (matches!(app.modal, Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
-                        || matches!(&app.modal, Some(Modal::CloseSession(dialog))
-                            if dialog.controls().len() > 2 && overlay.width < 64),
+                        || matches!(app.modal, Some(Modal::CloseSession(_))
+                            if layout.dialog_button_rows > 1),
                 ),
         );
         let text = match &app.modal {
@@ -1843,6 +2009,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         "Close"
                     } else {
                         "Quit"
+                    };
+                    let verb = match &app.tab_close {
+                        Some(batch) if batch.total > 1 && matches!(after, After::Close(_)) => {
+                            format!("{verb} {} of {}", batch.position, batch.total)
+                        }
+                        _ => verb.to_owned(),
                     };
                     let id = after.target().or(app.screen.tab);
                     let label = app.tab_path_hint(id).map_or_else(
@@ -2243,16 +2415,19 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             _ => None,
         };
         if let Some((label, focused)) = row {
-            let mut style = if focused {
+            let style = if focused
+                && matches!(
+                    target.control,
+                    Control::TabListRow(_) | Control::SessionRow(_)
+                ) {
+                HIGHLIGHT_STYLE
+            } else if focused {
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
-            if focused && matches!(target.control, Control::TabListRow(_)) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             continue;
         }
@@ -2289,20 +2464,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             continue;
         }
         let focused = app.focus == Some(target.control);
-        let title = target.control.label();
+        let title = button_label(app, target);
         let label = if focused {
             format!(">{title}<")
         } else {
             format!("[{title}]")
         };
-        let color = match target.control {
-            Control::Tabs | Control::Sessions => Some(Color::Cyan),
-            Control::Menu => Some(Color::Magenta),
-            Control::Quit | Control::TabListClose => Some(Color::Red),
-            Control::TabListSwitch => Some(Color::Green),
-            _ if focused => Some(Color::Cyan),
-            _ => None,
-        };
+        let color = button_color(app, target.control).or(focused.then_some(Color::Cyan));
         let style = button_style(color, focused);
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
@@ -2506,6 +2674,45 @@ fn render_actions(
         Paragraph::new(label),
         Rect::new(overlay.x + 1, overlay.bottom() - 2, overlay.width - 2, 1),
     );
+}
+
+/// Highlighted list rows share one look in Sessions, the chooser and Tabs.
+const HIGHLIGHT_STYLE: Style = Style::new()
+    .fg(Color::Black)
+    .bg(Color::Cyan)
+    .add_modifier(Modifier::BOLD);
+
+/// Text inside a button's brackets, fitted to the button's laid-out width.
+fn button_label(app: &AppState, target: &Target) -> String {
+    let cells = target.area.width.saturating_sub(2);
+    match target.control {
+        Control::Sessions => app.screen.session.as_ref().map_or_else(
+            || target.control.label().to_owned(),
+            |session| fit_cells(&safe(&session.label), cells),
+        ),
+        control => match compact_label(control) {
+            Some(short) if control.label().width() > usize::from(cells) => short.to_owned(),
+            _ => control.label().to_owned(),
+        },
+    }
+}
+
+/// Role colors for buttons; `None` keeps the terminal's default foreground.
+fn button_color(app: &AppState, control: Control) -> Option<Color> {
+    Some(match control {
+        Control::Sessions => Color::Blue,
+        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => Color::Cyan,
+        Control::Menu => Color::Magenta,
+        Control::Quit
+        | Control::SessionClose
+        | Control::TabListClose
+        | Control::CloseDiscardAll
+        | Control::CloseConfirm => Color::Red,
+        Control::SessionNew | Control::MoveHere => Color::Green,
+        Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
+        Control::SessionRename | Control::TabMove => Color::Yellow,
+        _ => return None,
+    })
 }
 
 /// Preserve button meaning and a distinct focus indicator in any terminal palette.
@@ -2927,6 +3134,257 @@ mod tests {
     use super::*;
     use crate::editor::After;
     use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDE: Rect = Rect::new(0, 0, 80, 24);
+    const COMPACT: Rect = Rect::new(0, 0, 40, 8);
+
+    fn session(label: &str) -> crate::editor::shared::SessionRow {
+        crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: label.into(),
+            name: Some(label.into()),
+            default: false,
+        }
+    }
+
+    /// An app attached to `name` with one tab per label, the first one active.
+    fn workspace(name: &str, labels: &[&str]) -> AppState {
+        let mut app = AppState::new();
+        app.screen.session = Some(session(name));
+        app.screen.tabs = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| TabSummary::sample(TabId(index as u64 + 1), label))
+            .collect();
+        app.screen.tab = Some(TabId(1));
+        app
+    }
+
+    fn draw(app: &mut AppState, area: Rect) -> (LayoutSnapshot, ratatui::buffer::Buffer) {
+        let layout = LayoutSnapshot::for_app(area, app, 1);
+        app.sync_layout(&layout);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(frame, app, &layout)).unwrap();
+        (layout, terminal.backend().buffer().clone())
+    }
+
+    fn line(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    /// U1. The session button carries the name, truncates to keep 12 tab-strip
+    /// cells, and the header buttons are separated by inert one-cell gaps.
+    #[test]
+    fn session_button_shows_and_fits_the_session_name() {
+        let long = "Quarterly planning and release notes";
+        for (area, name, label) in [
+            (WIDE, "Session 1", "[Session 1]"),
+            (WIDE, long, "[Quarterly planning …]"),
+            (COMPACT, "Session 1", "[Sess…]"),
+            (COMPACT, "Work", "[Work]"),
+            (COMPACT, long, "[Quar…]"),
+        ] {
+            let mut app = workspace(name, &["a.txt"]);
+            let (layout, buffer) = draw(&mut app, area);
+            let header = line(&buffer, 0);
+            let expected = format!("{label} [Tabs] [Menu] [Quit]");
+            assert!(header.ends_with(&expected), "{name} at {area:?}: {header}");
+            let button = layout.target_area(Control::Sessions).unwrap();
+            assert_eq!(button.width as usize, label.chars().count(), "{header}");
+            assert!(
+                button.x >= MIN_TAB_STRIP_WIDTH,
+                "tab strip keeps 12 cells: {header}"
+            );
+            let mut x = button.x;
+            for control in WORKSPACE_BUTTONS {
+                let area = layout.target_area(control).unwrap();
+                assert_eq!(area.x, x, "{control:?} follows a one-cell gap: {header}");
+                if control != Control::Quit {
+                    assert_eq!(layout.hit(area.right(), 0), None, "gap after {control:?}");
+                }
+                x = area.right() + 1;
+            }
+            assert_eq!(x - 1, area.width, "right-aligned: {header}");
+        }
+    }
+
+    /// U1. Click and keyboard activation of the session button open Sessions.
+    #[test]
+    fn session_button_opens_the_sessions_pane() {
+        use crate::input::Input;
+        for keyboard in [false, true] {
+            let mut app = workspace("Work", &["a.txt"]);
+            let (layout, _) = draw(&mut app, WIDE);
+            let button = layout.target_area(Control::Sessions).unwrap();
+            let intent = if keyboard {
+                app.focus = Some(Control::Sessions);
+                app.input(Input::Command(Command::Activate), &layout)
+            } else {
+                let press = |kind| {
+                    Input::Pointer(crossterm::event::MouseEvent {
+                        kind,
+                        column: button.x + 2,
+                        row: 0,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    })
+                };
+                use crossterm::event::{MouseButton, MouseEventKind};
+                app.input(press(MouseEventKind::Down(MouseButton::Left)), &layout);
+                app.input(press(MouseEventKind::Up(MouseButton::Left)), &layout)
+            };
+            assert!(
+                matches!(
+                    intent,
+                    Some(crate::app::Intent::Editor(
+                        crate::editor::Action::ListSessions(None)
+                    ))
+                ),
+                "keyboard {keyboard}: {intent:?}"
+            );
+            assert!(matches!(app.modal, Some(Modal::Sessions(_))));
+        }
+    }
+
+    /// U2. Header buttons, pane borders and list highlights use the role colors.
+    #[test]
+    fn buttons_borders_and_highlights_use_role_colors() {
+        let mut app = workspace("Work", &["a.txt", "b.txt"]);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        for (control, color) in [
+            (Control::Sessions, Color::Blue),
+            (Control::Tabs, Color::Cyan),
+            (Control::Menu, Color::Magenta),
+            (Control::Quit, Color::Red),
+        ] {
+            let area = layout.target_area(control).unwrap();
+            assert_eq!(buffer[(area.x + 1, 0)].fg, color, "{control:?}");
+        }
+
+        app.modal = Some(Modal::Tabs(Some(TabId(2))));
+        app.marked_tabs.insert(TabId(1));
+        // Keep focus on the list so no button shows the focus color.
+        app.focus = Some(Control::TabList);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        assert_eq!(
+            buffer[(overlay.x, overlay.y)].fg,
+            Color::Cyan,
+            "Tabs border"
+        );
+        for (control, color) in [
+            (Control::TabListSwitch, Some(Color::Cyan)),
+            (Control::TabMove, Some(Color::Yellow)),
+            (Control::TabListClose, Some(Color::Red)),
+            (Control::TabListDetails, None),
+            (Control::TabAll, None),
+            (Control::TabClear, None),
+        ] {
+            let area = layout.target_area(control).unwrap();
+            let cell = &buffer[(area.x + 1, area.y)];
+            assert_eq!(cell.fg, color.unwrap_or(Color::Reset), "{control:?}");
+        }
+        let row = layout.target_area(Control::TabListRow(TabId(2))).unwrap();
+        let cell = &buffer[(row.right() - 1, row.y)];
+        assert_eq!(
+            (cell.bg, cell.fg),
+            (Color::Cyan, Color::Black),
+            "full-width bar"
+        );
+        let other = layout.target_area(Control::TabListRow(TabId(1))).unwrap();
+        assert_eq!(buffer[(other.x + 2, other.y)].bg, Color::Reset);
+        assert!(line(&buffer, overlay.bottom() - 1).contains(" 1 of 2 marked "));
+    }
+
+    /// U4. Tabs puts the selection buttons on top, checkboxes on the left, Back
+    /// at the bottom left and the actions right-aligned, in focus order.
+    #[test]
+    fn tabs_pane_layout_and_focus_order() {
+        let mut app = workspace("Work", &["a.txt", "b.txt", "c.txt"]);
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let (left, right, bottom) = (overlay.x + 1, overlay.right() - 1, overlay.bottom() - 2);
+        assert_eq!(
+            layout.target_area(Control::TabAll),
+            Some(Rect::new(left, overlay.y + 1, 12, 1))
+        );
+        assert!(!layout.contains(Control::TabClear), "nothing marked");
+        assert_eq!(
+            layout.target_area(Control::TabMark(TabId(1))),
+            Some(Rect::new(left, overlay.y + 2, 3, 1))
+        );
+        assert_eq!(
+            layout.target_area(Control::TabListRow(TabId(1))).unwrap().x,
+            left + 4
+        );
+        assert_eq!(
+            layout.target_area(Control::TabListBack),
+            Some(Rect::new(left, bottom, 6, 1))
+        );
+        let actions = "[Details] [Switch] [Move to another Session] [Close Tab(s)]";
+        assert!(
+            line(&buffer, bottom).contains(&format!("{actions}│")),
+            "{}",
+            line(&buffer, bottom)
+        );
+        assert_eq!(
+            layout.target_area(Control::TabListClose).unwrap().right(),
+            right
+        );
+        assert_eq!(layout.list_rows(), overlay.height - 4);
+
+        app.marked_tabs.insert(TabId(2));
+        app.focus = Some(Control::TabList);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert_eq!(
+            layout.target_area(Control::TabClear),
+            Some(Rect::new(left + 13, overlay.y + 1, 17, 1))
+        );
+        assert!(line(&buffer, overlay.y + 1).contains("[Select All] [Clear Selection]"));
+        let order = [
+            Control::TabAll,
+            Control::TabClear,
+            Control::TabList,
+            Control::TabListBack,
+            Control::TabListDetails,
+            Control::TabListSwitch,
+            Control::TabMove,
+            Control::TabListClose,
+        ];
+        for pair in order.windows(2) {
+            assert_eq!(
+                layout.next(Some(pair[0]), false),
+                Some(pair[1]),
+                "after {:?}",
+                pair[0]
+            );
+        }
+
+        // At 40×8 the actions use compact labels on the row above Back.
+        let (layout, buffer) = draw(&mut app, COMPACT);
+        let overlay = layout.overlay.unwrap();
+        let bottom = overlay.bottom() - 2;
+        assert_eq!(layout.target_area(Control::TabListBack).unwrap().y, bottom);
+        let above = line(&buffer, bottom - 1);
+        assert!(
+            above.contains("│ [Details] [Switch] [Move] [Close]│"),
+            "{above}"
+        );
+        assert_eq!(
+            layout.target_area(Control::TabListClose).unwrap().right(),
+            overlay.right() - 1
+        );
+        assert_eq!(
+            layout.list_rows(),
+            1,
+            "selection row, one list row, two button rows"
+        );
+        assert!(layout.contains(Control::TabListRow(TabId(1))));
+        assert!(layout.contains(Control::TabClear));
+    }
 
     #[test]
     fn document_fields_disappear_in_priority_order() {
