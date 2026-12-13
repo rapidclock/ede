@@ -523,6 +523,21 @@ fn effect(
         intent
     };
     match intent {
+        Intent::Sequence(intents) => {
+            let mut editor = editor;
+            return apply_sequence(intents, |intent| {
+                let rejections = app.editor_rejections;
+                Ok(
+                    if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                        Applied::Quit
+                    } else if app.editor_rejections != rejections {
+                        Applied::Rejected
+                    } else {
+                        Applied::Continue
+                    },
+                )
+            });
+        }
         Intent::Quit => {
             if let Some(editor) = editor {
                 if editor.submit(Action::FinishQuit) {
@@ -631,7 +646,14 @@ fn effect(
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
                 };
+                let tab_switch = matches!(
+                    action,
+                    Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
+                );
                 if editor.submit(action) {
+                    if tab_switch {
+                        app.tab_switch_submitted(editor.sequence());
+                    }
                     if find {
                         app.expect_find_focus(editor.sequence());
                     }
@@ -653,6 +675,7 @@ fn effect(
                     if let Some(request) = search_page {
                         app.search_page_rejected(request);
                     }
+                    app.editor_rejections = app.editor_rejections.wrapping_add(1);
                     let message = "Busy: input rejected; retry when ready";
                     // Keep rejection visible even when a pending worker immediately
                     // replaces the status row with its next ordinary completion.
@@ -666,6 +689,35 @@ fn effect(
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+/// How one step of an [`Intent::Sequence`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Applied {
+    Continue,
+    /// The step ended the run.
+    Quit,
+    /// The editor refused the step; later steps depend on it and are dropped.
+    Rejected,
+}
+
+/// Apply a sequence in order, stopping at the first step that quits or is rejected.
+///
+/// Later steps of a sequence assume the earlier ones took effect, as when a
+/// batch close removes one tab and then guards the next. Returns whether the
+/// run should end.
+fn apply_sequence(
+    intents: Vec<Intent>,
+    mut apply: impl FnMut(Intent) -> io::Result<Applied>,
+) -> io::Result<bool> {
+    for intent in intents {
+        match apply(intent)? {
+            Applied::Continue => {}
+            Applied::Quit => return Ok(true),
+            Applied::Rejected => break,
         }
     }
     Ok(false)
@@ -733,6 +785,109 @@ mod tests {
     use crate::{command::Command, status};
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use std::{cell::Cell, collections::VecDeque};
+
+    /// A sequence stops at the first rejected or quitting step, so a batch
+    /// close never guards the next tab after the previous removal was refused.
+    #[test]
+    fn sequence_stops_at_the_first_rejected_or_quitting_step() {
+        for (outcomes, applied, quit) in [
+            (vec![Applied::Continue, Applied::Continue], 2, false),
+            (vec![Applied::Rejected, Applied::Continue], 1, false),
+            (vec![Applied::Continue, Applied::Rejected], 2, false),
+            (vec![Applied::Quit, Applied::Continue], 1, true),
+        ] {
+            let mut steps = outcomes.into_iter();
+            let mut count = 0;
+            let result = apply_sequence(vec![Intent::DismissSearch, Intent::DismissSearch], |_| {
+                count += 1;
+                Ok(steps.next().unwrap())
+            })
+            .unwrap();
+            assert_eq!((count, result), (applied, quit));
+        }
+    }
+
+    /// A busy editor that refuses a batch's removal never receives the next
+    /// tab's guard, so no guard is expected and the batch is dropped.
+    #[test]
+    fn refused_batch_removal_does_not_guard_the_next_tab() {
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        editor.set_queue_full(true);
+        let batch = Intent::Sequence(vec![
+            Intent::Editor(Action::RemoveTab(crate::editor::TabId(1))),
+            Intent::Editor(Action::Guard(After::Close(crate::editor::TabId(2)))),
+        ]);
+        assert!(!effect(batch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
+        assert!(app.tab_close.is_none());
+        editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// The strip's heading switch is tied to the sequence the editor
+    /// accepted, so its position survives screens sent before the editor
+    /// handles it; any other switch forgets the position.
+    #[test]
+    fn submitted_tab_switches_reach_the_strip() {
+        use crate::editor::TabId;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        app.screen.tabs = [1, 2]
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), "t.txt"))
+            .into();
+        app.pin_strip_switch(TabId(1), TabId(2));
+        let switch = Intent::Editor(Action::Switch(TabId(2)));
+        assert!(!effect(switch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        // A screen sent before the editor handles the switch keeps the strip.
+        let mut screen = app.screen.clone();
+        screen.acknowledged = editor.sequence() - 1;
+        app.update(screen, true);
+        assert_eq!(app.strip_first(), Some(TabId(2)));
+        // Any other switch request forgets it.
+        let cycle = Intent::Editor(Action::CycleTab(true));
+        assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.strip_first(), None);
+        editor.shutdown().unwrap().join().unwrap();
+    }
 
     /// Settings and suspension can overtake a Copy held inside a real storage read.
     #[test]

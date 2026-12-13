@@ -81,12 +81,53 @@ pub(crate) enum Intent {
     Suspend,
     MouseCapture(bool),
     Editor(Action),
-    CancelWork { keep_search: bool },
+    CancelWork {
+        keep_search: bool,
+    },
     Picker(picker::Request),
     CancelPicker,
     CancelGuardedPicker,
     DismissSearch,
     MinimizeSearch,
+    /// Apply several intents in order, stopping at the first that ends the run.
+    Sequence(Vec<Intent>),
+}
+/// Tabs chosen with **Close Tab(s)**, closed one at a time through the
+/// ordinary single-tab guard. Stopping a guard abandons the rest.
+#[derive(Clone, Debug)]
+pub(crate) struct TabCloseBatch {
+    /// Later targets in tab order. Ones that disappear are skipped.
+    remaining: std::collections::VecDeque<TabId>,
+    /// One-based position of the tab being closed now.
+    pub(crate) position: usize,
+    /// Number of tabs the batch started with.
+    pub(crate) total: usize,
+    /// The last target, once its removal was requested. The batch lingers
+    /// until a screen shows the tab gone, so an error from the removal
+    /// still returns to Tabs.
+    pub(crate) removing: Option<TabId>,
+}
+/// Where the user scrolled the tab strip to.
+///
+/// The position applies while `active` is the active tab, and while a switch
+/// requested from the strip is still pending (`from` is active). It is
+/// forgotten when another tab becomes active, when any other switch is
+/// requested, and when the strip's own switch is refused or handled without
+/// landing. So a switch made elsewhere returns the strip to show the new
+/// active tab, and switching back does not restore it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TabStrip {
+    /// The active tab the position belongs to.
+    active: Option<TabId>,
+    /// The active tab when a heading was clicked, until the switch lands.
+    from: Option<TabId>,
+    /// The editor sequence of the heading's switch, once submitted.
+    switch: Option<u64>,
+    /// A heading's switch was requested and not yet submitted, so the next
+    /// submitted switch is the strip's own.
+    requested: bool,
+    /// The first visible tab.
+    first: TabId,
 }
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
@@ -288,6 +329,16 @@ pub(crate) struct AppState {
     conflict_copy: Option<NamedConflict>,
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
+    /// The Tabs pane to reopen when the error that stopped a close started
+    /// from it is dismissed. Set by each error that aborts a guard; cleared
+    /// when the error's own follow-up (Save As, Retry, …) is chosen.
+    error_return: Option<Modal>,
+    /// Remaining work of a Tabs pane Close Tab(s) request.
+    pub(crate) tab_close: Option<TabCloseBatch>,
+    /// The scrolled tab strip position, if any.
+    tab_strip: Option<TabStrip>,
+    /// Counts editor actions refused as busy, so a sequence can stop at one.
+    pub(crate) editor_rejections: u64,
     quit_remaining: Option<VecDeque<(TabId, Arc<str>)>>,
     /// The coordinator's close plan that guarded steps continue.
     close_plan: Option<u64>,
@@ -356,6 +407,10 @@ impl AppState {
             conflict_copy: None,
             guard_focus: None,
             guard_return: None,
+            error_return: None,
+            tab_close: None,
+            tab_strip: None,
+            editor_rejections: 0,
             quit_remaining: None,
             close_plan: None,
             close_progress: None,
@@ -581,6 +636,16 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        self.settle_tab_strip(None);
+        // Once every tab fits, a scroll position means nothing; keeping it
+        // would hide the active tab again after the window narrows.
+        if layout
+            .tab_scroll
+            .is_some_and(|scroll| scroll.last_start == 0)
+            && self.tab_strip.is_some_and(|strip| !strip.requested)
+        {
+            self.tab_strip = None;
+        }
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
@@ -766,14 +831,24 @@ impl AppState {
                 self.capture = None;
             }
         }
+        let acknowledged = screen.acknowledged;
         self.screen = screen;
+        if self.tab_close.as_ref().is_some_and(|batch| {
+            batch
+                .removing
+                .is_some_and(|tab| !self.screen.tabs.iter().any(|t| t.id == tab))
+        }) {
+            self.tab_close = None;
+            self.guard_return = None;
+        }
+        self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
         self.dirty = true;
     }
     /// Consume asynchronous guard/save events without allowing a stale save to close work.
     pub fn event(&mut self, event: Event) -> Option<Intent> {
-        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
+        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
         {
             return None;
         }
@@ -803,6 +878,7 @@ impl AppState {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
                     let had_guard = self.guard_request.is_some();
+                    self.keep_error_return();
                     self.abort_guard();
                     self.guard_return = None;
                     self.help = false;
@@ -821,6 +897,7 @@ impl AppState {
             }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
+                self.keep_error_return();
                 self.abort_guard();
                 self.guard_return = None;
                 self.save_error_tab = Some(tab);
@@ -850,6 +927,22 @@ impl AppState {
                 }
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
+            Event::RemoveFailed(tab, message) => {
+                if self.tab_close.is_some() {
+                    self.guard_return = Some(Modal::Tabs(Some(tab)));
+                }
+                return self.event(Event::Failure(message));
+            }
+            Event::RemoveSkipped(tab) => {
+                if self
+                    .tab_close
+                    .as_ref()
+                    .is_some_and(|batch| batch.removing == Some(tab))
+                {
+                    self.tab_close = None;
+                    self.guard_return = None;
+                }
+            }
             Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some() || d.closing.is_some()) => {
                 if let Some(Modal::Sessions(d)) = &mut self.modal {
                     d.loading = false;
@@ -860,6 +953,7 @@ impl AppState {
             }
             Event::Failure(message) => {
                 let guarded = self.guard_request.is_some();
+                self.keep_error_return();
                 self.abort_guard();
                 self.guard_return = None;
                 self.field_paste = None;
@@ -903,6 +997,7 @@ impl AppState {
                 self.dirty = true;
             }
             Event::Guard(_, after, false) | Event::Proceed(_, after) => return self.proceed(after),
+            Event::CloseSkipped(_, tab) => return self.advance_tab_close(tab, false),
             Event::Uncertain(_, after, job) => {
                 self.guard_busy = false;
                 self.discarding = false;
@@ -940,6 +1035,7 @@ impl AppState {
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
                     let had_guard = self.guard_request.is_some();
+                    self.keep_error_return();
                     self.abort_guard();
                     self.guard_return = None;
                     self.save_error_tab = Some(tab);
@@ -1024,6 +1120,16 @@ impl AppState {
     }
     /// Remember which tab's asynchronous outcome can resolve a guard.
     pub fn expect_guard_for(&mut self, sequence: u64, after: After) {
+        // A batch still waiting on its final removal is over once another
+        // guard starts, so that guard cannot inherit its return to Tabs.
+        if self
+            .tab_close
+            .as_ref()
+            .is_some_and(|batch| batch.removing.is_some())
+        {
+            self.tab_close = None;
+            self.guard_return = None;
+        }
         self.expect_guard(sequence);
         self.guard_after = Some(after);
     }
@@ -1036,12 +1142,44 @@ impl AppState {
             After::Quit => Some(Intent::Quit),
             After::QuitTab(_) => self.next_quit_tab(),
             After::CloseSession(_) => self.close_step(),
-            After::Close(tab) => {
-                self.abort_guard();
-                self.guard_return = None;
-                Some(Intent::Editor(Action::RemoveTab(tab)))
-            }
+            After::Close(tab) => self.advance_tab_close(tab, true),
         }
+    }
+
+    /// Advance an ordered close after removal is authorized or the tab is gone.
+    fn advance_tab_close(&mut self, tab: TabId, authorized: bool) -> Option<Intent> {
+        self.modal = None;
+        self.help = false;
+        self.dirty = true;
+        let batch = self
+            .tab_close
+            .take()
+            .filter(|batch| batch.removing.is_none());
+        self.abort_guard();
+        self.guard_return = None;
+        let remove = authorized.then_some(Intent::Editor(Action::RemoveTab(tab)));
+        let Some(mut batch) = batch else {
+            return remove;
+        };
+        let tabs = &self.screen.tabs;
+        let next = std::iter::from_fn(|| batch.remaining.pop_front())
+            .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
+        let Some(next) = next else {
+            if authorized {
+                batch.removing = Some(tab);
+                self.tab_close = Some(batch);
+                self.guard_return = Some(Modal::Tabs(Some(tab)));
+            }
+            return remove;
+        };
+        batch.position = batch.total - batch.remaining.len();
+        self.tab_close = Some(batch);
+        self.guard_return = Some(Modal::Tabs(Some(next)));
+        let guard = Intent::Editor(Action::Guard(After::Close(next)));
+        Some(match remove {
+            Some(remove) => Intent::Sequence(vec![remove, guard]),
+            None => guard,
+        })
     }
     fn next_quit_tab(&mut self) -> Option<Intent> {
         self.quit_target = self.quit_remaining.as_mut()?.pop_front();
@@ -1064,7 +1202,150 @@ impl AppState {
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
+        self.tab_close = None;
         self.focus = self.guard_focus.take().or(self.focus);
+    }
+
+    /// The first tab of a scrolled strip, while that scroll still applies:
+    /// the active tab is unchanged and the first tab is still open.
+    pub(crate) fn strip_first(&self) -> Option<TabId> {
+        self.tab_strip
+            .filter(|strip| self.screen.tab == strip.active || self.screen.tab == strip.from)
+            .map(|strip| strip.first)
+            .filter(|first| self.screen.tabs.iter().any(|tab| tab.id == *first))
+    }
+
+    /// Forget a strip position whose tab is no longer active, and finish a
+    /// pending heading switch once it lands.
+    ///
+    /// `acknowledged` is the editor's latest handled sequence, given with a
+    /// new screen. A pending switch that the editor never accepted, or has
+    /// handled without landing, is forgotten then.
+    fn settle_tab_strip(&mut self, acknowledged: Option<u64>) {
+        let active = self.screen.tab;
+        match &mut self.tab_strip {
+            // A requested switch reaches the editor before the next screen;
+            // one still requested then was refused.
+            Some(strip) if strip.requested && acknowledged.is_none() => {}
+            Some(strip) if strip.requested => self.tab_strip = None,
+            Some(strip) if strip.active == active => {
+                strip.from = active;
+                strip.switch = None;
+            }
+            Some(strip)
+                if strip.from == active
+                    && acknowledged.is_none_or(|acknowledged| {
+                        strip.switch.is_some_and(|switch| acknowledged < switch)
+                    }) => {}
+            _ => self.tab_strip = None,
+        }
+    }
+
+    /// Set up a heading click's pending switch from `from` to `to`, for
+    /// tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn pin_strip_switch(&mut self, from: TabId, to: TabId) {
+        self.screen.tab = Some(from);
+        self.tab_strip = Some(TabStrip {
+            active: Some(to),
+            from: Some(from),
+            switch: None,
+            requested: true,
+            first: to,
+        });
+    }
+
+    /// Record that the editor accepted a tab switch as `sequence`.
+    ///
+    /// The strip's own pending heading switch keeps its position until the
+    /// editor handles it; any other switch forgets the position at once.
+    pub(crate) fn tab_switch_submitted(&mut self, sequence: u64) {
+        match &mut self.tab_strip {
+            Some(strip) if strip.requested => {
+                strip.requested = false;
+                strip.switch = Some(sequence);
+            }
+            _ => self.tab_strip = None,
+        }
+    }
+
+    /// Shift the tab strip by `step` tabs, within the window the layout allows.
+    ///
+    /// A focused arrow that disappears at either end hands focus to the
+    /// heading beside it, so keyboard users stay in the strip.
+    fn scroll_tab_strip(&mut self, step: isize, layout: &LayoutSnapshot) {
+        let Some(scroll) = layout.tab_scroll else {
+            return;
+        };
+        if scroll.last_start == 0 {
+            return;
+        }
+        let start = scroll
+            .start
+            .saturating_add_signed(step)
+            .min(scroll.last_start);
+        self.pin_tab_strip(start, self.screen.tab);
+        let edge = match self.focus {
+            Some(Control::TabStripPrev) if start == 0 => self.screen.tabs.first(),
+            Some(Control::TabStripNext) if start == scroll.last_start => self.screen.tabs.last(),
+            _ => None,
+        };
+        if let Some(tab) = edge {
+            self.focus = Some(Control::Tab(tab.id));
+        }
+    }
+
+    /// Keep the strip starting at tab index `start` while `active` is active.
+    fn pin_tab_strip(&mut self, start: usize, active: Option<TabId>) {
+        if let Some(tab) = self.screen.tabs.get(start) {
+            self.tab_strip = Some(TabStrip {
+                active,
+                from: self.screen.tab,
+                switch: None,
+                requested: false,
+                first: tab.id,
+            });
+            self.dirty = true;
+        }
+    }
+
+    /// Switch to a heading chosen in the strip without moving the strip.
+    ///
+    /// Nothing is pinned when every tab fits, so a later, narrower window
+    /// still follows the active tab. The switch is always sent, even to the
+    /// tab shown as active, because an earlier switch may still be pending;
+    /// it is marked as the strip's own so it keeps the position.
+    fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
+        if let Some(scroll) = layout.tab_scroll
+            && (scroll.start > 0 || scroll.end < scroll.total)
+        {
+            self.pin_tab_strip(scroll.start, Some(tab));
+            if let Some(strip) = &mut self.tab_strip {
+                strip.requested = true;
+            }
+        }
+        self.tab_change(Action::Switch(tab))
+    }
+
+    /// Remember the Tabs pane a close started from, before an error that
+    /// stops the close replaces it. Any other error forgets an older return.
+    fn keep_error_return(&mut self) {
+        self.error_return = self
+            .tab_close
+            .is_some()
+            .then(|| self.guard_return.clone())
+            .flatten()
+            .filter(|modal| matches!(modal, Modal::Tabs(_)));
+    }
+
+    /// Reopen the Tabs pane after its close stopped at a dismissed error,
+    /// with the stopped tab highlighted and Close Tab(s) focused.
+    fn reopen_after_error(&mut self) {
+        if let Some(modal) = self.error_return.take() {
+            self.modal = Some(modal);
+            self.focus = Some(Control::TabListClose);
+            self.dirty = true;
+        }
     }
 
     fn restore_guard_surface(&mut self) {
@@ -1207,6 +1488,28 @@ impl AppState {
                 {
                     self.toggle_mark(id);
                     return None;
+                }
+                // Space activates a focused workspace control, like Enter.
+                if text == " "
+                    && self.modal.is_none()
+                    && !self.help
+                    && matches!(
+                        self.focus,
+                        Some(
+                            Control::Sessions
+                                | Control::Tabs
+                                | Control::Menu
+                                | Control::Quit
+                                | Control::TabStripPrev
+                                | Control::TabStripNext
+                                | Control::Tab(_)
+                                | Control::TabClose(_)
+                                | Control::WelcomeOpen
+                                | Control::WelcomeNew
+                        )
+                    )
+                {
+                    return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
                     self.edit_field(FieldEdit::Text(text));
@@ -1617,13 +1920,19 @@ impl AppState {
                 self.modal
             {
                 self.modal = None;
-                return self.tab_change(Action::FocusConflictTab(conflict.tab));
+                let intent = self.tab_change(Action::FocusConflictTab(conflict.tab));
+                self.reopen_after_error();
+                return intent;
             }
             let guarded = self.guard_request.is_some();
             let picker = matches!(self.modal, Some(Modal::Open(_)));
             let sessions = matches!(
                 self.modal,
                 Some(Modal::Sessions(_) | Modal::SessionName { .. })
+            );
+            let error = matches!(
+                self.modal,
+                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(_))
             );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
@@ -1637,6 +1946,11 @@ impl AppState {
                     self.restore_guard_surface();
                 } else {
                     self.abort_guard();
+                    if error {
+                        self.reopen_after_error();
+                    } else {
+                        self.error_return = None;
+                    }
                 }
                 self.capture = None;
                 self.dirty = true;
@@ -1816,6 +2130,7 @@ impl AppState {
                 || (matches!(command, Command::Activate | Command::Newline)
                     && self.focus == Some(Control::SaveErrorAs))
             {
+                self.error_return = None;
                 let tab = self.save_error_tab.take().or(self.screen.tab);
                 return self.open_picker(picker::Mode::Save, tab, None);
             } else if matches!(command, Command::Activate | Command::Newline) {
@@ -1824,8 +2139,10 @@ impl AppState {
                 self.focus = Some(Control::Content);
                 self.dirty = true;
                 if retry {
+                    self.error_return = None;
                     return Some(Intent::Editor(Action::Guard(self.persistence_retry)));
                 }
+                self.reopen_after_error();
             }
             return None;
         }
@@ -1839,6 +2156,7 @@ impl AppState {
                 }
                 Command::SaveAs | Command::Activate | Command::Newline => {
                     if command == Command::SaveAs || self.focus == Some(Control::SaveErrorAs) {
+                        self.error_return = None;
                         let intent = self.open_picker(picker::Mode::Save, Some(conflict.tab), None);
                         self.conflict_copy = Some(conflict);
                         return intent;
@@ -1850,7 +2168,14 @@ impl AppState {
                         _ => Action::FocusConflictTab(conflict.tab),
                     };
                     self.modal = None;
-                    return self.tab_change(action);
+                    let keep_editing = matches!(action, Action::FocusConflictTab(_));
+                    let intent = self.tab_change(action);
+                    if keep_editing {
+                        self.reopen_after_error();
+                    } else {
+                        self.error_return = None;
+                    }
+                    return intent;
                 }
                 _ => {}
             }
@@ -1871,6 +2196,7 @@ impl AppState {
                 || (matches!(command, Command::Activate | Command::Newline)
                     && self.focus == Some(Control::SaveErrorAs))
             {
+                self.error_return = None;
                 let tab = self.save_error_tab.take().or(self.screen.tab);
                 return self.open_picker(picker::Mode::Save, tab, None);
             }
@@ -1881,6 +2207,7 @@ impl AppState {
                 self.save_dialog = None;
                 self.focus = Some(Control::Content);
                 self.dirty = true;
+                self.reopen_after_error();
                 return None;
             }
             if matches!(
@@ -2225,7 +2552,15 @@ impl AppState {
                 if self.help || self.focus != Some(Control::Content) =>
             {
                 match self.focus {
-                    Some(Control::Tab(tab)) => self.tab_change(Action::Switch(tab)),
+                    Some(Control::Tab(tab)) => self.strip_switch(tab, layout),
+                    Some(Control::TabStripPrev) => {
+                        self.scroll_tab_strip(-1, layout);
+                        None
+                    }
+                    Some(Control::TabStripNext) => {
+                        self.scroll_tab_strip(1, layout);
+                        None
+                    }
                     Some(Control::TabClose(tab)) => self.close_tab(tab),
                     focus => focus
                         .and_then(Control::command)
@@ -2673,8 +3008,18 @@ impl AppState {
                             }
                         } else if let Control::Tab(tab) = capture.control {
                             if self.guard_request.is_none() {
-                                return self.tab_change(Action::Switch(tab));
+                                return self.strip_switch(tab, layout);
                             }
+                        } else if matches!(
+                            capture.control,
+                            Control::TabStripPrev | Control::TabStripNext
+                        ) {
+                            let step = if capture.control == Control::TabStripPrev {
+                                -1
+                            } else {
+                                1
+                            };
+                            self.scroll_tab_strip(step, layout);
                         } else if let Control::TabClose(tab) = capture.control {
                             if self.guard_request.is_none() {
                                 return self.close_tab(tab);
@@ -2684,6 +3029,21 @@ impl AppState {
                         }
                     }
                 }
+            }
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+                if layout.tab_scroll.is_some_and(|scroll| {
+                    scroll.area.contains((mouse.column, mouse.row).into())
+                }) =>
+            {
+                let earlier = matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                );
+                self.scroll_tab_strip(if earlier { -1 } else { 1 }, layout);
+                return None;
             }
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown

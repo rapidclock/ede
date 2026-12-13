@@ -36,9 +36,11 @@ windows preserve work and show a resize prompt; return to a supported size to
 answer unsaved-change prompts. `--help` and `--version` work without a terminal.
 
 A plain launch opens the `default` session. File arguments, stdin, and
-`--follow` each start a new session. Use **Sessions** to switch, create, or
-rename sessions. An empty session shows **Open File** (Ctrl+O) and
-**New Scratch** (Ctrl+N).
+`--follow` each start a new session. The header button left of **Tabs** shows
+the current session's name; click it to switch, create, rename, or close
+sessions. Long names are shortened there and shown in full in the Sessions
+list. **Back**, Escape, or a click outside closes the Sessions pane. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
+(Ctrl+N).
 
 Start with `--safe-config` to use bundled configuration for the session. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -99,18 +101,35 @@ Resume with the shell's `fg` command.
 New and Open add tabs, and switching restores each tab's caret, selection,
 scrolling, and undo history. Use the Tabs button or **Menu → Tabs → Tabs** to
 switch to or close a tab outside the strip. In the Tabs pane, `>` marks the active
-tab and highlighting follows the selected row. **Details** inspects the selected
-tab without switching. **Close Selected Tab** starts the normal close checks for
-the selected row. **Back** dismisses the pane. **Menu → Tabs → Tab details** opens
-details for the active tab. Dividers separate tabs in the strip, where reverse
+tab and a highlighted bar follows the selected row. **Details** inspects the
+selected tab and **Switch** opens it. **Back** dismisses the pane. **Menu → Tabs →
+Tab details** opens details for the active tab. Dividers separate tabs in the strip, where reverse
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
-In **Tabs**, press Space or click a checkbox to mark a tab. **Select All** and
-**Clear** include rows outside the visible list. Enter or a double-click on a
-label opens that tab. **Move** transfers the marked tabs, or just the highlighted
-tab if none are marked. Choose another session and press Enter, double-click
-its name, or click **Move Here**. Escape, **Back**, and an outside click return
+Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
+all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
+counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
+Dividers mark both sides of every tab heading and separate the strip from
+the header buttons.
+Click an arrow, or turn the mouse wheel over the strip, to scroll it one tab
+at a time without switching tabs. Switching tabs brings the active tab back
+into view.
+
+In **Tabs**, press Space or click the checkbox at the start of a row to mark a
+tab. **Select All** and **Clear Selection** include rows outside the visible
+list. Enter or a double-click on a label opens that tab. **Move to another
+Session** and **Close Tab(s)** act on the marked tabs, or just the highlighted
+tab if none are marked. Narrow windows label them **Move** and **Close**.
+
+**Close Tab(s)** closes its tabs in order with the normal close checks. An
+unsaved tab asks Save / Discard / Cancel and shows progress such as
+`Close 2 of 3`. Cancel stops there: that tab and the later ones stay open and
+marked. If a save fails, dismissing the error returns to **Tabs** with the
+marks intact.
+
+**Move to another Session** transfers its tabs. Choose another session and
+press Enter, double-click its name, or click **Move Here**. Escape, **Back**, and an outside click return
 to the list with your marks intact.
 
 Moved tabs appear at the end of the destination in their original order.
@@ -119,7 +138,8 @@ selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
 comparison, or unresolved work in another window can block the entire move.
 
-To remove a session for good, highlight it in **Sessions** and choose **Close**.
+To remove a session for good, highlight it in **Sessions** and choose **Close Session**
+(**Close** in narrow windows).
 `default` is permanent. The dialog counts the session's scratches, including
 empty ones and those in Recovery, and warns how many other windows will switch
 to `default`. Cancel is selected initially. A session with scratches offers:

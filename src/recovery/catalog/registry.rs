@@ -43,6 +43,14 @@ pub(crate) struct Registry {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Cursor(bool, u64, u64, Id);
 
+#[cfg(test)]
+impl Cursor {
+    /// A page cursor for interface tests that never query the registry.
+    pub(crate) fn sample() -> Self {
+        Self(false, 0, 0, Id::fresh().unwrap())
+    }
+}
+
 /// Mutations are authorized against a freshly opened and verified catalog.
 pub(crate) enum Change {
     Create {

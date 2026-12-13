@@ -584,6 +584,39 @@ impl AppState {
         }
     }
 
+    /// Close the marked tabs, or the highlighted one when none are marked.
+    ///
+    /// Each tab goes through the ordinary close guard in tab order. Cancel
+    /// returns to Tabs with the remaining tabs and their marks intact.
+    fn close_tabs(&mut self, highlight: TabId) -> Option<Intent> {
+        let mut targets: std::collections::VecDeque<_> = self
+            .screen
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| {
+                if self.marked_tabs.is_empty() {
+                    *id == highlight
+                } else {
+                    self.marked_tabs.contains(id)
+                }
+            })
+            .collect();
+        let total = targets.len();
+        let first = targets.pop_front()?;
+        self.modal = None;
+        self.tab_close = Some(super::TabCloseBatch {
+            remaining: targets,
+            position: 1,
+            total,
+            removing: None,
+        });
+        self.guard_return = Some(Modal::Tabs(Some(first)));
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::Guard(After::Close(first))))
+    }
+
     pub(super) fn tab_label_click(
         &mut self,
         id: TabId,
@@ -671,13 +704,16 @@ impl AppState {
                         if target == Control::TabAll {
                             self.marked_tabs
                                 .extend(self.screen.tabs.iter().map(|tab| tab.id));
+                        } else {
+                            // Clear Selection disappears once nothing is marked.
+                            self.focus = Some(Control::TabAll);
                         }
                         self.dirty = true;
                         return None;
                     }
                     Control::TabMove => return self.open_move(id),
                     Control::TabList | Control::TabListSwitch => Action::Switch(id),
-                    Control::TabListClose => Action::Guard(After::Close(id)),
+                    Control::TabListClose => return self.close_tabs(id),
                     Control::TabListDetails => {
                         self.open_tab_details(Some(id), true);
                         return None;
@@ -685,12 +721,6 @@ impl AppState {
                     _ => return None,
                 };
                 self.modal = None;
-                if let Action::Guard(After::Close(id)) = action {
-                    self.guard_return = Some(Modal::Tabs(Some(id)));
-                    self.capture = None;
-                    self.dirty = true;
-                    return Some(Intent::Editor(action));
-                }
                 return self.tab_change(action);
             }
             _ => {}
@@ -750,6 +780,458 @@ impl AppState {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    /// Three clean tabs with the first one highlighted in Tabs.
+    fn tabs_app() -> (AppState, LayoutSnapshot) {
+        let mut app = AppState::new();
+        app.screen.tabs = (1..=3)
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.txt")))
+            .collect();
+        app.screen.tab = Some(TabId(1));
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.sync_layout(&layout);
+        (app, layout)
+    }
+
+    fn press_close(app: &mut AppState, layout: &LayoutSnapshot) -> Option<Intent> {
+        app.focus = Some(Control::TabListClose);
+        app.command(Command::Activate, layout)
+    }
+
+    /// U5. Close Tab(s) closes the marked tabs in order through the normal
+    /// guard. Cancel stops the batch and returns to Tabs with later marks kept.
+    #[test]
+    fn close_tabs_runs_the_marked_batch_and_stops_on_cancel() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(3), TabId(1), TabId(2)]);
+        let Some(Intent::Editor(Action::Guard(After::Close(first)))) =
+            press_close(&mut app, &layout)
+        else {
+            panic!("the first marked tab is guarded");
+        };
+        assert_eq!(first, TabId(1));
+        app.expect_guard_for(10, After::Close(first));
+        let Some(Intent::Sequence(steps)) = app.event(Event::Proceed(10, After::Close(first)))
+        else {
+            panic!("a clean tab closes and the next one is guarded");
+        };
+        assert!(matches!(
+            steps.as_slice(),
+            [
+                Intent::Editor(Action::RemoveTab(TabId(1))),
+                Intent::Editor(Action::Guard(After::Close(TabId(2)))),
+            ]
+        ));
+        let batch = app.tab_close.as_ref().unwrap();
+        assert_eq!((batch.position, batch.total), (2, 3));
+
+        // The second tab has unsaved edits: the normal prompt shows progress.
+        app.screen.tabs = app.screen.tabs[1..].into();
+        app.expect_guard_for(11, After::Close(TabId(2)));
+        assert!(
+            app.event(Event::Guard(11, After::Close(TabId(2)), true))
+                .is_none()
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm(After::Close(TabId(2)), None))
+        ));
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Close 2 of 3 — t2.txt"), "{screen}");
+
+        app.focus = Some(Control::ConfirmCancel);
+        app.command(Command::Activate, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(2))))));
+        assert!(app.tab_close.is_none(), "Cancel abandons the rest");
+        assert!(app.marked_tabs.contains(&TabId(2)) && app.marked_tabs.contains(&TabId(3)));
+    }
+
+    /// U5. Discard continues the batch, a vanished target is skipped, and the
+    /// last close ends it. With no marks only the highlighted tab closes.
+    #[test]
+    fn close_tabs_skips_vanished_targets_and_defaults_to_the_highlight() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2), TabId(3)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(20, After::Close(TabId(1)));
+        // A peer moved t2 away while t1 was being closed.
+        app.screen.tabs = [app.screen.tabs[0].clone(), app.screen.tabs[2].clone()].into();
+        let Some(Intent::Sequence(steps)) = app.event(Event::Proceed(20, After::Close(TabId(1))))
+        else {
+            panic!("the batch continues");
+        };
+        assert!(matches!(
+            steps.as_slice(),
+            [_, Intent::Editor(Action::Guard(After::Close(TabId(3))))]
+        ));
+        assert_eq!(app.tab_close.as_ref().unwrap().position, 3);
+        // Discarding the last one finishes: only the removal remains.
+        app.expect_guard_for(21, After::Close(TabId(3)));
+        assert!(matches!(
+            app.event(Event::Proceed(21, After::Close(TabId(3)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(3))))
+        ));
+        // The batch waits only for its final removal to land.
+        let batch = app.tab_close.as_ref().unwrap();
+        assert_eq!(batch.removing, Some(TabId(3)));
+        let mut screen = app.screen.clone();
+        screen.tabs = screen.tabs[..1].into();
+        app.update(screen, false);
+        assert!(app.tab_close.is_none());
+
+        let (mut app, layout) = tabs_app();
+        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
+            *highlight = Some(TabId(2));
+        }
+        assert!(matches!(
+            press_close(&mut app, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(30, After::Close(TabId(2)));
+        assert!(matches!(
+            app.event(Event::Proceed(30, After::Close(TabId(2)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(2))))
+        ));
+    }
+
+    /// U5. Escape at a batch prompt stops the batch like Cancel, and a live
+    /// stream's confirmation also shows the batch progress.
+    #[test]
+    fn close_tabs_escape_stops_and_stream_prompt_shows_progress() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(40, After::Close(TabId(1)));
+        assert!(
+            app.event(Event::StreamGuard(
+                40,
+                After::Close(TabId(1)),
+                "Discard the live stream?".into()
+            ))
+            .is_none()
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Close 1 of 2"), "{screen}");
+        assert!(screen.contains("Discard the live stream?"), "{screen}");
+        app.command(Command::Cancel, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+        assert!(app.tab_close.is_none());
+        assert!(app.marked_tabs.contains(&TabId(1)) && app.marked_tabs.contains(&TabId(2)));
+    }
+
+    /// Assert the Tabs pane is back with `tab` highlighted, Close focused and
+    /// the marks kept.
+    fn assert_back_in_tabs(app: &AppState, tab: TabId, marks: &[TabId]) {
+        assert!(
+            matches!(app.modal, Some(Modal::Tabs(Some(id))) if id == tab),
+            "{:?}",
+            app.modal
+        );
+        assert_eq!(app.focus, Some(Control::TabListClose));
+        assert!(marks.iter().all(|id| app.marked_tabs.contains(id)));
+        assert!(app.tab_close.is_none());
+    }
+
+    /// Start a two-tab batch and fail the first tab's guarded save.
+    fn failed_batch_save() -> (AppState, LayoutSnapshot) {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(50, After::Close(TabId(1)));
+        app.event(Event::Guard(50, After::Close(TabId(1)), true));
+        assert!(matches!(
+            app.event(Event::Saved(
+                TabId(1),
+                crate::editor::SaveResult::Failed,
+                "disk full".into()
+            )),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::SaveError(_))));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+        app.sync_layout(&layout);
+        (app, layout)
+    }
+
+    /// U5. Dismissing a save error that stopped a batch, by Escape or its
+    /// Cancel button, returns to Tabs with the stopped tab highlighted.
+    #[test]
+    fn dismissing_a_close_error_returns_to_tabs() {
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+
+        let (mut app, layout) = failed_batch_save();
+        app.focus = Some(Control::PathCancel);
+        app.command(Command::Activate, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+
+        // Save As continues the error's own flow and does not reopen Tabs.
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::SaveAs, &layout);
+        assert!(matches!(app.modal, Some(Modal::Open(_))));
+        app.command(Command::Cancel, &layout);
+        assert!(!matches!(app.modal, Some(Modal::Tabs(_))));
+
+        // A single close from Tabs returns the same way.
+        let (mut app, layout) = tabs_app();
+        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
+            *highlight = Some(TabId(3));
+        }
+        press_close(&mut app, &layout);
+        app.expect_guard_for(60, After::Close(TabId(3)));
+        app.event(Event::PersistenceFailed(
+            TabId(3),
+            After::Close(TabId(3)),
+            "recovery store unavailable".into(),
+        ));
+        assert!(matches!(app.modal, Some(Modal::PersistenceError(_))));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 3);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::RecoveryErrorCancel);
+        app.command(Command::Activate, &layout);
+        assert_back_in_tabs(&app, TabId(3), &[]);
+
+        // Retry continues the close instead of reopening Tabs.
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 4);
+        app.sync_layout(&layout);
+        assert!(matches!(
+            press_close(&mut app, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(3)))))
+        ));
+        app.expect_guard_for(61, After::Close(TabId(3)));
+        app.event(Event::PersistenceFailed(
+            TabId(3),
+            After::Close(TabId(3)),
+            "recovery store unavailable".into(),
+        ));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 5);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::RecoveryErrorRetry);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(3)))))
+        ));
+        assert!(app.modal.is_none());
+        // A later, unrelated error does not reopen Tabs.
+        app.event(Event::OpenFailed("missing.txt was removed".into()));
+        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// U5. A busy refusal in the middle of a batch is shown as an error, and
+    /// dismissing it returns to Tabs. An error unrelated to a Tabs close
+    /// does not open Tabs.
+    #[test]
+    fn busy_refusal_in_a_batch_returns_to_tabs_and_other_errors_do_not() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(70, After::Close(TabId(1)));
+        app.event(Event::Proceed(70, After::Close(TabId(1))));
+        app.event(Event::Failure(
+            "Busy: input rejected; retry when ready".into(),
+        ));
+        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(2), &[TabId(1), TabId(2)]);
+
+        // Keep Editing on a scratch conflict returns too; Keep Separate
+        // Scratch continues its own flow.
+        for (choice, back) in [
+            (Control::KeepEditing, true),
+            (Control::KeepSeparateScratch, false),
+        ] {
+            let (mut app, layout) = tabs_app();
+            app.marked_tabs.insert(TabId(2));
+            press_close(&mut app, &layout);
+            app.expect_guard_for(80, After::Close(TabId(2)));
+            let conflict = crate::editor::NamedConflict::sample(TabId(2));
+            app.event(Event::ScratchConflict(conflict, "changed on disk".into()));
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            app.focus = Some(choice);
+            app.command(Command::Activate, &layout);
+            assert_eq!(
+                matches!(app.modal, Some(Modal::Tabs(_))),
+                back,
+                "{choice:?}"
+            );
+            if back {
+                assert_back_in_tabs(&app, TabId(2), &[TabId(2)]);
+            }
+        }
+
+        // A named file's save conflict: Keep Editing and Escape return;
+        // Open Saved Version continues its own flow.
+        for (choice, back) in [
+            (Some(Control::KeepEditing), true),
+            (None, true),
+            (Some(Control::OpenSavedVersion), false),
+        ] {
+            let (mut app, layout) = tabs_app();
+            press_close(&mut app, &layout);
+            app.expect_guard_for(90, After::Close(TabId(1)));
+            app.event(Event::Guard(90, After::Close(TabId(1)), true));
+            let conflict = crate::editor::NamedConflict::sample(TabId(1));
+            app.event(Event::Saved(
+                TabId(1),
+                crate::editor::SaveResult::Conflict(conflict),
+                "changed on disk".into(),
+            ));
+            assert!(matches!(app.modal, Some(Modal::SaveConflict(..))));
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            match choice {
+                Some(control) => {
+                    app.focus = Some(control);
+                    app.command(Command::Activate, &layout);
+                }
+                None => {
+                    app.command(Command::Cancel, &layout);
+                }
+            }
+            assert_eq!(
+                matches!(app.modal, Some(Modal::Tabs(_))),
+                back,
+                "{choice:?}"
+            );
+            if back {
+                assert_back_in_tabs(&app, TabId(1), &[]);
+            }
+        }
+
+        let mut app = AppState::new();
+        app.event(Event::Failure("open failed".into()));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none());
+    }
+
+    /// U5. A close started from the workspace while a batch waits on its
+    /// final removal does not inherit the batch's return to Tabs.
+    #[test]
+    fn workspace_close_after_a_batch_does_not_reopen_tabs() {
+        for fail in [false, true] {
+            let (mut app, layout) = tabs_app();
+            app.marked_tabs.insert(TabId(2));
+            press_close(&mut app, &layout);
+            app.expect_guard_for(120, After::Close(TabId(2)));
+            app.event(Event::Proceed(120, After::Close(TabId(2))));
+            // Before the removal shows, the workspace closes tab 3.
+            app.expect_guard_for(121, After::Close(TabId(3)));
+            if fail {
+                app.event(Event::PersistenceFailed(
+                    TabId(3),
+                    After::Close(TabId(3)),
+                    "recovery store unavailable".into(),
+                ));
+            } else {
+                app.event(Event::Guard(121, After::Close(TabId(3)), true));
+            }
+            let layout = LayoutSnapshot::for_app(layout.area, &app, 2);
+            app.sync_layout(&layout);
+            app.command(Command::Cancel, &layout);
+            assert!(
+                !matches!(app.modal, Some(Modal::Tabs(_))),
+                "fail={fail}: {:?}",
+                app.modal
+            );
+        }
+    }
+
+    /// U5. At 40×8 the batch progress and a long stream name share one line,
+    /// so the destructive warning stays fully visible.
+    #[test]
+    fn compact_stream_prompt_keeps_its_warning() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(110, After::Close(TabId(1)));
+        app.event(Event::StreamGuard(
+            110,
+            After::Close(TabId(1)),
+            "build-output-from-the-nightly-pipeline.log\n\
+             Stop capture and discard retained stream history?"
+                .into(),
+        ));
+        let area = Rect::new(0, 0, 40, 8);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &layout))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for words in ["Close 1 of 2", "Stop capture", "discard", "history?"] {
+            assert!(screen.contains(words), "{words}: {screen}");
+        }
+    }
+
+    /// U5. When the last removal fails, dismissing the error still returns
+    /// to Tabs; once the removal lands, a later error does not.
+    #[test]
+    fn failed_final_removal_returns_to_tabs() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.insert(TabId(2));
+        press_close(&mut app, &layout);
+        app.expect_guard_for(100, After::Close(TabId(2)));
+        assert!(matches!(
+            app.event(Event::Proceed(100, After::Close(TabId(2)))),
+            Some(Intent::Editor(Action::RemoveTab(TabId(2))))
+        ));
+        app.event(Event::Failure("recovery checkpoint in progress".into()));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(2), &[TabId(2)]);
+
+        let (mut app, layout) = tabs_app();
+        press_close(&mut app, &layout);
+        app.expect_guard_for(101, After::Close(TabId(1)));
+        app.event(Event::Proceed(101, After::Close(TabId(1))));
+        let mut screen = app.screen.clone();
+        screen.tabs = screen.tabs[1..].into();
+        screen.tab = Some(TabId(2));
+        app.update(screen, false);
+        app.event(Event::Failure("open failed".into()));
+        app.command(Command::Cancel, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
 
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]
@@ -879,5 +1361,40 @@ mod tests {
                 .unwrap()
                 .contains("busy with Save As")
         );
+    }
+    /// A departed tab can return before the next guard. Skipping emits no removal.
+    #[test]
+    fn close_skips_departed_tab_without_a_remove_action() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(10, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::CloseSkipped(10, TabId(1))),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(11, After::Close(TabId(2)));
+        assert!(app.event(Event::CloseSkipped(11, TabId(2))).is_none());
+        assert!(app.tab_close.is_none());
+    }
+
+    /// A failed removal returns to the tab the worker failed to close.
+    #[test]
+    fn batch_removal_failure_highlights_the_failed_tab() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(10, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::Proceed(10, After::Close(TabId(1)))),
+            Some(Intent::Sequence(_))
+        ));
+        app.expect_guard_for(12, After::Close(TabId(2)));
+        app.event(Event::RemoveFailed(
+            TabId(1),
+            "peer checkpoint changed".into(),
+        ));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
     }
 }

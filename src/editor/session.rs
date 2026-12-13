@@ -2,6 +2,7 @@
 
 use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
+use crate::recovery::catalog::registry::TabAuthority;
 mod conflicts;
 use conflicts::Reopen;
 
@@ -58,6 +59,33 @@ pub(crate) struct TabSummary {
     pub stream: Option<super::StreamStatus>,
     /// Zero-based logical line and display column for an inactive tab.
     pub parked_cursor: Option<(u64, u64)>,
+}
+
+#[cfg(test)]
+impl TabSummary {
+    /// A clean, loaded named tab for layout and interaction tests.
+    pub(crate) fn sample(id: TabId, label: &str) -> Self {
+        Self {
+            id,
+            label: Arc::from(label),
+            path_hint: None,
+            modified: false,
+            waiting: false,
+            loading: false,
+            saving: false,
+            queued_save: false,
+            attention: false,
+            scratch: false,
+            retention: "",
+            warning: None,
+            language: None,
+            language_auto: true,
+            line_ending: LineEndingStatus::Hidden,
+            counts: None,
+            stream: None,
+            parked_cursor: None,
+        }
+    }
 }
 
 /// The active or a parked document's editor state. Only the active tab has a layout.
@@ -117,6 +145,7 @@ pub(super) struct SaveIntent {
     pub(super) tab: TabId,
     destination: Option<(Arc<Path>, document::Permit)>,
     copy: Option<NamedConflict>,
+    close_membership: Option<(u64, TabAuthority)>,
 }
 
 pub(super) struct RunningSave {
@@ -1032,7 +1061,7 @@ impl Coordinator {
 
     /// Retain at most one pending intent per tab and reserve Save As immediately.
     pub(super) fn queue_save(&mut self, id: TabId, path: Option<PathBuf>) -> Result<(), Error> {
-        self.queue_save_intent(id, path, None)
+        self.queue_save_intent(id, path, None, None)
     }
 
     pub(super) fn saving_for(&self, id: TabId) -> bool {
@@ -1050,6 +1079,7 @@ impl Coordinator {
         id: TabId,
         path: Option<PathBuf>,
         copy: Option<NamedConflict>,
+        close_membership: Option<(u64, TabAuthority)>,
     ) -> Result<(), Error> {
         let Some(state) = self.state(id) else {
             return Ok(());
@@ -1098,6 +1128,7 @@ impl Coordinator {
             tab: id,
             destination,
             copy,
+            close_membership,
         });
         self.start_next_save()
     }
@@ -1117,7 +1148,25 @@ impl Coordinator {
         let Some(id) = after.target().or(self.tab.screen.tab) else {
             return Ok(());
         };
+        if self.skip_departed_close(after, self.active_sequence) {
+            return Ok(());
+        }
+        // A cancelled close may have left a save queued for an old
+        // membership. It cannot satisfy this guard or suppress its picker.
+        let membership = self.tab_membership(id);
+        self.saves.retain(|save| {
+            save.tab != id
+                || save
+                    .close_membership
+                    .is_none_or(|(_, at)| Some(at) == membership)
+        });
         let Some(state) = self.state(id) else {
+            // A guarded target that is already gone has nothing left to
+            // save here; answer the guard so the close, a batch or a quit
+            // continues, as `check_guard` does for a missing target.
+            if after.target().is_some() {
+                self.event(Event::Proceed(self.active_sequence, after));
+            }
             return Ok(());
         };
         if state.capability == crate::search::Capability::ReadOnly {
@@ -1140,7 +1189,13 @@ impl Coordinator {
             tab: id,
             decision: WaitForSave::Save,
         });
-        let result = self.queue_save(id, path);
+        let close_membership = if matches!(after, After::Close(_)) {
+            self.captured_close_membership(id)
+                .map(|at| (self.active_sequence, at))
+        } else {
+            None
+        };
+        let result = self.queue_save_intent(id, path, None, close_membership);
         if result.is_err() {
             self.waiting_guard = None;
         }
@@ -1153,10 +1208,31 @@ impl Coordinator {
             let Some(intent) = self.saves.pop_front() else {
                 break;
             };
+            if let Some((after, sequence)) = self
+                .waiting_guard
+                .as_ref()
+                .filter(|guard| guard.tab == intent.tab)
+                .map(|guard| (guard.after, guard.sequence))
+                && self.skip_departed_close(after, sequence)
+            {
+                self.waiting_guard = None;
+                continue;
+            }
+            if let Some((sequence, at)) = intent.close_membership
+                && !self.tab_has_membership(intent.tab, at)
+                // A still-pending guard follows this window's own Save As.
+                && !self.waiting_guard.as_ref().is_some_and(|guard| {
+                    guard.sequence == sequence && guard.tab == intent.tab
+                })
+            {
+                self.resume_guard_after_skipped_save(intent.tab)?;
+                continue;
+            }
             let Some(document) = self
                 .state(intent.tab)
                 .and_then(|state| state.screen.document)
             else {
+                self.resume_guard_after_skipped_save(intent.tab)?;
                 continue;
             };
             let target = intent
@@ -1218,6 +1294,20 @@ impl Coordinator {
                         release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
                             |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer a guard even when the queue drained without starting its save.
+    fn resume_guard_after_skipped_save(&mut self, id: TabId) -> Result<(), Error> {
+        if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
+            match guard.decision {
+                WaitForSave::Clean => self.check_guard(guard.after, guard.sequence)?,
+                WaitForSave::Save => self.event(Event::GuardSaveStopped(guard.sequence)),
+                WaitForSave::Discard(acknowledged) => {
+                    self.finish_discard(guard.after, id, guard.sequence, acknowledged);
                 }
             }
         }
@@ -1441,9 +1531,16 @@ impl Coordinator {
 
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
-        self.capture_shared_close(Some(after))?;
         self.waiting_guard = None;
         self.stream_guard = None;
+        if let After::Close(id) = after
+            && !self.close_target_in_scope(id)
+        {
+            self.capture_shared_close(None)?;
+            self.event(Event::CloseSkipped(self.active_sequence, id));
+            return Ok(());
+        }
+        self.capture_shared_close(Some(after))?;
         let streams: Vec<_> = self
             .tabs
             .iter()
@@ -1490,6 +1587,9 @@ impl Coordinator {
     }
 
     fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
+        if self.skip_departed_close(after, sequence) {
+            return Ok(());
+        }
         let id = after.target().or(self.tab.screen.tab);
         let mut dirty = false;
         if let Some(id) = id
@@ -1543,6 +1643,10 @@ impl Coordinator {
     }
 
     pub(super) fn discard(&mut self, after: After, acknowledged: Option<JobId>) {
+        if self.skip_departed_close(after, self.active_sequence) {
+            self.stream_guard = None;
+            return;
+        }
         if self.stream_guard == Some(after) {
             self.stream_guard = None;
             let result = match after {
@@ -1584,6 +1688,9 @@ impl Coordinator {
         sequence: u64,
         acknowledged: Option<JobId>,
     ) {
+        if self.skip_departed_close(after, sequence) {
+            return;
+        }
         if let Some(job) = self
             .state(id)
             .and_then(|state| state.uncertain)
@@ -1613,6 +1720,25 @@ impl Coordinator {
             self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));
         }
+    }
+
+    /// A close belongs to the current session. A parked tab may still be
+    /// loaded after a peer moves it, so its document alone cannot authorize it.
+    pub(super) fn close_target_in_scope(&self, id: TabId) -> bool {
+        let scope = self.session_scope();
+        self.tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.scope == scope)
+    }
+
+    fn skip_departed_close(&mut self, after: After, sequence: u64) -> bool {
+        if let After::Close(id) = after
+            && !self.close_target_present(id)
+        {
+            self.event(Event::CloseSkipped(sequence, id));
+            return true;
+        }
+        false
     }
 
     fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {

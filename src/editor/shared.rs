@@ -473,14 +473,6 @@ impl Coordinator {
     }
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
-        if let Some(After::Close(id)) = after
-            && self
-                .tabs
-                .iter()
-                .any(|tab| tab.id == id && tab.scope != self.session_scope())
-        {
-            return Err(Error::StaleRevision);
-        }
         let authority = if let Some(After::Close(id)) = after
             && let Some(tab) = self
                 .tabs
@@ -505,6 +497,36 @@ impl Coordinator {
             shared.close_guard = authority;
         }
         Ok(())
+    }
+
+    /// Keep pending decisions bound to the source membership, even if the
+    /// window follows the tab to its destination or the tab moves back.
+    pub(super) fn close_target_present(&self, id: TabId) -> bool {
+        self.close_target_in_scope(id)
+            && self
+                .captured_close_membership(id)
+                .is_none_or(|at| self.tab_has_membership(id, at))
+    }
+
+    pub(super) fn captured_close_membership(&self, id: TabId) -> Option<TabAuthority> {
+        self.shared
+            .as_ref()
+            .and_then(|shared| shared.close_guard)
+            .filter(|(tab, _)| *tab == id)
+            .map(|(_, LoadAuthority(at, _))| at)
+    }
+
+    pub(super) fn tab_has_membership(&self, id: TabId, at: TabAuthority) -> bool {
+        self.tab_membership(id) == Some(at)
+    }
+
+    /// Identify the currently loaded shared row independently of any guard.
+    pub(super) fn tab_membership(&self, id: TabId) -> Option<TabAuthority> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
     }
 
     /// Pin a scratch descriptor before sending it to the independent document-open worker.

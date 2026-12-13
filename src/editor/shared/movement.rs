@@ -243,10 +243,11 @@ mod tests {
                 .is_err(),
             "old source cannot edit"
         );
-        assert!(
-            local.action(Action::Guard(After::Close(id))).is_err(),
-            "old source cannot close"
-        );
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        local.action(Action::Guard(After::Close(id))).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, tab)) if tab == id));
+        local.action(Action::RemoveTab(id)).unwrap();
         local.attach_session(Some(sessions[0].id)).unwrap();
         assert_eq!(contents(&mut local), "kept");
     }
@@ -405,6 +406,282 @@ mod tests {
             std::io::read_to_string(f).unwrap(),
             "AC",
             "second move failed to checkpoint newest branch"
+        );
+    }
+    /// A peer move while Save As is open revokes the pending close and save.
+    #[test]
+    fn guarded_close_skips_scratch_moved_during_save_as() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Guard(_, _, true))));
+        local.action(Action::SaveGuard(after, None)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::NeedGuardSaveAs(..))));
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let src = sessions[1].id;
+        let dest = sessions[0].id;
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .unwrap();
+        assert!(
+            local
+                .tabs
+                .iter()
+                .any(|t| t.id == id && t.scope == Some(dest))
+        );
+        let path = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(path.clone())))
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, target)) if target == id));
+        assert!(local.saving.is_none());
+        assert!(!path.exists(), "a skipped close must not save");
+        local.action(Action::Discard(after, None)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, target)) if target == id));
+        local.action(Action::RemoveTab(id)).unwrap();
+        assert!(matches!(
+            peer.snapshot(Some(dest), None).unwrap().unwrap().tabs[0].kind,
+            TabKind::Scratch { .. }
+        ));
+
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
+        local
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .unwrap();
+        local.action(Action::SaveGuard(after, Some(path))).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab)) if tab == id));
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, target)) if target == id));
+        assert!(local.saving.is_none());
+    }
+
+    /// Canceling the close does not let its queued Save As follow a peer move.
+    #[test]
+    fn cancelled_guarded_save_stays_bound_to_its_source() {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let gate = SaveGate::pause_publication();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let named = root.path().join("named");
+        std::fs::write(&named, "named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        let copy = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(copy.clone())))
+            .unwrap();
+        assert!(local.queued_for(id));
+        local.action(Action::CancelGuard).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        gate.release();
+        saved(&mut local);
+        assert!(
+            !copy.exists(),
+            "a queued save must not follow the moved scratch"
+        );
+        assert_eq!(std::fs::read(named).unwrap(), b"edited named");
+        assert!(matches!(
+            peer.snapshot(Some(sessions[0].id), None)
+                .unwrap()
+                .unwrap()
+                .tabs[0]
+                .kind,
+            TabKind::Scratch { .. }
+        ));
+    }
+
+    fn peer_move_scratch(peer: &mut Registry, source: &Session, destination: &Session) {
+        let src = source.id;
+        let dest = destination.id;
+        let row = peer
+            .snapshot(Some(src), None)
+            .unwrap()
+            .unwrap()
+            .tabs
+            .into_iter()
+            .find(|row| matches!(row.kind, TabKind::Scratch { .. }))
+            .unwrap();
+        let TabKind::Scratch { content, .. } = row.kind else {
+            panic!()
+        };
+        let request = Id::fresh().unwrap();
+        transact_request(
+            peer,
+            request,
+            Change::Move(MoveBatch {
+                source: (src, source.membership),
+                destination: (dest, destination.membership),
+                items: vec![MoveItem {
+                    at: TabAuthority::from(&row),
+                    base: Some(content),
+                    checkpoint: None,
+                }],
+            }),
+        )
+        .unwrap();
+        peer.finish_move(request).unwrap();
+    }
+
+    /// An obsolete queued save must not suppress the new guard's picker.
+    #[test]
+    fn retrying_close_after_peer_move_offers_fresh_save_as() {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let gate = SaveGate::pause_publication();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let named = root.path().join("named");
+        std::fs::write(&named, "named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        let copy = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(copy.clone())))
+            .unwrap();
+        assert!(local.queued_for(id));
+        local.action(Action::CancelGuard).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        let sessions = peer.page(None).unwrap();
+        peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        local.active_sequence = 10;
+        local.action(Action::Guard(after)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Guard(10, _, true))));
+        local.active_sequence = 11;
+        local.action(Action::SaveGuard(after, None)).unwrap();
+        gate.release();
+        saved(&mut local);
+        assert!(!copy.exists());
+        assert!(events.try_iter().any(|event| matches!(event, Event::NeedGuardSaveAs(11, target, tab) if target == after && tab == id)));
+    }
+
+    /// Quitting still completes if an obsolete queued save is skipped.
+    #[test]
+    fn quit_guard_rechecks_a_stale_queued_save() {
+        for move_before_guard in [true, false] {
+            quit_after_queued_save_moves(move_before_guard);
+        }
+    }
+
+    fn quit_after_queued_save_moves(move_before_guard: bool) {
+        use crate::editor::tests::{SaveGate, saved};
+
+        let gate = SaveGate::pause_publication();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true).unwrap();
+        local.action(Action::New).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        let named = root.path().join("named");
+        std::fs::write(&named, "named").unwrap();
+        local.open_and_switch(&named).unwrap();
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let after = After::Close(id);
+        local.action(Action::Guard(after)).unwrap();
+        let copy = root.path().join("copy");
+        local
+            .action(Action::SaveGuard(after, Some(copy.clone())))
+            .unwrap();
+        assert!(local.queued_for(id));
+        local.action(Action::CancelGuard).unwrap();
+
+        let mut peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        local.active_sequence = 11;
+        if !move_before_guard {
+            local.action(Action::Guard(After::QuitTab(id))).unwrap();
+            assert!(events.try_recv().is_err(), "quit waits for the queued save");
+        }
+        peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
+        local
+            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .unwrap();
+        if move_before_guard {
+            local.action(Action::Guard(After::QuitTab(id))).unwrap();
+        }
+        gate.release();
+        saved(&mut local);
+        assert!(!copy.exists());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::Guard(11,After::QuitTab(t),false) if t==id)),
+            "quit must receive a reply"
         );
     }
 }

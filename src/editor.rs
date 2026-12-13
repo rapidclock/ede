@@ -219,6 +219,18 @@ pub(crate) struct NamedConflict {
     revision: document::Revision,
 }
 
+#[cfg(test)]
+impl NamedConflict {
+    /// A conflict on `tab` for app-level tests that never reach the editor.
+    pub(crate) fn sample(tab: TabId) -> Self {
+        Self {
+            tab,
+            document: DocumentId(0),
+            revision: document::Revision(0),
+        }
+    }
+}
+
 /// Ordered intent submitted by the terminal shell.
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -407,10 +419,15 @@ pub(crate) enum Event {
     Guard(u64, After, bool),
     QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
+    /// A close target left its original session before the decision completed.
+    CloseSkipped(u64, TabId),
     NeedSaveAs(u64, TabId),
     NeedGuardSaveAs(u64, After, TabId),
     GuardSaveStopped(u64),
     Saved(TabId, SaveResult, String),
+    /// A submitted removal failed while closing this tab.
+    RemoveFailed(TabId, String),
+    RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
     Uncertain(u64, After, JobId),
@@ -697,6 +714,13 @@ impl Editor {
             sequence: 0,
             worker: Some(worker),
         })
+    }
+    /// Fill or empty the admission budget so tests can force a busy rejection.
+    #[cfg(test)]
+    pub(crate) fn set_queue_full(&self, full: bool) {
+        self.used
+            .entries
+            .store(if full { 256 } else { 0 }, Ordering::Release);
     }
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
@@ -1140,6 +1164,10 @@ impl Coordinator {
                     // Move the admitted payload; cloning would retain an extra
                     // uncharged String while the active envelope still owns it.
                     let action = std::mem::replace(&mut envelope.action, Action::ClearSelection);
+                    let removing = match action {
+                        Action::RemoveTab(tab) => Some(tab),
+                        _ => None,
+                    };
                     let result = if envelope.reject_read_only {
                         Err(Error::ReadOnly)
                     } else {
@@ -1154,7 +1182,11 @@ impl Coordinator {
                             error.to_string()
                         };
                         if !matches!(error, Error::Cancelled | Error::ReadOnly) {
-                            self.event(Event::Failure(self.tab.screen.message.clone()));
+                            let message = self.tab.screen.message.clone();
+                            self.event(match removing {
+                                Some(tab) => Event::RemoveFailed(tab, message),
+                                None => Event::Failure(message),
+                            });
                         }
                     }
                     let storage_available = self.poll_background();
@@ -1669,7 +1701,34 @@ impl Coordinator {
         self.layout(true)
     }
     /// Handle one ordered user intention, leaving state intact on a failed edit.
+    ///
+    /// Admitting `Guard`, `Switch`, `CycleTab` or `RemoveTab` advances the
+    /// layout epoch (see [`Editor::submit`]), which cancels a layout still
+    /// queued for the active tab, such as the resize after a pane closes.
+    /// These actions lay the active tab out only when they change it, so
+    /// afterwards a loaded active tab without a view is laid out again rather
+    /// than left blank until the next input.
     fn action(&mut self, action: Action) -> Result<(), Error> {
+        let inner = match &action {
+            Action::ForTab(_, inner) => inner,
+            action => action,
+        };
+        let restore_view = matches!(
+            inner,
+            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+        );
+        self.dispatch(action)?;
+        if restore_view
+            && self.tab.screen.view.is_none()
+            && self.tab.screen.document.is_some()
+            && !self.tab.screen.loading
+        {
+            self.layout(false)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, action: Action) -> Result<(), Error> {
         if let Action::ApplySettings(values, generation) = action {
             self.settings_generation = generation;
             self.default_line_ending = values.default_line_ending();
@@ -1912,11 +1971,12 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
-            Action::RemoveTab(tab) => {
+            Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
                 self.remove_tab(tab)?;
             }
+            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
@@ -2274,7 +2334,7 @@ mod tests {
         *authority.lock().unwrap() = 2;
     }
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
-    fn saved(worker: &mut Coordinator) {
+    pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while worker.saving.is_some() || worker.completed_save.is_some() {
             worker.receive().unwrap();
@@ -2283,6 +2343,47 @@ mod tests {
         }
     }
 
+    /// An absent target must answer its guard when the queued save is reached.
+    #[test]
+    fn guarded_close_skips_tab_removed_while_save_was_queued() {
+        let gate = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::Publish, 1)
+        });
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("first");
+        std::fs::write(&path, "first").unwrap();
+        worker.open_and_switch(&path).unwrap();
+        let first = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Insert("edit".into())).unwrap();
+        worker.action(Action::New).unwrap();
+        worker.action(Action::Insert("scratch".into())).unwrap();
+        let second = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Switch(first)).unwrap();
+        worker.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let (sender, events) = mpsc::sync_channel(16);
+        worker.events = sender;
+        let after = After::Close(second);
+        worker.action(Action::Guard(after)).unwrap();
+        worker
+            .action(Action::SaveGuard(after, Some(root.path().join("copy"))))
+            .unwrap();
+        assert!(worker.queued_for(second));
+        worker.remove_tab(second).unwrap();
+        gate.release();
+        saved(&mut worker);
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::CloseSkipped(_, tab) if tab == second)),
+            "vanished target should answer the guard"
+        );
+    }
     /// A close's Save decision must survive acknowledgement of an older revision.
     #[test]
     fn guarded_save_waits_for_newer_queued_revision() {
@@ -2635,7 +2736,7 @@ mod tests {
     }
     /// Block publication or directory sync until the test has issued cancellation.
     #[derive(Debug)]
-    struct SaveGate {
+    pub(super) struct SaveGate {
         point: document::IoPoint,
         state: Mutex<(usize, bool)>,
         wake: std::sync::Condvar,
@@ -2644,6 +2745,14 @@ mod tests {
     }
 
     impl SaveGate {
+        /// Pause a successful save at publication until the test releases it.
+        pub(super) fn pause_publication() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::Publish, 1)
+            })
+        }
+
         fn new(point: document::IoPoint, block_on: usize) -> Self {
             Self {
                 point,
@@ -2654,7 +2763,7 @@ mod tests {
             }
         }
 
-        fn wait_until_blocked(&self) {
+        pub(super) fn wait_until_blocked(&self) {
             let (state, _) = self
                 .wake
                 .wait_timeout_while(
@@ -2666,7 +2775,7 @@ mod tests {
             assert_eq!(state.0, self.block_on);
         }
 
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.state.lock().unwrap().1 = true;
             self.wake.notify_all();
         }
@@ -3318,6 +3427,28 @@ mod tests {
             Ok(Event::Guard(3, After::Quit, false))
         ));
     }
+    /// Saving a guarded target that has already gone (closed or moved by a
+    /// peer) has nothing to save, so the close or quit proceeds instead of
+    /// waiting for a save that never starts.
+    #[test]
+    fn save_guard_for_a_vanished_tab_proceeds() {
+        let mut worker = coordinator(OpenOptions::default());
+        let (sender, events) = mpsc::sync_channel(16);
+        worker.events = sender;
+        worker.active_sequence = 5;
+        let gone = TabId(999);
+        worker
+            .action(Action::SaveGuard(After::Close(gone), None))
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(5, id)) if id == gone));
+        for after in [After::QuitTab(gone), After::CloseSession(gone)] {
+            worker.action(Action::SaveGuard(after, None)).unwrap();
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Proceed(5, answered)) if answered == after),
+                "{after:?} is answered"
+            );
+        }
+    }
     /// Reversing at EOF must move up even when preceding layouts were skipped.
     #[test]
     fn vertical_scroll_clamps_before_superseded_layout() {
@@ -3819,6 +3950,82 @@ mod ordering_tests {
         worker.action(new.action.clone()).unwrap();
         assert_ne!(worker.tab.screen.document, original);
     }
+    /// A coordinator sharing `editor`'s cancellation state, as the worker does.
+    fn view_worker(editor: &Editor) -> Coordinator {
+        let (events, _) = mpsc::sync_channel(64);
+        let (_, receiver) = mpsc::sync_channel(256);
+        let mut worker = Coordinator::new(
+            StorageService::new(OpenOptions::default()).unwrap(),
+            receiver,
+            events,
+            Arc::new(Mutex::new(None)),
+            editor.stop.clone(),
+            editor.activity.clone(),
+            editor.view_cancel.clone(),
+        );
+        worker.begin();
+        worker
+    }
+
+    /// Run every admitted action in order, as the worker loop does.
+    fn run_admitted(worker: &mut Coordinator, inbox: &Receiver<Envelope>) {
+        while let Ok(envelope) = inbox.try_recv() {
+            worker.begin_envelope(&envelope);
+            worker.action(envelope.action.clone()).unwrap();
+        }
+    }
+
+    /// An action admitted after a resize cancels the resize's layout. When the
+    /// action leaves the active tab unchanged, the tab is laid out again rather
+    /// than left without a view (blank until the next input).
+    #[test]
+    fn actions_after_a_resize_keep_the_active_view() {
+        type Case = fn(&[TabId]) -> Vec<Action>;
+        let cases: [(&str, usize, Case); 6] = [
+            ("remove an inactive tab", 2, |ids| {
+                vec![Action::RemoveTab(ids[1])]
+            }),
+            ("remove, then guard the next batch target", 3, |ids| {
+                vec![
+                    Action::RemoveTab(ids[1]),
+                    Action::Guard(After::Close(ids[2])),
+                ]
+            }),
+            ("switch to the active tab", 2, |ids| {
+                vec![Action::Switch(ids[0])]
+            }),
+            ("cycle a single tab", 1, |_| vec![Action::CycleTab(false)]),
+            ("guard, then cancel", 2, |ids| {
+                vec![Action::Guard(After::Close(ids[1])), Action::CancelGuard]
+            }),
+            ("remove a missing tab", 1, |_| {
+                vec![Action::RemoveTab(TabId(999))]
+            }),
+        ];
+        for (name, tabs, actions) in cases {
+            let (mut editor, inbox) = bridge();
+            let mut worker = view_worker(&editor);
+            for _ in 0..tabs {
+                worker.add_new().unwrap();
+            }
+            let ids: Vec<_> = worker.tabs.iter().map(|tab| tab.id).collect();
+            worker.action(Action::Switch(ids[0])).unwrap();
+            assert!(editor.submit(Action::Size {
+                width: 40,
+                height: 6,
+                generation: 5,
+                search_cover: 0,
+            }));
+            for action in actions(&ids) {
+                assert!(editor.submit(action), "{name}: admitted");
+            }
+            run_admitted(&mut worker, &inbox);
+            assert_eq!(worker.tab.screen.tab, Some(ids[0]), "{name}: active tab");
+            let view = worker.tab.screen.view.as_ref();
+            assert_eq!(view.map(|view| view.generation), Some(5), "{name}: view");
+        }
+    }
+
     /// A later resize preserves ordered navigation, while a guard cancels a not-yet-started seek.
     #[test]
     fn view_generations_cancel_future_reads_without_losing_navigation() {
