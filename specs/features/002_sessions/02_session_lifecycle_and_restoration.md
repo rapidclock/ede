@@ -361,3 +361,23 @@ The next step is to connect a profile worker and the coordinator with stable
 tab IDs and revisions, then add restart and terminal checks through the normal
 entry points. Native macOS and Ubuntu acceptance is pending. Finalize
 `0.2.0-stage2` only after full stage review and explicit approval.
+
+### Closing note — final feature review
+
+This record describes the Stage 2 draft. [PR #30](https://github.com/rapidclock/ede/pull/30)
+merged it into `feat/sessions` at `ea00a10` with version
+`0.2.0-stage2.dev.1`, not the `0.2.0-stage2` in the
+[stage table](overview.md#stages). With the user's approval, the remaining
+runtime work moved to Stage 3, and no separate Stage 2 finalization was made.
+The pending items above were completed and verified later:
+
+| Check | Pending item | Where it was verified |
+| --- | --- | --- |
+| L1 | Sessions pane and its input paths | [Stage 3 C1](03_shared_sessions_and_save_conflicts.md#validation-record) terminal test for creating and renaming from the compact pane; live [S1](06_integrated_live_acceptance.md#final-live-acceptance--2026-12-13) on macOS and Ubuntu. |
+| L2 | CLI routing and stream admission | Live [S2](06_integrated_live_acceptance.md#final-live-acceptance--2026-12-13): plain launch, file arguments, redirected input, a live pipe to EOF, and Follow. |
+| L3 | Full text validation during attachment | Live S2 migrated the pristine 0.1.8 profile on both platforms and matched all 75 scratch payloads byte for byte, including the overflow in Recovery. |
+| L4 | Attachment, switching and parking, guarded Quit, relaunch | Stage 3 C1 two-process tests (parked edits, independent Quit, relaunch); live S1–S3. |
+| L5 | Membership and claim transactions, scratch pinning, save reservations | Stage 3 C2 and C3 gated tests and guard mutations; the Stage 4 and Stage 5 move and close tests that pin scratches (`move_all_is_atomic_and_preserves_order_and_recovery`, `move_tabs_checkpoints_new_branch_after_compaction`). |
+
+Native macOS and Ubuntu acceptance for the whole feature is recorded in
+[Stage 6](06_integrated_live_acceptance.md#validation-record).

@@ -2,8 +2,10 @@
 
 Overview approved for `0.2.0`. Stage specifications include the implementation
 design and acceptance criteria. Branch
-`feat/sessions`, based on `main` at `f94760d` (`0.1.8`). Implementation requires
-separate authorization.
+`feat/sessions`, based on `main` at `f94760d` (`0.1.8`). All six stages are
+merged into `feat/sessions`. After the final feature review, the user approved
+finalizing the feature as `0.2.0` for merge into `main`
+([PR #35](https://github.com/rapidclock/ede/pull/35)).
 
 ## Requirements
 
@@ -382,3 +384,41 @@ feature is implemented.
 - Stage 6 live acceptance S1–S7 passed on macOS Terminal and Ubuntu 26.10
   Ptyxis in UTM on 2026-12-13, and the stage was finalized as `0.2.0-stage6`.
   See the [06 results](06_integrated_live_acceptance.md#validation-record).
+
+#### Final feature review
+
+An independent review under [REVIEW.md](../../../REVIEW.md) covered the
+integrated diff `f94760d...ac9345f` (`0.2.0-stage6`). Its findings:
+
+- **Fixed:** Quit never finished in a window that had parked a session
+  another window then closed. Publishing the parked focus failed with
+  `Session no longer exists` on every poll. The window also kept that
+  session's tabs loaded. Background observations now report parked sessions
+  that no longer exist. The window drops their focus entries and unclaimed
+  tabs, and a row Move All carried elsewhere follows its new session. Quit
+  skips a parked session once the catalog confirms it is gone. Regressions
+  `quit_skips_a_parked_session_closed_after_the_last_observation`,
+  `a_parked_session_closed_elsewhere_releases_its_tabs` and
+  `a_parked_scratch_moved_elsewhere_follows_its_row` failed before the fix
+  and pass after it. In an isolated copy, disabling the Quit skip, the
+  release on observation, or the rebinding of moved rows each failed its
+  intended assertion.
+- **Fixed:** the README now documents the named-file save conflict actions
+  and no longer uses "session" for a single run or window, nor does `--help`.
+- **Fixed:** the [Stage 2 record](02_session_lifecycle_and_restoration.md#closing-note--final-feature-review)
+  now maps its pending draft items to the later evidence.
+- **Not changed, by design:** each file, stdin or `--follow` launch creates
+  a session that persists until closed, as the requirements specify.
+
+On Linux x86_64 with Rust 1.100.0, `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`
+passed on the fix (545 passed, 18 ignored). The ignored 0.1.8 executable
+test passed against an unmodified build of `f94760d`, and the ignored X11
+clipboard test passed under Xvfb. Three ignored tmux 3.4 tests fail in
+that container on `main` as well, so they are environmental.
+
+The user approved finalizing the feature. `Cargo.toml`, the `ede` entry in
+`Cargo.lock` and `ede --version` report `0.2.0`, against `0.1.8` on `main`.
+The fix touches observation polling and Quit, which S1–S3 exercised natively
+on the Stage 6 build. S1–S7 were not rerun natively on the fixed build; the
+automated checks above cover the change.
