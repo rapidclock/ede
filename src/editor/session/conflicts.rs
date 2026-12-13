@@ -66,7 +66,7 @@ impl Coordinator {
         } else {
             self.conflict_path(conflict)?;
         }
-        self.queue_save_intent(conflict.tab, Some(destination), Some(conflict))
+        self.queue_save_intent(conflict.tab, Some(destination), Some(conflict), None)
     }
 
     pub(super) fn finish_conflict_copy(&mut self, conflict: NamedConflict, path: &Path) -> String {

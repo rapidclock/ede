@@ -1362,4 +1362,39 @@ mod tests {
                 .contains("busy with Save As")
         );
     }
+    /// A departed tab can return before the next guard. Skipping emits no removal.
+    #[test]
+    fn close_skips_departed_tab_without_a_remove_action() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(10, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::CloseSkipped(10, TabId(1))),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(11, After::Close(TabId(2)));
+        assert!(app.event(Event::CloseSkipped(11, TabId(2))).is_none());
+        assert!(app.tab_close.is_none());
+    }
+
+    /// A failed removal returns to the tab the worker failed to close.
+    #[test]
+    fn batch_removal_failure_highlights_the_failed_tab() {
+        let (mut app, layout) = tabs_app();
+        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        press_close(&mut app, &layout);
+        app.expect_guard_for(10, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::Proceed(10, After::Close(TabId(1)))),
+            Some(Intent::Sequence(_))
+        ));
+        app.expect_guard_for(12, After::Close(TabId(2)));
+        app.event(Event::RemoveFailed(
+            TabId(1),
+            "peer checkpoint changed".into(),
+        ));
+        app.command(Command::Cancel, &layout);
+        assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+    }
 }

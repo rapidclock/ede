@@ -708,3 +708,15 @@ passed, 0 failed, 17 ignored). The review also noted the same race in
 `cancel_quit_preserves_tabs_after_earlier_discard_choice`, a test unchanged
 since `main`. It types after F8 once the strip shows `second.txt`, which can
 still be a loading preview. That is left as a separate follow-up.
+
+
+### Peer move during a guarded tab close
+
+Independent review reproduced a failure of R4 on `b00ba0d`. Open a scratch
+close prompt, choose Save, then move the scratch to another session from a
+peer before confirming Save As. After the source window observes the move,
+the pending save can promote the destination scratch and the old close can
+remove it. The close must advance without creating a file, discarding the
+scratch, or removing it from the destination. The same rule applies if the
+peer moves the scratch before the source presses Discard or before the final
+removal runs. Validation pending.

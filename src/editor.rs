@@ -419,10 +419,15 @@ pub(crate) enum Event {
     Guard(u64, After, bool),
     QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
+    /// A close target left its original session before the decision completed.
+    CloseSkipped(u64, TabId),
     NeedSaveAs(u64, TabId),
     NeedGuardSaveAs(u64, After, TabId),
     GuardSaveStopped(u64),
     Saved(TabId, SaveResult, String),
+    /// A submitted removal failed while closing this tab.
+    RemoveFailed(TabId, String),
+    RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
     Uncertain(u64, After, JobId),
@@ -1159,6 +1164,10 @@ impl Coordinator {
                     // Move the admitted payload; cloning would retain an extra
                     // uncharged String while the active envelope still owns it.
                     let action = std::mem::replace(&mut envelope.action, Action::ClearSelection);
+                    let removing = match action {
+                        Action::RemoveTab(tab) => Some(tab),
+                        _ => None,
+                    };
                     let result = if envelope.reject_read_only {
                         Err(Error::ReadOnly)
                     } else {
@@ -1173,7 +1182,11 @@ impl Coordinator {
                             error.to_string()
                         };
                         if !matches!(error, Error::Cancelled | Error::ReadOnly) {
-                            self.event(Event::Failure(self.tab.screen.message.clone()));
+                            let message = self.tab.screen.message.clone();
+                            self.event(match removing {
+                                Some(tab) => Event::RemoveFailed(tab, message),
+                                None => Event::Failure(message),
+                            });
                         }
                     }
                     let storage_available = self.poll_background();
@@ -1958,11 +1971,12 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
-            Action::RemoveTab(tab) => {
+            Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
                 self.remove_tab(tab)?;
             }
+            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
@@ -2320,7 +2334,7 @@ mod tests {
         *authority.lock().unwrap() = 2;
     }
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
-    fn saved(worker: &mut Coordinator) {
+    pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while worker.saving.is_some() || worker.completed_save.is_some() {
             worker.receive().unwrap();
@@ -2329,6 +2343,47 @@ mod tests {
         }
     }
 
+    /// An absent target must answer its guard when the queued save is reached.
+    #[test]
+    fn guarded_close_skips_tab_removed_while_save_was_queued() {
+        let gate = Arc::new(SaveGate {
+            fail: false,
+            ..SaveGate::new(document::IoPoint::Publish, 1)
+        });
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("first");
+        std::fs::write(&path, "first").unwrap();
+        worker.open_and_switch(&path).unwrap();
+        let first = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Insert("edit".into())).unwrap();
+        worker.action(Action::New).unwrap();
+        worker.action(Action::Insert("scratch".into())).unwrap();
+        let second = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Switch(first)).unwrap();
+        worker.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let (sender, events) = mpsc::sync_channel(16);
+        worker.events = sender;
+        let after = After::Close(second);
+        worker.action(Action::Guard(after)).unwrap();
+        worker
+            .action(Action::SaveGuard(after, Some(root.path().join("copy"))))
+            .unwrap();
+        assert!(worker.queued_for(second));
+        worker.remove_tab(second).unwrap();
+        gate.release();
+        saved(&mut worker);
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::CloseSkipped(_, tab) if tab == second)),
+            "vanished target should answer the guard"
+        );
+    }
     /// A close's Save decision must survive acknowledgement of an older revision.
     #[test]
     fn guarded_save_waits_for_newer_queued_revision() {
@@ -2681,7 +2736,7 @@ mod tests {
     }
     /// Block publication or directory sync until the test has issued cancellation.
     #[derive(Debug)]
-    struct SaveGate {
+    pub(super) struct SaveGate {
         point: document::IoPoint,
         state: Mutex<(usize, bool)>,
         wake: std::sync::Condvar,
@@ -2690,6 +2745,14 @@ mod tests {
     }
 
     impl SaveGate {
+        /// Pause a successful save at publication until the test releases it.
+        pub(super) fn pause_publication() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::Publish, 1)
+            })
+        }
+
         fn new(point: document::IoPoint, block_on: usize) -> Self {
             Self {
                 point,
@@ -2700,7 +2763,7 @@ mod tests {
             }
         }
 
-        fn wait_until_blocked(&self) {
+        pub(super) fn wait_until_blocked(&self) {
             let (state, _) = self
                 .wake
                 .wait_timeout_while(
@@ -2712,7 +2775,7 @@ mod tests {
             assert_eq!(state.0, self.block_on);
         }
 
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.state.lock().unwrap().1 = true;
             self.wake.notify_all();
         }
@@ -3374,11 +3437,11 @@ mod tests {
         worker.events = sender;
         worker.active_sequence = 5;
         let gone = TabId(999);
-        for after in [
-            After::Close(gone),
-            After::QuitTab(gone),
-            After::CloseSession(gone),
-        ] {
+        worker
+            .action(Action::SaveGuard(After::Close(gone), None))
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(5, id)) if id == gone));
+        for after in [After::QuitTab(gone), After::CloseSession(gone)] {
             worker.action(Action::SaveGuard(after, None)).unwrap();
             assert!(
                 matches!(events.try_recv(), Ok(Event::Proceed(5, answered)) if answered == after),

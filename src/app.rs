@@ -848,7 +848,7 @@ impl AppState {
     }
     /// Consume asynchronous guard/save events without allowing a stale save to close work.
     pub fn event(&mut self, event: Event) -> Option<Intent> {
-        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
+        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
         {
             return None;
         }
@@ -927,6 +927,22 @@ impl AppState {
                 }
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
+            Event::RemoveFailed(tab, message) => {
+                if self.tab_close.is_some() {
+                    self.guard_return = Some(Modal::Tabs(Some(tab)));
+                }
+                return self.event(Event::Failure(message));
+            }
+            Event::RemoveSkipped(tab) => {
+                if self
+                    .tab_close
+                    .as_ref()
+                    .is_some_and(|batch| batch.removing == Some(tab))
+                {
+                    self.tab_close = None;
+                    self.guard_return = None;
+                }
+            }
             Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some() || d.closing.is_some()) => {
                 if let Some(Modal::Sessions(d)) = &mut self.modal {
                     d.loading = false;
@@ -981,6 +997,7 @@ impl AppState {
                 self.dirty = true;
             }
             Event::Guard(_, after, false) | Event::Proceed(_, after) => return self.proceed(after),
+            Event::CloseSkipped(_, tab) => return self.advance_tab_close(tab, false),
             Event::Uncertain(_, after, job) => {
                 self.guard_busy = false;
                 self.discarding = false;
@@ -1125,36 +1142,44 @@ impl AppState {
             After::Quit => Some(Intent::Quit),
             After::QuitTab(_) => self.next_quit_tab(),
             After::CloseSession(_) => self.close_step(),
-            After::Close(tab) => {
-                // A batch already waiting on its final removal is finished.
-                let batch = self
-                    .tab_close
-                    .take()
-                    .filter(|batch| batch.removing.is_none());
-                self.abort_guard();
-                self.guard_return = None;
-                let remove = Intent::Editor(Action::RemoveTab(tab));
-                let Some(mut batch) = batch else {
-                    return Some(remove);
-                };
-                let tabs = &self.screen.tabs;
-                let next = std::iter::from_fn(|| batch.remaining.pop_front())
-                    .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
-                let Some(next) = next else {
-                    batch.removing = Some(tab);
-                    self.tab_close = Some(batch);
-                    self.guard_return = Some(Modal::Tabs(Some(tab)));
-                    return Some(remove);
-                };
-                batch.position = batch.total - batch.remaining.len();
-                self.tab_close = Some(batch);
-                self.guard_return = Some(Modal::Tabs(Some(next)));
-                Some(Intent::Sequence(vec![
-                    remove,
-                    Intent::Editor(Action::Guard(After::Close(next))),
-                ]))
-            }
+            After::Close(tab) => self.advance_tab_close(tab, true),
         }
+    }
+
+    /// Advance an ordered close after removal is authorized or the tab is gone.
+    fn advance_tab_close(&mut self, tab: TabId, authorized: bool) -> Option<Intent> {
+        self.modal = None;
+        self.help = false;
+        self.dirty = true;
+        let batch = self
+            .tab_close
+            .take()
+            .filter(|batch| batch.removing.is_none());
+        self.abort_guard();
+        self.guard_return = None;
+        let remove = authorized.then_some(Intent::Editor(Action::RemoveTab(tab)));
+        let Some(mut batch) = batch else {
+            return remove;
+        };
+        let tabs = &self.screen.tabs;
+        let next = std::iter::from_fn(|| batch.remaining.pop_front())
+            .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
+        let Some(next) = next else {
+            if authorized {
+                batch.removing = Some(tab);
+                self.tab_close = Some(batch);
+                self.guard_return = Some(Modal::Tabs(Some(tab)));
+            }
+            return remove;
+        };
+        batch.position = batch.total - batch.remaining.len();
+        self.tab_close = Some(batch);
+        self.guard_return = Some(Modal::Tabs(Some(next)));
+        let guard = Intent::Editor(Action::Guard(After::Close(next)));
+        Some(match remove {
+            Some(remove) => Intent::Sequence(vec![remove, guard]),
+            None => guard,
+        })
     }
     fn next_quit_tab(&mut self) -> Option<Intent> {
         self.quit_target = self.quit_remaining.as_mut()?.pop_front();
