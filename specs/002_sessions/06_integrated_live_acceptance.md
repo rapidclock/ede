@@ -55,18 +55,18 @@ named here keeps its earlier behavior.
 
 ### R1 — Compact header
 
-- The Sessions button shows the active session's name followed by a down
-  arrow, for example `[Session 1 ▾]` or `[Work ▾]`. There is no separate
-  `Sessions` button or session-name text. Activating the button by click,
-  Enter or Space opens the existing Sessions pane, not a dropdown. The button
-  keeps its focus position before **Tabs**.
+- The Sessions button shows the active session's name, for example
+  `[Session 1]` or `[Work]`. There is no separate `Sessions` button,
+  session-name text or dropdown arrow. Activating the button by click, Enter
+  or Space opens the existing Sessions pane. The button keeps its focus
+  position before **Tabs**.
 - Header buttons are separated by one blank cell at every width. Order:
   session button, **Tabs**, **Menu**, **Quit**.
 - The name is shown in full up to 20 cells. A longer name, or one that would
-  leave the tab strip fewer than 12 cells, is truncated with `…` before the
-  arrow. The truncated label keeps at least one name cell, as in `[W… ▾]`.
-  Control characters render as in the Sessions pane. The Sessions pane
-  continues to show the full name and marks the active session with `>`.
+  leave the tab strip fewer than 12 cells, is truncated with `…`. The
+  truncated label keeps at least one name cell, as in `[W…]`. Control
+  characters render as in the Sessions pane. The Sessions pane continues to
+  show the full name and marks the active session with `>`.
 - While no session is attached (startup, fallback in progress) the session
   button is absent, as the Sessions button was before.
 - Rendering, focus traversal and hit targets use the same geometry. A click on
@@ -123,7 +123,9 @@ Availability rules are unchanged.
 - Batch close processes its targets in tab order. Each target runs the existing
   single-tab close: a tab that closes without a prompt today closes
   immediately, and a tab that prompts today (unsaved named file, live stream,
-  and so on) shows the same Save, Discard and Cancel or stream confirmation. **Cancel**, Escape
+  and so on) shows the same Save, Discard and Cancel or stream confirmation. In a batch of
+  more than one tab, the prompt names the progress, for example
+  `Close 2 of 3 — notes.md`. **Cancel**, Escape
   or a failed save stops the batch. The tab being guarded and any later
   targets stay open, and their marks are kept. Tabs already closed stay
   closed. After the batch finishes or stops, the Tabs pane returns with the
