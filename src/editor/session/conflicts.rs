@@ -28,6 +28,30 @@ impl Coordinator {
     ) -> Result<(), Error> {
         self.focus_conflict_tab(conflict.tab)?;
         let path = self.conflict_path(conflict)?;
+        let scope = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == conflict.tab)
+            .ok_or(Error::StaleRevision)?
+            .scope;
+        // Reuse a comparison only for the same file in the same session: Save
+        // As or a move keeps the source tab ID but changes either one.
+        let stale: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.comparison_of == Some(conflict.tab))
+            .filter(|tab| {
+                tab.scope != scope
+                    || self
+                        .state(tab.id)
+                        .and_then(|state| state.screen.path.as_deref())
+                        != Some(path.as_path())
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in stale {
+            self.remove_tab(id)?;
+        }
         let existing = self
             .tabs
             .iter()
@@ -180,5 +204,84 @@ impl Coordinator {
             self.render_refreshed();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::tests::{contents, coordinator, saved};
+    use std::{
+        fs,
+        sync::mpsc::{Receiver, sync_channel},
+        thread,
+    };
+
+    /// Poll `local` until `done` holds, failing after ten seconds.
+    fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(local) {
+            assert!(Instant::now() < deadline, "the window did not settle");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Edit the active named tab, replace its file on disk with `disk`, and
+    /// return the conflict that the next Save reports.
+    fn conflict(local: &mut Coordinator, inbox: &Receiver<Event>, disk: &[u8]) -> NamedConflict {
+        let path = local.tab.screen.path.clone().unwrap();
+        local.action(Action::Insert("local ".into())).unwrap();
+        fs::write(&path, disk).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        saved(local);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok(event) = inbox.try_recv() {
+                if let Event::Saved(_, SaveResult::Conflict(conflict), _) = event {
+                    return conflict;
+                }
+            }
+            assert!(Instant::now() < deadline, "no save conflict");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Open Saved Version shows the tab's current file after Save As moved
+    /// it, not the file an earlier comparison was opened for.
+    #[test]
+    fn saved_version_follows_the_tab_after_save_as() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first.txt");
+        let second = root.path().join("second.txt");
+        fs::write(&first, b"base").unwrap();
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.open_and_switch(&first).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let source = local.tab.screen.tab.unwrap();
+
+        let earlier = conflict(&mut local, &inbox, b"first");
+        local.action(Action::OpenSavedVersion(earlier)).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(contents(&mut local), "first");
+        local.switch_tab(source).unwrap();
+        local.action(Action::Save(Some(second.clone()))).unwrap();
+        saved(&mut local);
+        assert_eq!(local.tab.screen.path.as_deref(), Some(second.as_path()));
+
+        let later = conflict(&mut local, &inbox, b"second");
+        local.action(Action::OpenSavedVersion(later)).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(local.tab.screen.path.as_deref(), Some(second.as_path()));
+        assert_eq!(contents(&mut local), "second");
+        let comparisons = local
+            .tabs
+            .iter()
+            .filter(|tab| tab.comparison_of == Some(source))
+            .count();
+        assert_eq!(comparisons, 1, "the stale comparison is replaced");
     }
 }

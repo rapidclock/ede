@@ -993,12 +993,15 @@ impl Coordinator {
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         let mut loading = true;
         let mut label = None;
+        let mut path_hint = None;
         match &row.kind {
             TabKind::Named { path, .. } => {
                 state.screen.path = Some(path.clone());
                 state.capability = crate::search::Capability::Editable;
                 state.input.read_only.store(false, Ordering::Release);
                 label = Some(super::session::path_label(path));
+                // Close and Quit prompts name the file from this hint.
+                path_hint = Some(super::session::tab_path_hint(path));
             }
             TabKind::Scratch { .. } => {
                 state.screen.path = None;
@@ -1024,6 +1027,9 @@ impl Coordinator {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             if let Some(label) = label {
                 tab.label = label;
+            }
+            if path_hint.is_some() {
+                tab.path_hint = path_hint;
             }
             tab.shared = Some(AttachedTab::new(row, loading));
         }
@@ -1305,5 +1311,67 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
     match tab.kind {
         TabKind::Scratch { content, .. } => Some(content),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::tests::{coordinator, saved, windows};
+    use std::{fs, thread};
+
+    /// A window attached to `default` on the profile at `options`.
+    fn window(options: &Options) -> Coordinator {
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(false).unwrap();
+        local
+    }
+
+    /// Poll `local` until `done` holds, failing after ten seconds.
+    fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(local) {
+            assert!(Instant::now() < deadline, "the window did not settle");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A peer's Save As retargets this window's tab, and the path that Close
+    /// and Quit prompts show follows it with the label.
+    #[test]
+    fn peer_save_as_updates_the_prompt_path() {
+        let _windows = windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let original = root.path().join("original.txt");
+        let renamed = root.path().join("renamed.txt");
+        fs::write(&original, b"base").unwrap();
+        let mut peer = window(&options);
+        peer.open_and_switch(&original).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        let mut local = window(&options);
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(original.as_path())
+                && !local.tab.screen.loading
+        });
+        let tab = local.tab.screen.tab.unwrap();
+
+        peer.action(Action::Save(Some(renamed.clone()))).unwrap();
+        saved(&mut peer);
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(renamed.as_path())
+        });
+        let entry = local.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        assert_eq!(&*entry.label, "renamed.txt");
+        assert_eq!(
+            entry.path_hint.as_deref(),
+            Some(renamed.to_string_lossy().as_ref()),
+            "Close and Quit prompts name the file the tab now saves to"
+        );
     }
 }

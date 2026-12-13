@@ -595,10 +595,23 @@ impl Coordinator {
             let Some(mark) = self.shared_mark(tab.id) else {
                 continue;
             };
-            if attached
+            let clean = attached
                 .acknowledged
-                .is_some_and(|ack| ack.same_content(mark))
-            {
+                .is_some_and(|ack| ack.same_content(mark));
+            // A parked buffer can predate a peer's checkpoint. Move the peer's
+            // newer text; never publish edits made on the replaced revision.
+            let surveyed = survey
+                .tabs
+                .iter()
+                .find(|row| row.id == attached.row.id)
+                .and_then(content_of);
+            if attached.content() != surveyed && !clean {
+                return Err(io::Error::other(
+                    "A scratch changed in another window. Open the session to review it, then Close again.",
+                )
+                .into());
+            }
+            if clean {
                 continue;
             }
             pending.push((attached.row.id, mark));
@@ -625,6 +638,7 @@ impl Coordinator {
             },
             checkpoints: Vec::with_capacity(captures.len()),
         };
+        let captured: Vec<Id> = captures.iter().map(|(id, ..)| *id).collect();
         self.event(Event::CloseCommitting(plan));
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
@@ -687,7 +701,7 @@ impl Coordinator {
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
         }
-        self.release_closed_tabs(target, &moved)?;
+        self.release_closed_tabs(target, &moved, &captured)?;
         if viewing {
             // Return to where the close started; `default` when that is gone too.
             let back = origin.filter(|origin| *origin != target);
@@ -711,7 +725,17 @@ impl Coordinator {
     }
 
     /// Rebind moved scratches and drop every other local view of the closed session.
-    fn release_closed_tabs(&mut self, target: Id, moved: &[CatalogTab]) -> Result<(), Error> {
+    ///
+    /// `captured` names the rows whose text this window published in the
+    /// close, so its buffer is current. Any other moved row whose content
+    /// differs from the loaded buffer holds a peer's newer checkpoint and
+    /// reloads instead.
+    fn release_closed_tabs(
+        &mut self,
+        target: Id,
+        moved: &[CatalogTab],
+        captured: &[Id],
+    ) -> Result<(), Error> {
         let local: Vec<_> = self
             .tabs
             .iter()
@@ -729,6 +753,10 @@ impl Coordinator {
                 && let Some(row) = moved.iter().find(|row| row.id == attached.row.id)
             {
                 entry.scope = Some(row.session);
+                if !captured.contains(&row.id) && attached.content() != content_of(row) {
+                    self.configure_shared_row(id, row.clone(), false)?;
+                    continue;
+                }
                 attached.row = row.clone();
                 attached.loaded = Some(attached.authority());
                 attached.acknowledged = mark;
@@ -1975,5 +2003,120 @@ mod tests {
         });
         assert_eq!(contents(&mut peer), "moved");
         drop(destination_window);
+    }
+
+    /// Load the active tab in `peer` and publish `text` as its checkpoint.
+    fn peer_checkpoints(peer: &mut Coordinator, target: Id, text: &str) {
+        peer.attach_session(Some(target)).unwrap();
+        settle(peer, |peer| {
+            !peer.tab.screen.loading && peer.tab.screen.document.is_some()
+        });
+        peer.action(Action::Insert(text.into())).unwrap();
+        own_checkpoint(peer);
+        peer.attach_session(None).unwrap();
+    }
+
+    /// The content revision the catalog holds for the only scratch in `session`.
+    fn catalog_content(local: &Coordinator, session: Id) -> Option<u64> {
+        let view = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(move |registry| registry.snapshot(Some(session), None))
+            .unwrap()
+            .unwrap();
+        let scratches: Vec<_> = view
+            .tabs
+            .iter()
+            .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
+            .collect();
+        assert_eq!(scratches.len(), 1);
+        content_of(scratches[0])
+    }
+
+    /// Move All of a parked scratch that a peer checkpointed since this window
+    /// loaded it keeps the peer's text, and the moved tab shows that text.
+    #[test]
+    fn move_all_keeps_a_peer_checkpoint_newer_than_the_parked_buffer() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        let moved = local.tab.screen.tab.unwrap();
+        local.poll_checkpoints().unwrap();
+        local.attach_session(None).unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer_checkpoints(&mut peer, target, "peer");
+        let published = catalog_content(&local, target);
+
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(catalog_content(&local, default.id), published);
+        local.switch_tab(moved).unwrap();
+        settle(&mut local, |local| {
+            local
+                .tabs
+                .iter()
+                .find(|tab| tab.id == moved)
+                .and_then(|tab| tab.shared.as_ref())
+                .is_some_and(|attached| {
+                    !attached.pending_load && attached.loaded == Some(attached.authority())
+                })
+                && !local.tab.screen.loading
+        });
+        assert_eq!(
+            contents(&mut local),
+            "peer",
+            "the moved tab shows the peer's text"
+        );
+        local.action(Action::Insert("!".into())).unwrap();
+        own_checkpoint(&mut local);
+        assert_ne!(catalog_content(&local, default.id), published);
+        // A reloaded scratch opens with the caret at the start.
+        assert_eq!(contents(&mut local), "!peer");
+    }
+
+    /// Move All refuses to publish local edits made on a scratch revision that a
+    /// peer has since replaced, so the peer's checkpoint survives.
+    #[test]
+    fn move_all_refuses_local_edits_on_a_replaced_scratch() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.poll_checkpoints().unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        peer.attach_session(None).unwrap();
+        // Hold this window's checkpoint back so only Move All could publish its text.
+        local.action(Action::Insert("local".into())).unwrap();
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        peer_checkpoints(&mut peer, target, "peer");
+        let published = catalog_content(&local, target);
+        local.attach_session(None).unwrap();
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("changed in another window"), "{error}");
+        assert_eq!(sessions(&local).len(), 2, "the session stays open");
+        assert_eq!(catalog_content(&local, target), published);
     }
 }

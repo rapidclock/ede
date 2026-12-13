@@ -201,7 +201,7 @@ pub(super) fn path_label(path: &Path) -> Arc<str> {
 }
 
 /// Prepare the path display once for details and close confirmations.
-fn tab_path_hint(path: &Path) -> Arc<str> {
+pub(super) fn tab_path_hint(path: &Path) -> Arc<str> {
     crate::text::safe(&path.to_string_lossy()).into()
 }
 

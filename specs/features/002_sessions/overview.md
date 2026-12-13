@@ -422,3 +422,34 @@ The user approved finalizing the feature. `Cargo.toml`, the `ede` entry in
 The fix touches observation polling and Quit, which S1–S3 exercised natively
 on the Stage 6 build. S1–S7 were not rerun natively on the fixed build; the
 automated checks above cover the change.
+
+#### PR review findings
+
+An AI review of [PR #35](https://github.com/rapidclock/ede/pull/35) at
+`0c6658e`, posted for the user, reported three issues. Each was reproduced
+by a new test that failed before its fix and passes after it.
+
+- **High, fixed: Move All could overwrite a peer's published scratch.** A
+  parked buffer can predate a peer's checkpoint. The close compared only the
+  surveyed rows, so it treated the old buffer as current. A clean buffer was
+  then rebound as loaded, and its next checkpoint replaced the peer's text.
+  Edits made on the replaced revision were published over it at once. Close
+  now compares each scratch's loaded content with the surveyed revision. A
+  stale clean buffer reloads the moved text, and edits on a replaced
+  revision refuse the close with `A scratch changed in another window`.
+  Regressions `move_all_keeps_a_peer_checkpoint_newer_than_the_parked_buffer`
+  and `move_all_refuses_local_edits_on_a_replaced_scratch`. In an isolated
+  copy, disabling the refusal or the reload each failed its intended
+  assertion.
+- **Medium, fixed: Open Saved Version could show the previous file after
+  Save As.** The comparison was reused by source tab alone and reopened its
+  old path. It is now reused only for the same file in the same session and
+  replaced otherwise. Regression `saved_version_follows_the_tab_after_save_as`.
+- **Medium, fixed: Close and Quit could name the old file after a peer's
+  Save As.** Peer reconciliation updated the label and document path but not
+  the path the save prompt shows. Regression
+  `peer_save_as_updates_the_prompt_path`.
+
+On Linux x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the
+locked test suite passed (549 passed, 18 ignored). These fixes were not
+rerun natively on macOS or Ubuntu.
