@@ -3981,6 +3981,10 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.resize(38, 7);
     process.expect_absent("Open file");
     process.send(b"\r");
+    // An ignored Enter changes nothing on screen, and terminal input and the
+    // resize signal are delivered separately. Give the editor time to read the
+    // Enter at 38×7; read after the resize below, it would open the file.
+    thread::sleep(Duration::from_millis(300));
     process.resize(40, 8);
     process.expect("> entry-139");
     process.click_label("[Cancel]", 1);

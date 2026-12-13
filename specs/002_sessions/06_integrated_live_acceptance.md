@@ -315,6 +315,16 @@ R1, which has no button while no session is attached, so the fault was in the
 helper. It now waits for the session button's closing bracket beside **Tabs**.
 The terminal suite then passed 3 of 3 full runs locally.
 
+CI on `99923ac` then failed once on macOS in the existing picker test
+`picker_retains_draft_through_resize_and_supports_controls_at_minimum_size`.
+This stage does not change it. The test sends Enter at 38×7, where the picker
+is hidden and Enter is ignored, then resizes straight back to 40×8. Terminal
+input and the resize signal reach the editor separately, so on a slow runner
+the Enter was read after the resize and opened `entry-139`, as the captured
+screen shows. Sending the resize before the Enter reproduces that screen
+locally. The test now pauses 300 ms after Enter so the editor reads it at
+38×7. An ignored key leaves nothing on screen to wait for.
+
 Existing PTY tests were updated for the new labels (`[Move to another
 Session]`, `[Close Tab(s)]`, `Clear Selection`), positions, focus order and the
 `N of M marked` footer. The test helpers now open Sessions with the session
