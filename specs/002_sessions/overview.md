@@ -379,4 +379,6 @@ feature is implemented.
   running, and its guest lock screen is visible. UTM reported an unavailable
   guest agent. The configured SSH connection timed out. Guest release and
   graphical input delivery are pending.
-- S1–S7 and all implementation checks are pending.
+- Stage 6 live acceptance S1–S7 passed on macOS Terminal and Ubuntu 26.10
+  Ptyxis in UTM on 2026-12-13, and the stage was finalized as `0.2.0-stage6`.
+  See the [06 results](06_integrated_live_acceptance.md#validation-record).

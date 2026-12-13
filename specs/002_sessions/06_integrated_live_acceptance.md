@@ -316,6 +316,10 @@ below describe the observations and gaps at the time of each run.
 | S6 | Passed | Passed |
 | S7 | Passed | Passed |
 
+*Superseded:* the status below records the stopped run of 2026-12-12. The
+[final live acceptance](#final-live-acceptance--2026-12-13) passed S1–S7 on
+both platforms, and the stage was finalized as `0.2.0-stage6`.
+
 *Status (human decision, 2026-12-12):* the live run S1–S7 was stopped for lack
 of time after the blank-editor defect was fixed. No scenario has passed on
 either platform. Observed on Ubuntu 26.10 in Ptyxis 50.1 at 80×24 and 40×8
