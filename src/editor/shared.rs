@@ -909,6 +909,24 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Show the first row of `session` when this window shows no tab, so rows
+    /// that another window moved in replace `No open tabs` instead of waiting
+    /// for a tab switch. Attaching picks its own tab, so only polling calls this.
+    fn show_first_arrival(&mut self, session: Id) -> Result<(), Error> {
+        if self.tab.screen.tab.is_some() {
+            return Ok(());
+        }
+        let first = self
+            .tabs
+            .iter()
+            .find(|tab| tab.scope == Some(session) && tab.shared.is_some())
+            .map(|tab| tab.id);
+        match first {
+            Some(tab) => self.switch_tab(tab),
+            None => Ok(()),
+        }
+    }
+
     /// Keep the peer's private caret and history on a pure membership change.
     fn reconcile_existing(&mut self, id: TabId, row: CatalogTab) -> Result<(), Error> {
         let entry = self
@@ -996,6 +1014,7 @@ impl Coordinator {
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {
+                        let session = view.session.id;
                         match self.reconcile_shared(view) {
                             Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                                 self.shared
@@ -1006,6 +1025,7 @@ impl Coordinator {
                             }
                             result => result?,
                         }
+                        self.show_first_arrival(session)?;
                         if let Some(after) =
                             self.shared.as_ref().and_then(|shared| shared.sessions_page)
                         {

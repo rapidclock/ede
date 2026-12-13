@@ -2195,6 +2195,18 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
+    /// Serialize tests that run two or more windows in one test process.
+    ///
+    /// Every window here shares the process-wide limit of two live layouts in
+    /// [`crate::text`], which production spends on its single window. Two tests
+    /// that each keep one window's layout while waiting for another window to
+    /// render would otherwise wait for each other forever. Hold the guard for
+    /// the whole test: `let _windows = windows();`.
+    pub(super) fn windows() -> std::sync::MutexGuard<'static, ()> {
+        static WINDOWS: Mutex<()> = Mutex::new(());
+        WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         crate::provide_descriptor_headroom();
@@ -4040,6 +4052,7 @@ mod search_tests {
     /// Use the real bridge and event loop so a blocked coordinator cannot falsely pass.
     #[test]
     fn retired_generation_cleanup_never_blocks_foreground_editing() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let options = OpenOptions {
@@ -4377,6 +4390,7 @@ mod search_tests {
     /// Cancelling automatic navigation retains the replacement already acknowledged.
     #[test]
     fn replace_next_followup_cancellation_retains_committed_counts() {
+        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let fault = Arc::new(SearchGate {

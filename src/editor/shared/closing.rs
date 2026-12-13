@@ -878,6 +878,7 @@ mod tests {
     /// Q1. A viewing peer keeps its view until the close commits, then lands in default.
     #[test]
     fn close_warns_viewers_and_switches_them_only_after_commit() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -920,6 +921,7 @@ mod tests {
     /// Q1, Q3. A viewer that joins after the warning requires a fresh review.
     #[test]
     fn close_rejects_an_unwarned_viewer_and_keeps_the_session() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1008,6 +1010,7 @@ mod tests {
     /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
     #[test]
     fn move_all_carries_unsaved_scratch_text_and_history() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1049,6 +1052,49 @@ mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// A peer showing no tab selects the first row that Move All brings in.
+    #[test]
+    fn an_empty_peer_selects_a_tab_that_arrives() {
+        let _windows = crate::editor::tests::windows();
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("moved".into())).unwrap();
+        let default = sessions(&local)[0].clone();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        assert_eq!(peer.session_scope(), Some(default.id));
+        let in_default = |peer: &Coordinator| {
+            peer.tabs
+                .iter()
+                .filter(|tab| tab.scope == Some(default.id))
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(in_default(&peer).is_empty() && peer.tab.screen.tab.is_none());
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        assert!(closed(&mut local, &inbox).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while in_default(&peer).is_empty() {
+            assert!(Instant::now() < deadline, "the moved row did not arrive");
+            peer.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let arrived = in_default(&peer)[0];
+        assert_eq!(peer.tab.screen.tab, Some(arrived), "the arrival is shown");
+        while peer.tab.screen.loading {
+            assert!(Instant::now() < deadline, "the arrival did not load");
+            peer.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(contents(&mut peer), "moved");
     }
 
     /// Q1. A dirty named file uses the normal guard; Discard leaves the disk file intact.
@@ -1455,6 +1501,7 @@ mod tests {
     /// then switches exactly once after the sync succeeds.
     #[test]
     fn peer_keeps_its_view_until_a_failing_close_sync_is_confirmed() {
+        let _windows = crate::editor::tests::windows();
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         /// Fail every directory sync after the armed catalog rename until released.
@@ -1577,6 +1624,7 @@ mod tests {
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.
     #[test]
     fn peer_work_and_late_checkpoints_refuse_discard() {
+        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1691,6 +1739,7 @@ mod tests {
     /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
     #[test]
     fn save_individually_restores_retained_and_reports_unloadable() {
+        let _windows = crate::editor::tests::windows();
         use crate::recovery::catalog::registry::Registry;
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);

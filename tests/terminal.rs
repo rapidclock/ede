@@ -6885,7 +6885,7 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     editor.expect_body("stays here", TIMEOUT);
     editor.expect_absent("notes.txt");
     peer.expect("notes.txt");
-    peer.send(b"\x1b[19~");
+    // An empty peer shows the first arriving row without a tab switch.
     peer.expect_body("base", TIMEOUT);
     peer.expect_status("Col 2");
     peer.expect_absent("local base");
