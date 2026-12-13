@@ -2016,6 +2016,40 @@ impl PtyChild {
         }
     }
 
+    /// Press `keys` until the status row shows `text`.
+    ///
+    /// Use this only for a side-effect-free key whose notice is local to the
+    /// window, such as Save As on a read-only tab. Any editor publication, for
+    /// example from another window's background work, replaces such a notice on
+    /// the next frame, so a single press can be overwritten before it is read.
+    #[track_caller]
+    fn press_until_status(&mut self, keys: &[u8], text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.send(keys);
+            let retry = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < retry {
+                self.drain();
+                if self
+                    .parser
+                    .screen()
+                    .rows(0, 80)
+                    .last()
+                    .unwrap()
+                    .contains(text)
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing status {text:?}: {}",
+                self.parser.screen().contents()
+            );
+        }
+    }
+
     /// A resize can draw the new chrome before its document view becomes ready.
     #[track_caller]
     fn expect_visible_cursor(&mut self, position: (u16, u16)) {
@@ -3473,8 +3507,8 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.click_label("[Open Saved Version]", 1);
     second.expect_body("shared first base", TIMEOUT);
     second.expect_status("Ready");
-    second.send(b"\x1bOS"); // F4, Save As.
-    second.expect_status("Document is read-only");
+    // F4, Save As. Its notice is local and the peer may publish right after it.
+    second.press_until_status(b"\x1bOS", "Document is read-only");
     second.send(b"\x1b[18~");
     second.expect_body("second shared base", TIMEOUT);
     second.send(b"\x13");

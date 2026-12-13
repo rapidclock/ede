@@ -363,4 +363,17 @@ the host idle and disk space freed, that test passed 10 of 10 times on both
 the two `/tmp`-quota tests. The peer change does not reach that test, whose
 window has no shared session.
 
+CI on `427af4c` failed once on Ubuntu in
+`named_save_conflict_preserves_disk_text_and_local_undo`. Save As on the
+read-only saved-version tab correctly showed `Document is read-only`, but by
+design the next editor publication replaces a local notice. Here a background
+publication in that window arrived before the test read the screen. The test
+passed 40 of 40 times locally. Making the other window save 100 ms after F4
+reproduced the CI screen every time. The test now presses F4 until the
+notice is seen, which passes under the same forced timing. Keeping local
+notices across background publications was tried and rejected:
+`export_feedback_reaches_the_first_supported_frame` and
+`clipboard_feedback_survives_newer_layout_ack` specify the current
+replacement.
+
 All four amendments are approved. The stage is finalized as `0.2.0-stage5`.
