@@ -646,7 +646,14 @@ fn effect(
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
                 };
+                let tab_switch = matches!(
+                    action,
+                    Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
+                );
                 if editor.submit(action) {
+                    if tab_switch {
+                        app.tab_switch_submitted(editor.sequence());
+                    }
                     if find {
                         app.expect_find_focus(editor.sequence());
                     }
@@ -834,6 +841,51 @@ mod tests {
         assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
         assert!(app.tab_close.is_none());
         editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// The strip's heading switch is tied to the sequence the editor
+    /// accepted, so its position survives screens sent before the editor
+    /// handles it; any other switch forgets the position.
+    #[test]
+    fn submitted_tab_switches_reach_the_strip() {
+        use crate::editor::TabId;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        app.screen.tabs = [1, 2]
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), "t.txt"))
+            .into();
+        app.pin_strip_switch(TabId(1), TabId(2));
+        let switch = Intent::Editor(Action::Switch(TabId(2)));
+        assert!(!effect(switch, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        // A screen sent before the editor handles the switch keeps the strip.
+        let mut screen = app.screen.clone();
+        screen.acknowledged = editor.sequence() - 1;
+        app.update(screen, true);
+        assert_eq!(app.strip_first(), Some(TabId(2)));
+        // Any other switch request forgets it.
+        let cycle = Intent::Editor(Action::CycleTab(true));
+        assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.strip_first(), None);
         editor.shutdown().unwrap().join().unwrap();
     }
 

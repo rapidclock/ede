@@ -1094,7 +1094,9 @@ fn tab_strip_closes_inactive_tab_by_id() {
             .rows(0, 80)
             .next()
             .unwrap()
-            .contains('│')
+            // A divider between two tabs follows the first tab's `×`; the
+            // divider before the header buttons stands alone.
+            .contains("×│")
     };
     let root = tempfile::tempdir().unwrap();
     let one = root.path().join("one.txt");
@@ -4569,11 +4571,12 @@ fn tab_strip_overflow_arrows_and_wheel() {
     process.expect_status("Ready");
     process.expect_absent("↓");
     process.expect(" 5›");
-    process.expect("release-notes-for");
+    process.expect("release-notes-");
+    process.expect(" │ [Session 1]");
     assert!(!process.parser.screen().contents().contains('‹'));
     // Wheel down, then right, over the strip each show one later tab.
     process.send(b"\x1b[<65;10;1M");
-    process.expect("‹1 ");
+    process.expect("‹1  ");
     process.expect(" 4›");
     process.send(b"\x1b[<67;10;1M");
     process.expect("‹2 ");
@@ -4585,12 +4588,20 @@ fn tab_strip_overflow_arrows_and_wheel() {
     process.click_label("‹1", 1);
     process.expect_absent("‹");
     process.expect(" 5›");
-    // Clicking the right arrow scrolls; switching tabs shows the new active tab.
+    // Clicking the right arrow scrolls, and clicking a visible heading
+    // switches to it without moving the strip.
     process.click_label("5›", 1);
-    process.expect("‹1 ");
-    process.send(b"\x1b[18~");
+    process.expect("‹1  ");
+    let (_, column) = process.label_position("‹1  ");
+    let heading = column + 4;
+    process.send(format!("\x1b[<0;{heading};1M\x1b[<0;{heading};1m").as_bytes());
+    process.expect_body("body-1", TIMEOUT);
+    process.expect_status("Ready");
+    process.expect("‹1  ");
+    // A keyboard switch returns the strip to show the new active tab.
+    process.send(b"\x1b[18~\x1b[18~");
     process.expect_body("body-6", TIMEOUT);
-    process.expect("‹5 ");
+    process.expect("‹5  ");
     process.expect_absent(" 4›");
     process.send(b"\x11");
     assert!(process.wait().success());

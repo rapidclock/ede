@@ -106,15 +106,19 @@ pub(crate) struct TabCloseBatch {
 /// Where the user scrolled the tab strip to.
 ///
 /// The position applies while `active` is the active tab, and while a switch
-/// requested from the strip is still pending (`from` is active). Any other
-/// active tab forgets it, so a switch made elsewhere returns the strip to
-/// show the new active tab, and switching back does not restore it.
+/// requested from the strip is still pending (`from` is active). It is
+/// forgotten when another tab becomes active, when any other switch is
+/// requested, and when the strip's own switch is refused or handled without
+/// landing. So a switch made elsewhere returns the strip to show the new
+/// active tab, and switching back does not restore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TabStrip {
     /// The active tab the position belongs to.
     active: Option<TabId>,
     /// The active tab when a heading was clicked, until the switch lands.
     from: Option<TabId>,
+    /// The editor sequence of the heading's switch, once submitted.
+    switch: Option<u64>,
     /// The first visible tab.
     first: TabId,
 }
@@ -625,7 +629,7 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
-        self.settle_tab_strip();
+        self.settle_tab_strip(None);
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
@@ -811,8 +815,9 @@ impl AppState {
                 self.capture = None;
             }
         }
+        let acknowledged = screen.acknowledged;
         self.screen = screen;
-        self.settle_tab_strip();
+        self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
         self.dirty = true;
@@ -1146,11 +1151,48 @@ impl AppState {
 
     /// Forget a strip position whose tab is no longer active, and finish a
     /// pending heading switch once it lands.
-    fn settle_tab_strip(&mut self) {
+    ///
+    /// `acknowledged` is the editor's latest handled sequence, given with a
+    /// new screen. A pending switch that the editor never accepted, or has
+    /// handled without landing, is forgotten then.
+    fn settle_tab_strip(&mut self, acknowledged: Option<u64>) {
         let active = self.screen.tab;
         match &mut self.tab_strip {
-            Some(strip) if strip.active == active => strip.from = active,
-            Some(strip) if strip.from == active => {}
+            Some(strip) if strip.active == active => {
+                strip.from = active;
+                strip.switch = None;
+            }
+            Some(strip)
+                if strip.from == active
+                    && acknowledged.is_none_or(|acknowledged| {
+                        strip.switch.is_some_and(|switch| acknowledged < switch)
+                    }) => {}
+            _ => self.tab_strip = None,
+        }
+    }
+
+    /// Set up a heading click's pending switch from `from` to `to`, for
+    /// tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn pin_strip_switch(&mut self, from: TabId, to: TabId) {
+        self.screen.tab = Some(from);
+        self.tab_strip = Some(TabStrip {
+            active: Some(to),
+            from: Some(from),
+            switch: None,
+            first: to,
+        });
+    }
+
+    /// Record that the editor accepted a tab switch as `sequence`.
+    ///
+    /// The strip's own pending heading switch keeps its position until the
+    /// editor handles it; any other switch forgets the position at once.
+    pub(crate) fn tab_switch_submitted(&mut self, sequence: u64) {
+        match &mut self.tab_strip {
+            Some(strip) if strip.active != strip.from && strip.switch.is_none() => {
+                strip.switch = Some(sequence);
+            }
             _ => self.tab_strip = None,
         }
     }
@@ -1187,6 +1229,7 @@ impl AppState {
             self.tab_strip = Some(TabStrip {
                 active,
                 from: self.screen.tab,
+                switch: None,
                 first: tab.id,
             });
             self.dirty = true;

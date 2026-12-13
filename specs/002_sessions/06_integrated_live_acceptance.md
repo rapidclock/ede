@@ -202,8 +202,8 @@ to 24 cells and dropped tabs that did not fit.
   shrunk labels evenly.
 - When tabs are still hidden, an arrow with a count marks each side that has
   hidden tabs: `‹2` at the left edge, `3›` at the right edge of the strip,
-  each separated from the headings by one blank cell. A side with no hidden
-  tabs has no arrow.
+  each separated from the headings by at least one blank cell (the left one
+  sits in its fixed slot, below). A side with no hidden tabs has no arrow.
 - Clicking an arrow shifts the strip by one tab in that direction. The mouse
   wheel over the strip (vertical or horizontal) does the same, one tab per
   notch: up or left shows earlier tabs, down or right shows later ones. The
@@ -220,6 +220,17 @@ to 24 cells and dropped tabs that did not fit.
   moves to the heading at that end.
 - When the strip is too narrow for an arrow and a heading of at least three
   cells, the arrows are omitted and the active heading is shown truncated.
+- *Decision (human, 2026-12-13).* A divider separates the strip, arrows
+  included, from the header buttons: a blank cell, `│`, and a blank cell
+  before the session button. The strip's 12-cell minimum (R1) includes it.
+  It is shown whenever the strip has tabs.
+- *Decision (human, 2026-12-13).* While any tab is hidden, the left edge of
+  the strip keeps a fixed four-cell slot for the left arrow (`‹` with up to
+  two digits, then a blank), whether or not the arrow is shown, so the
+  headings do not shift when it appears or disappears while scrolling. Two
+  digits cover the 64-tab limit. When every tab fits there is no slot and
+  the headings start at the left edge. When the arrows are omitted for lack
+  of room, so is the slot.
 
 ### Acceptance
 
@@ -388,7 +399,7 @@ After the human's decisions on R4 (dismissing an error returns to Tabs) and R5
 | U6 | `tab_strip_truncates_and_marks_hidden_tabs`: a 32-character name shows as `quarterly-release-planning-1… ×` in a 30-cell label; six such tabs at 80×24 show `‹4` and two shrunk headings of 16 to 29 cells, no right arrow, and the arrow first in focus order; at 40×8 `‹5` and one truncated heading with its `×`. `tab_strip_scrolls_by_arrow_wheel_and_keyboard`: a left arrow click shows `‹3 … 1›` without switching; wheel up and left each move one tab and stop at the first tab; wheel right stops at the last tab, the stored position survives a narrower window, and one notch back moves; Enter on a focused arrow scrolls; clicking a visible heading keeps the strip; a switch made elsewhere shows the active tab with `4›`. PTY `tab_strip_overflow_arrows_and_wheel`: `5›` at startup, SGR wheel down and right, wheel up, arrow clicks on `‹1` and `5›`, and F7 to the last tab showing `‹5`, with the active document unchanged while scrolling. |
 
 The strip keeps one blank cell before the header buttons; previously a full
-strip could touch the session button.
+strip could touch the session button. (Superseded by the divider below.)
 
 Mutation checks in an isolated copy, each failing its intended assertion:
 
@@ -447,3 +458,36 @@ handoff each fails it. `busy_refusal_in_a_batch_returns_to_tabs_and_other_errors
 now also covers a save conflict: Keep Editing and Escape return to Tabs, and
 Open Saved Version does not. After these fixes, fmt, Clippy and the full
 suite passed (525 passed, 18 ignored).
+
+### Divider, left-arrow slot and pin lifetime (`0.2.0-stage6.dev.4`)
+
+The human approved the strip divider and the fixed left-arrow slot (R5).
+`tab_strip_divider_and_steady_left_slot` checks ` │ [Work]` with no tabs
+hidden and the headings starting at the left edge; with six long tabs the
+first heading stays at column 4 for every scroll position, including with no
+left arrow; and `‹18` fits the same slot. The strip assertions in the earlier
+tests now expect the slot (`‹4  quarterly-`). PTY tests:
+- `tab_strip_closes_inactive_tab_by_id` now detects tab dividers by `×│`,
+  since the divider before the header buttons is always drawn.
+- `tab_strip_overflow_arrows_and_wheel` expects ` │ [Session 1]` and the slot,
+  and that clicking a visible heading while scrolled switches without moving
+  the strip.
+
+The reviewer's recheck of `83a2060` confirmed the earlier fixes and the
+Sessions **Back** change. It found that a heading click whose switch never
+landed, for example because it was refused as busy, kept its position and
+could hide the active tab after a resize. It also found that a quick switch
+away and back, with no screen showing the other tab, could restore an old
+scroll position. The strip position now records the editor sequence of its
+own switch. It is forgotten when a screen arrives without that switch
+accepted, or after the editor handled it without landing, and as soon as any
+other tab switch is accepted. Tests:
+- `tab_strip_pins_end_with_their_switch` covers refused, no-op, landed and
+  other switches.
+- `submitted_tab_switches_reach_the_strip` covers the runtime wiring with a
+  real editor.
+
+Mutation checks, each failing its intended assertion: a pending switch that
+never expires, other switches keeping the position, and the runtime not
+reporting submitted switches. fmt, Clippy and the full suite passed
+(528 passed, 18 ignored).
