@@ -302,20 +302,19 @@ validation record so another person can reproduce the checks.
 
 ## Validation record
 
-Pending. Record the exact revision, terminal and input route, observed
-results, fixture bytes as needed, and limitations with each result. Record
-integrated regression results, reviewer evidence, version checks and
-outstanding work here.
+The [final live acceptance](#final-live-acceptance--2026-12-13) covers
+S1–S7 on macOS Terminal and Ubuntu 26.10 Ptyxis in UTM. Earlier records
+below describe the observations and gaps at the time of each run.
 
-| Check | macOS | Ubuntu 26.10 UTM |
+| Check | macOS Terminal | Ubuntu 26.10 in UTM |
 | --- | --- | --- |
-| S1 | Partial, see live observations below | Partial, see live observations below |
-| S2 | Partial, see live observations below | Partial, see live observations below |
-| S3 | Partial, see live observations below | Partial, see live observations below |
-| S4 | Partial, see live observations below | Partial, see live observations below |
-| S5 | Partial, see live observations below | Partial, see live observations below |
-| S6 | Partial, see live observations below | Partial, see live observations below |
-| S7 | Partial, see live observations below | Partial, see live observations below |
+| S1 | Passed | Passed |
+| S2 | Passed | Passed |
+| S3 | Passed | Passed |
+| S4 | Passed | Passed |
+| S5 | Passed | Passed |
+| S6 | Passed | Passed |
+| S7 | Passed | Passed |
 
 *Status (human decision, 2026-12-12):* the live run S1–S7 was stopped for lack
 of time after the blank-editor defect was fixed. No scenario has passed on
@@ -809,3 +808,49 @@ Additional native observations after the first table:
 The full locked suite on macOS at `8c0cc50` passed with 539 tests and 17
 ignored. The additional observations narrow the pending live checks. The
 complete S1–S7 acceptance matrix remains open.
+
+### Live testing follow-up — 2026-12-13
+
+Built PR #34 head `00b87274482aeff3f4316e56286c993a37dd05da` with Rust
+1.100.0 on macOS 27.2.1 arm64 in Terminal 2.15 and on Ubuntu 26.10 arm64
+in Ptyxis 50.1 in UTM. Used isolated state, native keyboard and mouse
+events, and no tmux. SSH launched the guest terminal and retrieved the
+transcript. Earlier observations in this record and the follow-up together
+exercise S1–S7 on both platforms. The application source is identical from
+`cdf7274` through `00b8727`; the intervening changes are a PTY test and
+the validation record.
+
+| Check | Follow-up result |
+| --- | --- |
+| S1, S7 | At a measured 40×8 on both platforms, the Sessions and Tabs panes displayed a list row, the compact action group, and Back. The close dialog showed Save Individually above Cancel, Move All and Discard All. macOS Terminal rendered the expected header, pane and button role colors with `NO_COLOR` unset for the isolated Ede process. At 80×24 a native click on the left overflow arrow changed the count from 11 to 10 while keeping the scratch active. |
+| S2 | With three sessions, quit from Session 1 and relaunch with no arguments. Startup attached to default. Sessions showed default, Session 1 and Restore Work in order. Session 1 reopened on the saved second tab with its caret at line 1, column 7. The Tabs pane kept `first.txt` before `second.txt`, and `second.txt` held exactly `saved-second file baseline\n`. Restore Work reopened with the original `persisted work scratch` text. Both platforms agreed. |
+| S3 | In both terminals the peer saw `first checkpoint` in the shared scratch. After the first window quit, the peer appended ` plus peer` and quit. The next launch restored `first checkpoint plus peer`. |
+| S4 | Select All on macOS marked twelve named tabs and a scratch. In the guest it marked all twelve long tabs, including those hidden in the header. Cancelling the Move chooser kept every mark. Confirming a mixed move emptied the source. After Quit and relaunch, the macOS destination showed all twelve named tabs in order followed by the scratch. The guest mixed fixture restored its two named files followed by the scratch, and opening the scratch showed `mixed transfer scratch`. The earlier duplicate, capacity, failure, Undo and Save results remain part of this run's evidence. |
+| S5 | On both platforms a close survey counted the initiating window's unsaved named file. Confirm opened the file's Save, Discard and Cancel guard. Cancel kept the dirty editor buffer and the original on-disk bytes. A separate fixture placed one migrated, retained scratch into a disposable regular session. The close dialog reported `1 scratch (1 in Recovery)`. Cancel left it in the next survey, and Discard All with confirmation closed the session, fell back to default and removed the session from the catalog. |
+| S6 | In Ptyxis, clicks in the editor outside Tabs and Sessions dismissed the pane and left the active text and its caret at line 1, column 1. The earlier reports cover picker navigation, guarded Save As cancellation, a valid double-click, and stale mouse releases. |
+
+The
+[macOS and Ubuntu CI run for `00b8727`](https://github.com/rapidclock/ede/actions/runs/49093472432)
+completed successfully on both jobs.
+
+### Final live acceptance — 2026-12-13
+
+Both platforms ran stage build `0.2.0-stage6.dev.9` with isolated state and
+configuration. Final replays used the binary built from `00b8727`. The saved
+native evidence from `cdf7274` and `8c0cc50` covers the same application
+source. That commit range changes only a PTY test and this record. No tmux
+was involved in the final run. Terminal on macOS received keyboard and
+pointer events from the host. Ptyxis received keyboard, wheel and pointer events from the guest input
+subsystem and pointer events through the UTM console.
+
+| Scenario | macOS Terminal and Ubuntu 26.10 Ptyxis results |
+| --- | --- |
+| S1 | Used click and keyboard to open Sessions, created generated and custom names, rejected `default`, renamed a custom session or cleared its name back to its ordinal, and reused the highest number after closing it. Enter and a double-click switched to independent tab lists. Checked active markers, compact controls, truncated headings and counts, arrow clicks, wheel in both directions, and active-tab visibility after a tab switch. |
+| S2 | Replayed plain, named arguments, redirected input, a live pipe that reached EOF, and read-only Follow. Migrated independent copies of the pristine pre-sessions registry. Both runs restored B filler 36 as active, matched all 75 scratch payloads in order byte for byte, and showed Scratch 65 through 75 in Recovery. The payloads included an empty scratch, mixed CRLF/LF, and combining Unicode. The three-session Quit/relaunch check in the previous table matched the list, tab order, active tab and caret, and exact named and scratch content. |
+| S3 | Two windows maintained independent tabs, selections, carets and viewports. A clean peer observed the named save and scratch checkpoint. The native conflict routes kept dirty local edits, opened the saved version separately, and kept conflicting scratch text as a separate scratch. Quitting one window left the peer editable. The scratch text appended by the last window survived its Quit and relaunch. |
+| S4 | For mouse and keyboard separately, moved one scratch, one dirty named file, and a mixed batch. Clicked checkboxes and Select All, and repeated with Space and keyboard actions. Checked both sessions after each move, cancelled both a single move and a mixed move in the chooser, and verified all five destination entries in order and an empty source after Quit and relaunch. Undo removed a pending one-character edit after the move and an ordinary Save wrote exactly `sbeta named baseline\n`. The off-screen mark, duplicate path, full destination, partial batch close, Cancel and Discard, and failed-save return checks preserved the intended rows, marks and bytes. |
+| S5 | Discard All, Save Individually and Move All passed with fresh fixtures. The cancel paths kept the source session open, including after one successful individual save. The local named-file guard preserved edits on Cancel. The close survey counted retained overflow and re-surveyed it after cancellation. A dirty peer blocked close, and after the peer saved, Cancel left it in place while confirmation sent it to `default`. |
+| S6 | Checked outside clicks on Actions, Sessions, Tabs, the move choosers, the ordinary picker, Go to, Help, Recovery, About, Tab Details, Language, Syntax Theme, Find, Find & Replace, Search Details, Settings, an open-error Details pane and Settings Details. The first click was consumed and the editor retained its caret and text. Confirmations and guarded Save As stayed open until explicit cancellation. A fresh double-click switched to a current row, release after a resize or scroll left zero marks, and a native directory descent opened the selected file. |
+| S7 | Checked the shared header, full-width rules and status, gaps, colors and compact controls at 80×24 and 40×8. Native rule clicks were inert. Editing, drag selection, wheel scrolling and resizing kept the expected caret and viewport mapping. Opened Settings from Menu and used Find and Find & Replace. |
+
+The final replays reproduced no new application defect.
