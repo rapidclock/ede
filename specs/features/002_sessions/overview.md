@@ -488,10 +488,12 @@ row has loaded, and binds to that text. Regressions
 local revision check that no test covered,
 `save_individually_refuses_a_local_edit_while_the_save_is_queued`.
 
-In an isolated copy, each deliberate break failed its intended assertion:
+In an isolated copy, each deliberate break failed its intended test:
 disabling the recheck, the admission recheck alone, the local revision
 check, the checkpoint follow, the wait for a refreshing scratch, the
-in-flight reload or the offer-only count. With only the picker-time recheck
+in-flight reload or the offer-only count. Breaking the admission recheck or
+the local revision check failed by timeout waiting for the close to fail,
+because the save went ahead, rather than at the test's own assertion. With only the picker-time recheck
 disabled, the admission recheck still stopped both reproductions. On Linux
 x86_64 with Rust 1.100.0, fmt, Clippy with warnings denied and the locked
 test suite passed (557 passed, 18 ignored). These fixes were not
