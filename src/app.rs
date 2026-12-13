@@ -1239,8 +1239,14 @@ impl AppState {
     /// Switch to a heading chosen in the strip without moving the strip.
     ///
     /// Nothing is pinned when every tab fits, so a later, narrower window
-    /// still follows the active tab.
+    /// still follows the active tab. The active tab's own heading sends no
+    /// switch, which would otherwise forget a scrolled position.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.screen.tab == Some(tab) {
+            // Already active: nothing to switch, and the strip stays put.
+            self.tab_change(Action::Switch(tab));
+            return None;
+        }
         if let Some(scroll) = layout.tab_scroll
             && (scroll.start > 0 || scroll.end < scroll.total)
         {

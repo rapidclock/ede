@@ -3717,6 +3717,33 @@ mod tests {
         let (layout, _) = draw(&mut app, WIDE);
         assert_eq!(layout.tab_scroll.unwrap().start, 3);
 
+        // Clicking the active heading in a scrolled strip changes nothing.
+        let mut app = long_tabs();
+        app.screen.tab = Some(TabId(5));
+        let (layout, _) = draw(&mut app, WIDE);
+        pointer(&mut app, &layout, MouseEventKind::ScrollDown, 20);
+        let (layout, _) = draw(&mut app, WIDE);
+        let start = layout.tab_scroll.unwrap().start;
+        let x = layout.target_area(Control::Tab(TabId(5))).unwrap().x;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let intent = app.input(
+                crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                    kind,
+                    column: x,
+                    row: 0,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            assert!(intent.is_none(), "no switch to the active tab");
+        }
+        screen(&mut app, 5, 20);
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(layout.tab_scroll.unwrap().start, start);
+
         // A switch requested elsewhere forgets a scroll at once, so a quick
         // away-and-back that the screens never show cannot restore it.
         let mut app = long_tabs();

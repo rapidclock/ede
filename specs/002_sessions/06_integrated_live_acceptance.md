@@ -491,3 +491,14 @@ Mutation checks, each failing its intended assertion: a pending switch that
 never expires, other switches keeping the position, and the runtime not
 reporting submitted switches. fmt, Clippy and the full suite passed
 (528 passed, 18 ignored).
+
+The reviewer's recheck of `92493f3` reran the geometry fuzz with the divider
+and slot invariants (6864 cases, no failures) and confirmed the pin-lifetime
+fixes. It found one regression: clicking the already-active heading in a
+scrolled strip sent a switch to the same tab, which counted as another switch
+and reset the strip. Clicking or pressing Enter on the active heading now sends
+no switch. `tab_strip_pins_end_with_their_switch` covers it and failed before
+the fix. A second click before the first switch lands can briefly show the
+first tab's default window; both clicked tabs stay visible, so this is
+accepted.
+After the fix, fmt, Clippy and the full suite passed (528 passed, 18 ignored).
