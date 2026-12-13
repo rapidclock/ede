@@ -3100,7 +3100,14 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         }
         process.click_label(session, 1);
         process.expect("┌ Sessions");
-        process.send(b"\x1b");
+        // Close Session shrinks to Close when it does not fit beside Back.
+        process.expect(if width == 80 {
+            "[Close Session]"
+        } else {
+            "[Close]"
+        });
+        process.click_label("[Back]", 1);
+        process.expect_absent("┌ Sessions");
         process.click_label("[Tabs]", 1);
         process.expect("Tabs — Enter to switch");
         process.send(b"\x1b");

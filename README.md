@@ -39,7 +39,7 @@ A plain launch opens the `default` session. File arguments, stdin, and
 `--follow` each start a new session. The header button left of **Tabs** shows
 the current session's name; click it to switch, create, rename, or close
 sessions. Long names are shortened there and shown in full in the Sessions
-list. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
+list. **Back**, Escape, or a click outside closes the Sessions pane. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
 (Ctrl+N).
 
 Start with `--safe-config` to use bundled configuration for the session. The
@@ -136,7 +136,8 @@ selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
 comparison, or unresolved work in another window can block the entire move.
 
-To remove a session for good, highlight it in **Sessions** and choose **Close**.
+To remove a session for good, highlight it in **Sessions** and choose **Close Session**
+(**Close** in narrow windows).
 `default` is permanent. The dialog counts the session's scratches, including
 empty ones and those in Recovery, and warns how many other windows will switch
 to `default`. Cancel is selected initially. A session with scratches offers:

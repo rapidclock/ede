@@ -307,6 +307,7 @@ impl AppState {
                         return self.close_chooser_back();
                     }
                     Control::TabListBack => return self.cancel_move(),
+                    Control::SessionBack => return self.command(Command::Cancel, layout),
                     Control::SessionClose => {
                         let row = row.filter(|row| !row.default)?;
                         return self.open_close(&row);
@@ -378,13 +379,17 @@ mod tests {
         (layout, terminal.backend().buffer().clone())
     }
 
-    /// U2, U3. Sessions buttons are right-aligned with one-cell gaps and keep
-    /// their places when the highlight hides Rename and Close.
+    /// U2, U3. Back sits at the bottom left; the actions are right-aligned
+    /// with one-cell gaps and keep their places when the highlight hides
+    /// Rename and Close Session, which shrinks to Close at 40×8.
     #[test]
     fn sessions_buttons_are_right_aligned_colored_and_stable() {
         use ratatui::style::Color;
         let rows = vec![session_row("default", true), session_row("Work", false)];
-        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+        for (area, close, above) in [
+            (Rect::new(0, 0, 80, 24), "Close Session", 0),
+            (Rect::new(0, 0, 40, 8), "Close", 1),
+        ] {
             let mut app = AppState::new();
             app.screen.session = Some(rows[1].clone());
             app.modal = Some(Modal::Sessions(Box::default()));
@@ -397,30 +402,45 @@ mod tests {
             let overlay = layout.overlay.unwrap();
             let right = overlay.right() - 1;
             let bottom = overlay.bottom() - 2;
-            let mut x = right - 31;
+            assert_eq!(
+                layout.target_area(Control::SessionBack),
+                Some(Rect::new(overlay.x + 1, bottom, 6, 1)),
+                "Back at {area:?}"
+            );
+            assert_eq!(buffer[(overlay.x + 2, bottom)].symbol(), "B");
+            assert_eq!(buffer[(overlay.x + 2, bottom)].fg, Color::Reset, "Back");
+            let close_width = close.len() as u16 + 2;
+            let y = bottom - above;
+            let mut x = right - (5 + 8 + 8 + close_width + 3);
             let mut places = Vec::new();
             for (control, width, color) in [
                 (Control::SessionNew, 5, Color::Green),
                 (Control::SessionRename, 8, Color::Yellow),
                 (Control::SessionSwitch, 8, Color::Cyan),
-                (Control::SessionClose, 7, Color::Red),
+                (Control::SessionClose, close_width, Color::Red),
             ] {
                 assert_eq!(
                     layout.target_area(control),
-                    Some(Rect::new(x, bottom, width, 1)),
+                    Some(Rect::new(x, y, width, 1)),
                     "{control:?} at {area:?}"
                 );
-                assert_eq!(buffer[(x + 1, bottom)].fg, color, "{control:?}");
+                assert_eq!(buffer[(x + 1, y)].fg, color, "{control:?}");
                 places.push((control, x));
                 x += width + 1;
             }
             assert_eq!(x - 1, right, "right-aligned at {area:?}");
+            let shown: String = (right - close_width..right)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            assert_eq!(shown, format!("[{close}]"));
+            assert!(layout.list_rows() >= 1, "a list row stays at {area:?}");
             assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
             for pair in [
                 Control::SessionList,
+                Control::SessionBack,
                 Control::SessionNew,
                 Control::SessionRename,
                 Control::SessionSwitch,
@@ -431,7 +451,7 @@ mod tests {
                 assert_eq!(layout.next(Some(pair[0]), false), Some(pair[1]));
             }
 
-            // `default` hides Rename and Close; New and Switch stay where they were.
+            // `default` hides Rename and Close; the others stay where they were.
             if let Some(Modal::Sessions(dialog)) = &mut app.modal {
                 dialog.highlight = 0;
             }
@@ -444,7 +464,33 @@ mod tests {
                 }
             }
             assert!(layout.contains(Control::SessionSwitch));
+
+            // Back dismisses the pane like Escape.
+            app.focus = Some(Control::SessionBack);
+            assert!(matches!(
+                app.command(Command::Activate, &layout),
+                Some(Intent::Editor(Action::DismissSessions))
+            ));
+            assert!(app.modal.is_none());
         }
+    }
+
+    /// U3. At 40×8 with a notice and paging the list would lose its last
+    /// row, so Back is left out; Escape still dismisses the pane.
+    #[test]
+    fn sessions_back_yields_the_last_list_row() {
+        let rows = vec![session_row("default", true), session_row("Work", false)];
+        let mut app = AppState::new();
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.sessions_reply(rows.into(), Some(Cursor::sample()));
+        if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+            dialog.error = Some("Busy: input rejected; retry when ready".into());
+        }
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 40, 8));
+        assert!(!layout.contains(Control::SessionBack));
+        assert_eq!(layout.list_rows(), 1);
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(layout.contains(Control::SessionBack));
     }
 
     /// U3. The destination chooser and the name dialog put Back or Cancel at

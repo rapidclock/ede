@@ -72,6 +72,8 @@ pub(crate) enum Control {
     SessionNew,
     SessionRename,
     SessionClose,
+    /// Dismisses the Sessions pane, like Escape.
+    SessionBack,
     CloseDiscardAll,
     CloseMoveAll,
     CloseSaveEach,
@@ -174,9 +176,11 @@ impl Control {
             Self::Sessions => Some(Command::Sessions),
             Self::Quit | Self::HelpQuit => Some(Command::Quit),
             Self::HelpSuspend => Some(Command::Suspend),
-            Self::HelpClose | Self::PathCancel | Self::DetailsClose | Self::TabListBack => {
-                Some(Command::Cancel)
-            }
+            Self::HelpClose
+            | Self::PathCancel
+            | Self::DetailsClose
+            | Self::TabListBack
+            | Self::SessionBack => Some(Command::Cancel),
             _ => Some(Command::Activate),
         }
     }
@@ -223,7 +227,8 @@ impl Control {
             Self::SessionSwitch => "Switch",
             Self::SessionNew => "New",
             Self::SessionRename => "Rename",
-            Self::SessionClose => "Close",
+            Self::SessionClose => "Close Session",
+            Self::SessionBack => "Back",
             Self::CloseDiscardAll => "Discard All",
             Self::CloseMoveAll => "Move All",
             Self::CloseSaveEach => "Save Individually",
@@ -845,12 +850,12 @@ impl LayoutSnapshot {
                 // when the highlight changes which buttons apply.
                 let (dismiss, slots) = if moving {
                     (
-                        Some(Control::TabListBack),
+                        Control::TabListBack,
                         vec![(Control::MoveHere, highlighted.is_some() && !dialog.busy())],
                     )
                 } else {
                     (
-                        None,
+                        Control::SessionBack,
                         vec![
                             (Control::SessionNew, true),
                             (Control::SessionRename, regular),
@@ -859,18 +864,35 @@ impl LayoutSnapshot {
                         ],
                     )
                 };
-                let group: Vec<_> = slots.iter().map(|&(control, _)| button(control)).collect();
+                let inner = Rect::new(overlay.x + 1, overlay.y, overlay.width - 2, overlay.height);
+                let full: Vec<_> = slots.iter().map(|&(control, _)| button(control)).collect();
+                // Full labels when they fit beside Back on one row, else compact ones.
+                let one_row = full
+                    .iter()
+                    .map(|(_, width)| width + BUTTON_GAP)
+                    .sum::<u16>()
+                    + button(dismiss).1
+                    <= inner.width;
+                let group: Vec<_> = if one_row {
+                    full
+                } else {
+                    full.into_iter()
+                        .map(|(control, width)| (control, compact_width(control, width)))
+                        .collect()
+                };
                 let notice = u16::from(dialog.error.is_some() || dialog.busy());
                 // Paging controls take their own row above the buttons.
                 let paging = u16::from(dialog.next.is_some() || !dialog.previous.is_empty());
                 // Lay out the buttons first so the list knows how many rows remain.
                 let (buttons, button_rows) = if ready {
-                    dialog_buttons(
-                        Rect::new(overlay.x + 1, overlay.y, overlay.width - 2, overlay.height),
-                        y,
-                        dismiss.map(button),
-                        &group,
-                    )
+                    let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
+                    // Back gives way rather than leave the list without a row;
+                    // Escape and an outside click still dismiss the pane.
+                    if overlay.height < 3 + with_dismiss.1 + notice + paging {
+                        dialog_buttons(inner, y, None, &group)
+                    } else {
+                        with_dismiss
+                    }
                 } else {
                     (Vec::new(), 1)
                 };
@@ -1628,7 +1650,7 @@ fn dialog_buttons(
 fn compact_label(control: Control) -> Option<&'static str> {
     match control {
         Control::TabMove => Some("Move"),
-        Control::TabListClose => Some("Close"),
+        Control::TabListClose | Control::SessionClose => Some("Close"),
         _ => None,
     }
 }

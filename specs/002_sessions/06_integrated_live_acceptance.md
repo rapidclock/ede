@@ -84,7 +84,7 @@ label text is colored by role:
 | Create and confirm | Green | Sessions **New**, **Move Here**, name dialog **OK** |
 | Switch | Cyan | Sessions **Switch**; Tabs **Switch** |
 | Change | Yellow (standard ANSI yellow, not the bright variant, for contrast on light and dark backgrounds) | Sessions **Rename**; Tabs **Move to another Session** |
-| Destructive | Red | Sessions **Close**; close dialog **Discard All** and **Confirm**; Tabs **Close Tab(s)** |
+| Destructive | Red | Sessions **Close Session**; close dialog **Discard All** and **Confirm**; Tabs **Close Tab(s)** |
 | Neutral | Default foreground | **Details**, **Select All**, **Clear Selection**, **Back**, **Cancel**, **Save Individually**, **Move All**, paging |
 
 The highlighted row of a list is drawn the same way in the Sessions pane, the
@@ -119,7 +119,7 @@ different button.
 
 | Dialog | Left | Right-aligned, left to right |
 | --- | --- | --- |
-| Sessions | — | **New**, **Rename**, **Switch**, **Close** |
+| Sessions | **Back** | **New**, **Rename**, **Switch**, **Close Session** |
 | Destination chooser (Move, Move All) | **Back** | **Move Here** |
 | New or Rename session | **Cancel** | **OK** |
 | Close session, with scratches | **Cancel** | **Save Individually**, **Move All**, **Discard All** |
@@ -129,9 +129,18 @@ different button.
 Focus traversal visits the dismiss button first and then the group from left
 to right. Initial focus and availability rules
 are unchanged: the list in Sessions and the chooser, the field in the name
-dialog, and **Cancel** in the close dialogs. At 40×8 the Sessions buttons fit
-on one row (31 of 34 interior cells), and every close dialog choice remains
-reachable.
+dialog, and **Cancel** in the close dialogs. Every close dialog choice remains
+reachable at 40×8.
+
+*Decision (human, 2026-12-13).* The Sessions pane gets a **Back** button,
+which acts like Escape, and its **Close** button is labelled **Close Session**.
+When the full labels and **Back** do not fit on one row, **Close Session**
+uses the compact label **Close**, as in the Tabs pane (R4). At 40×8 the group
+then moves whole to the row above **Back**, so the list shows one row fewer.
+If that would leave the list no row (at 40×8 with both a notice and paging
+shown), **Back** is omitted and Escape or an outside click still dismisses the
+pane. Earlier stages had no **Back** here: the pane closed only with Escape or
+an outside click.
 
 ### R4 — Tabs pane layout and batch close
 
@@ -388,3 +397,17 @@ Mutation checks in an isolated copy, each failing its intended assertion:
   assertion.
 - Not keeping the strip on a heading click failed the visible-heading
   assertion.
+
+### Sessions Back and Close Session (`0.2.0-stage6.dev.3`)
+
+After the human's decision to add **Back** to the Sessions pane and label
+**Close** as **Close Session** (R3): `cargo fmt --check`, `cargo clippy
+--locked --all-targets -- -D warnings` and `cargo test --locked` passed
+(524 passed, 18 ignored).
+
+| Check | Evidence |
+| --- | --- |
+| U3 | `sessions_buttons_are_right_aligned_colored_and_stable`: at 80×24 `[Back]` at the bottom left in the default color and `[New] [Rename] [Switch] [Close Session]` right-aligned on the same row; at 40×8 the group with `[Close]` moves whole to the row above Back and a list row remains; focus order list, Back, New, Rename, Switch, Close; slots stay put when `default` hides Rename and Close; Back activated by keyboard dismisses the pane. `sessions_back_yields_the_last_list_row`: at 40×8 with a notice and paging, Back is left out and one list row remains; at 80×24 Back is shown. PTY `workspace_header_buttons_are_spaced_colored_and_reachable`: `[Close Session]` at 80×24, `[Close]` at 40×8, and a click on `[Back]` closes the pane. |
+
+Removing the rule that leaves Back out fails
+`sessions_back_yields_the_last_list_row` at its Back assertion.
