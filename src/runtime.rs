@@ -1003,8 +1003,8 @@ mod tests {
             reached
                 .recv_timeout(crate::test_support::timeout())
                 .unwrap();
-            // The test retains status, not a rendered frame. Multiple editor fixtures
-            // share the process-wide two-layout budget while tests run in parallel.
+            // The test retains status, not a rendered frame, so release the view's
+            // slot in this editor's two-layout budget.
             app.screen.view = None;
             let mut host = Fake::new(Vec::new());
             if suspending {
