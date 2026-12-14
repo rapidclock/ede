@@ -4531,6 +4531,10 @@ fn mouse_tabs_overflow_and_stale_release() {
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &names);
     process.expect_body("body-0", support::timeout());
     process.expect_status("Ready");
+    // The other tabs open in the background after the first is ready. Wait
+    // until the next tab is in the strip, so both the press and F8 have a
+    // target.
+    process.expect("tab-1");
     process.send(b"\x1b[<0;14;1M\x1b[19~"); // Press the next tab, then switch via F8.
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");

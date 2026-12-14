@@ -62,6 +62,13 @@ the library tests passed, and each run took about 8.7 s instead of 12–30 s.
   assert `LayoutBudget::high_water() <= 6 MiB` for their own window.
 - Criterion 4. All 25 `windows()` uses and the guard were removed. Library
   tests went from about 9.7 s to 7.1 s on an idle host.
-- Criterion 5: pending loaded stress run.
+- Criterion 5. 20 runs of every test binary with `--test-threads=8` and four
+  CPU hogs (Linux x86_64, 4 cores): none of the tests above failed. The only
+  failure in those runs was `mouse_tabs_overflow_and_stale_release` (1 of 20),
+  timing out on `body-1` after pressing the next tab and F8. Probable cause:
+  the test sent both as soon as the first tab was ready, while the other six
+  tabs were still opening in the background, so neither had a target. It did
+  not reproduce in 60 isolated loaded runs. The test now waits until `tab-1`
+  is in the strip first.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test` passed.
