@@ -1,7 +1,8 @@
 # Improvement Spec — Remote tabs: polling, tab controls, and restore
 
-**Status** — Approved 2026-12-14; implemented on `enhance/remote_tabs`;
-review and CI pending (see [Validation record](#validation-record)).
+**Status** — Approved 2026-12-14; implemented and reviewed on
+`enhance/remote_tabs`; CI on the ready PR pending (see
+[Validation record](#validation-record)).
 **Release** — Target `0.2.5`, a patch from `0.2.4` on `main` (confirmed).
 Development builds use `0.2.5-dev.N`; the final `0.2.5` is set once both CI
 jobs are green on the ready PR (approved in advance by the user).
@@ -278,7 +279,10 @@ Where the implementation differs from or refines the requested outcome:
   changed body; an unchanged check does not rewrite the stored validators
   (the digest still detects an identical body after a restore). A 0.2.4
   window running on the same profile cannot read catalog rows of kind 4 or
-  the new config tables, and refuses changes rather than losing data.
+  the new config tables, and refuses changes rather than losing data. A
+  restored row whose cache object is missing keeps pointing at it until a
+  Refresh saves a new copy, so each restart shows `Cached copy unavailable`
+  and Quit does not ask about it.
 
 ## Acceptance criteria
 
@@ -337,4 +341,4 @@ macOS is covered by CI only.
 | 12 | `remote::tests::internationalised_hosts_convert_to_punycode`, `domain_entries_are_normalized_and_validated` | Pass |
 | 13 | README rewritten; `settings::keys::tests::documented_default_catalog_matches_dispatch` | Pass |
 | 14 | `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (lib 419 + integration; tmux tests ignored as on `main`) on Linux; terminal tests `remote_tab_returns_from_its_cache_after_a_restart` (real restart) and `piped_input_displays_incrementally_and_becomes_editable_at_eof` (Follow toggle) added | Pass locally; CI pending |
-| 15 | Separate review per `REVIEW.md` (fresh agent, base `6ecbfc0`, head `a35241e`). Confirmed: (1) layout not rebuilt when Poll/Follow labels change width; (2) Tab Details buttons past the frame at 40–42 columns; (3) an unreadable cache deleted the restored row; (4) stale "Incomplete download" after an update. Also addressed: partial cached read shown as `Cached copy`, polling during Quit, validators sent across redirect hosts, missing doc comments. Fixed with tests `stream_label_changes_rebuild_the_layout`, `tab_details_buttons_stay_inside_a_narrow_dialog`, `an_unreadable_cache_keeps_the_restored_tab`, `an_update_supersedes_an_incomplete_first_download` (which also caught validators kept after a partial body), and the redirect case in `conditional_requests_send_validators_and_accept_not_modified`. Remaining items are listed under Known limitations. | Fixed; re-check pending |
+| 15 | Separate review per `REVIEW.md` (fresh agent, base `6ecbfc0`, head `a35241e`). Confirmed: (1) layout not rebuilt when Poll/Follow labels change width; (2) Tab Details buttons past the frame at 40–42 columns; (3) an unreadable cache deleted the restored row; (4) stale "Incomplete download" after an update. Also addressed: partial cached read shown as `Cached copy`, polling during Quit, validators sent across redirect hosts, missing doc comments. Fixed with tests `stream_label_changes_rebuild_the_layout`, `tab_details_buttons_stay_inside_a_narrow_dialog`, `an_unreadable_cache_keeps_the_restored_tab`, `an_update_supersedes_an_incomplete_first_download` (which also caught validators kept after a partial body), and the redirect case in `conditional_requests_send_validators_and_accept_not_modified`. Remaining items are listed under Known limitations. | Fixed; re-checked by the reviewer at `0fdb042` (fmt, clippy, lib tests, remote terminal tests pass; guard mutation of the unreadable-cache fix fails its test) |
