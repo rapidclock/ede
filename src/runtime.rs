@@ -166,7 +166,7 @@ pub(crate) fn run(
         },
     )?;
     let picker = crate::picker::Picker::new()?;
-    let ingress = Ingress::new(session.driver().input()?)?;
+    let ingress = Ingress::new(session.driver().input()?, (width, height))?;
     let mut host = TerminalHost {
         terminal,
         session,
