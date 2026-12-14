@@ -170,15 +170,24 @@ domains = ["dev.example.com"]
   connect timeout again.
 - **Status warning.** `Certificate not verified` is inserted after
   `Remote | ` for any message of a tab whose latest response skipped a
-  check. It clears after a later `200` that skipped none; a `304` keeps the
-  earlier response details, so a body fetched unverified keeps its warning.
+  check. It clears after a later `200` that skipped none. A `304` keeps the
+  shown body's details (final URL, Content-Type) but records how it
+  connected: hosts it reached unverified are added, so an earlier warning
+  is kept and a new one shown, and a restored copy stops reading
+  `Cached copy (not checked since restart)`.
 - **Tab Details** names the skipped hosts (`Certificates not verified: …`)
   whenever the Certificate line does not already say so, including a
   skipped host that redirected to plain HTTP. A hop that both leaves
   Allowed domains and reaches a skipped host carries both notes.
-- **Settings group selection** settles an open number field first, as a
-  section change does: a valid value is kept, an invalid one stays open
-  with its error.
+- **Settings group selection** settles an open number or domain field
+  first, exactly as a section change does: a valid value is kept, an
+  invalid one stays open with its error. A page step past either end
+  (Right/End/`›`/wheel on the last page) does nothing, so it never leaves
+  a domain list.
+- **Compact domain lists** show no `‹ page ›` selector (the title names the
+  page), so at 40×8 a list keeps `[Back] [Reload] [Restore Defaults]` and
+  Remote pages keep Reload and Restore Defaults, as in 0.2.5. Up from a
+  list's `[ + ]` then focuses the section header.
 
 ## Decisions approved as built (2026-12-14)
 
@@ -241,3 +250,4 @@ macOS is covered by CI only.
 | 7 | README: Remote files, config example, Settings layout | Done |
 | 8 | `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` on Linux | Pass locally; CI Linux and macOS green on PR #43 at `5267142` (`0.2.6-dev.1`); green again on Linux and macOS at `88c7b4d` after the `0.2.6` bump (run 49356443524) |
 | 9 | Separate review per `REVIEW.md` (fresh agent, base `0d27c79`, head `e1b1566`). TLS security verified (host matching incl. IPv6/punycode, pooling, redirects, CONNECT proxy experiment, store), mutations reproduced. Findings: (1) choosing a Remote page with a number field open left a misplaced field and lost the value; (2) Down from Keyboard Shortcuts no longer reached the inline group selector in short panes; (3) Tab Details did not name a skipped host after a same-host HTTPS-to-HTTP redirect; (4) a listed HTTPS proxy's own certificate was skipped unreported; (5) a test doc comment was split. Fixed with tests `choosing_a_page_settles_an_open_number_field`, `down_from_a_section_reaches_its_inline_selector`, the downgrade case in `certificate_details_name_skipped_hosts`, and `https_proxies_are_verified_even_when_listed` (removing the proxy exemption fails it with `CONNECT proxy failed`); (5) fixed. | Fixed; re-checked by the reviewer at `5267142`: no findings remain (fmt, clippy, full test suite pass; proxy-exemption mutation fails its test) |
+| 10 | Second review round per `REVIEW.md` (fresh agent, base `0d27c79`, code at `bd2e9c6`/`e148043`). Confirmed: (1) a `304` dropped how it connected, so a restored tab refreshed over a skipped host showed no warning and still read "not checked"; (2) at 40×8 Remote pages lost Reload/Restore Defaults and domain lists lost Back; (3) a clamped page step left a domain list. Fixed with tests `editor::polling::tests::a_not_modified_check_reports_how_it_connected`, `app::settings_ui::tests::minimum_size_remote_pages_keep_their_utilities`, `clamped_page_steps_keep_a_domain_list_open`. Coverage gaps it listed, now tested: `reload_on_the_ssl_list_clamps_against_that_list`, `confirmation_from_the_ssl_list_returns_to_it`, `read_only_ssl_settings_only_move_focus`, `page_and_section_changes_settle_a_domain_field_alike`, `remote_page_keyboard_edges` (also caught a focus regression from fix 2, fixed), `remote::tests::hops_note_leaving_the_allowlist_and_a_skipped_certificate`, failed-check warning in `certificate_warning_follows_the_text_shown`. Mutations of the reset clamp, the compact Up focus, the field settling, and the clamped-step guard each fail their test. Added earlier in this round: `certificate_warning_follows_the_text_shown`, `connector_and_policy_see_the_same_host`, `ipv6_literals_skip_only_when_listed` (real `[::1]` connection; returns early on hosts without IPv6, runs on CI), `ui::tests::remote_pages_respond_to_the_mouse`, terminal `settings_ssl_skip_list_saves_from_the_remote_pages`. | Fixed; re-check pending |

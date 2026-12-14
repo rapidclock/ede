@@ -134,6 +134,12 @@ impl Server {
         Self::start(Arc::new(handler), None)
     }
 
+    /// Serve HTTPS with the untrusted test certificate, asking `handler`
+    /// for every response.
+    pub(crate) fn https_scripted(handler: impl Fn(&Seen) -> Route + Send + Sync + 'static) -> Self {
+        Self::start(Arc::new(handler), Some(Self::https_config(Tls::default())))
+    }
+
     /// Every request received so far, in arrival order.
     pub(crate) fn requests(&self) -> Vec<Seen> {
         self.log.lock().unwrap().clone()

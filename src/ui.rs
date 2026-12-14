@@ -728,6 +728,7 @@ impl LayoutSnapshot {
                         }
                         if let Some(group) = draft.group()
                             && settings_groups_inline(overlay, group.section())
+                            && !draft.domains_page()
                         {
                             result.add_group_selector(body, group);
                         }
@@ -1832,11 +1833,15 @@ pub(crate) fn settings_groups_inline(overlay: Rect, section: settings_ui::Sectio
 }
 
 /// Rows the inline group selector takes at the top of the body: 1 or 0.
+///
+/// A domain list page has none: its title names the page, and at the
+/// minimum size the rows are needed for the list and its Back button.
 fn settings_selector_rows(overlay: Rect, draft: &settings_ui::Draft) -> u16 {
     u16::from(
-        draft
-            .group()
-            .is_some_and(|group| settings_groups_inline(overlay, group.section())),
+        !draft.domains_page()
+            && draft
+                .group()
+                .is_some_and(|group| settings_groups_inline(overlay, group.section())),
     )
 }
 
@@ -1866,7 +1871,9 @@ fn settings_utilities(overlay: Rect, draft: &settings_ui::Draft) -> bool {
             // At minimum height the last section shares the action row.
             overlay.height > settings_ui::Section::ALL.len() as u16 + 2
         } else {
-            draft.group().is_none() || overlay.height > 7
+            // The shortcut list needs its group selector and column
+            // headings; other sections keep their utilities at 40×8.
+            draft.shortcut_group().is_none() || overlay.height > 7
         }
 }
 
@@ -5424,7 +5431,7 @@ mod tests {
 
     /// Remote's pages render indented under it in the sidebar, the HTTP
     /// page shows the SSL rows, and a compact pane shows the page selector
-    /// above the explanation of the SSL domain list.
+    /// on the HTTP page but not on its SSL domain list.
     #[test]
     fn remote_settings_render_pages_under_remote() {
         use crate::app::settings_ui::{Group, RemotePage, Section};
@@ -5462,8 +5469,15 @@ mod tests {
         assert!(text.contains("Only for these domains (0) ›"), "{text}");
 
         let area = Rect::new(0, 0, 50, 16);
-        let draft = app.settings_ui.as_mut().unwrap();
-        draft.selected_for_test(Group::Remote(RemotePage::Http));
+        let (layout, buffer) = draw(&mut app, area);
+        let selector = layout
+            .target_area(Control::SettingsGroup(Group::Remote(RemotePage::Http)))
+            .unwrap();
+        assert!(
+            line(&buffer, selector.y).contains("[‹] [HTTP"),
+            "{}",
+            line(&buffer, selector.y)
+        );
         app.focus = Some(
             app.settings_ui
                 .as_mut()
@@ -5471,21 +5485,17 @@ mod tests {
                 .open_skip_domains_for_test(),
         );
         let (layout, buffer) = draw(&mut app, area);
-        let selector = layout
-            .target_area(Control::SettingsGroup(Group::Remote(RemotePage::Http)))
-            .unwrap();
         let plus = layout.target_area(Control::SettingsDomainAdd).unwrap();
         assert!(
-            line(&buffer, selector.y).contains("[‹] [HTTP"),
-            "{}",
-            line(&buffer, selector.y)
+            !layout.contains(Control::SettingsGroup(Group::Remote(RemotePage::Http))),
+            "a domain list shows no page selector"
         );
         assert!(
             line(&buffer, plus.y - 1).contains("Each domain also skips its subdomains"),
             "{}",
             line(&buffer, plus.y - 1)
         );
-        assert_eq!(plus.y, selector.y + 2);
+        assert!(line(&buffer, 0).contains("Only for these domains"));
     }
 
     /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,

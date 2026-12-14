@@ -1740,7 +1740,13 @@ impl AppState {
                             return None;
                         }
                         Movement::Up if on_row && draft.domain == 0 && compact => {
-                            self.focus = Some(draft.section_focus());
+                            // A list shows no page selector; go to the header.
+                            let focus = draft.section_focus();
+                            self.focus = Some(if layout.contains(focus) {
+                                focus
+                            } else {
+                                Control::SettingsSection(draft.section())
+                            });
                             self.dirty = true;
                             return None;
                         }
@@ -1966,15 +1972,10 @@ impl AppState {
         if active.section() != group.section() {
             return;
         }
-        if matches!(draft.page, Page::Edit(Operation::Domain(_))) {
-            // Commit or cancel the open field first.
-            self.focus = Some(Control::SettingsField);
-            self.dirty = true;
-            return;
-        }
+        let from_list = draft.domains_page();
         if draft.inline_field().is_some() {
-            // Settle a number field as changing sections does: keep it open
-            // while a paste is arriving or its value is invalid.
+            // Settle a number or domain field as changing sections does:
+            // keep it open while a paste is arriving or its value is invalid.
             if self.field_paste.is_some() {
                 self.focus = Some(Control::SettingsField);
                 self.dirty = true;
@@ -1992,11 +1993,11 @@ impl AppState {
         let Some(draft) = self.settings_ui.as_deref_mut() else {
             return;
         };
-        if active != group || draft.domains_page() {
+        if active != group || from_list {
             draft.selected = draft.group_start(group);
             draft.chord = 0;
             draft.field.clear();
-            if draft.domains_page() {
+            if draft.page != Page::List {
                 draft.feedback = None;
                 self.switch_settings(Page::List);
             }
@@ -2012,7 +2013,11 @@ impl AppState {
     /// Move through groups in the same order for arrow keys, wheels, and the compact buttons.
     pub(super) fn settings_group_adjacent(&mut self, step: isize) {
         if let Some(group) = self.settings_ui.as_ref().and_then(|draft| draft.group()) {
-            self.settings_group(group.adjacent(step));
+            let next = group.adjacent(step);
+            // A step past either end goes nowhere; it must not leave a list.
+            if next != group {
+                self.settings_group(next);
+            }
         }
     }
 
@@ -2909,6 +2914,232 @@ mod tests {
             app.settings_ui.as_ref().unwrap().section(),
             Section::Keyboard
         );
+    }
+
+    /// A page step that goes nowhere keeps a domain list open, while
+    /// choosing a page, even the current one, returns to its rows.
+    #[test]
+    fn clamped_page_steps_keep_a_domain_list_open() {
+        let area = Rect::new(0, 0, 76, 10);
+        let (mut app, _config) = remote_settings(area);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = General::SkipDomains.index();
+        app.focus = Some(Control::SettingsRow(General::SkipDomains.index()));
+        command(&mut app, area, Command::Activate);
+        assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
+        app.settings_group_adjacent(1);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::Domains, "HTTP is the last page");
+        assert_eq!(draft.selected, General::SkipDomains.index());
+        app.focus = Some(Control::SettingsGroup(Group::Remote(RemotePage::Http)));
+        command(&mut app, area, Command::Move(Movement::End, false));
+        assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::List, "choosing the page shows its rows");
+        assert_eq!(draft.selected, General::RemoteEnabled.index());
+    }
+
+    /// At the 40×8 minimum, Remote pages keep Reload and Restore Defaults,
+    /// and a domain list keeps Back, as they did before pages had a selector.
+    #[test]
+    fn minimum_size_remote_pages_keep_their_utilities() {
+        let area = Rect::new(0, 0, 40, 8);
+        let (mut app, _config) = remote_settings(area);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        for button in [Button::Reload, Button::Restore] {
+            assert!(
+                layout.contains(Control::SettingsButton(button)),
+                "{button:?}"
+            );
+        }
+        assert!(layout.contains(Control::SettingsGroup(Group::Remote(RemotePage::Http))));
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = General::SkipDomains.index();
+        app.focus = Some(Control::SettingsRow(General::SkipDomains.index()));
+        command(&mut app, area, Command::Activate);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(layout.contains(Control::SettingsButton(Button::Back)));
+        assert!(layout.contains(Control::SettingsDomainAdd));
+        assert!(
+            !layout.contains(Control::SettingsGroup(Group::Remote(RemotePage::Http))),
+            "the title names the page; the list keeps the rows"
+        );
+    }
+
+    /// Open the Only for these domains list from its row.
+    fn open_skip_list(app: &mut AppState, area: Rect) {
+        app.settings_group(Group::Remote(RemotePage::Http));
+        app.settings_ui.as_mut().unwrap().selected = General::SkipDomains.index();
+        app.focus = Some(Control::SettingsRow(General::SkipDomains.index()));
+        command(app, area, Command::Activate);
+        assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
+    }
+
+    /// A reload from disk while the SSL list is open keeps the list open
+    /// and clamps its cursor against that list, not Allowed domains.
+    #[test]
+    fn reload_on_the_ssl_list_clamps_against_that_list() {
+        let area = Rect::new(0, 0, 100, 30);
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        app.settings.applied.domains = vec!["only.example".into()];
+        app.settings.applied.skip_domains = (0..5).map(|i| format!("s{i}.test")).collect();
+        app.open_settings();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_section(Section::Remote, &layout);
+        open_skip_list(&mut app, area);
+        down(&mut app, area, 5);
+        assert_eq!(app.focus, Some(Control::SettingsDomainRow(4)));
+
+        app.settings.applied.skip_domains.truncate(3);
+        app.settings_updated(Update::ReadApplied);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::Domains);
+        assert_eq!(draft.domain_list(), DomainList::Skip);
+        assert_eq!(draft.domain_cursor(), 3);
+        assert_eq!(app.focus, Some(Control::SettingsDomainRow(2)));
+    }
+
+    /// Discard asked from the SSL list returns there on Keep Editing, and
+    /// discarding leaves the list with the draft reset.
+    #[test]
+    fn confirmation_from_the_ssl_list_returns_to_it() {
+        let area = Rect::new(0, 0, 100, 30);
+        let (mut app, _config) = remote_settings(area);
+        open_skip_list(&mut app, area);
+        command(&mut app, area, Command::Activate);
+        type_text(&mut app, area, "lab.test");
+        command(&mut app, area, Command::Activate);
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().revision.skip_domains,
+            ["lab.test"]
+        );
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_button(Button::Discard, &layout);
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().page,
+            Page::Confirm(Confirmation::Discard)
+        );
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_button(Button::KeepEditing, &layout);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::Domains);
+        assert_eq!(draft.domain_list(), DomainList::Skip);
+        assert_eq!(draft.revision.skip_domains, ["lab.test"]);
+
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_button(Button::Discard, &layout);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_button(Button::Discard, &layout);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::List);
+        assert!(draft.revision.skip_domains.is_empty());
+        assert!(draft.revision.domains.is_empty());
+    }
+
+    /// Without a writable config the SSL toggle is inert and the SSL list
+    /// opens without `[ + ]`/`[ - ]` but keeps Back.
+    #[test]
+    fn read_only_ssl_settings_only_move_focus() {
+        let area = Rect::new(0, 0, 100, 30);
+        let mut app = AppState::new();
+        app.settings.applied.skip_domains = vec!["lab.test".into()];
+        assert!(app.config_location.user_directory().is_none());
+        app.open_settings();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_section(Section::Remote, &layout);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        app.settings_ui.as_mut().unwrap().selected = General::SkipVerification.index();
+        app.focus = Some(Control::SettingsRow(General::SkipVerification.index()));
+        command(&mut app, area, Command::Activate);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert!(!draft.revision.values.flag(Flag::SkipVerification));
+        assert!(!draft.changed());
+
+        open_skip_list(&mut app, area);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::SettingsDomainAdd));
+        assert!(!layout.contains(Control::SettingsDomainRemove(0)));
+        assert!(layout.contains(Control::SettingsDomainRow(0)));
+        assert!(layout.contains(Control::SettingsButton(Button::Back)));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_domain(Control::SettingsDomainRow(0), &layout);
+        assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
+        command(&mut app, area, Command::Cancel);
+        assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::List);
+    }
+
+    /// Choosing a page or a section with a domain field open commits valid
+    /// text and keeps invalid text open, the same way for both.
+    #[test]
+    fn page_and_section_changes_settle_a_domain_field_alike() {
+        let area = Rect::new(0, 0, 100, 30);
+        for by_section in [false, true] {
+            let (mut app, _config) = remote_settings(area);
+            open_skip_list(&mut app, area);
+            command(&mut app, area, Command::Activate);
+            type_text(&mut app, area, "bad host");
+            let change = |app: &mut AppState| {
+                if by_section {
+                    let layout = LayoutSnapshot::for_app(area, app, 1);
+                    app.settings_section(Section::Editor, &layout);
+                } else {
+                    app.settings_group(Group::Remote(RemotePage::Protocols));
+                }
+            };
+            change(&mut app);
+            let draft = app.settings_ui.as_ref().unwrap();
+            assert_eq!(
+                draft.page,
+                Page::Edit(Operation::Domain(DomainEdit::Add)),
+                "{by_section}"
+            );
+            assert_eq!(app.focus, Some(Control::SettingsField));
+            assert!(app.settings_feedback().is_some(), "{by_section}");
+            for _ in 0.."bad host".len() {
+                command(&mut app, area, Command::FieldBackspace);
+            }
+            type_text(&mut app, area, "lab.test");
+            change(&mut app);
+            let draft = app.settings_ui.as_ref().unwrap();
+            assert_eq!(draft.page, Page::List, "{by_section}");
+            assert_eq!(draft.revision.skip_domains, ["lab.test"], "{by_section}");
+            assert!(draft.revision.domains.is_empty(), "{by_section}");
+        }
+    }
+
+    /// Keyboard edges around Remote's pages: Down from Remote focuses the
+    /// active page, Home/End jump between pages, and in a compact pane Up
+    /// from a list's `[ + ]` reaches the section header, since a list shows
+    /// no page selector.
+    #[test]
+    fn remote_page_keyboard_edges() {
+        let area = Rect::new(0, 0, 100, 30);
+        let (mut app, _config) = remote_settings(area);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        app.focus = Some(Control::SettingsSection(Section::Remote));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        let http = Control::SettingsGroup(Group::Remote(RemotePage::Http));
+        assert_eq!(app.focus, Some(http), "the active page, not the first");
+        command(&mut app, area, Command::Move(Movement::Home, false));
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().group(),
+            Some(Group::Remote(RemotePage::Protocols))
+        );
+        command(&mut app, area, Command::Move(Movement::End, false));
+        assert_eq!(app.focus, Some(http));
+
+        let area = Rect::new(0, 0, 50, 16);
+        open_skip_list(&mut app, area);
+        assert_eq!(app.focus, Some(Control::SettingsDomainAdd));
+        command(&mut app, area, Command::Move(Movement::Up, false));
+        assert_eq!(app.focus, Some(Control::SettingsSection(Section::Remote)));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(layout.contains(app.focus.unwrap()), "focus stays visible");
     }
 
     /// Narrow panes choose Remote pages with a `‹ page ›` selector.

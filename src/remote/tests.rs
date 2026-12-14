@@ -642,3 +642,34 @@ fn ipv6_literals_skip_only_when_listed() {
     let error = fetch(&url, skipping(&["[::1]"], &["localhost"])).unwrap_err();
     assert!(error.contains("certificate"), "{error}");
 }
+
+/// A hop that both leaves Allowed domains and reaches a skipped host
+/// carries both notes.
+#[test]
+fn hops_note_leaving_the_allowlist_and_a_skipped_certificate() {
+    let target = Server::https(vec![Route::ok("/x", None, b"secret")]);
+    let start = Server::https(vec![Route::redirect(
+        "/start",
+        302,
+        &target.url("127.0.0.1", "/x"),
+    )]);
+    let policy = Policy {
+        leave_domains: true,
+        ..skipping(&["localhost"], &["localhost", "127.0.0.1"])
+    };
+    let (fetched, body) = fetch(&start.url("localhost", "/start"), policy).unwrap();
+    assert_eq!(body, "secret");
+    assert_eq!(
+        fetched.hops[0].note,
+        Some("left Allowed domains; certificate not verified")
+    );
+    let details = Status {
+        requested: Url::parse(&start.url("localhost", "/start")).unwrap(),
+        fetched: Some(fetched),
+    }
+    .details();
+    assert!(
+        details.contains("(left Allowed domains; certificate not verified)"),
+        "{details}"
+    );
+}
