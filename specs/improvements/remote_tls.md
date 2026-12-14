@@ -1,7 +1,8 @@
 # Improvement Spec — Remote: skip certificate verification for listed domains
 
-**Status** — In progress on `enhance/remote_tls` (see
-[Validation record](#validation-record)).
+**Status** — Implemented and reviewed on `enhance/remote_tls`; CI green on
+Linux and macOS at `5267142` (`0.2.6-dev.1`); version finalized at `0.2.6`
+(see [Validation record](#validation-record)). Not merged.
 **Release** — Target `0.2.6`, a patch from `0.2.5` on `main` (given by the
 user). Development builds use `0.2.6-dev.N`; the final `0.2.6` is set after
 both CI jobs pass on the PR, then CI is confirmed green again (approved in
@@ -229,5 +230,5 @@ macOS is covered by CI only.
 | 5 | `settings::file::tests::ssl_skip_settings_parse_validate_and_round_trip`; existing remote config tests | Pass |
 | 6 | `app::settings_ui` tests `sections_and_general_rows_follow_the_documented_order`, `remote_rows_toggle_flags`, `domain_fields_add_newest_first_and_refuse_duplicates`, `remote_pages_sit_under_remote_in_the_sidebar`, `compact_remote_pages_use_an_inline_selector`, `domain_list_adds_edits_and_deletes_in_place`; `ui::tests::remote_settings_render_pages_under_remote` | Pass |
 | 7 | README: Remote files, config example, Settings layout | Done |
-| 8 | `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` on Linux | Pass locally; CI pending |
+| 8 | `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` on Linux | Pass locally; CI Linux and macOS green on PR #43 at `5267142` (`0.2.6-dev.1`); re-run after the `0.2.6` bump recorded below |
 | 9 | Separate review per `REVIEW.md` (fresh agent, base `0d27c79`, head `e1b1566`). TLS security verified (host matching incl. IPv6/punycode, pooling, redirects, CONNECT proxy experiment, store), mutations reproduced. Findings: (1) choosing a Remote page with a number field open left a misplaced field and lost the value; (2) Down from Keyboard Shortcuts no longer reached the inline group selector in short panes; (3) Tab Details did not name a skipped host after a same-host HTTPS-to-HTTP redirect; (4) a listed HTTPS proxy's own certificate was skipped unreported; (5) a test doc comment was split. Fixed with tests `choosing_a_page_settles_an_open_number_field`, `down_from_a_section_reaches_its_inline_selector`, the downgrade case in `certificate_details_name_skipped_hosts`, and `https_proxies_are_verified_even_when_listed` (removing the proxy exemption fails it with `CONNECT proxy failed`); (5) fixed. | Fixed; re-checked by the reviewer at `5267142`: no findings remain (fmt, clippy, full test suite pass; proxy-exemption mutation fails its test) |
