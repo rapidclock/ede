@@ -3104,7 +3104,9 @@ impl AppState {
                         // Activate the clicked control, not another focused button.
                         if !matches!(
                             capture.control,
-                            Control::TabClose(_) | Control::SettingsFindRowsStep(_)
+                            Control::TabClose(_)
+                                | Control::SettingsFindRowsStep(_)
+                                | Control::SettingsSectionStep(_)
                         ) {
                             self.focus = Some(capture.control);
                         }
@@ -3118,6 +3120,13 @@ impl AppState {
                             self.settings_group_adjacent(if next { 1 } else { -1 });
                         } else if let Control::SettingsFindRowsStep(increase) = capture.control {
                             self.settings_step_find_rows(increase, layout);
+                        } else if let Control::SettingsSectionStep(next) = capture.control {
+                            self.settings_section_step(next, layout);
+                        } else if let control @ (Control::SettingsDomainAdd
+                        | Control::SettingsDomainRemove(_)
+                        | Control::SettingsDomainRow(_)) = capture.control
+                        {
+                            self.settings_domain(control, layout);
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
                         } else if let Control::SettingsUnitButton(row) = capture.control {

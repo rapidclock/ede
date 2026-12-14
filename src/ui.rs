@@ -62,6 +62,14 @@ pub(crate) enum Control {
     SettingsGroup(Context),
     SettingsGroupStep(bool),
     SettingsFindRowsStep(bool),
+    /// A compact-header arrow that selects the previous (`false`) or next section.
+    SettingsSectionStep(bool),
+    /// The `[ + ]` button at the top of the Allowed domains list.
+    SettingsDomainAdd,
+    /// The `[ - ]` button of the domain at this index.
+    SettingsDomainRemove(usize),
+    /// The text of the domain at this index; activating it edits the entry.
+    SettingsDomainRow(usize),
     UseDefaults,
     Search(u8),
     SearchSurface,
@@ -157,6 +165,10 @@ impl Control {
             | Self::SettingsGroup(_)
             | Self::SettingsGroupStep(_)
             | Self::SettingsFindRowsStep(_)
+            | Self::SettingsSectionStep(_)
+            | Self::SettingsDomainAdd
+            | Self::SettingsDomainRemove(_)
+            | Self::SettingsDomainRow(_)
             | Self::PaneOutside
             | Self::SearchSurface
             | Self::TabClose(_)
@@ -207,6 +219,11 @@ impl Control {
             Self::SettingsGroupStep(true) => "›",
             Self::SettingsFindRowsStep(false) => "−",
             Self::SettingsFindRowsStep(true) => "+",
+            Self::SettingsSectionStep(false) => "‹",
+            Self::SettingsSectionStep(true) => "›",
+            Self::SettingsDomainAdd => "+",
+            Self::SettingsDomainRemove(_) => "-",
+            Self::SettingsDomainRow(_) => "",
             Self::UseDefaults => "Use defaults for this session",
             Self::WelcomeOpen => "Open File",
             Self::WelcomeNew => "New Scratch",
@@ -678,19 +695,20 @@ impl LayoutSnapshot {
             Some(Modal::Settings) => {
                 if let Some(draft) = &app.settings_ui {
                     let compact = settings_compact(overlay);
-                    let gap = settings_header_gap(overlay);
                     let writable = app.config_location.user_directory().is_some();
                     let body = settings_body(overlay, draft);
                     let inline = draft.inline_field();
                     if draft.show_sections() {
-                        let mut x = overlay.x + 1;
-                        for (row, section) in settings_ui::Section::ALL.into_iter().enumerate() {
-                            let width = section.label(compact).width() as u16 + 2;
-                            let y = overlay.y + 1 + if compact { 0 } else { row as u16 };
-                            result
-                                .add(Control::SettingsSection(section), Rect::new(x, y, width, 1));
-                            if compact {
-                                x += width + gap;
+                        if compact {
+                            result.add_settings_header(overlay, draft.section());
+                        } else {
+                            for (row, section) in settings_ui::Section::ALL.into_iter().enumerate()
+                            {
+                                let width = section.label(false).width() as u16 + 2;
+                                result.add(
+                                    Control::SettingsSection(section),
+                                    Rect::new(overlay.x + 1, overlay.y + 1 + row as u16, width, 1),
+                                );
                             }
                         }
                         if let Some(group) = draft.shortcut_group() {
@@ -698,7 +716,15 @@ impl LayoutSnapshot {
                         }
                         let rows = settings_entries_area(overlay, body, draft, writable);
                         result.list_rows = rows.height;
-                        for (offset, entry) in draft.entries(rows.height).into_iter().enumerate() {
+                        if draft.domains_page() {
+                            result.add_domain_list(rows, draft, writable);
+                        }
+                        let entries = if draft.domains_page() {
+                            Vec::new()
+                        } else {
+                            draft.entries(rows.height)
+                        };
+                        for (offset, entry) in entries.into_iter().enumerate() {
                             let settings_ui::ListEntry::Row(row) = entry else {
                                 continue;
                             };
@@ -1231,6 +1257,93 @@ impl LayoutSnapshot {
         }
         result
     }
+    /// Lay out the one-row section header of a narrow or short Settings pane.
+    ///
+    /// Labels never change with width. When all six fit, they show with
+    /// one-cell gaps (or none, when only that fits). Otherwise `‹` and `›`
+    /// arrows frame a window of sections that always includes the active one.
+    fn add_settings_header(&mut self, overlay: Rect, active: settings_ui::Section) {
+        let y = overlay.y + 1;
+        let (shown, gap, arrows) = settings_header(overlay, active);
+        let mut x = overlay.x + 1;
+        if arrows {
+            self.add(Control::SettingsSectionStep(false), Rect::new(x, y, 1, 1));
+            self.add(
+                Control::SettingsSectionStep(true),
+                Rect::new(overlay.right() - 2, y, 1, 1),
+            );
+            x += 2;
+        }
+        for section in &settings_ui::Section::ALL[shown] {
+            let width = section.label(true).width() as u16 + 2;
+            self.add(
+                Control::SettingsSection(*section),
+                Rect::new(x, y, width, 1),
+            );
+            x += width + gap;
+        }
+    }
+
+    /// Lay out the Allowed domains list: `[ + ]`, then one row per domain.
+    ///
+    /// Text and fields start [`settings_ui::DOMAIN_INDENT`] cells in on every
+    /// row, so hiding a `[ + ]` or `[ - ]` never shifts them. A row's field or
+    /// confirmation buttons sit at its right end. The list scrolls to keep
+    /// the cursor visible.
+    fn add_domain_list(&mut self, rows: Rect, draft: &settings_ui::Draft, writable: bool) {
+        use settings_ui::{Button as B, DomainEntry, DomainRow};
+        let entries: Vec<_> = draft.domain_entries().collect();
+        let height = usize::from(rows.height);
+        let start = list_start(draft.domain_cursor(), rows.height)
+            .min(entries.len().saturating_sub(height));
+        let text_x = rows.x + settings_ui::DOMAIN_INDENT;
+        for (offset, entry) in entries.into_iter().skip(start).take(height).enumerate() {
+            let y = rows.y + offset as u16;
+            let state = draft.domain_row_state(entry);
+            let buttons = match state {
+                DomainRow::Idle => Vec::new(),
+                DomainRow::Field(commit) => vec![commit, B::DomainCancel],
+                DomainRow::Confirm => vec![B::DomainDelete, B::DomainCancel],
+            };
+            let cells: u16 = buttons
+                .iter()
+                .map(|button| button.label().width() as u16 + 3)
+                .sum::<u16>()
+                .saturating_sub(1);
+            let mut x = rows.right().saturating_sub(cells);
+            let text = Rect::new(
+                text_x,
+                y,
+                x.saturating_sub(text_x + u16::from(cells > 0)),
+                1,
+            );
+            match (entry, state) {
+                (DomainEntry::Add, DomainRow::Idle) if writable => {
+                    self.add(Control::SettingsDomainAdd, Rect::new(rows.x, y, 5, 1));
+                }
+                (DomainEntry::Domain(index), DomainRow::Idle) => {
+                    if writable {
+                        self.add(
+                            Control::SettingsDomainRemove(index),
+                            Rect::new(rows.x, y, 5, 1),
+                        );
+                    }
+                    self.add(Control::SettingsDomainRow(index), text);
+                }
+                (DomainEntry::Domain(index), DomainRow::Confirm) => {
+                    self.add(Control::SettingsDomainRow(index), text);
+                }
+                (_, DomainRow::Field(_)) => self.add(Control::SettingsField, text),
+                _ => {}
+            }
+            for button in buttons {
+                let width = button.label().width() as u16 + 2;
+                self.add(Control::SettingsButton(button), Rect::new(x, y, width, 1));
+                x += width + 1;
+            }
+        }
+    }
+
     /// Use a sidebar list when it fits and previous/next controls otherwise.
     fn add_shortcut_groups(&mut self, overlay: Rect, body: Rect, group: Context) {
         if settings_groups_inline(overlay) {
@@ -1495,17 +1608,23 @@ impl LayoutSnapshot {
         &self,
         current: Option<Control>,
         backwards: bool,
-        section: settings_ui::Section,
-        group: Option<Context>,
-        row: Control,
-        selected: usize,
+        draft: &settings_ui::Draft,
     ) -> Option<Control> {
+        let (section, group, row) = (draft.section(), draft.shortcut_group(), draft.focus());
+        let (selected, domain) = (draft.selected(), draft.domain_cursor());
         self.next_when(current, backwards, |control| match control {
             Control::SettingsSection(active) => active == section,
             Control::SettingsGroup(active) => Some(active) == group,
-            Control::SettingsGroupStep(_) | Control::SettingsFindRowsStep(_) => false,
+            Control::SettingsGroupStep(_)
+            | Control::SettingsFindRowsStep(_)
+            | Control::SettingsSectionStep(_) => false,
             Control::SettingsField | Control::SettingsRow(_) => control == row,
             Control::SettingsUnitButton(index) => index == selected,
+            // Tab visits the cursor row's `[ + ]`/`[ - ]` and text, not every row.
+            Control::SettingsDomainAdd => domain == 0,
+            Control::SettingsDomainRemove(index) | Control::SettingsDomainRow(index) => {
+                index + 1 == domain
+            }
             _ => true,
         })
     }
@@ -1552,14 +1671,45 @@ pub(crate) fn settings_compact(overlay: Rect) -> bool {
         || overlay.height < settings_ui::Section::ALL.len() as u16 + 2
 }
 
-/// Cells between compact header labels: one when every label fits that way, else none.
-fn settings_header_gap(overlay: Rect) -> u16 {
-    let labels: u16 = settings_ui::Section::ALL
+/// Sections shown in the compact header, the cells between them, and
+/// whether `‹`/`›` arrows frame them.
+///
+/// Every label is shown when they fit with one-cell gaps, or else with none.
+/// Otherwise the window is the first that fits between the arrows and
+/// includes `active`, so the header only scrolls as far as it must.
+fn settings_header(
+    overlay: Rect,
+    active: settings_ui::Section,
+) -> (std::ops::Range<usize>, u16, bool) {
+    let widths: Vec<u16> = settings_ui::Section::ALL
         .iter()
         .map(|section| section.label(true).width() as u16 + 2)
-        .sum();
-    let gaps = settings_ui::Section::ALL.len() as u16 - 1;
-    u16::from(labels + gaps <= overlay.width.saturating_sub(2))
+        .collect();
+    let count = widths.len();
+    let room = overlay.width.saturating_sub(2);
+    let labels: u16 = widths.iter().sum();
+    if labels + count as u16 - 1 <= room {
+        return (0..count, 1, false);
+    }
+    if labels <= room {
+        return (0..count, 0, false);
+    }
+    // One arrow and one gap on each side.
+    let room = room.saturating_sub(4);
+    let end_from = |start: usize| {
+        let mut used = 0;
+        let mut end = start;
+        while end < count && used + widths[end] + u16::from(end > start) <= room {
+            used += widths[end] + u16::from(end > start);
+            end += 1;
+        }
+        end.max(start + 1)
+    };
+    let active = active as usize;
+    let start = (0..=active)
+        .find(|&start| end_from(start) > active)
+        .unwrap_or(active);
+    (start..end_from(start), 1, true)
 }
 
 /// A group in the sidebar needs space below the sections and above the footer.
@@ -1609,7 +1759,8 @@ fn settings_entries_area(
     let before = if draft.shortcut_group().is_some() {
         1 + u16::from(settings_groups_inline(overlay))
     } else {
-        u16::from(draft.inline_field().is_some())
+        // A field's range hint, or the domain list's explanation, takes a row.
+        u16::from(draft.inline_field().is_some() || draft.domains_page())
     };
     let after = u16::from(compact && writable && settings_utilities(overlay, draft));
     Rect::new(
@@ -3070,6 +3221,18 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             }
         }
     }
+    if draft.show_sections() && draft.shortcut_group().is_none() && !draft.domains_page() {
+        let writable = app.config_location.user_directory().is_some();
+        let rows = settings_entries_area(overlay, body, draft, writable);
+        for (offset, entry) in draft.entries(layout.list_rows()).into_iter().enumerate() {
+            if let settings_ui::ListEntry::Heading(heading) = entry {
+                frame.render_widget(
+                    Paragraph::new(heading).style(Style::default().add_modifier(Modifier::BOLD)),
+                    Rect::new(rows.x, rows.y + offset as u16, rows.width, 1),
+                );
+            }
+        }
+    }
     for (row, text) in draft.lines(&app.settings) {
         frame.render_widget(
             Paragraph::new(text),
@@ -3078,8 +3241,14 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
     if let Some(message) = app.settings_feedback() {
         let details = layout.contains(Control::SettingsButton(settings_ui::Button::Diagnostic));
+        // Domain entry errors are shown in red while the list is open.
+        let style = if draft.domains_page() {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
         frame.render_widget(
-            Paragraph::new(safe(message)).style(Style::default().add_modifier(Modifier::BOLD)),
+            Paragraph::new(safe(message)).style(style),
             Rect::new(
                 overlay.x + 1,
                 overlay.bottom() - 1,
@@ -3102,8 +3271,10 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 use settings_ui::Button as B;
                 let (open, close) = if focus { ('>', '<') } else { ('[', ']') };
                 let foreground = match button {
-                    B::Save | B::SaveAndExit => Some(Color::Green),
-                    B::Discard | B::DiscardAndExit | B::DiscardCapture => Some(Color::Red),
+                    B::Save | B::SaveAndExit | B::DomainAdd | B::DomainSave => Some(Color::Green),
+                    B::Discard | B::DiscardAndExit | B::DiscardCapture | B::DomainDelete => {
+                        Some(Color::Red)
+                    }
                     _ => None,
                 };
                 frame.render_widget(
@@ -3146,6 +3317,43 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             Control::SettingsGroupStep(_) => {
                 frame.render_widget(
                     Paragraph::new(format!("[{}]", target.control.label())),
+                    target.area,
+                );
+            }
+            Control::SettingsSectionStep(next) => {
+                // Dim an arrow with no hidden section on its side.
+                let hidden = !layout.contains(Control::SettingsSection(if next {
+                    *settings_ui::Section::ALL.last().expect("sections")
+                } else {
+                    settings_ui::Section::ALL[0]
+                }));
+                let style = if hidden {
+                    Style::default()
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                };
+                frame.render_widget(
+                    Paragraph::new(target.control.label()).style(style),
+                    target.area,
+                );
+            }
+            Control::SettingsDomainAdd | Control::SettingsDomainRemove(_) => {
+                let color = if target.control == Control::SettingsDomainAdd {
+                    Color::Green
+                } else {
+                    Color::Red
+                };
+                let (open, close) = if focus { ('>', '<') } else { ('[', ']') };
+                frame.render_widget(
+                    Paragraph::new(format!("{open} {} {close}", target.control.label()))
+                        .style(button_style(Some(color), focus)),
+                    target.area,
+                );
+            }
+            Control::SettingsDomainRow(index) => {
+                let text = draft.domain_at(index).map(safe).unwrap_or_default();
+                frame.render_widget(
+                    Paragraph::new(fit_cells(&text, target.area.width)).style(style),
                     target.area,
                 );
             }
@@ -4559,9 +4767,26 @@ mod tests {
             let editor = area_of(Control::SettingsSection(Section::Editor));
             let limits = area_of(Control::SettingsSection(Section::Highlighting));
             let recovery = area_of(Control::SettingsSection(Section::Recovery));
-            let remote = area_of(Control::SettingsSection(Section::Remote));
-            let keys = area_of(Control::SettingsSection(Section::Keyboard));
             let value = area_of(Control::SettingsRow(0));
+            // At 40 columns the compact header scrolls; Remote and Keys are past the arrow.
+            let scrolled = layout.contains(Control::SettingsSectionStep(true));
+            assert_eq!(scrolled, width == 40, "{width}x{height}");
+            if scrolled {
+                assert!(!layout.contains(Control::SettingsSection(Section::Keyboard)));
+                let next = area_of(Control::SettingsSectionStep(true));
+                assert!(recovery.right() < next.x && next.right() < overlay.right());
+                assert_eq!(editor.x, area_of(Control::SettingsSectionStep(false)).x + 2);
+            }
+            let remote = if scrolled {
+                Rect::new(overlay.right() - 2, editor.y, 1, 1)
+            } else {
+                area_of(Control::SettingsSection(Section::Remote))
+            };
+            let keys = if scrolled {
+                remote
+            } else {
+                area_of(Control::SettingsSection(Section::Keyboard))
+            };
             // The sidebar needs one row per section; shorter panes use the header.
             assert_eq!(
                 settings_compact(overlay),
@@ -4570,7 +4795,7 @@ mod tests {
             );
             if settings_compact(overlay) {
                 assert!(editor.x < limits.x && limits.x < recovery.x && value.y > limits.y);
-                assert!(recovery.x < remote.x && remote.x < keys.x);
+                assert!(recovery.x < remote.x && remote.x <= keys.x);
                 assert!(keys.right() < overlay.right(), "header fits at {width}");
             } else {
                 assert!(editor.y < limits.y && limits.y < recovery.y && value.x > limits.right());
@@ -4591,6 +4816,110 @@ mod tests {
             assert_eq!(buffer[(value.x, value.y)].symbol(), ">");
         }
     }
+    /// The scrolled compact header keeps the active section visible, its
+    /// arrows step through sections, and labels never change with width.
+    #[test]
+    fn compact_settings_header_scrolls_to_the_active_section() {
+        use crate::input::Input;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+        use settings_ui::Section;
+
+        let mut app = AppState::new();
+        let area = Rect::new(0, 0, 40, 8);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(Input::Command(Command::Settings), &workspace);
+        for (step, expected) in [
+            (true, Section::Highlighting),
+            (true, Section::Clipboard),
+            (true, Section::Recovery),
+            (true, Section::Remote),
+            (true, Section::Keyboard),
+            (false, Section::Remote),
+        ] {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let arrow = layout
+                .target_area(Control::SettingsSectionStep(step))
+                .unwrap();
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: arrow.x,
+                    row: arrow.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: arrow.x,
+                    row: arrow.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            assert_eq!(app.settings_ui.as_ref().unwrap().section(), expected);
+            let layout = LayoutSnapshot::for_app(area, &app, 2);
+            let active = layout
+                .target_area(Control::SettingsSection(expected))
+                .expect("the active section stays visible");
+            assert!(active.right() <= layout.overlay.unwrap().right() - 3);
+        }
+        let (_, buffer) = draw(&mut app, area);
+        assert!(line(&buffer, 1).contains("Remote<"), "{}", line(&buffer, 1));
+        assert!(!line(&buffer, 1).contains("Web"));
+        for width in [44, 48, 80] {
+            let overlay = Rect::new(0, 0, width, 8);
+            let (shown, gap, arrows) = settings_header(overlay, Section::Editor);
+            assert_eq!((shown, arrows), (0..6, false), "{width}");
+            assert_eq!(gap, u16::from(width >= 48), "{width}");
+        }
+    }
+
+    /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,
+    /// and aligned text, and scrolls to keep the cursor visible.
+    #[test]
+    fn domain_list_renders_colored_buttons_and_scrolls() {
+        use crate::{command::Movement, input::Input};
+
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        app.settings.applied.domains = (0..12).map(|i| format!("d{i}.example")).collect();
+        let area = Rect::new(0, 0, 80, 14);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(Input::Command(Command::Settings), &workspace);
+        app.focus = Some(app.settings_ui.as_mut().unwrap().open_domains_for_test());
+        assert!(app.settings_ui.as_ref().unwrap().domains_page());
+        let (layout, buffer) = draw(&mut app, area);
+        let plus = layout.target_area(Control::SettingsDomainAdd).unwrap();
+        let minus = layout
+            .target_area(Control::SettingsDomainRemove(0))
+            .unwrap();
+        assert_eq!(buffer[(plus.x + 2, plus.y)].symbol(), "+");
+        assert_eq!(buffer[(plus.x + 2, plus.y)].fg, Color::Green);
+        assert_eq!(buffer[(minus.x + 2, minus.y)].symbol(), "-");
+        assert_eq!(buffer[(minus.x + 2, minus.y)].fg, Color::Red);
+        let row = line(&buffer, minus.y);
+        assert!(row.contains("[ - ] d0.example"), "{row}");
+        assert!(line(&buffer, plus.y - 1).contains("also allows its subdomains"));
+        assert!(
+            !layout.contains(Control::SettingsDomainRow(11)),
+            "list is longer than the pane"
+        );
+        for _ in 0..12 {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(
+                Input::Command(Command::Move(Movement::Down, false)),
+                &layout,
+            );
+        }
+        let (layout, _) = draw(&mut app, area);
+        assert_eq!(app.focus, Some(Control::SettingsDomainRow(11)));
+        assert!(layout.contains(Control::SettingsDomainRow(11)));
+        assert!(!layout.contains(Control::SettingsDomainAdd));
+    }
+
     /// A wide Unicode run clipped at both sides paints exact selected occupied cells.
     #[test]
     fn unicode_run_clipping_and_selection() {
