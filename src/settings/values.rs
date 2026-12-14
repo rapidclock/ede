@@ -127,6 +127,8 @@ pub(crate) const POLLING: &str = "remote.polling";
 pub(crate) const HTTP: &str = "remote.http";
 /// `[remote.http.redirects]`: redirect rules.
 pub(crate) const REDIRECTS: &str = "remote.http.redirects";
+/// `[remote.http.ssl]`: Skip SSL Verification and its domain list.
+pub(crate) const SSL: &str = "remote.http.ssl";
 
 /// On/off settings of the Remote section, in display order.
 ///
@@ -143,10 +145,11 @@ pub(crate) enum Flag {
     LeaveDomains,
     HttpsToHttp,
     PollEnabled,
+    SkipVerification,
 }
 
 impl Flag {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::RemoteEnabled,
         Self::Http,
         Self::Https,
@@ -154,6 +157,7 @@ impl Flag {
         Self::LeaveDomains,
         Self::HttpsToHttp,
         Self::PollEnabled,
+        Self::SkipVerification,
     ];
 
     /// The dotted table and boolean key, or `None` for the two protocol flags.
@@ -164,6 +168,7 @@ impl Flag {
             Self::LeaveDomains => Some((REDIRECTS, "leave_allowed_domains")),
             Self::HttpsToHttp => Some((REDIRECTS, "https_to_http")),
             Self::PollEnabled => Some((POLLING, "enabled")),
+            Self::SkipVerification => Some((SSL, "skip_verification")),
             Self::Http | Self::Https => None,
         }
     }
@@ -188,6 +193,7 @@ impl Flag {
             Self::LeaveDomains => "Redirects may leave allowed domains",
             Self::HttpsToHttp => "Allow HTTPS-to-HTTP redirects",
             Self::PollEnabled => "Poll remote tabs",
+            Self::SkipVerification => "Skip SSL Verification",
         }
     }
 

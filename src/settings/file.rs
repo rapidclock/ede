@@ -2,7 +2,7 @@
 
 use super::{
     ClipboardMode, ClipboardUnit, Context, Flag, Revision, Scalar,
-    values::{HTTP, POLLING, REDIRECTS, REMOTE, Values},
+    values::{HTTP, POLLING, REDIRECTS, REMOTE, SSL, Values},
 };
 use crate::document::Newline;
 use nix::{
@@ -32,6 +32,8 @@ const STAGED_NAME: &str = "revision";
 const LIMIT: u64 = 64 * 1024;
 const PROTOCOLS: &str = "protocols";
 const ALLOWED_DOMAINS: &str = "allowed_domains";
+/// `remote.http.ssl.domains`: Only for these domains.
+const SKIP_DOMAINS: &str = "domains";
 /// 0.2.4 stored Max redirects directly in `[remote]` under this key.
 const LEGACY_MAX_REDIRECTS: &str = "max_redirects";
 
@@ -286,6 +288,8 @@ enum RemoteTarget {
     Scalar(Scalar),
     Protocols,
     Domains,
+    /// `remote.http.ssl.domains`.
+    SkipDomains,
 }
 
 impl RemoteTarget {
@@ -308,19 +312,22 @@ impl RemoteTarget {
             (REMOTE, LEGACY_MAX_REDIRECTS) => Some(Self::Scalar(Scalar::MaxRedirects)),
             (HTTP | REMOTE, PROTOCOLS) => Some(Self::Protocols),
             (HTTP | REMOTE, ALLOWED_DOMAINS) => Some(Self::Domains),
+            (SSL, SKIP_DOMAINS) => Some(Self::SkipDomains),
             _ => None,
         }
     }
 }
 
 /// Sub-tables nested under the Remote tables, as (parent, key, path).
-const REMOTE_TABLES: [(&str, &str, &str); 3] = [
+const REMOTE_TABLES: [(&str, &str, &str); 4] = [
     (REMOTE, "polling", POLLING),
     (REMOTE, "http", HTTP),
     (HTTP, "redirects", REDIRECTS),
+    (HTTP, "ssl", SSL),
 ];
 
-/// Read `[remote]` and its `polling`, `http`, and `http.redirects` sub-tables.
+/// Read `[remote]` and its `polling`, `http`, `http.redirects`, and
+/// `http.ssl` sub-tables.
 ///
 /// The 0.2.4 flat keys in `[remote]` still load. A file that sets one value
 /// both there and in its new place is rejected, naming both keys.
@@ -394,31 +401,35 @@ fn parse_remote_table(
                         .set_flag(flag, Some(protocols.iter().any(|p| p == name)));
                 }
             }
-            RemoteTarget::Domains => {
-                let Value::Array(items) = value else {
-                    return Err(invalid(format!("{field}: expected array")));
-                };
-                let mut domains: Vec<String> = Vec::with_capacity(items.len());
-                for item in items {
-                    let entry = item
-                        .as_str()
-                        .ok_or_else(|| invalid(format!("{field}: expected strings")))?;
-                    let domain = crate::remote::normalize_domain(entry)
-                        .map_err(|reason| invalid(format!("{field}: {reason}")))?;
-                    if domains.contains(&domain) {
-                        return Err(invalid(format!(
-                            "{field}: {} is listed twice",
-                            crate::text::safe(&domain)
-                        )));
-                    }
-                    domains.push(domain);
-                }
-                settings.domains = domains;
-            }
+            RemoteTarget::Domains => settings.domains = parse_domains(&field, value)?,
+            RemoteTarget::SkipDomains => settings.skip_domains = parse_domains(&field, value)?,
         }
         seen.push((target, field));
     }
     Ok(())
+}
+
+/// Read a domain list: normalized entries in file order, without duplicates.
+fn parse_domains(field: &str, value: Value) -> io::Result<Vec<String>> {
+    let Value::Array(items) = value else {
+        return Err(invalid(format!("{field}: expected array")));
+    };
+    let mut domains: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item
+            .as_str()
+            .ok_or_else(|| invalid(format!("{field}: expected strings")))?;
+        let domain = crate::remote::normalize_domain(entry)
+            .map_err(|reason| invalid(format!("{field}: {reason}")))?;
+        if domains.contains(&domain) {
+            return Err(invalid(format!(
+                "{field}: {} is listed twice",
+                crate::text::safe(&domain)
+            )));
+        }
+        domains.push(domain);
+    }
+    Ok(domains)
 }
 
 /// Every key of the 0.2.4 flat `[remote]` layout that moved to a sub-table.
@@ -496,13 +507,19 @@ fn serialize_remote(
             change(http, PROTOCOLS, toml_edit::value(array));
         }
     }
-    if base.domains != draft.domains {
-        let http = table_path(doc.as_table_mut(), HTTP)?;
-        if draft.domains.is_empty() {
-            remove(http, ALLOWED_DOMAINS, comments);
+    for (path, key, before, after) in [
+        (HTTP, ALLOWED_DOMAINS, &base.domains, &draft.domains),
+        (SSL, SKIP_DOMAINS, &base.skip_domains, &draft.skip_domains),
+    ] {
+        if before == after {
+            continue;
+        }
+        let section = table_path(doc.as_table_mut(), path)?;
+        if after.is_empty() {
+            remove(section, key, comments);
         } else {
-            let array: Array = draft.domains.iter().map(String::as_str).collect();
-            change(http, ALLOWED_DOMAINS, toml_edit::value(array));
+            let array: Array = after.iter().map(String::as_str).collect();
+            change(section, key, toml_edit::value(array));
         }
     }
     Ok(())
@@ -1109,6 +1126,81 @@ mod tests {
         }
         assert!(parse("[editor]\ndefault_line_ending = 'cr'").is_err());
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
+    }
+
+    /// `[remote.http.ssl]` is off and empty by default, validates its list
+    /// like Allowed domains, round-trips, and 0.2.5 files load unchanged.
+    #[test]
+    fn ssl_skip_settings_parse_validate_and_round_trip() {
+        let defaults = parse("").unwrap().remote_policy();
+        assert!(!defaults.skip_verification && defaults.skip_domains.is_empty());
+
+        let text = "[remote.http]\nallowed_domains = ['example.com']\n\n\
+                    [remote.http.ssl]\nskip_verification = true # lab only\n\
+                    domains = ['Dev.Example.com', '*.lab.test']\n";
+        let parsed = parse(text).unwrap();
+        let policy = parsed.remote_policy();
+        assert!(policy.skip_verification);
+        assert_eq!(policy.skip_domains, ["dev.example.com", "lab.test"]);
+        assert_eq!(policy.domains, ["example.com"]);
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("config.toml"), text).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set_flag(Flag::SkipVerification, Some(false));
+        draft.skip_domains = vec!["new.test".into()];
+        let saved = serialize(&base, &draft).unwrap();
+        assert!(
+            saved.contains("skip_verification = false # lab only"),
+            "{saved}"
+        );
+        assert!(saved.contains(r#"domains = ["new.test"]"#), "{saved}");
+        assert!(
+            saved.contains("allowed_domains = ['example.com']"),
+            "{saved}"
+        );
+        assert_eq!(parse(&saved).unwrap(), draft);
+        let restored = serialize(&base, &Revision::default()).unwrap();
+        assert_eq!(parse(&restored).unwrap(), Revision::default());
+
+        // A new file gets only the table that changed.
+        let fresh = Revision {
+            skip_domains: vec!["a.test".into()],
+            ..Revision::default()
+        };
+        let saved = serialize(&Base::Missing, &fresh).unwrap();
+        assert_eq!(saved.trim(), "[remote.http.ssl]\ndomains = [\"a.test\"]");
+
+        for (bad, field) in [
+            (
+                "[remote.http.ssl]\nskip_verification = 1",
+                "remote.http.ssl.skip_verification",
+            ),
+            (
+                "[remote.http.ssl]\ndomains = 'a.test'",
+                "remote.http.ssl.domains",
+            ),
+            (
+                "[remote.http.ssl]\ndomains = ['https://a.test']",
+                "remote.http.ssl.domains",
+            ),
+            (
+                "[remote.http.ssl]\ndomains = ['a.test', 'A.test']",
+                "listed twice",
+            ),
+            (
+                "[remote.http.ssl]\nverify = false",
+                "remote.http.ssl.verify",
+            ),
+            ("[remote.http]\nssl = 1", "remote.http.ssl"),
+            (
+                "[remote]\nskip_verification = true",
+                "remote.skip_verification",
+            ),
+        ] {
+            let error = parse(bad).unwrap_err().to_string();
+            assert!(error.contains(field), "{bad}: {error}");
+        }
     }
 
     /// Remote settings parse, default securely, and round-trip without losing comments.

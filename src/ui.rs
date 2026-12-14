@@ -59,7 +59,9 @@ pub(crate) enum Control {
     SettingsUnitButton(usize),
     SettingsUnit(ClipboardUnit),
     SettingsSection(settings_ui::Section),
-    SettingsGroup(Context),
+    /// A second-level sidebar entry: a shortcut context or a Remote page.
+    SettingsGroup(settings_ui::Group),
+    /// A compact group selector arrow: previous (`false`) or next group.
     SettingsGroupStep(bool),
     SettingsFindRowsStep(bool),
     /// A compact-header arrow that selects the previous (`false`) or next section.
@@ -233,7 +235,7 @@ impl Control {
             | Self::SettingsUnitButton(_)
             | Self::SettingsSection(_) => "",
             Self::SettingsUnit(unit) => unit.label(),
-            Self::SettingsGroup(group) => settings_ui::group_label(group),
+            Self::SettingsGroup(group) => group.label(),
             Self::SettingsGroupStep(false) => "‹",
             Self::SettingsGroupStep(true) => "›",
             Self::SettingsFindRowsStep(false) => "−",
@@ -722,17 +724,13 @@ impl LayoutSnapshot {
                         if compact {
                             result.add_settings_header(overlay, draft.section());
                         } else {
-                            for (row, section) in settings_ui::Section::ALL.into_iter().enumerate()
-                            {
-                                let width = section.label(false).width() as u16 + 2;
-                                result.add(
-                                    Control::SettingsSection(section),
-                                    Rect::new(overlay.x + 1, overlay.y + 1 + row as u16, width, 1),
-                                );
-                            }
+                            result.add_settings_sidebar(overlay, draft);
                         }
-                        if let Some(group) = draft.shortcut_group() {
-                            result.add_shortcut_groups(overlay, body, group);
+                        if let Some(group) = draft.group()
+                            && settings_groups_inline(overlay, group.section())
+                            && !draft.domains_page()
+                        {
+                            result.add_group_selector(body, group);
                         }
                         let rows = settings_entries_area(overlay, body, draft, writable);
                         result.list_rows = rows.height;
@@ -1425,44 +1423,69 @@ impl LayoutSnapshot {
         }
     }
 
-    /// Use a sidebar list when it fits and previous/next controls otherwise.
-    fn add_shortcut_groups(&mut self, overlay: Rect, body: Rect, group: Context) {
-        if settings_groups_inline(overlay) {
-            let mut x = body.x;
-            let group_width = Context::ALL
-                .into_iter()
-                .map(|context| settings_ui::group_label(context).width() as u16 + 2)
-                .max()
-                .expect("at least one shortcut context");
-            for control in [
-                Control::SettingsGroupStep(false),
-                Control::SettingsGroup(group),
-                Control::SettingsGroupStep(true),
-            ] {
-                let width = match control {
-                    Control::SettingsGroup(_) => group_width,
-                    _ => control.label().width() as u16 + 2,
-                };
-                self.add(control, Rect::new(x, body.y, width, 1));
-                x += width + 1;
+    /// Lay out the sidebar: one row per section, with the active section's
+    /// groups listed directly below it when they fit there.
+    ///
+    /// Groups of the last section (Keyboard Shortcuts) fill the remaining
+    /// rows and scroll to keep the active group visible. Groups of an
+    /// earlier section (Remote) take one row each and push the following
+    /// sections down.
+    fn add_settings_sidebar(&mut self, overlay: Rect, draft: &settings_ui::Draft) {
+        let bottom = overlay.bottom() - 2;
+        let mut y = overlay.y + 1;
+        for section in settings_ui::Section::ALL {
+            let width = section.label(false).width() as u16 + 2;
+            self.add(
+                Control::SettingsSection(section),
+                Rect::new(overlay.x + 1, y, width, 1),
+            );
+            y += 1;
+            let Some(active) = draft.group().filter(|group| group.section() == section) else {
+                continue;
+            };
+            if settings_groups_inline(overlay, section) {
+                continue;
             }
-        } else {
-            let y = overlay.y + 1 + settings_ui::Section::ALL.len() as u16;
-            let rows = overlay.bottom() - 2 - y;
-            let start = list_start(group as usize, rows);
-            for (offset, context) in Context::ALL
-                .into_iter()
-                .skip(start)
-                .take(usize::from(rows))
-                .enumerate()
-            {
-                let control = Control::SettingsGroup(context);
+            let groups = settings_ui::Group::of(section);
+            let rows = if section == *settings_ui::Section::ALL.last().expect("sections") {
+                bottom.saturating_sub(y)
+            } else {
+                groups.len() as u16
+            };
+            let index = groups
+                .iter()
+                .position(|group| *group == active)
+                .unwrap_or(0);
+            let start = list_start(index, rows);
+            for group in groups.into_iter().skip(start).take(usize::from(rows)) {
+                let control = Control::SettingsGroup(group);
                 let width = control.label().width() as u16 + 2;
-                self.add(
-                    control,
-                    Rect::new(overlay.x + 2, y + offset as u16, width, 1),
-                );
+                self.add(control, Rect::new(overlay.x + 2, y, width, 1));
+                y += 1;
             }
+        }
+    }
+
+    /// Lay out the `‹ group ›` selector at the top of the body, used when the
+    /// sidebar has no room for the active section's groups.
+    fn add_group_selector(&mut self, body: Rect, group: settings_ui::Group) {
+        let mut x = body.x;
+        let group_width = settings_ui::Group::of(group.section())
+            .into_iter()
+            .map(|group| group.label().width() as u16 + 2)
+            .max()
+            .expect("a section with groups has at least one");
+        for control in [
+            Control::SettingsGroupStep(false),
+            Control::SettingsGroup(group),
+            Control::SettingsGroupStep(true),
+        ] {
+            let width = match control {
+                Control::SettingsGroup(_) => group_width,
+                _ => control.label().width() as u16 + 2,
+            };
+            self.add(control, Rect::new(x, body.y, width, 1));
+            x += width + 1;
         }
     }
 
@@ -1691,7 +1714,7 @@ impl LayoutSnapshot {
         backwards: bool,
         draft: &settings_ui::Draft,
     ) -> Option<Control> {
-        let (section, group, row) = (draft.section(), draft.shortcut_group(), draft.focus());
+        let (section, group, row) = (draft.section(), draft.group(), draft.focus());
         let (selected, domain) = (draft.selected(), draft.domain_cursor());
         self.next_when(current, backwards, |control| match control {
             Control::SettingsSection(active) => active == section,
@@ -1793,10 +1816,33 @@ fn settings_header(
     (start..end_from(start), 1, true)
 }
 
-/// A group in the sidebar needs space below the sections and above the footer.
-pub(crate) fn settings_groups_inline(overlay: Rect) -> bool {
+/// Whether `section`'s groups use the `‹ group ›` selector in the body
+/// rather than sidebar rows.
+///
+/// The sidebar needs every section, the groups' rows, and the border and
+/// footer. The last section's groups scroll, so one row is enough for them;
+/// an earlier section's groups need a row each.
+pub(crate) fn settings_groups_inline(overlay: Rect, section: settings_ui::Section) -> bool {
+    let groups = if section == *settings_ui::Section::ALL.last().expect("sections") {
+        1
+    } else {
+        settings_ui::Group::of(section).len() as u16
+    };
     overlay.width < SETTINGS_SPLIT_WIDTH
-        || overlay.height < settings_ui::Section::ALL.len() as u16 + 4
+        || overlay.height < settings_ui::Section::ALL.len() as u16 + groups + 3
+}
+
+/// Rows the inline group selector takes at the top of the body: 1 or 0.
+///
+/// A domain list page has none: its title names the page, and at the
+/// minimum size the rows are needed for the list and its Back button.
+fn settings_selector_rows(overlay: Rect, draft: &settings_ui::Draft) -> u16 {
+    u16::from(
+        !draft.domains_page()
+            && draft
+                .group()
+                .is_some_and(|group| settings_groups_inline(overlay, group.section())),
+    )
 }
 
 /// Content geometry shared by settings fields, hit targets, and informational text.
@@ -1825,6 +1871,8 @@ fn settings_utilities(overlay: Rect, draft: &settings_ui::Draft) -> bool {
             // At minimum height the last section shares the action row.
             overlay.height > settings_ui::Section::ALL.len() as u16 + 2
         } else {
+            // The shortcut list needs its group selector and column
+            // headings; other sections keep their utilities at 40×8.
             draft.shortcut_group().is_none() || overlay.height > 7
         }
 }
@@ -1837,12 +1885,14 @@ fn settings_entries_area(
     writable: bool,
 ) -> Rect {
     let compact = settings_compact(overlay);
-    let before = if draft.shortcut_group().is_some() {
-        1 + u16::from(settings_groups_inline(overlay))
-    } else {
-        // A field's range hint, or the domain list's explanation, takes a row.
-        u16::from(draft.inline_field().is_some() || draft.domains_page())
-    };
+    let before = settings_selector_rows(overlay, draft)
+        + if draft.shortcut_group().is_some() {
+            // Column headings.
+            1
+        } else {
+            // A field's range hint, or the domain list's explanation, takes a row.
+            u16::from(draft.inline_field().is_some() || draft.domains_page())
+        };
     let after = u16::from(compact && writable && settings_utilities(overlay, draft));
     Rect::new(
         body.x,
@@ -3356,8 +3406,9 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             frame.render_widget(Paragraph::new("│"), Rect::new(body.x - 1, y, 1, 1));
         }
     }
+    let selector = settings_selector_rows(overlay, draft);
     if draft.shortcut_group().is_some() {
-        let y = body.y + u16::from(settings_groups_inline(overlay));
+        let y = body.y + selector;
         let (command, shortcut) = shortcut_columns(Rect::new(body.x, y, body.width, 1));
         let header = Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         frame.render_widget(Paragraph::new("Command").style(header), command);
@@ -3386,7 +3437,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     for (row, text) in draft.lines(&app.settings) {
         frame.render_widget(
             Paragraph::new(text),
-            Rect::new(body.x, body.y + row, body.width, 1),
+            Rect::new(body.x, body.y + selector + row, body.width, 1),
         );
     }
     if let Some(message) = app.settings_feedback() {
@@ -3446,7 +3497,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 );
             }
             Control::SettingsGroup(group) => {
-                let active = draft.shortcut_group() == Some(group);
+                let active = draft.group() == Some(group);
                 let style = if active {
                     style.add_modifier(Modifier::REVERSED)
                 } else {
@@ -3454,7 +3505,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 };
                 let (open, close) = if focus {
                     ('>', '<')
-                } else if settings_groups_inline(overlay) {
+                } else if settings_groups_inline(overlay, group.section()) {
                     ('[', ']')
                 } else {
                     (' ', ' ')
@@ -5302,6 +5353,149 @@ mod tests {
             assert_eq!((shown, arrows), (0..6, false), "{width}");
             assert_eq!(gap, u16::from(width >= 48), "{width}");
         }
+    }
+
+    /// Remote's pages respond to clicks and the wheel in the sidebar, and
+    /// to the selector arrows in a compact pane.
+    #[test]
+    fn remote_pages_respond_to_the_mouse() {
+        use crate::app::settings_ui::{Group, RemotePage, Section};
+        fn press(app: &mut AppState, area: Rect, control: Control, kinds: &[MouseEventKind]) {
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            let target = layout.target_area(control).expect("visible control");
+            for kind in kinds {
+                app.input(
+                    crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                        kind: *kind,
+                        column: target.x + 1,
+                        row: target.y,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    }),
+                    &layout,
+                );
+            }
+        }
+        let click = [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ];
+        let group = |app: &AppState| app.settings_ui.as_ref().unwrap().group();
+        let protocols = Group::Remote(RemotePage::Protocols);
+        let http = Group::Remote(RemotePage::Http);
+
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        let area = Rect::new(0, 0, 80, 24);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(crate::input::Input::Command(Command::Settings), &workspace);
+        press(
+            &mut app,
+            area,
+            Control::SettingsSection(Section::Remote),
+            &click,
+        );
+        assert_eq!(group(&app), Some(protocols));
+        press(&mut app, area, Control::SettingsGroup(http), &click);
+        assert_eq!(group(&app), Some(http));
+        assert_eq!(app.focus, Some(Control::SettingsGroup(http)));
+        press(
+            &mut app,
+            area,
+            Control::SettingsGroup(http),
+            &[MouseEventKind::ScrollUp],
+        );
+        assert_eq!(
+            group(&app),
+            Some(protocols),
+            "the wheel moves between pages"
+        );
+        press(
+            &mut app,
+            area,
+            Control::SettingsGroup(protocols),
+            &[MouseEventKind::ScrollDown],
+        );
+        assert_eq!(group(&app), Some(http));
+
+        let area = Rect::new(0, 0, 50, 16);
+        press(&mut app, area, Control::SettingsGroupStep(false), &click);
+        assert_eq!(group(&app), Some(protocols));
+        press(&mut app, area, Control::SettingsGroupStep(false), &click);
+        assert_eq!(group(&app), Some(protocols), "the first page stays put");
+        press(&mut app, area, Control::SettingsGroupStep(true), &click);
+        assert_eq!(group(&app), Some(http));
+        let (layout, _) = draw(&mut app, area);
+        assert!(!layout.contains(Control::SettingsGroup(protocols)));
+    }
+
+    /// Remote's pages render indented under it in the sidebar, the HTTP
+    /// page shows the SSL rows, and a compact pane shows the page selector
+    /// on the HTTP page but not on its SSL domain list.
+    #[test]
+    fn remote_settings_render_pages_under_remote() {
+        use crate::app::settings_ui::{Group, RemotePage, Section};
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        let area = Rect::new(0, 0, 100, 30);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(crate::input::Input::Command(Command::Settings), &workspace);
+        app.settings_ui
+            .as_mut()
+            .unwrap()
+            .selected_for_test(Group::Remote(RemotePage::Http));
+        let (layout, buffer) = draw(&mut app, area);
+        let remote = layout
+            .target_area(Control::SettingsSection(Section::Remote))
+            .unwrap();
+        let screen: Vec<String> = (0..area.height).map(|y| line(&buffer, y)).collect();
+        let text = screen.join("\n");
+        assert!(
+            screen[usize::from(remote.y + 1)].contains(" Protocols "),
+            "{text}"
+        );
+        assert!(
+            screen[usize::from(remote.y + 2)].contains(" HTTP "),
+            "{text}"
+        );
+        assert!(
+            screen[usize::from(remote.y + 3)].contains("[Keyboard Shortcuts]"),
+            "{text}"
+        );
+        assert!(text.contains("Settings · Remote › HTTP ·"), "{text}");
+        assert!(text.contains("SSL"), "{text}");
+        assert!(text.contains("Skip SSL Verification · Off"), "{text}");
+        assert!(text.contains("Only for these domains (0) ›"), "{text}");
+
+        let area = Rect::new(0, 0, 50, 16);
+        let (layout, buffer) = draw(&mut app, area);
+        let selector = layout
+            .target_area(Control::SettingsGroup(Group::Remote(RemotePage::Http)))
+            .unwrap();
+        assert!(
+            line(&buffer, selector.y).contains("[‹] [HTTP"),
+            "{}",
+            line(&buffer, selector.y)
+        );
+        app.focus = Some(
+            app.settings_ui
+                .as_mut()
+                .unwrap()
+                .open_skip_domains_for_test(),
+        );
+        let (layout, buffer) = draw(&mut app, area);
+        let plus = layout.target_area(Control::SettingsDomainAdd).unwrap();
+        assert!(
+            !layout.contains(Control::SettingsGroup(Group::Remote(RemotePage::Http))),
+            "a domain list shows no page selector"
+        );
+        assert!(
+            line(&buffer, plus.y - 1).contains("Each domain also skips its subdomains"),
+            "{}",
+            line(&buffer, plus.y - 1)
+        );
+        assert!(line(&buffer, 0).contains("Only for these domains"));
     }
 
     /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,

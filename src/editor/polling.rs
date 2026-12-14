@@ -482,6 +482,8 @@ impl Coordinator {
                     status: 200,
                     content_type: details.content_type.clone(),
                     validators: validators.clone(),
+                    unverified: Vec::new(),
+                    cached: true,
                 }),
             })),
             ..StreamStatus::default()
@@ -588,7 +590,8 @@ impl Coordinator {
         let outcome = match outcome {
             Some(Outcome::Unchanged) => {
                 if let Some(fetched) = check.fetched {
-                    poll.validators = fetched.validators;
+                    poll.validators = fetched.validators.clone();
+                    self.note_not_modified(id, fetched);
                 }
                 Outcome::Unchanged
             }
@@ -631,6 +634,34 @@ impl Coordinator {
             self.layout(false)?;
         }
         Ok(true)
+    }
+
+    /// Record how a `304` check connected, keeping the shown body's details.
+    ///
+    /// The text shown is unchanged, so its Content-Type and final URL stay.
+    /// The check did connect, so a restored copy is no longer "not checked",
+    /// and any host it reached without verifying its certificate is added
+    /// to the unverified hosts: an earlier warning is kept, a new one shown.
+    fn note_not_modified(&mut self, id: TabId, check: Fetched) {
+        let Some(remote) = self
+            .state_mut(id)
+            .and_then(|state| state.screen.stream.as_mut())
+            .and_then(|stream| stream.remote.as_mut())
+        else {
+            return;
+        };
+        let remote = Arc::make_mut(remote);
+        let Some(shown) = remote.fetched.as_mut() else {
+            remote.fetched = Some(check);
+            return;
+        };
+        shown.cached = false;
+        shown.validators = check.validators;
+        for host in check.unverified {
+            if !shown.unverified.contains(&host) {
+                shown.unverified.push(host);
+            }
+        }
     }
 
     /// Show a check's response details and re-detect the language.
@@ -872,6 +903,132 @@ mod tests {
             requests[1..]
                 .iter()
                 .all(|seen| seen.header("if-none-match").is_some())
+        );
+    }
+
+    /// The status warning follows the text shown: it appears when a body
+    /// arrived through a skipped certificate, survives an unchanged check,
+    /// clears when a verified body replaces the text, and does not return
+    /// when a later check fails because the skip was turned off.
+    #[test]
+    fn certificate_warning_follows_the_text_shown() {
+        let target = Server::https(vec![Route::ok("/x", Some("text/plain"), b"first\n")]);
+        let location = target.url("localhost", "/x");
+        let direct = Arc::new(AtomicU64::new(0));
+        let mode = direct.clone();
+        let feed = Server::scripted(move |seen: &Seen| {
+            if mode.load(Ordering::Acquire) == 0 {
+                Route::redirect(&seen.target, 302, &location)
+            } else {
+                Route::ok(&seen.target, Some("text/plain"), b"second\n")
+            }
+        });
+        let skipping = |skip: bool| {
+            Arc::new(Policy {
+                domains: vec!["127.0.0.1".into(), "localhost".into()],
+                skip_verification: skip,
+                skip_domains: vec!["localhost".into()],
+                ..(*policy()).clone()
+            })
+        };
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(true),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+        let request = Request {
+            url: Url::parse(&feed.url("127.0.0.1", "/feed")).unwrap(),
+            policy: skipping(true),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        wait(&mut owner, "first download", |owner| {
+            status(owner, tab).is_some_and(|status| status.stopped)
+        });
+        let message = |owner: &Coordinator| owner.tab.screen.message.clone();
+        assert_eq!(text(&owner, tab), "first\n");
+        assert_eq!(
+            message(&owner),
+            "Remote | Certificate not verified | Downloaded · 6 bytes · read-only"
+        );
+        let details = status(&owner, tab).unwrap().remote.unwrap().details();
+        assert!(details.contains("(certificate not verified)"), "{details}");
+        assert!(details.contains("Certificate: Not verified"), "{details}");
+
+        let check = |owner: &mut Coordinator, expected: Outcome| {
+            let before = feed.requests().len();
+            owner.refresh_remote(tab);
+            wait(owner, "a check", |owner| {
+                feed.requests().len() > before
+                    && poll_status(owner, tab).activity == Activity::Idle
+                    && last_outcome(owner, tab).is_some()
+            });
+            let outcome = last_outcome(owner, tab).unwrap();
+            assert!(
+                std::mem::discriminant(&outcome) == std::mem::discriminant(&expected),
+                "{outcome:?}"
+            );
+        };
+        check(&mut owner, Outcome::Unchanged);
+        assert!(
+            message(&owner).starts_with("Remote | Certificate not verified | Checked "),
+            "{}",
+            message(&owner)
+        );
+
+        // A failed check keeps the unverified text, so it keeps the warning.
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(false),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+        check(&mut owner, Outcome::Failed(String::new()));
+        assert!(
+            message(&owner).starts_with("Remote | Certificate not verified | Check failed "),
+            "{}",
+            message(&owner)
+        );
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(true),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+
+        direct.store(1, Ordering::Release);
+        check(&mut owner, Outcome::Updated);
+        assert_eq!(text(&owner, tab), "second\n");
+        assert!(
+            message(&owner).starts_with("Remote | Updated "),
+            "a verified body clears the warning: {}",
+            message(&owner)
+        );
+
+        direct.store(0, Ordering::Release);
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(false),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+        check(&mut owner, Outcome::Failed(String::new()));
+        assert_eq!(
+            text(&owner, tab),
+            "second\n",
+            "a failed check keeps the text"
+        );
+        assert!(
+            message(&owner).starts_with("Remote | Check failed "),
+            "{}",
+            message(&owner)
+        );
+        assert!(
+            message(&owner).contains("certificate"),
+            "{}",
+            message(&owner)
         );
     }
 
@@ -1259,6 +1416,100 @@ mod tests {
         second.retire_shared_tab(tab).unwrap();
         second.remove_tab(tab).unwrap();
         assert!(objects(&options).is_empty(), "closing deletes the cache");
+    }
+
+    /// A restored tab says its copy was not checked until a check connects.
+    /// A `304` over a skipped certificate then shows the warning, as any
+    /// check that skipped verification does.
+    #[test]
+    fn a_not_modified_check_reports_how_it_connected() {
+        let server = Server::https_scripted(|seen: &Seen| {
+            if seen.header("if-none-match") == Some("\"1\"") {
+                return Route::status(&seen.target, 304);
+            }
+            let mut route = Route::ok(&seen.target, Some("text/plain"), b"cached body\n");
+            route.headers.push(("ETag".into(), "\"1\"".into()));
+            route
+        });
+        let skipping = RemoteSettings {
+            policy: Arc::new(Policy {
+                domains: vec!["localhost".into()],
+                skip_verification: true,
+                skip_domains: vec!["localhost".into()],
+                ..(*policy()).clone()
+            }),
+            poll: false,
+            delay: Duration::from_secs(3600),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut first = shared_window(&options);
+        first.apply_remote_settings(skipping.clone());
+        let request = Request {
+            url: Url::parse(&server.url("localhost", "/feed.txt")).unwrap(),
+            policy: skipping.policy.clone(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        first
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = first.tab.screen.tab.unwrap();
+        wait(&mut first, "the download", |first| {
+            status(first, tab).is_some_and(|status| status.stopped)
+        });
+        let (events, _inbox) = std::sync::mpsc::sync_channel(16);
+        first.events = events;
+        first.guard(After::Quit).unwrap();
+        assert!(first.remote_cache_saved(tab));
+        drop(first);
+
+        let mut second = shared_window(&options);
+        second.apply_remote_settings(skipping);
+        let tab = second.tab.screen.tab.expect("the remote tab is back");
+        wait(&mut second, "the cached text", |second| {
+            status(second, tab).is_some_and(|status| status.stopped)
+        });
+        let details = |owner: &Coordinator| status(owner, tab).unwrap().remote.unwrap().details();
+        assert!(
+            details(&second).contains("Certificate: Cached copy (not checked since restart)"),
+            "{}",
+            details(&second)
+        );
+        assert!(
+            second
+                .tab
+                .screen
+                .message
+                .starts_with("Remote | Cached copy · saved ")
+        );
+
+        second.refresh_remote(tab);
+        wait(&mut second, "a 304", |second| {
+            last_outcome(second, tab) == Some(Outcome::Unchanged)
+        });
+        assert_eq!(
+            server.requests().last().unwrap().header("if-none-match"),
+            Some("\"1\"")
+        );
+        assert!(
+            second
+                .tab
+                .screen
+                .message
+                .starts_with("Remote | Certificate not verified | Checked "),
+            "{}",
+            second.tab.screen.message
+        );
+        let text = details(&second);
+        assert!(text.contains("Certificate: Not verified"), "{text}");
+        assert!(
+            text.contains("Content-Type: text/plain"),
+            "the shown body's type stays: {text}"
+        );
     }
 
     /// A cached copy that cannot be read leaves the tab, its row, and
