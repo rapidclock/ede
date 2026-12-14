@@ -1695,8 +1695,7 @@ impl AppState {
                         Movement::Home | Movement::Start => -(Section::ALL.len() as isize),
                         Movement::End | Movement::Finish => Section::ALL.len() as isize,
                         Movement::Right | Movement::Down => {
-                            self.focus =
-                                Some(draft.group().map_or(draft.focus(), Control::SettingsGroup));
+                            self.focus = Some(drawn_group_focus(draft, layout));
                             self.dirty = true;
                             return None;
                         }
@@ -1798,7 +1797,7 @@ impl AppState {
                 Some(Control::SettingsSection(section))
                     if layout.contains(Control::SettingsSection(section)) =>
                 {
-                    self.focus = Some(draft.group().map_or(draft.focus(), Control::SettingsGroup));
+                    self.focus = Some(drawn_group_focus(draft, layout));
                     self.dirty = true;
                     return None;
                 }
@@ -2450,6 +2449,19 @@ impl AppState {
     }
 }
 
+/// The control that follows a section header: its page selector when that
+/// selector is drawn, otherwise the shown page's own focus.
+///
+/// Domain lists draw no selector in compact or inline layouts, so this falls
+/// back to the list rather than focusing a control the user cannot see.
+fn drawn_group_focus(draft: &Draft, layout: &LayoutSnapshot) -> Control {
+    draft
+        .group()
+        .map(Control::SettingsGroup)
+        .filter(|control| layout.contains(*control))
+        .unwrap_or_else(|| draft.focus())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2967,6 +2979,59 @@ mod tests {
             !layout.contains(Control::SettingsGroup(Group::Remote(RemotePage::Http))),
             "the title names the page; the list keeps the rows"
         );
+    }
+
+    /// Moving from the Remote header into an open domain list focuses a
+    /// control that is drawn: the list, since lists draw no page selector.
+    #[test]
+    fn header_to_domain_list_focuses_a_drawn_control() {
+        for (width, height, keys) in [
+            (
+                40,
+                8,
+                [Command::Move(Movement::Down, false), Command::Activate],
+            ),
+            (
+                50,
+                16,
+                [Command::Move(Movement::Down, false), Command::Activate],
+            ),
+            (
+                64,
+                9,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+            (
+                76,
+                10,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+            (
+                76,
+                11,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+            (
+                100,
+                30,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+        ] {
+            for key in keys {
+                let area = Rect::new(0, 0, width, height);
+                let (mut app, _config) = remote_settings(area);
+                open_skip_list(&mut app, area);
+                app.focus = Some(Control::SettingsSection(Section::Remote));
+                command(&mut app, area, key);
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                let focus = app.focus.expect("focus stays set");
+                assert!(
+                    layout.contains(focus),
+                    "{width}x{height} {key:?}: {focus:?} is not drawn"
+                );
+                assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
+            }
+        }
     }
 
     /// Open the Only for these domains list from its row.
