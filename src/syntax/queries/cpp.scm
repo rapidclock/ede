@@ -1,6 +1,11 @@
 ; C++ highlighting, compiled before c-family.scm so these patterns win ties on
 ; the same node.
 
+; Cast and type-identification operators parse as calls; keep them keywords.
+((identifier) @keyword
+ (#any-of? @keyword
+  "static_cast" "dynamic_cast" "const_cast" "reinterpret_cast" "typeid"))
+
 ; Methods declared in a class, qualified definitions, and template calls.
 (function_declarator
   declarator: (field_identifier) @function)
@@ -46,6 +51,19 @@
     name: (qualified_identifier
       name: (qualified_identifier
         name: (identifier) @function))))
+(call_expression
+  function: (field_expression
+    field: (qualified_identifier
+      name: (field_identifier) @function)))
+(call_expression
+  function: (field_expression
+    field: (qualified_identifier
+      name: (qualified_identifier
+        name: (field_identifier) @function))))
+(call_expression
+  function: (field_expression
+    field: (destructor_name
+      (identifier) @function)))
 (template_function
   name: (identifier) @function)
 (template_method
@@ -91,4 +109,5 @@
   "virtual"
 ] @keyword
 
+["<=>" ".*" "->*"] @operator
 ["and" "and_eq" "bitand" "bitor" "compl" "not" "not_eq" "or" "or_eq" "xor" "xor_eq"] @operator

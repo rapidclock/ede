@@ -30,20 +30,28 @@ existing worker limits, failure handling, and theme behavior.
   `[files.extensions]`.
 - A2. C and C++ color comments, strings and character literals, escapes,
   numbers, keywords, preprocessor directives, types, function names at
-  declarations and calls, fields, Boolean and null constants, and
+  declarations and calls (including parenthesized names such as `(add)(1, 2)`),
+  fields, Boolean and null constants, and
   upper-case identifiers as constants. Member calls such as `s.run()` color
   `run` as a function, and plain field accesses color the field as a property.
   C++ also colors its own keywords, `auto`, `nullptr`, `this`, raw strings,
-  template function names, qualified function names and destructors up to
-  three scopes deep, and methods declared in a class. C keeps `auto` as a
+  template function and method names, qualified function names and
+  destructors up to three scopes deep, methods declared in a class, qualified
+  member calls such as `w.Base::draw()`, explicit destructor calls such as
+  `w.~Widget()`, and the operators `<=>`, `.*`, and `->*`. The casts
+  `static_cast`, `dynamic_cast`, `const_cast`, `reinterpret_cast`, and
+  `typeid` color as keywords, not functions. C keeps `auto` as a
   storage-class keyword. Macro bodies after `#define` are opaque preprocessor
   text in the grammar and keep their terminal color.
 - A3. Java colors comments, strings, characters, escapes, numbers, keywords,
   types, class and constructor names, method declarations and invocations,
-  annotations, Boolean and null literals, and upper-case constants.
+  annotations, Boolean and null literals, and upper-case constants, including
+  single-letter ones such as `X`. Binary literals such as `0b1010` color as
+  numbers.
 - A4. Go colors comments, strings, runes, escapes, numbers, keywords,
   operators, types, function and method declarations, calls including method
-  and built-in calls, fields, and `true`, `false`, `nil`, and `iota`. Method
+  and built-in calls, fields (including keys in struct and named-type
+  literals), `&^` and `&^=`, and `true`, `false`, `nil`, and `iota`. Method
   names in declarations and calls color as functions, not properties.
 - A5. Plain local identifiers keep their terminal color in all four languages.
   Java has no field or operator captures apart from the annotation `@`, so
@@ -63,7 +71,8 @@ existing worker limits, failure handling, and theme behavior.
 - The upstream C++ query only extends the C query. ede ships its own ordered
   `c-family.scm`, shared by both grammars, plus `c.scm` and `cpp.scm` for
   tokens that exist in only one grammar. C++ compiles `cpp.scm` before
-  `c-family.scm`. Java and Go use the upstream queries unchanged.
+  `c-family.scm`. Java and Go use the upstream queries followed by ede's
+  `java.scm` and `go.scm` additions, so upstream patterns keep precedence.
 - Each built-in query is assembled from a list of parts. The JSON and CSS
   additions move from a separate match into those lists.
 - Language codes on the worker protocol are positions in the registration list.
@@ -72,8 +81,8 @@ existing worker limits, failure handling, and theme behavior.
 
 ## Known limitations
 
-These come from the upstream grammars and queries, which are used unchanged
-for Java and Go. They are accepted for this release.
+These come mostly from the upstream grammars and queries. They are accepted
+for this release.
 
 - C: `goto` labels use the `markup` color, as Rust lifetimes do. Some compiler
   extensions such as `__extension__` and `__thread` are uncolored.
@@ -83,6 +92,10 @@ for Java and Go. They are accepted for this release.
   `export module` and `import` misparse and color as types.
 - Java: record names, `@interface` names, and scoped annotations such as
   `@org.Foo` are uncolored.
+- Go: a key in a literal of a named map type, such as `type M map[string]int`
+  with `M{k: 1}`, colors as a property, because the grammar cannot tell it
+  from a struct. Keys in elided nested literals such as `[]Point{{X: 1}}` keep
+  their terminal color.
 - Go: interface method elements color as properties. Explicitly instantiated
   generic calls such as `Map[int, string](nil)` color the function as a type.
 
@@ -104,10 +117,17 @@ release builds were not run for this change.
   `cpp_highlights_classes_methods_and_qualified_names` assert each listed
   category, including member calls versus field accesses, the lower-case
   `nullptr` through the null-literal pattern, a three-scope call, and
-  out-of-class destructors two and three scopes deep.
-- A3. `java_highlights_types_methods_annotations_and_literals` passes.
+  out-of-class destructors two and three scopes deep. The owner's PR review
+  added the direct C call `add(p.xs`, parenthesized C names, qualified member
+  and explicit destructor calls (with `item.Base::size` as a property control),
+  all four casts and `typeid` as keywords, template function and method calls,
+  and `<=>`, `.*`, and `->*`.
+- A3. `java_highlights_types_methods_annotations_and_literals` passes,
+  including the constructor `Greeter()`, the single-letter constant `K` at
+  its declaration and use, and `0b1010`.
 - A4. `go_highlights_methods_builtins_and_literals` passes, including `Scale`
-  as a function at its declaration and call.
+  as a function at its declaration and call, struct and named-type literal
+  keys as properties with a map key as an uncolored control, and `&^`/`&^=`.
 - A5. Each language test asserts that plain identifiers are uncolored.
 - A6. `installed_worker_highlights_all_bundled_languages` runs the installed
   executable's worker for all 19 languages and checks that native allocations
@@ -125,6 +145,12 @@ release builds were not run for this change.
   fixed above. Its re-review found only that destructors stopped at two
   scopes; a three-scope pattern and test now cover them. It recorded the
   upstream gaps listed under Known limitations.
+- Owner review on PR #36 (seven findings): the new assertions failed on the
+  reviewed head `69da808` and pass with the query changes. Removing the direct
+  C call pattern fails `add(p.xs`; removing the C++ template-function pattern
+  fails `make`; removing the Java constructor pattern fails `Greeter()`. Each
+  of those mutations had survived the earlier suite. The owner's macOS arm64
+  run of `69da808` passed the full workspace suite (560 passed, 17 ignored).
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test --workspace -- --test-threads=4` passed. Ignored stress and
   desktop-clipboard tests stayed disabled, as in the normal suite.

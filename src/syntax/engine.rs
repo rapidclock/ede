@@ -765,11 +765,17 @@ fn grammar(id: &str) -> (Grammar, &'static [&'static str]) {
         ),
         "java" => (
             tree_sitter_java::LANGUAGE.into(),
-            &[tree_sitter_java::HIGHLIGHTS_QUERY],
+            &[
+                tree_sitter_java::HIGHLIGHTS_QUERY,
+                include_str!("queries/java.scm"),
+            ],
         ),
         "go" => (
             tree_sitter_go::LANGUAGE.into(),
-            &[tree_sitter_go::HIGHLIGHTS_QUERY],
+            &[
+                tree_sitter_go::HIGHLIGHTS_QUERY,
+                include_str!("queries/go.scm"),
+            ],
         ),
         _ => unreachable!("registered grammar"),
     }

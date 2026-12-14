@@ -8,8 +8,14 @@
 (call_expression
   function: (field_expression
     field: (field_identifier) @function))
+(call_expression
+  function: (parenthesized_expression
+    (identifier) @function))
 (function_declarator
   declarator: (identifier) @function)
+(function_declarator
+  declarator: (parenthesized_declarator
+    (identifier) @function))
 (preproc_function_def
   name: (identifier) @function)
 
