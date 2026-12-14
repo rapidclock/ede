@@ -6,6 +6,14 @@
  (#any-of? @keyword
   "static_cast" "dynamic_cast" "const_cast" "reinterpret_cast" "typeid"))
 
+; Template function names wherever they appear: references such as
+; `&twice<int>` and dependent calls such as `obj.template call<int>()`, which
+; the engine's callee resolver does not enter.
+(template_function
+  name: (identifier) @function)
+(template_method
+  name: (field_identifier) @function)
+
 ((namespace_identifier) @type
  (#match? @type "^[A-Z]"))
 (auto) @type

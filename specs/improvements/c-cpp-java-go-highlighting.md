@@ -87,13 +87,17 @@ existing worker limits, failure handling, and theme behavior.
 - C and C++ function names use one capture, `@function.target`, on every
   call's callee and every function declarator. `function_name` in the engine
   follows qualified identifiers, member access, parentheses, templates, and
-  destructor names down to the name and colors only that identifier. Other
-  shapes, such as function pointers, stay uncolored. Earlier revisions used
+  destructor names down to the name and colors only that identifier. It skips
+  comments, which Tree-sitter lists among named children. Other shapes, such as
+  function pointers, stay uncolored. Two shallow C++ captures,
+  `template_function` and `template_method`, cover template names the
+  resolver does not reach: references such as `&twice<int>` and dependent calls
+  such as `obj.template f<int>()`. Earlier revisions used
   one query pattern per nesting shape. Against the C++ grammar each nested
   pattern cost about 10–30 ms to compile, so the C++ query took 130–155 ms
   of the 250 ms analysis budget, and highlighting tests timed out
   intermittently on a 4-core Linux container. The two broad patterns bring
-  the whole C++ query to about 10 ms in a release build.
+  the whole C++ query to about 10–18 ms in a release-mode probe.
 - The picker sorts a copy of the registrations once (`Choice::options`). Wire
   codes still come from `LANGUAGES` order.
 - Each built-in query is assembled from a list of parts. The JSON and CSS
@@ -125,8 +129,11 @@ for this release.
 
 ## Validation record
 
-Environment: Linux x86_64 container, Rust 1.100.0, debug builds. macOS and
-release builds were not run for this change.
+Environment: Linux x86_64 container (4 cores), Rust 1.100.0. Every test run
+recorded here used debug builds. The query compile timings under A8 come from a
+separate release-mode probe that compiles the bundled queries with the same
+pinned crates. The owner ran the workspace suite on macOS arm64, and GitHub CI
+runs Linux and macOS, including release-mode highlighting tests on Linux.
 
 - A1. `tests/terminal.rs` `new_syntax_formats_are_detected_and_selectable`
   opens `lib.H`, `Lib.HPP`, `widget.Cc`, `Main.JAVA`, and `main.Go`. It checks
@@ -135,8 +142,8 @@ release builds were not run for this change.
   `cpp` in `highlighting.toml`, and `widget.h` opens as C++ with `class` colored.
   `tests/highlighting.rs` `markdown_fences_use_c_family_java_and_go` covers the
   fence aliases `C`, `c++`, `java`, and `go`, plus a custom Go query. The unit
-  test `language_picker_preserves_target_and_focus_through_resize` now expects
-  Go as the last picker entry.
+  test `language_picker_preserves_target_and_focus_through_resize` expects the
+  last picker entry. That was Go in registration order and is YAML after A7.
 - A2. `c_highlights_declarations_calls_fields_and_literals` and
   `cpp_highlights_classes_methods_and_qualified_names` assert each listed
   category, including member calls versus field accesses, the lower-case
@@ -187,7 +194,7 @@ release builds were not run for this change.
   was a property) before the fix. While fixing it, a 15-run loop of
   `cargo test --test highlighting` failed in 10 runs with the per-shape
   patterns. The worker returned a timeout instead of ranges. At `1181091` it
-  failed 1 of 12. Query compile timing (release, Linux x86_64): C++
+  failed 1 of 12. Query compile timing (release-mode probe): C++
   130 ms at `1181091`, 155 ms with the per-shape fix, and about 10 ms with
   `@function.target`. After the change, 20 of 20 loop runs passed.
 - The resolver adds a four-scope call `a::b::c::d::deep()`, a four-scope member
@@ -198,10 +205,25 @@ release builds were not run for this change.
   failed on the registration order and passes sorted. The picker unit test
   now expects YAML last. Terminal tests select languages at their sorted
   positions.
+- A2. Owner re-review of `40af6d4` found two regressions from the resolver.
+  First, comments inside parentheses or destructor names hid the name, because
+  Tree-sitter lists comments among named children. Second, dependent template
+  calls (`obj.template f<int>()`, `p->template f<double>()`,
+  `T::template f<int>()`) and template references (`&twice<int>`) lost
+  function coloring. New assertions failed before the fix (`named)(int` and
+  `invoke`). The resolver now skips extras, and the C++ query restores the
+  shallow `template_function` and `template_method` captures. The C++ query
+  still compiles in about 10–18 ms (release-mode probe). Mutations:
+  - Not skipping extras fails `named)(int` and `daub`.
+  - Removing the `template_function` capture fails `twice<int>`.
+  - Removing the `template_method` capture fails `invoke`.
+  A resolver branch for `dependent_name` changed no test result, so it was
+  removed: the shallow captures already color those names. 15 of 15 loop runs
+  passed.
 - The owner's one-time macOS failure of
   `clipboard_settings_validate_save_and_reload` did not reproduce in 25
-  isolated Linux runs. That test involves no syntax highlighting. It is
-  tracked separately.
+  isolated Linux runs. The owner reproduced it on the unchanged `main` base.
+  It involves no syntax highlighting and is tracked separately.
 - Version: `0.2.1-dev.1` in the manifest and lockfile. Finalizing to `0.2.1`
   awaits explicit approval.
 

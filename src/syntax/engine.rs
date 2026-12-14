@@ -691,7 +691,10 @@ const FUNCTION_TARGET: &str = "function.target";
 
 /// Follow a C or C++ callee or function declarator down to the identifier that
 /// names the function, through any depth of qualification, member access,
-/// parentheses, templates, and destructor names.
+/// parentheses, templates, and destructor names. Comments inside them, such as
+/// `(/*note*/ f)()`, are skipped. Dependent names such as `obj.template f<T>()`
+/// stop here; the C++ query's `template_function` and `template_method`
+/// captures color them, along with template references outside calls.
 ///
 /// For example, `w.a::b::Base::draw`, `(p->~Widget)`, `std::sort`, and
 /// `make<int>` resolve to `draw`, `Widget`, `sort`, and `make`. Other shapes,
@@ -706,11 +709,19 @@ fn function_name(mut node: Node<'_>) -> Option<Node<'_>> {
             }
             "field_expression" => node.child_by_field_name("field")?,
             "parenthesized_expression" | "parenthesized_declarator" | "destructor_name" => {
-                node.named_child(0)?
+                first_named_content(node)?
             }
             _ => return None,
         };
     }
+}
+
+/// The first named child that is part of the syntax itself. Tree-sitter lists
+/// extras such as comments among named children.
+fn first_named_content(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !child.is_extra())
 }
 
 /// Shared C and C++ patterns. Each grammar adds its own tokens around them.

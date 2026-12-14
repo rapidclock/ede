@@ -298,6 +298,8 @@ fn c_highlights_declarations_calls_fields_and_literals() {
         "    ops.step = 0;\n",
         "    int (*hook)(int);\n",
         "    (*hook)(1);\n",
+        "    int (/*decl*/ named)(int value);\n",
+        "    (/*call*/ named)(1);\n",
         "    return 0x1F;\n",
         "}\n",
     );
@@ -340,6 +342,9 @@ fn c_highlights_declarations_calls_fields_and_literals() {
             // Function pointers are variables, not function names.
             ("hook)(int", None),
             ("hook)(1", None),
+            // Comments inside parentheses do not hide the function name.
+            ("named)(int", Some(FUNCTION)),
+            ("named)(1", Some(FUNCTION)),
             ("local", None),
             ("return", Some(KEYWORD)),
             ("0x1F", Some(NUMBER)),
@@ -399,6 +404,15 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
         "App::Widget::~Widget() {}\n",
         "a::b::W::~W() {}\n",
         "struct Derived : Shape { void reset() { Shape::~Shape(); } };\n",
+        "template<class T> T twice(T x) { return x + x; }\n",
+        "template<class T> void use(T& obj, T* p) {\n",
+        "    obj.template invoke<int>();\n",
+        "    p->template fetch<double>();\n",
+        "    T::template create<int>();\n",
+        "    (/*dispatch*/ obj.daub)();\n",
+        "}\n",
+        "auto reference = &twice<int>;\n",
+        "struct Relic { ~ /*note*/ Relic(); };\n",
     );
     assert_tokens(
         CPP,
@@ -442,6 +456,13 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
             ("deep()", Some(FUNCTION)),
             ("deeper", Some(FUNCTION)),
             ("Shape(); }", Some(FUNCTION)),
+            ("invoke", Some(FUNCTION)),
+            ("fetch", Some(FUNCTION)),
+            ("create", Some(FUNCTION)),
+            ("daub", Some(FUNCTION)),
+            // The reference, not the earlier definition `twice(T x)`.
+            ("twice<int>", Some(FUNCTION)),
+            ("Relic(); }", Some(FUNCTION)),
             ("static_cast", Some(KEYWORD)),
             ("dynamic_cast", Some(KEYWORD)),
             ("const_cast", Some(KEYWORD)),
