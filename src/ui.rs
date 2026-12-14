@@ -5348,7 +5348,6 @@ mod tests {
         }
     }
 
-    /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,
     /// Remote's pages render indented under it in the sidebar, the HTTP
     /// page shows the SSL rows, and a compact pane shows the page selector
     /// above the explanation of the SSL domain list.
@@ -5415,6 +5414,7 @@ mod tests {
         assert_eq!(plus.y, selector.y + 2);
     }
 
+    /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,
     /// and aligned text, and scrolls to keep the cursor visible.
     #[test]
     fn domain_list_renders_colored_buttons_and_scrolls() {

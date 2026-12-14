@@ -136,7 +136,8 @@ domains**; the list does not allow a host by itself. For those hosts the
 connection is still encrypted and the server's handshake signature is still
 checked against the certificate it presents; only the certificate itself
 (issuer, dates, and name) is not validated. Each connection is judged by its
-own host, so a redirect to a host that is not listed is checked normally. A
+own host, so a redirect to a host that is not listed is checked normally, and
+an HTTPS proxy's own certificate is always checked. A
 tab that skipped a check shows `Remote | Certificate not verified | …` in the
 status bar, and Tab Details names the hosts that were not verified. The tab
 strip does not change.

@@ -47,7 +47,7 @@ pub(super) fn agent(
     let connector =
         ().chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default())
-            .chain(SkipConnector::new(policy, provider)?)
+            .chain(SkipConnector::new(policy, provider, config.proxy())?)
             .chain(RustlsConnector::default());
     Ok(ureq::Agent::with_parts(
         config,
@@ -114,10 +114,16 @@ impl ServerCertVerifier for SignatureOnly {
 struct SkipConnector {
     policy: Arc<Policy>,
     config: Arc<ClientConfig>,
+    /// `(host, port)` of the agent's proxy, whose own connection is never skipped.
+    proxy: Option<(String, u16)>,
 }
 
 impl SkipConnector {
-    fn new(policy: Arc<Policy>, provider: Arc<CryptoProvider>) -> Result<Self, String> {
+    fn new(
+        policy: Arc<Policy>,
+        provider: Arc<CryptoProvider>,
+        proxy: Option<&ureq::Proxy>,
+    ) -> Result<Self, String> {
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .map_err(|error| format!("TLS: {error}"))?
@@ -127,6 +133,7 @@ impl SkipConnector {
         Ok(Self {
             policy,
             config: Arc::new(config),
+            proxy: proxy.map(|proxy| (proxy.host().to_ascii_lowercase(), proxy.port())),
         })
     }
 }
@@ -155,7 +162,19 @@ impl<In: Transport> Connector<In> for SkipConnector {
             .host()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        if !details.needs_tls() || transport.is_tls() || !self.policy.skips_certificate(&host) {
+        // A TLS proxy's own connection is always verified: the skip list
+        // names the servers files come from, not the route to them.
+        // ureq connects to a proxy with a copy of the configuration that
+        // has no proxy, so that connection is recognised by its address.
+        let to_proxy = details.config.proxy().is_none()
+            && self.proxy.as_ref().is_some_and(|(proxy, port)| {
+                *proxy == host && details.uri.port_u16().unwrap_or(443) == *port
+            });
+        if !details.needs_tls()
+            || transport.is_tls()
+            || to_proxy
+            || !self.policy.skips_certificate(&host)
+        {
             return Ok(Some(Either::A(transport)));
         }
         let bare = host.trim_start_matches('[').trim_end_matches(']');

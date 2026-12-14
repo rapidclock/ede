@@ -559,6 +559,12 @@ fn certificate_details_name_skipped_hosts() {
     );
     assert!(text.contains("Certificates not verified: a.test"), "{text}");
 
+    // A skipped host that redirected to plain HTTP is still named.
+    let downgraded = fetched("http://b.test/x", &["b.test"], false);
+    let text = details(downgraded);
+    assert!(text.contains("Certificate: Not encrypted (HTTP)"), "{text}");
+    assert!(text.contains("Certificates not verified: b.test"), "{text}");
+
     let restored = fetched("https://b.test/x", &[], true);
     assert_eq!(
         restored.certificate(),
@@ -568,4 +574,22 @@ fn certificate_details_name_skipped_hosts() {
         fetched("http://b.test/x", &[], false).certificate(),
         "Not encrypted (HTTP)"
     );
+}
+
+/// An HTTPS proxy whose host is on the skip list is still verified: the
+/// list covers the servers files come from, not the route to them.
+#[test]
+fn https_proxies_are_verified_even_when_listed() {
+    // The "proxy" is a TLS server with the untrusted test certificate.
+    let proxy = Server::https(Vec::new());
+    let target = Server::https(vec![Route::ok("/x", None, b"secret")]);
+    let policy = Arc::new(skipping(&["localhost"], &["localhost"]));
+    let proxy = ureq::Proxy::new(&format!("https://localhost:{}", proxy.port)).unwrap();
+    let agent = agent(&policy, Some(proxy)).unwrap();
+    let error = agent
+        .get(target.url("localhost", "/x"))
+        .call()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("certificate"), "{error}");
 }

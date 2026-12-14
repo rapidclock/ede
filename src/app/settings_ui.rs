@@ -1673,10 +1673,13 @@ impl AppState {
                     return None;
                 }
                 if let Some(Control::SettingsSection(section)) = self.focus {
-                    // The active section's groups sit directly below it.
+                    // The active section's groups sit directly below it in
+                    // the sidebar. Inline, only the last section's selector
+                    // is reached by Down; other sections move on.
                     if section == draft.section()
                         && draft.group().is_some()
-                        && !crate::ui::settings_groups_inline(area, section)
+                        && (!crate::ui::settings_groups_inline(area, section)
+                            || section == Section::Keyboard)
                         && !compact
                         && movement == Movement::Down
                     {
@@ -1969,6 +1972,26 @@ impl AppState {
             self.dirty = true;
             return;
         }
+        if draft.inline_field().is_some() {
+            // Settle a number field as changing sections does: keep it open
+            // while a paste is arriving or its value is invalid.
+            if self.field_paste.is_some() {
+                self.focus = Some(Control::SettingsField);
+                self.dirty = true;
+                return;
+            }
+            if let Err(error) = draft.accept_field() {
+                draft.feedback = Some(error);
+                self.focus = Some(Control::SettingsField);
+                self.dirty = true;
+                return;
+            }
+            draft.feedback = None;
+            self.switch_settings(Page::List);
+        }
+        let Some(draft) = self.settings_ui.as_deref_mut() else {
+            return;
+        };
         if active != group || draft.domains_page() {
             draft.selected = draft.group_start(group);
             draft.chord = 0;
@@ -2822,6 +2845,69 @@ mod tests {
         assert!(
             app.settings_ui.is_none(),
             "Esc on a first-level page closes Settings"
+        );
+    }
+
+    /// Choosing a page while a number field is open commits a valid value
+    /// and keeps an invalid one open with its error, as changing sections does.
+    #[test]
+    fn choosing_a_page_settles_an_open_number_field() {
+        let area = Rect::new(0, 0, 100, 30);
+        let (mut app, _config) = remote_settings(area);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = General::MaxRedirects.index();
+        app.focus = Some(Control::SettingsRow(General::MaxRedirects.index()));
+        command(&mut app, area, Command::Activate);
+        command(&mut app, area, Command::FieldBackspace);
+        type_text(&mut app, area, "99");
+        for change in [
+            |app: &mut AppState| app.settings_group(Group::Remote(RemotePage::Protocols)),
+            |app: &mut AppState| app.settings_group_adjacent(-1),
+        ] {
+            change(&mut app);
+            let draft = app.settings_ui.as_ref().unwrap();
+            assert_eq!(
+                draft.page,
+                Page::Edit(Operation::Scalar(Scalar::MaxRedirects))
+            );
+            assert_eq!(draft.selected, General::MaxRedirects.index());
+            assert_eq!(draft.field, "99", "the typed text stays for correction");
+            assert_eq!(app.focus, Some(Control::SettingsField));
+            assert_eq!(
+                app.settings_feedback(),
+                Some("Enter a whole number from 1 to 20")
+            );
+        }
+        command(&mut app, area, Command::FieldBackspace);
+        app.settings_group(Group::Remote(RemotePage::Protocols));
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::List);
+        assert_eq!(draft.selected, General::RemoteHttp.index());
+        assert_eq!(draft.revision.values.get(Scalar::MaxRedirects), 9);
+    }
+
+    /// Down from a section reaches its inline group selector when the
+    /// section is last (Keyboard Shortcuts), and the next section otherwise.
+    #[test]
+    fn down_from_a_section_reaches_its_inline_selector() {
+        let area = Rect::new(0, 0, 76, 10);
+        let (mut app, _config) = remote_settings(area);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_section(Section::Keyboard, &layout);
+        app.focus = Some(Control::SettingsSection(Section::Keyboard));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        assert_eq!(
+            app.focus,
+            Some(Control::SettingsGroup(Group::Shortcuts(Context::Global)))
+        );
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_section(Section::Remote, &layout);
+        app.focus = Some(Control::SettingsSection(Section::Remote));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().section(),
+            Section::Keyboard
         );
     }
 

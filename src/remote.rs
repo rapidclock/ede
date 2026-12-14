@@ -513,7 +513,7 @@ pub(crate) enum Response {
 /// Certificates are verified by the system trust store, except that while
 /// the policy skips any host, connections to those hosts go through
 /// [`tls::agent`], which checks only handshake signatures.
-fn agent(policy: &Arc<Policy>, env_proxy: bool) -> Result<ureq::Agent, String> {
+fn agent(policy: &Arc<Policy>, proxy: Option<ureq::Proxy>) -> Result<ureq::Agent, String> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = TlsConfig::builder()
@@ -528,11 +528,7 @@ fn agent(policy: &Arc<Policy>, env_proxy: bool) -> Result<ureq::Agent, String> {
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(RESPONSE_TIMEOUT))
         .timeout_per_read(Some(READ_TIMEOUT))
-        .proxy(if env_proxy {
-            ureq::Proxy::try_from_env()
-        } else {
-            None
-        })
+        .proxy(proxy)
         .user_agent(concat!("ede/", env!("CARGO_PKG_VERSION")))
         .build();
     if policy.skip_verification && !policy.skip_domains.is_empty() {
@@ -563,7 +559,12 @@ fn describe(error: ureq::Error) -> String {
 pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Response, String> {
     let policy = &request.policy;
     policy.check_start(&request.url)?;
-    let agent = agent(policy, request.env_proxy)?;
+    let proxy = if request.env_proxy {
+        ureq::Proxy::try_from_env()
+    } else {
+        None
+    };
+    let agent = agent(policy, proxy)?;
     let mut url = request.url.clone();
     let mut hops: Vec<Hop> = Vec::new();
     let mut seen = vec![url.to_string()];
@@ -657,14 +658,15 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
                 return Err(format!("redirect loop at {next}"));
             }
             policy.check_hop(&url, &next)?;
-            let note = if !policy.allows_host(&next.host) {
-                Some("left Allowed domains")
-            } else if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
-                Some("dropped from HTTPS to HTTP")
-            } else if next.scheme == Scheme::Https && policy.skips_certificate(&next.host) {
-                Some("certificate not verified")
-            } else {
-                None
+            let skipped = next.scheme == Scheme::Https && policy.skips_certificate(&next.host);
+            let note = match (!policy.allows_host(&next.host), skipped) {
+                (true, true) => Some("left Allowed domains; certificate not verified"),
+                (true, false) => Some("left Allowed domains"),
+                (false, true) => Some("certificate not verified"),
+                (false, false) if url.scheme == Scheme::Https && next.scheme == Scheme::Http => {
+                    Some("dropped from HTTPS to HTTP")
+                }
+                (false, false) => None,
             };
             hops.push(Hop {
                 url: key.clone(),
@@ -788,11 +790,11 @@ impl Status {
                 text.push_str(&format!("\nContent-Type: {}", crate::text::safe(kind)));
             }
             text.push_str(&format!("\nCertificate: {}", fetched.certificate()));
-            if fetched
-                .unverified
-                .iter()
-                .any(|host| *host != fetched.final_url.host)
-            {
+            // Name the skipped hosts unless the Certificate line already
+            // says the final (and only skipped) host was not verified.
+            let final_only = fetched.final_url.scheme == Scheme::Https
+                && fetched.unverified == [fetched.final_url.host.clone()];
+            if !fetched.unverified.is_empty() && !final_only {
                 text.push_str(&format!(
                     "\nCertificates not verified: {}",
                     crate::text::safe(&fetched.unverified.join(", "))

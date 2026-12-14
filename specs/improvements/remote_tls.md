@@ -140,7 +140,9 @@ domains = ["dev.example.com"]
 - No new crates. ureq is pinned to an exact version because the custom TLS
   connector uses its `unversioned` transport API.
 - Proxies (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`), timeouts, and redirects
-  behave as before for both kinds of connection.
+  behave as before for both kinds of connection. The TLS connection to an
+  HTTPS proxy itself is always verified, even if its host is listed: the
+  list names the servers files come from, not the route to them.
 
 ## Approved decisions
 
@@ -167,7 +169,15 @@ domains = ["dev.example.com"]
   connect timeout again.
 - **Status warning.** `Certificate not verified` is inserted after
   `Remote | ` for any message of a tab whose latest response skipped a
-  check; it clears after a later check that skipped none.
+  check. It clears after a later `200` that skipped none; a `304` keeps the
+  earlier response details, so a body fetched unverified keeps its warning.
+- **Tab Details** names the skipped hosts (`Certificates not verified: …`)
+  whenever the Certificate line does not already say so, including a
+  skipped host that redirected to plain HTTP. A hop that both leaves
+  Allowed domains and reaches a skipped host carries both notes.
+- **Settings group selection** settles an open number field first, as a
+  section change does: a valid value is kept, an invalid one stays open
+  with its error.
 
 ## Decisions made while drafting (open to change)
 
@@ -220,4 +230,4 @@ macOS is covered by CI only.
 | 6 | `app::settings_ui` tests `sections_and_general_rows_follow_the_documented_order`, `remote_rows_toggle_flags`, `domain_fields_add_newest_first_and_refuse_duplicates`, `remote_pages_sit_under_remote_in_the_sidebar`, `compact_remote_pages_use_an_inline_selector`, `domain_list_adds_edits_and_deletes_in_place`; `ui::tests::remote_settings_render_pages_under_remote` | Pass |
 | 7 | README: Remote files, config example, Settings layout | Done |
 | 8 | `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` on Linux | Pass locally; CI pending |
-| 9 | Separate review | Pending |
+| 9 | Separate review per `REVIEW.md` (fresh agent, base `0d27c79`, head `e1b1566`). TLS security verified (host matching incl. IPv6/punycode, pooling, redirects, CONNECT proxy experiment, store), mutations reproduced. Findings: (1) choosing a Remote page with a number field open left a misplaced field and lost the value; (2) Down from Keyboard Shortcuts no longer reached the inline group selector in short panes; (3) Tab Details did not name a skipped host after a same-host HTTPS-to-HTTP redirect; (4) a listed HTTPS proxy's own certificate was skipped unreported; (5) a test doc comment was split. Fixed with tests `choosing_a_page_settles_an_open_number_field`, `down_from_a_section_reaches_its_inline_selector`, the downgrade case in `certificate_details_name_skipped_hosts`, and `https_proxies_are_verified_even_when_listed` (removing the proxy exemption fails it with `CONNECT proxy failed`); (5) fixed. | Fixed; re-check pending |
