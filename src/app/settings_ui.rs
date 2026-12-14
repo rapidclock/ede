@@ -628,7 +628,7 @@ impl Draft {
         self.feedback = enabled.then(|| "Shares copied text with other attached computers".into());
     }
 
-    /// Flip a Remote Files toggle; returning to the applied value restores its override state.
+    /// Flip a Remote toggle; returning to the applied value restores its override state.
     fn toggle_flag(&mut self, flag: Flag) {
         let enabled = !self.revision.values.flag(flag);
         let value = if enabled == self.original.values.flag(flag) {

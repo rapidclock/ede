@@ -1553,6 +1553,9 @@ impl Coordinator {
             return Ok(());
         }
         self.capture_shared_close(Some(after))?;
+        if after == After::Quit {
+            self.flush_cache_saves();
+        }
         let streams: Vec<_> = self
             .tabs
             .iter()

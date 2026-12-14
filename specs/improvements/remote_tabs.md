@@ -1,6 +1,7 @@
 # Improvement Spec — Remote tabs: polling, tab controls, and restore
 
-**Status** — Approved 2026-12-14; implementation in progress.
+**Status** — Approved 2026-12-14; implemented on `enhance/remote_tabs`;
+review and CI pending (see [Validation record](#validation-record)).
 **Release** — Target `0.2.5`, a patch from `0.2.4` on `main` (confirmed).
 Development builds use `0.2.5-dev.N`; the final `0.2.5` is set once both CI
 jobs are green on the ready PR (approved in advance by the user).
@@ -219,6 +220,48 @@ https_to_http = false
 - Allowed domains keep the entered order (newest first); duplicates in the
   file are rejected.
 
+## As built (2026-12-14)
+
+Where the implementation differs from or refines the requested outcome:
+
+- **Menu availability.** ede has no way to dim menu items, so **Poll Remote
+  Tab**, **Refresh Now**, and **Follow Live Tab** stay enabled in every tab and
+  report why they cannot run: `Poll applies to remote tabs`, `Refresh applies
+  to remote tabs`, `Follow applies to Stdin and Follow tabs`,
+  `Polling is off (Settings > Remote)`, `Check already running`.
+- **Layout.** The top-right buttons sit right-aligned in fixed slots (Refresh
+  9 cells, Poll 15, Follow 13), so a label change never moves its neighbour;
+  the rule is blanked behind them. The status-bar segment needs 64 columns
+  (as the old Pause View button did) and keeps a fixed 16-cell slot. Tab
+  Details buttons read `[Poll: On|Off|Waiting] [Refresh]` or
+  `[Follow: On|Off]` and act on the tab the dialog describes, parked or not.
+  Tab Details adds `Poll: on|off|checking now|waiting…; delay N s`, the last
+  check time and outcome, the next check time, and any cached-copy note.
+- **Settings headings.** Remote: **General**, **Polling**, **Connections**
+  (holding `HTTP ›`). Remote › HTTP: **Protocols**, **Redirects**, **Access**
+  (holding `Allowed domains (N) ›`). **Back** sits in the utilities row on
+  the HTTP and Allowed domains pages.
+- **Restore mechanism.** A remote catalog row (new kind 4; 0.2.4 rows keep
+  kind 3) stores the requested URL and, once a body is complete, a cached
+  object in the recovery store with the final URL, Content-Type, ETag,
+  Last-Modified, and save time. Each complete first download and each
+  changed check rewrites the cache on a worker thread; an unchanged check
+  does not. Redirect hops are not stored, so a restored tab's details list
+  only the final URL.
+  - When the owning window exits (Quit or crash), the next window that
+    attaches the session **adopts** the row instead of reaping it and reads
+    the cached object back through a stream reader that holds no live slot.
+    Refresh is refused (`Check already running`) until that read ends, and
+    a Poll turned on meanwhile starts timing only then; the digest of the cached text detects an identical body later.
+  - A remote row without a cache (download never completed, body over
+    2 GiB, or a 0.2.4 row) is reaped as before rather than restored empty.
+  - Quit no longer asks about remote tabs whose body is cached; Close still
+    asks, and closing deletes the cache through the catalog's object
+    reclamation. A failed cache write is shown in Tab Details as
+    `Cached copy not saved: reason`.
+- **IDNA in Tab Details.** URLs keep only their converted (`xn--`) host;
+  Tab Details shows that form rather than the original Unicode spelling.
+
 ## Acceptance criteria
 
 1. A polling tab makes exactly one request per cycle; the next request starts
@@ -256,7 +299,24 @@ https_to_http = false
 
 ## Validation record
 
-| Check | Result |
-| --- | --- |
-| Spec drafted | 2026-12-14 |
-| Acceptance criteria 1–15 | Pending |
+Environment: Linux container (x86_64), rustc 1.100.0, on the work branch.
+macOS is covered by CI only.
+
+| # | Check | Result |
+| --- | --- | --- |
+| — | Spec drafted; decisions approved | 2026-12-14 |
+| 1 | `editor::polling::tests::checks_are_serial_and_spaced_by_the_delay`; mutation allowing overlapping checks fails with "requests overlapped" | Pass |
+| 2 | `checks_replace_changed_text_and_keep_unchanged_text`, `identical_body_without_validators_is_unchanged`, `failed_checks_keep_text_and_polling_continues`; mutation letting a partial body replace the text fails the outcome assertion | Pass |
+| 3 | `master_switch_turns_tabs_off_and_tabs_opt_back_in`; `ui::tests::live_tab_controls_sit_top_right_and_act_on_the_tab` (refusal while off) | Pass |
+| 4 | `delay_change_reschedules_open_tabs` | Pass |
+| 5 | `due_check_waits_for_a_free_live_slot` | Pass |
+| 6 | `refresh_checks_once_and_refuses_while_running`; UI refusal in `live_tab_controls_sit_top_right_and_act_on_the_tab` | Pass |
+| 7 | `closing_a_tab_stops_its_checks` | Pass |
+| 8 | `live_tab_controls_sit_top_right_and_act_on_the_tab`, `tab_details_describe_polling_and_act_on_their_tab`, `status_bar_preserves_visible_feedback_and_controls` | Pass |
+| 9 | `remote_tabs_restore_from_their_cache_after_a_restart`, `remote_rows_without_a_cache_are_not_restored`, `recovery::catalog::codec::tests::remote_rows_round_trip_and_0_2_4_rows_still_decode`; mutations dropping cache objects from catalog tracking and removing the Quit exemption each fail the restore test | Pass |
+| 10 | `settings::file::tests::remote_settings_parse_validate_and_round_trip`, `flat_remote_settings_from_0_2_4_load_and_migrate_on_save` | Pass |
+| 11 | `app::settings_ui` tests `remote_rows_toggle_flags`, `domain_fields_add_newest_first_and_refuse_duplicates`, `remote_pages_nest_with_breadcrumbs_and_return_one_level`, `domain_list_adds_edits_and_deletes_in_place`; `ui::tests::compact_settings_header_scrolls_to_the_active_section`, `domain_list_renders_colored_buttons_and_scrolls`, `settings_section_geometry_and_footer_colors` | Pass |
+| 12 | `remote::tests::internationalised_hosts_convert_to_punycode`, `domain_entries_are_normalized_and_validated` | Pass |
+| 13 | README rewritten; `settings::keys::tests::documented_default_catalog_matches_dispatch` | Pass |
+| 14 | `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (lib 419 + integration; tmux tests ignored as on `main`) on Linux; terminal tests `remote_tab_returns_from_its_cache_after_a_restart` (real restart) and `piped_input_displays_incrementally_and_becomes_editable_at_eof` (Follow toggle) added | Pass locally; CI pending |
+| 15 | Separate review per `REVIEW.md` | Pending |

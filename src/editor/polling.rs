@@ -365,6 +365,28 @@ impl Coordinator {
         }
     }
 
+    /// Finish every cache write in progress, including one for text that
+    /// arrived during a write, so Quit knows which tabs will come back.
+    pub(super) fn flush_cache_saves(&mut self) {
+        for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
+            // A second round covers text that arrived during the first write.
+            for _ in 0..2 {
+                let Some(save) = self.remote_poll_mut(id).and_then(|poll| poll.save.take()) else {
+                    break;
+                };
+                let error = self.finish_cache_save(id, save);
+                let Some(poll) = self.remote_poll_mut(id) else {
+                    break;
+                };
+                poll.cache_error = error;
+                if poll.save_again {
+                    self.save_remote_cache(id);
+                }
+            }
+            self.publish_poll(id);
+        }
+    }
+
     /// Response details of the text shown, stored with its cached body.
     fn cache_details(&self, id: TabId) -> Option<RemoteDetails> {
         let state = self.state(id)?;
@@ -1093,14 +1115,16 @@ mod tests {
             .add_stream(Source::Remote(Box::new(request)), true)
             .unwrap();
         let tab = first.tab.screen.tab.unwrap();
-        wait(&mut first, "the cache to be saved", |first| {
-            first.remote_cache_saved(tab)
+        wait(&mut first, "the download", |first| {
+            status(first, tab).is_some_and(|status| status.stopped)
         });
-        assert_eq!(objects(&options).len(), 1);
         assert!(first.tab.screen.message.contains("19 bytes"));
+        // Quit right away: it finishes the cache write before deciding.
         let (events, inbox) = std::sync::mpsc::sync_channel(16);
         first.events = events;
         first.guard(After::Quit).unwrap();
+        assert!(first.remote_cache_saved(tab));
+        assert_eq!(objects(&options).len(), 1);
         assert!(
             !inbox
                 .try_iter()

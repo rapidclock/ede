@@ -7,7 +7,7 @@
 //!   rejects user information (`user@host`) and every other scheme, and
 //!   converts internationalised host names to punycode, so the allowlist
 //!   always sees the host that will be contacted.
-//! - [`Policy`] is a snapshot of the Remote Files settings taken when an open
+//! - [`Policy`] is a snapshot of the Remote settings taken when an open
 //!   starts. It checks the first URL and every redirect hop against the
 //!   enabled protocols, the allowed domains, and the no-downgrade rule.
 //! - [`open`] performs the blocking request with `ureq`, following redirects
@@ -312,7 +312,7 @@ pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// The Remote Files settings in force when an open started.
+/// The Remote settings in force when an open started.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Policy {
     pub enabled: bool,

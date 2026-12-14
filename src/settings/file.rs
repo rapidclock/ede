@@ -1111,7 +1111,7 @@ mod tests {
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
     }
 
-    /// Remote Files settings parse, default securely, and round-trip without losing comments.
+    /// Remote settings parse, default securely, and round-trip without losing comments.
     #[test]
     fn remote_settings_parse_validate_and_round_trip() {
         let defaults = parse("").unwrap();

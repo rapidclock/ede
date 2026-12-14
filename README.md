@@ -54,9 +54,12 @@ a terminal. A clean text EOF converts the same tab into an editable, recoverable
 scratch. `--follow FILE` requires terminal stdin and accepts exactly one path.
 **Menu → Streams → Follow File** opens the same kind of read-only follower from the picker.
 
-Live tabs open at the tail. **Pause View** keeps the current viewport while
-ingestion continues. **Resume Follow** returns to the tail. Find searches the
-retained history, and moving away or selecting text pauses the view. Followers
+Live tabs open at the tail. The **[Follow: On]** button at the top right of the
+editor, on the line under the tabs, switches to **Follow: Off** to keep the
+current viewport while ingestion continues; switch it back on to return to the
+tail. The same toggle is in the status bar, in Tab Details, and in
+**Menu → Streams → Follow Live Tab**. Find searches the retained history, and
+moving away or selecting text turns Follow off. Followers
 track pathname replacement and common truncations. Tab Details reports the
 latest detected boundary. Up to four live sources share an 8 GiB payload cap,
 with a 2 GiB cap per source. A stopped capture keeps its committed prefix and
@@ -67,7 +70,7 @@ offers **Retry Finish**.
 
 ede can open `http://` and `https://` URLs read-only. The feature is off until
 you turn on **Open remote files** and list **Allowed domains** under
-**Settings → Remote Files**. Then open a URL with **Menu → File → Open URL…** or
+**Settings → Remote → HTTP**. Then open a URL with **Menu → File → Open URL…** or
 pass it as an argument; arguments starting with `http://` or `https://` are
 URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
 local files once settings have loaded.
@@ -80,6 +83,37 @@ response Content-Type when the name is not recognized. The status bar shows
 the HTTP status, the Content-Type, and the certificate state. A download holds
 a live-source slot only while it runs.
 
+A remote tab shows **[Refresh] [Poll: On]** at the top right of the editor, on
+the line under the tabs; windows narrower than 40 columns hide them. Refresh
+checks the URL once, even with Poll off. Poll checks it again and again, each
+check starting the set delay after the previous one finished, so a tab never
+has more than one request running. Turn polling on with **Poll remote tabs**
+under **Settings → Remote**; it is off by default, and **Poll delay** accepts
+10–10,000 seconds (default 60). While it is on, new remote tabs start with
+Poll on and each tab can turn its own Poll off. Turning the setting off turns
+Poll off in every tab, and turning it back on leaves each tab off until you
+turn it on again. A new delay applies to every open tab. Poll and Refresh are
+also in the status bar, Tab Details, and the **Streams** menu (**Poll Remote
+Tab**, **Refresh Now**).
+
+Each check sends the `ETag` and `Last-Modified` validators from the copy shown.
+A `304 Not Modified` answer, or a body identical to the text shown, leaves the
+tab as it is: `Remote | Checked HH:MM:SS · unchanged · N bytes · read-only`. A
+changed body replaces the text in one step, keeps the top line, and clears the
+selection: `Remote | Updated HH:MM:SS · N bytes · read-only`. A failed check
+keeps the text, shows `Remote | Check failed HH:MM:SS · reason`, and polling
+carries on. Checks share the four live-source slots with downloads, Stdin, and
+followers; a check that finds none free shows **Poll: Waiting** and
+`Remote | Waiting for a free live slot` until one frees up.
+
+Remote tabs come back after ede restarts. ede keeps the last complete body of
+each remote tab (up to 2 GiB) in its recovery store, and the next window that
+opens the session shows that copy with Poll off and
+`Remote | Cached copy · saved YYYY-MM-DD HH:MM · read-only`. Nothing is
+fetched until you press Refresh or turn Poll on. Closing the tab deletes its
+copy, and Quit does not ask about remote tabs that will come back. Stdin and
+followed files are not restored.
+
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles no certificates. A domain in **Allowed domains** also allows
 its subdomains (`example.com` allows `api.example.com`, not
@@ -89,7 +123,8 @@ within the allowed domains, and not drop from HTTPS to HTTP. **Redirects may
 leave allowed domains** and **Allow HTTPS-to-HTTP redirects** relax those two
 checks; both are off by default. Only `200 OK` responses open. Proxies follow
 `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. URLs with a user name or password
-are rejected, and internationalised host names must use their `xn--` form.
+are rejected. Internationalised host names, in URLs and in **Allowed domains**,
+are converted to their `xn--` form.
 
 Opening validates a private UTF-8 snapshot in the background. Its initial preview
 is read-only; Escape cancels preparation. Once ready, files remain editable
@@ -389,12 +424,20 @@ parse_timeout_ms = 250
 
 [remote]
 enabled = false
+
+[remote.polling]
+enabled = false
+delay_seconds = 60
+
+[remote.http]
 protocols = ["http", "https"]
-follow_redirects = true
-max_redirects = 5
-redirects_leave_allowed_domains = false
-redirects_https_to_http = false
 allowed_domains = ["example.com"]
+
+[remote.http.redirects]
+follow = true
+max = 5
+leave_allowed_domains = false
+https_to_http = false
 
 [keybindings.global]
 save = ["Ctrl+S", "F9", "Cmd+S"]
@@ -408,8 +451,13 @@ The checkpoint interval accepts 1–3,600 seconds. Highlighting accepts 1–20,9
 logical document bytes, 1–65,536 bytes per logical line, and 1–250 ms per
 analysis. The example shows the scalar defaults. BOM bytes are excluded from
 logical text, and a CRLF's CR does not count toward its line limit.
-`max_redirects` accepts 1–20. The `[remote]` example shows the defaults except
-`allowed_domains`, which is empty by default.
+`delay_seconds` accepts 10–10,000 and `max` accepts 1–20. The `[remote]`
+tables show the defaults except `allowed_domains`, which is empty by default;
+domains keep the order given, and a repeated domain is rejected. Settings
+files from ede 0.2.4, which keep every remote key directly under `[remote]`
+(`follow_redirects`, `max_redirects`, `redirects_leave_allowed_domains`,
+`redirects_https_to_http`), still load and are rewritten in the new layout
+the next time Settings saves. Setting a key in both layouts is rejected.
 
 Every binding list replaces that command's defaults in its context. Leave the
 entry out to inherit defaults or set it to `[]` to unbind it. Each entry accepts
@@ -433,13 +481,25 @@ Assigning F5 explicitly to another workspace command suppresses
 the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 
-Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, **Remote
-Files**, or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
-**Editor**, **Syntax**, **Clip**, **Rec**, **Web**, and **Keys** above the list;
-the sidebar needs at least 64×9. In Remote Files, Enter or a click flips a
-toggle, and **Allowed domains** takes a comma-separated list. Use Tab or Shift+Tab to focus the section selectors or
-rows. Move between sections with Up/Down in the sidebar and Left/Right in the
-compact layout.
+Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, **Remote**,
+or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
+**Editor**, **Syntax**, **Clip**, **Rec**, **Remote**, and **Keys** above the
+list, scrolling with ‹ and › when they do not fit; the sidebar needs at least
+64×9. Use Tab or Shift+Tab to focus the section selectors or rows. Move
+between sections with Up/Down in the sidebar and Left/Right in the compact
+layout.
+
+**Remote** lists **General** (Open remote files), **Polling** (Poll remote
+tabs, Poll delay), and **HTTP ›**. Enter or a click flips a toggle or opens a
+page, and Back or Escape returns one level; the title shows where you are, as
+in **Remote › HTTP › Allowed domains**. **Remote › HTTP** holds the protocols,
+the redirect rules, and **Allowed domains (N) ›**. The Allowed domains page
+lists one domain per row under a green **[ + ]**: press it to type a domain,
+then Enter or **[Add]** puts it at the top of the list, and Escape or
+**[Cancel]** clears the row. Enter on a domain edits it in place with
+**[Save]** and **[Cancel]**. A domain's red **[ - ]**, or Delete, asks
+**[Delete] [Cancel]** on the same row. Invalid or repeated domains are refused
+with a message.
 
 **Keyboard Shortcuts** expands into groups for the screen or control that has
 focus. **App commands** covers workspace actions such as Open file and Open

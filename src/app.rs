@@ -3758,7 +3758,7 @@ mod tests {
         }
     }
 
-    /// Open URL… validates against Remote Files settings before reaching the editor,
+    /// Open URL… validates against Remote settings before reaching the editor,
     /// and Tab Details describes a remote tab.
     #[test]
     fn open_url_checks_settings_and_details_describe_remote_tabs() {
