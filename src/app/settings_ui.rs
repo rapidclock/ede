@@ -9,21 +9,88 @@ mod shortcuts;
 pub(crate) use shortcuts::group_label;
 use shortcuts::{Category, command_label};
 
-const EDITOR_ROW: usize = Scalar::FindMatchRows as usize;
-pub(crate) const FIND_MATCH_ROWS: usize = EDITOR_ROW + 1;
-const COPY_SIZE: usize = FIND_MATCH_ROWS + 1;
-const TMUX_TIMEOUT: usize = COPY_SIZE + 1;
-const TMUX_COPY_ALL: usize = TMUX_TIMEOUT + 1;
-const GENERAL_ROWS: usize = TMUX_COPY_ALL + 1;
+/// One general (non-shortcut) row of the Settings list.
+///
+/// Variants are declared in display order, and a variant's discriminant is its
+/// row index: general rows occupy indices `0..GENERAL_ROWS`, and keyboard
+/// shortcut rows follow. Rows of one section must stay contiguous and sections
+/// must follow [`Section::ALL`]. To add a setting, add a variant at its place,
+/// list it in [`General::ALL`], and give it a section and, for a plain numeric
+/// field, a [`Scalar`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum General {
+    DefaultLineEnding,
+    FindMatchRows,
+    DocumentLimit,
+    LineLimit,
+    ParseTimeout,
+    RemoteCopyLimit,
+    TmuxTimeout,
+    TmuxCopyAll,
+    CheckpointInterval,
+}
 
-/// Map editable numeric rows to the fields in the settings schema.
-fn row_scalar(row: usize) -> Option<Scalar> {
-    match row {
-        0..EDITOR_ROW => Scalar::ALL.get(row).copied(),
-        COPY_SIZE => Some(Scalar::RemoteCopyLimit),
-        TMUX_TIMEOUT => Some(Scalar::TmuxTimeout),
-        _ => None,
+impl General {
+    /// Every general row in display order; index `i` holds the variant with discriminant `i`.
+    const ALL: [Self; 9] = [
+        Self::DefaultLineEnding,
+        Self::FindMatchRows,
+        Self::DocumentLimit,
+        Self::LineLimit,
+        Self::ParseTimeout,
+        Self::RemoteCopyLimit,
+        Self::TmuxTimeout,
+        Self::TmuxCopyAll,
+        Self::CheckpointInterval,
+    ];
+
+    /// The row at a list index, or `None` for shortcut rows.
+    fn at(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
     }
+
+    /// The list index of this row.
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The sidebar section that shows this row.
+    const fn section(self) -> Section {
+        match self {
+            Self::DefaultLineEnding | Self::FindMatchRows => Section::Editor,
+            Self::DocumentLimit | Self::LineLimit | Self::ParseTimeout => Section::Highlighting,
+            Self::RemoteCopyLimit | Self::TmuxTimeout | Self::TmuxCopyAll => Section::Clipboard,
+            Self::CheckpointInterval => Section::Recovery,
+        }
+    }
+
+    /// The schema field edited through this row's numeric value, if any.
+    const fn scalar(self) -> Option<Scalar> {
+        match self {
+            Self::FindMatchRows => Some(Scalar::FindMatchRows),
+            Self::DocumentLimit => Some(Scalar::Document),
+            Self::LineLimit => Some(Scalar::Line),
+            Self::ParseTimeout => Some(Scalar::Timeout),
+            Self::RemoteCopyLimit => Some(Scalar::RemoteCopyLimit),
+            Self::TmuxTimeout => Some(Scalar::TmuxTimeout),
+            Self::CheckpointInterval => Some(Scalar::Checkpoint),
+            Self::DefaultLineEnding | Self::TmuxCopyAll => None,
+        }
+    }
+}
+
+/// The Find match rows stepper row, which the layout gives extra hit targets.
+pub(crate) const FIND_MATCH_ROWS: usize = General::FindMatchRows.index();
+/// Number of general rows; shortcut rows start at this index.
+const GENERAL_ROWS: usize = General::ALL.len();
+
+/// Map numeric rows edited through the inline field to the settings schema.
+///
+/// Find match rows uses its stepper instead, so it is excluded here.
+fn row_scalar(row: usize) -> Option<Scalar> {
+    General::at(row)
+        .filter(|row| *row != General::FindMatchRows)
+        .and_then(General::scalar)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,31 +120,34 @@ enum Page {
 }
 
 /// Settings categories share a draft while exposing disjoint editor rows.
+///
+/// Declared in sidebar order: everyday editing first, the long shortcut list last.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Section {
-    Recovery,
-    Highlighting,
     Editor,
+    Highlighting,
     Clipboard,
+    Recovery,
     Keyboard,
 }
 
 impl Section {
     pub(crate) const ALL: [Self; 5] = [
-        Self::Recovery,
-        Self::Highlighting,
         Self::Editor,
+        Self::Highlighting,
         Self::Clipboard,
+        Self::Recovery,
         Self::Keyboard,
     ];
 
+    /// Sidebar label, or the shorter header label for narrow panes.
     pub(crate) const fn label(self, compact: bool) -> &'static str {
         match (self, compact) {
+            (Self::Editor, _) => "Editor",
+            (Self::Highlighting, true) => "Syntax",
+            (Self::Highlighting, false) => "Highlighting",
             (Self::Recovery, true) => "Rec",
             (Self::Recovery, false) => "Recovery",
-            (Self::Highlighting, true) => "Limits",
-            (Self::Highlighting, false) => "Highlighting Limits",
-            (Self::Editor, _) => "Editor",
             (Self::Clipboard, true) => "Clip",
             (Self::Clipboard, false) => "Clipboard",
             (Self::Keyboard, true) => "Keys",
@@ -251,30 +321,33 @@ impl Draft {
 
     /// Describe a general setting with its current draft value.
     pub(crate) fn row_label(&self, index: usize) -> String {
-        if index == FIND_MATCH_ROWS {
-            let value = Scalar::FindMatchRows;
-            return format!(
-                "{}    [−] {:>2}  [+]  1–{}",
-                value.label(),
-                self.find_match_rows(),
-                value.maximum()
-            );
-        }
-        if index == EDITOR_ROW {
-            return format!(
-                "Default line ending · {}",
-                self.revision.values.default_line_ending().label()
-            );
-        }
-        if index == TMUX_COPY_ALL {
-            return format!(
-                "Copy to all tmux clients · {}",
-                if self.revision.values.tmux_copy_all.unwrap_or_default() {
-                    "On"
-                } else {
-                    "Off"
-                }
-            );
+        match General::at(index).expect("general setting row") {
+            General::FindMatchRows => {
+                let value = Scalar::FindMatchRows;
+                return format!(
+                    "{}    [−] {:>2}  [+]  1–{}",
+                    value.label(),
+                    self.find_match_rows(),
+                    value.maximum()
+                );
+            }
+            General::DefaultLineEnding => {
+                return format!(
+                    "Default line ending · {}",
+                    self.revision.values.default_line_ending().label()
+                );
+            }
+            General::TmuxCopyAll => {
+                return format!(
+                    "Copy to all tmux clients · {}",
+                    if self.revision.values.tmux_copy_all.unwrap_or_default() {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+            }
+            _ => {}
         }
         let scalar = row_scalar(index).expect("numeric setting row");
         let source = if self.revision.values.override_value(scalar).is_some() {
@@ -292,9 +365,9 @@ impl Draft {
     /// Describe the two controls belonging to one clipboard quantity.
     pub(crate) fn clipboard_quantity(&self, row: usize) -> Option<(Scalar, u64, ClipboardUnit)> {
         let values = self.revision.values;
-        let (scalar, unit) = match row {
-            COPY_SIZE => (Scalar::RemoteCopyLimit, values.copy_unit()),
-            TMUX_TIMEOUT => (Scalar::TmuxTimeout, values.timeout_unit()),
+        let (scalar, unit) = match General::at(row)? {
+            General::RemoteCopyLimit => (Scalar::RemoteCopyLimit, values.copy_unit()),
+            General::TmuxTimeout => (Scalar::TmuxTimeout, values.timeout_unit()),
             _ => return None,
         };
         Some((scalar, values.get(scalar), unit))
@@ -305,9 +378,9 @@ impl Draft {
         if !matches!(self.page, Page::UnitPicker(_)) {
             return None;
         }
-        let units = match self.selected {
-            COPY_SIZE => &ClipboardUnit::SIZE[..],
-            TMUX_TIMEOUT => &ClipboardUnit::TIME[..],
+        let units = match General::at(self.selected)? {
+            General::RemoteCopyLimit => &ClipboardUnit::SIZE[..],
+            General::TmuxTimeout => &ClipboardUnit::TIME[..],
             _ => return None,
         };
         Some((self.selected, units))
@@ -316,15 +389,15 @@ impl Draft {
     /// Apply the chosen unit if the resulting size or duration fits.
     fn apply_clipboard_unit(&mut self, unit: ClipboardUnit) {
         let mut values = self.revision.values;
-        match self.selected {
-            COPY_SIZE => {
+        match General::at(self.selected) {
+            Some(General::RemoteCopyLimit) => {
                 values.remote_copy_unit = if unit == self.original.values.copy_unit() {
                     self.original.values.remote_copy_unit
                 } else {
                     Some(unit)
                 };
             }
-            TMUX_TIMEOUT => {
+            Some(General::TmuxTimeout) => {
                 values.tmux_timeout_unit = if unit == self.original.values.timeout_unit() {
                     self.original.values.tmux_timeout_unit
                 } else {
@@ -445,23 +518,20 @@ impl Draft {
 
     /// Resolve the category of the selected logical row.
     pub(crate) fn section(&self) -> Section {
-        match self.selected {
-            0 => Section::Recovery,
-            1..EDITOR_ROW => Section::Highlighting,
-            EDITOR_ROW..COPY_SIZE => Section::Editor,
-            COPY_SIZE..GENERAL_ROWS => Section::Clipboard,
-            _ => Section::Keyboard,
-        }
+        General::at(self.selected).map_or(Section::Keyboard, General::section)
     }
 
+    /// The contiguous list indices shown under a section.
     fn section_rows(&self, section: Section) -> std::ops::Range<usize> {
-        match section {
-            Section::Recovery => 0..1,
-            Section::Highlighting => 1..EDITOR_ROW,
-            Section::Editor => EDITOR_ROW..COPY_SIZE,
-            Section::Clipboard => COPY_SIZE..GENERAL_ROWS,
-            Section::Keyboard => GENERAL_ROWS..self.count(),
+        if section == Section::Keyboard {
+            return GENERAL_ROWS..self.count();
         }
+        let mut rows = General::ALL
+            .iter()
+            .filter(|row| row.section() == section)
+            .map(|row| row.index());
+        let start = rows.next().expect("every general section has a row");
+        start..rows.next_back().unwrap_or(start) + 1
     }
 
     pub(crate) fn show_sections(&self) -> bool {
@@ -1428,14 +1498,15 @@ impl AppState {
             B::NextKey => self.settings_adjacent(1),
             B::Back | B::DiscardCapture => self.settings_back(layout),
             B::Edit => {
-                if draft.selected == FIND_MATCH_ROWS {
+                let general = General::at(draft.selected);
+                if general == Some(General::FindMatchRows) {
                     self.switch_settings(Page::List);
-                } else if draft.selected == EDITOR_ROW {
+                } else if general == Some(General::DefaultLineEnding) {
                     if writable {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
-                } else if draft.selected == TMUX_COPY_ALL {
+                } else if general == Some(General::TmuxCopyAll) {
                     if writable {
                         draft.toggle_tmux_sharing();
                     }
@@ -1589,6 +1660,94 @@ impl AppState {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    /// Sections, their labels, and their rows appear in the documented order,
+    /// and Settings opens on the first Editor row.
+    #[test]
+    fn sections_and_general_rows_follow_the_documented_order() {
+        assert_eq!(
+            Section::ALL,
+            [
+                Section::Editor,
+                Section::Highlighting,
+                Section::Clipboard,
+                Section::Recovery,
+                Section::Keyboard,
+            ]
+        );
+        let labels: Vec<_> = Section::ALL
+            .iter()
+            .map(|section| (section.label(false), section.label(true)))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Editor", "Editor"),
+                ("Highlighting", "Syntax"),
+                ("Clipboard", "Clip"),
+                ("Recovery", "Rec"),
+                ("Keyboard Shortcuts", "Keys"),
+            ]
+        );
+
+        let mut app = AppState::new();
+        app.open_settings();
+        let draft = app.settings_ui.as_mut().unwrap();
+        assert_eq!(draft.section(), Section::Editor);
+        assert!(
+            draft
+                .row_label(draft.selected)
+                .starts_with("Default line ending")
+        );
+
+        let expected = [
+            (Section::Editor, "Default line ending"),
+            (Section::Editor, "Find match rows"),
+            (Section::Highlighting, "Document limit"),
+            (Section::Highlighting, "Line limit"),
+            (Section::Highlighting, "Parse timeout"),
+            (Section::Clipboard, "Remote copy limit"),
+            (Section::Clipboard, "tmux clipboard timeout"),
+            (Section::Clipboard, "Copy to all tmux clients"),
+            (Section::Recovery, "Checkpoint interval"),
+        ];
+        assert_eq!(GENERAL_ROWS, expected.len());
+        for (row, (section, label)) in expected.into_iter().enumerate() {
+            draft.selected = row;
+            assert_eq!(draft.section(), section, "row {row}");
+            assert!(
+                draft.row_label(row).starts_with(label),
+                "row {row}: {}",
+                draft.row_label(row)
+            );
+            assert!(draft.section_rows(section).contains(&row), "row {row}");
+        }
+        draft.selected = GENERAL_ROWS;
+        assert_eq!(draft.section(), Section::Keyboard);
+    }
+
+    /// The general-row table keeps the invariants its index arithmetic relies on.
+    #[test]
+    fn general_row_table_is_indexed_and_grouped_by_section() {
+        for (index, row) in General::ALL.into_iter().enumerate() {
+            assert_eq!(row.index(), index, "{row:?} is listed out of order");
+        }
+        let order: Vec<usize> = General::ALL
+            .iter()
+            .map(|row| row.section() as usize)
+            .collect();
+        assert!(
+            order.is_sorted(),
+            "sections must be contiguous and follow Section::ALL: {order:?}"
+        );
+        let mut shown: Vec<_> = General::ALL.iter().map(|row| row.section()).collect();
+        shown.dedup();
+        shown.push(Section::Keyboard);
+        assert_eq!(shown, Section::ALL, "every section must have rows");
+        let numeric: Vec<_> = General::ALL.iter().filter_map(|row| row.scalar()).collect();
+        assert_eq!(numeric.len(), Scalar::ALL.len());
+        assert!(Scalar::ALL.iter().all(|scalar| numeric.contains(scalar)));
+    }
 
     #[test]
     fn capture_suppresses_normalized_case_deliveries() {

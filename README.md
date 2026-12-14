@@ -393,9 +393,9 @@ Assigning F5 explicitly to another workspace command suppresses
 the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 
-Choose **Recovery**, **Highlighting Limits**, **Editor**, or **Keyboard Shortcuts**
-in the sidebar. Narrow terminals use **Recovery**, **Limits**, **Editor**, and
-**Keys** above the list. Use Tab or Shift+Tab to focus the section selectors or
+Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, or **Keyboard
+Shortcuts** in the sidebar. Narrow terminals use **Editor**, **Syntax**, **Clip**,
+**Rec**, and **Keys** above the list. Use Tab or Shift+Tab to focus the section selectors or
 rows. Move between sections with Up/Down in the sidebar and Left/Right in the
 compact layout.
 
@@ -408,8 +408,8 @@ to change groups.
 The **Command** and **Shortcut** columns show each binding. Click a row or press
 Enter on it to edit. Type a chord or choose **Capture** and accept the preview.
 The binding editor title shows the configuration ID. All sections share one
-draft. At 40×8, Reload and Restore Defaults are available from the Recovery
-and Limits sections.
+draft. At 40×8, Reload and Restore Defaults are available from every section
+except Keyboard Shortcuts.
 
 The bottom-right **Save** includes the current typed value. **Discard** restores
 applied values. **Exit** or an outside click opens a confirmation when the draft

@@ -4495,14 +4495,15 @@ mod tests {
                     .unwrap()
                     .area
             };
-            let recovery = area_of(Control::SettingsSection(Section::Recovery));
+            // Settings opens on Editor, the first section, above or left of the rest.
+            let editor = area_of(Control::SettingsSection(Section::Editor));
             let limits = area_of(Control::SettingsSection(Section::Highlighting));
+            let recovery = area_of(Control::SettingsSection(Section::Recovery));
             let value = area_of(Control::SettingsRow(0));
-            assert!(!layout.contains(Control::SettingsRow(1)));
             if width < SETTINGS_SPLIT_WIDTH {
-                assert!(recovery.x < limits.x && value.y > limits.y);
+                assert!(editor.x < limits.x && limits.x < recovery.x && value.y > limits.y);
             } else {
-                assert!(recovery.y < limits.y && value.x > limits.right());
+                assert!(editor.y < limits.y && limits.y < recovery.y && value.x > limits.right());
             }
             let save = area_of(Control::SettingsButton(Button::Save));
             let discard = area_of(Control::SettingsButton(Button::Discard));
