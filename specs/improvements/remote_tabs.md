@@ -130,9 +130,32 @@ Each carries a recommendation; answers will be recorded under
 12. **Pull request.** CI only runs on pull requests. OK to open a PR from
     `enhance/remote_tabs` to `main` (not merged) so CI can run?
 
-## Approved decisions
+## Approved decisions (2026-12-14)
 
-None yet.
+- Q1: final version `0.2.5` (patch).
+- Q2a: `[remote.redirects]` and `[remote.polling]` sub-tables; 0.2.4 flat keys
+  still load and are rewritten on the next save.
+- Q2b: keep Max redirects 1–20 with the separate Follow redirects toggle.
+- Q2c: Allowed domains list page (Q11).
+- Q2d: convert internationalised host names to punycode with `idna`.
+- Q2e: pending (explanation requested).
+- Q2f: keep `aws-lc-rs`.
+- Q3: polling off by default, delay 60 s.
+- Q4: a delay change applies to every open remote tab from its next
+  scheduled check (eventual consistency is fine).
+- Q5, Q6: as recommended.
+- Q7: as recommended, plus a **Refresh** button beside the Poll toggle in the
+  top-right slot.
+- Q8: a check waits for a free live slot and the UI shows that it is waiting.
+- Q9: as recommended (cache in recovery store; **Reload** until first reload;
+  no automatic polling after restore).
+- Q10: as recommended.
+- Q11: list page with a green **+** button to add and a red **−** button per
+  row to remove; removal asks Yes/No inline in the row being removed.
+  Duplicates refused; entry order kept.
+- Q12: open a PR (not merged). Mark it ready when done so both CI jobs run.
+  Set `0.2.5` once both jobs are green on the ready PR; fix any later failure
+  keeping `0.2.5`.
 
 ## Constraints
 
