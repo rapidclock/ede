@@ -353,6 +353,24 @@ impl LayoutSnapshot {
         self.search_window
     }
 
+    /// Whether `next` differs from this snapshot only in background state that
+    /// never changes what an unmoved control does.
+    ///
+    /// That state is the welcome flag, which flips when startup finishes
+    /// preparing the document, and the session button's label. Every other
+    /// signature input, the terminal size, and the generation-independent
+    /// geometry checks stay with the caller. Use this together with an exact
+    /// target comparison before keeping a pointer press across the change.
+    pub(crate) fn only_background_changed(&self, next: &Self) -> bool {
+        if self.area != next.area {
+            return false;
+        }
+        let mut before = self.signature.clone();
+        before.welcome = next.signature.welcome;
+        before.session.clone_from(&next.signature.session);
+        before == next.signature
+    }
+
     /// Tab badges can resize labels without changing any part of the Find dialog.
     pub(crate) fn only_tab_label_widths_changed(&self, next: &Self) -> bool {
         if self.area != next.area
@@ -3389,6 +3407,34 @@ mod tests {
 
     const WIDE: Rect = Rect::new(0, 0, 80, 24);
     const COMPACT: Rect = Rect::new(0, 0, 40, 8);
+
+    /// Only the welcome flag and session label count as background changes;
+    /// any other signature input or a resize does not.
+    #[test]
+    fn only_background_changed_accepts_only_welcome_and_session() {
+        let base = LayoutSnapshot::new(WIDE, false, 1);
+        let changed = |edit: fn(&mut LayoutSnapshot)| {
+            let mut next = base.clone();
+            edit(&mut next);
+            base.only_background_changed(&next)
+        };
+        assert!(changed(|_| {}));
+        assert!(changed(|next| next.signature.welcome = true));
+        assert!(changed(
+            |next| next.signature.session = Some("Session 1".into())
+        ));
+        assert!(!changed(|next| next.area = COMPACT));
+        assert!(!changed(|next| {
+            next.signature.active = Some(crate::editor::TabId(1));
+        }));
+        assert!(!changed(
+            |next| next.signature.tabs = vec![(crate::editor::TabId(1), 9)]
+        ));
+        assert!(!changed(|next| next.signature.modal = 15));
+        assert!(!changed(|next| next.signature.settings_starting = true));
+        assert!(!changed(|next| next.signature.settings_epoch = 1));
+        assert!(!changed(|next| next.signature.settings_page = 1));
+    }
 
     fn session(label: &str) -> crate::editor::shared::SessionRow {
         crate::editor::shared::SessionRow {

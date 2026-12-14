@@ -501,6 +501,7 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
         }
         app.preserve_search_press(layout, &next);
         app.preserve_save_press(layout, &next);
+        app.preserve_unchanged_press(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -1382,6 +1383,76 @@ mod tests {
                 activates,
                 "{change}"
             );
+        }
+    }
+
+    /// Startup finishing during a Settings click keeps the press only while nothing
+    /// that gives the click its meaning changes (issue #37).
+    #[test]
+    fn settings_click_survives_only_background_startup_completion() {
+        use crate::{app::settings_ui::Section, editor::TabId, ui::Control};
+        use crossterm::event::MouseButton::Left;
+        let area = Rect::new(0, 0, 80, 24);
+        let target = Control::SettingsSection(Section::Clipboard);
+        for (timing, selects) in [
+            ("before", true),
+            ("between", true),
+            ("after", true),
+            ("resize", false),
+            ("tab", false),
+            ("outside", false),
+        ] {
+            let mut app = AppState::new();
+            app.screen.loading = timing != "before";
+            app.settings.starting = false;
+            let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(Input::Command(Command::Settings), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            let (column, row) = (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| layout.hit(x, y) == Some(target))
+                .unwrap();
+            let mouse = |kind, column| {
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let finish = |app: &mut AppState, layout: &mut LayoutSnapshot, area| {
+                let mut screen = app.screen.clone();
+                screen.loading = false;
+                if timing == "tab" {
+                    screen.tab = Some(TabId(1));
+                }
+                app.update(screen, false);
+                reconcile_layout(area, app, layout);
+            };
+            app.input(mouse(MouseEventKind::Down(Left), column), &layout);
+            let pressed = layout.generation;
+            if !matches!(timing, "before" | "after") {
+                let updated = if timing == "resize" {
+                    Rect::new(0, 0, 81, 24)
+                } else {
+                    area
+                };
+                finish(&mut app, &mut layout, updated);
+                assert_ne!(layout.generation, pressed, "{timing}: layout changed");
+                if timing != "outside" {
+                    assert_eq!(layout.hit(column, row), Some(target), "{timing}");
+                }
+            }
+            let release = if timing == "outside" { 0 } else { column };
+            app.input(mouse(MouseEventKind::Up(Left), release), &layout);
+            if timing == "after" {
+                finish(&mut app, &mut layout, area);
+            }
+            let selected = app.settings_ui.as_ref().unwrap().section();
+            assert_eq!(selected == Section::Clipboard, selects, "{timing}");
+            if selects {
+                assert_eq!(app.focus, Some(target), "{timing}");
+            }
         }
     }
 
