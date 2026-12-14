@@ -88,7 +88,7 @@ the line under the tabs; windows narrower than 40 columns hide them. Refresh
 checks the URL once, even with Poll off. Poll checks it again and again, each
 check starting the set delay after the previous one finished, so a tab never
 has more than one request running. Turn polling on with **Poll remote tabs**
-under **Settings → Remote**; it is off by default, and **Poll delay** accepts
+under **Settings → Remote → HTTP**; it is off by default, and **Poll delay** accepts
 10–10,000 seconds (default 60). While it is on, new remote tabs start with
 Poll on and each tab can turn its own Poll off. Turning the setting off turns
 Poll off in every tab, and turning it back on leaves each tab off until you
@@ -116,7 +116,7 @@ copy, and Quit does not ask about remote tabs that will come back. Stdin and
 followed files are not restored.
 
 HTTPS certificates are checked against the operating system's trust store
-only; ede bundles no certificates. A domain in **Allowed domains** also allows
+only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
 its subdomains (`example.com` allows `api.example.com`, not
 `badexample.com`); an empty list allows nothing. Redirects are followed up to
 **Max redirects** (default 5), and every hop must use an enabled protocol, stay
@@ -126,6 +126,20 @@ checks; both are off by default. Only `200 OK` responses open. Proxies follow
 `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. URLs with a user name or password
 are rejected. Internationalised host names, in URLs and in **Allowed domains**,
 are converted to their `xn--` form.
+
+For servers with a self-signed or otherwise untrusted certificate, like
+`curl -k` but limited to chosen hosts, turn on **Skip SSL Verification** under
+**Settings → Remote → HTTP → SSL** and list the hosts in **Only for these
+domains**. Both are off and empty by default, and an empty list skips nothing.
+A listed domain also covers its subdomains, by the same rules as **Allowed
+domains**; the list does not allow a host by itself. For those hosts the
+connection is still encrypted and the server's handshake signature is still
+checked against the certificate it presents; only the certificate itself
+(issuer, dates, and name) is not validated. Each connection is judged by its
+own host, so a redirect to a host that is not listed is checked normally. A
+tab that skipped a check shows `Remote | Certificate not verified | …` in the
+status bar, and Tab Details names the hosts that were not verified. The tab
+strip does not change.
 
 Opening validates a private UTF-8 snapshot in the background. Its initial preview
 is read-only; Escape cancels preparation. Once ready, files remain editable
@@ -440,6 +454,10 @@ max = 5
 leave_allowed_domains = false
 https_to_http = false
 
+[remote.http.ssl]
+skip_verification = false
+domains = []
+
 [keybindings.global]
 save = ["Ctrl+S", "F9", "Cmd+S"]
 reload_settings = []
@@ -454,7 +472,7 @@ analysis. The example shows the scalar defaults. BOM bytes are excluded from
 logical text, and a CRLF's CR does not count toward its line limit.
 `delay_seconds` accepts 10–10,000 and `max` accepts 1–20. The `[remote]`
 tables show the defaults except `allowed_domains`, which is empty by default;
-domains keep the order given, and a repeated domain is rejected. Settings
+both domain lists keep the order given, and a repeated domain is rejected. Settings
 files from ede 0.2.4, which keep every remote key directly under `[remote]`
 (`follow_redirects`, `max_redirects`, `redirects_leave_allowed_domains`,
 `redirects_https_to_http`), still load and are rewritten in the new layout
@@ -490,12 +508,16 @@ list, scrolling with ‹ and › when they do not fit; the sidebar needs at leas
 between sections with Up/Down in the sidebar and Left/Right in the compact
 layout.
 
-**Remote** lists **General** (Open remote files), **Polling** (Poll remote
-tabs, Poll delay), and **HTTP ›**. Enter or a click flips a toggle or opens a
-page, and Back or Escape returns one level; the title shows where you are, as
-in **Remote › HTTP › Allowed domains**. **Remote › HTTP** holds the protocols,
-the redirect rules, and **Allowed domains (N) ›**. The Allowed domains page
-lists one domain per row under a green **[ + ]**: press it to type a domain,
+**Remote** has two pages, listed under it in the sidebar while it is
+selected: **Protocols** (HTTP and HTTPS) and **HTTP**, which groups
+**General** (Open remote files), **Redirects**, **Polling** (Poll remote tabs,
+Poll delay), **Allowed Domains** (**Allowed domains (N) ›**), and **SSL**
+(**Skip SSL Verification**, **Only for these domains (N) ›**). When the
+sidebar has no room for them, the pages appear above the list with ‹ and ›.
+Enter or a click flips a toggle or opens a domain list, and Back or Escape
+returns from the list; the title shows where you are, as in
+**Remote › HTTP › Allowed domains**. Both domain list pages work the same way:
+each lists one domain per row under a green **[ + ]**: press it to type a domain,
 then Enter or **[Add]** puts it at the top of the list, and Escape or
 **[Cancel]** clears the row. Enter on a domain edits it in place with
 **[Save]** and **[Cancel]**. A domain's red **[ - ]**, or Delete, asks

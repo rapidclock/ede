@@ -512,3 +512,60 @@ fn skip_matching_follows_the_allowlist_rules() {
     };
     assert!(!off.skips_certificate("example.com"));
 }
+
+#[test]
+fn certificate_details_name_skipped_hosts() {
+    let fetched = |final_url: &str, unverified: &[&str], cached: bool| Fetched {
+        final_url: Url::parse(final_url).unwrap(),
+        hops: Vec::new(),
+        status: 200,
+        content_type: None,
+        validators: Validators::default(),
+        unverified: unverified.iter().map(|host| (*host).to_owned()).collect(),
+        cached,
+    };
+    let details = |fetched: Fetched| {
+        Status {
+            requested: Url::parse("https://a.test/").unwrap(),
+            fetched: Some(fetched),
+        }
+        .details()
+    };
+    let verified = fetched("https://b.test/x", &[], false);
+    assert!(!verified.certificate_skipped());
+    assert_eq!(verified.certificate(), "Verified by the system trust store");
+    assert!(!details(verified).contains("not verified"));
+
+    let skipped = fetched("https://b.test/x", &["b.test"], false);
+    assert!(skipped.certificate_skipped());
+    let text = details(skipped);
+    assert!(
+        text.contains(
+            "Certificate: Not verified (Skip SSL Verification); \
+             encrypted, handshake signature checked"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Certificates not verified"), "{text}");
+
+    // Only an earlier hop skipped: the final host stays verified, and the
+    // skipped host is named.
+    let earlier = fetched("https://b.test/x", &["a.test"], false);
+    assert!(earlier.certificate_skipped());
+    let text = details(earlier);
+    assert!(
+        text.contains("Certificate: Verified by the system trust store"),
+        "{text}"
+    );
+    assert!(text.contains("Certificates not verified: a.test"), "{text}");
+
+    let restored = fetched("https://b.test/x", &[], true);
+    assert_eq!(
+        restored.certificate(),
+        "Cached copy (not checked since restart)"
+    );
+    assert_eq!(
+        fetched("http://b.test/x", &[], false).certificate(),
+        "Not encrypted (HTTP)"
+    );
+}

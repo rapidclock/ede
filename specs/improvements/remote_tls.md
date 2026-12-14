@@ -91,11 +91,18 @@ Remote › HTTP › Only for these domains   (list page, same controls)
 ```
 
 - The `HTTP ›` link row and the Remote main page are removed. Selecting
-  **Remote** opens its first page (Protocols). The sidebar shows `Protocols`
-  and `HTTP` indented under `Remote` at all times; the active page is marked
-  like the active shortcut group. Keyboard Shortcuts moves down two rows.
-- Narrow or short panes (compact header) show a `‹ Protocols ›` / `‹ HTTP ›`
-  selector at the top of the body, like the shortcut group selector.
+  **Remote** opens its first page (Protocols). While Remote is selected the
+  sidebar lists `Protocols` and `HTTP` indented directly under `Remote`,
+  exactly as shortcut groups appear under Keyboard Shortcuts, and Keyboard
+  Shortcuts moves down two rows. The active page is marked like the active
+  shortcut group and stays marked on its domain list pages.
+- Panes too narrow (compact header) or too short (under 11 rows) for those
+  rows show a `‹ Protocols ›` / `‹ HTTP ›` selector at the top of the body,
+  like the shortcut group selector.
+- Keyboard: Left from a row focuses the page; Up/Down move between pages;
+  Up from Protocols focuses Remote, Down from HTTP selects the next section;
+  Right enters the rows. Choosing a page from a domain list (with no field
+  open) returns to that page's rows.
 - The pane title keeps the breadcrumb: `Remote › Protocols`,
   `Remote › HTTP`, `Remote › HTTP › Only for these domains`.
 - Esc, **Back**, or Left on a list page returns to its link row. Protocols
@@ -103,8 +110,7 @@ Remote › HTTP › Only for these domains   (list page, same controls)
 - **Only for these domains** uses the Allowed domains list controls
   (`[ + ]`, `[ - ]`, inline Add/Save/Delete with Cancel, newest first,
   duplicates and invalid entries refused, scrolling). Its explanation line
-  reads `Certificates are not checked for these domains and their
-  subdomains`.
+  reads `Each domain also skips its subdomains` (fits 40 columns).
 - Turning Skip SSL Verification on with an empty list shows `Add domains
   under Only for these domains; an empty list skips nothing`.
 
@@ -122,6 +128,12 @@ domains = ["dev.example.com"]
 
 ## Constraints
 
+- **System certificates only (user requirement, 2026-12-14).** ede does
+  not maintain, bundle, or persist any certificate store: no bundled roots,
+  no custom CA setting, no pinned or remembered certificates. Every
+  verified connection uses the operating system's trust store through
+  `rustls-platform-verifier`. A skipped host is checked against no store;
+  only its handshake signature is verified.
 - Off by default; no change to behavior unless both settings are set.
 - Never disable handshake signature verification. Do not use ureq's
   `disable_verification`, which skips signature checks too.
@@ -137,6 +149,25 @@ domains = ["dev.example.com"]
 - Setting names: **Skip SSL Verification** (default Off) and **Only for
   these domains**. Status bar and Tab Details show the warning; the tab
   strip does not change.
+
+## As built
+
+- **One generalized sidebar level.** Shortcut groups and Remote pages share
+  `settings_ui::Group`, so layout, rendering, keyboard, mouse, wheel, and the
+  compact selector are one code path.
+- **TLS connector.** Only when the switch is on and the list is non-empty,
+  the agent is built with a connector chain (CONNECT proxy, TCP, skip-list
+  TLS, then ureq's rustls). The skip-list TLS layer uses the same rustls
+  provider and all protocol versions, with a verifier that accepts the
+  certificate and verifies handshake signatures with
+  `rustls::crypto::verify_tls12_signature` / `verify_tls13_signature`.
+  Otherwise the agent is exactly the 0.2.5 one. The skipped handshake's
+  timeout is measured from the start of TLS rather than from the TCP
+  connect (ureq keeps that hook private), so it can take up to the full
+  connect timeout again.
+- **Status warning.** `Certificate not verified` is inserted after
+  `Remote | ` for any message of a tab whose latest response skipped a
+  check; it clears after a later check that skipped none.
 
 ## Decisions made while drafting (open to change)
 
@@ -181,4 +212,12 @@ macOS is covered by CI only.
 | # | Check | Result |
 | --- | --- | --- |
 | — | Spec drafted | 2026-12-14 |
-| 1–9 | — | Pending |
+| 1 | `remote::tests::skipped_hosts_accept_untrusted_certificates_over_tls13_and_tls12`, `skip_needs_the_switch_and_a_listed_host`, `https_with_an_untrusted_certificate_fails` | Pass |
+| 2 | `mismatched_handshake_signatures_fail_even_when_skipped` (TLS 1.3 and 1.2). Mutations making `verify_tls13_signature` or `verify_tls12_signature` return success each fail it (the bad server's body is returned) | Pass |
+| 3 | `redirects_leaving_the_skip_list_are_verified`, `skip_matching_follows_the_allowlist_rules` | Pass |
+| 4 | `certificate_details_name_skipped_hosts`; `editor::streams::tests::skipped_certificates_warn_in_status_and_details` | Pass |
+| 5 | `settings::file::tests::ssl_skip_settings_parse_validate_and_round_trip`; existing remote config tests | Pass |
+| 6 | `app::settings_ui` tests `sections_and_general_rows_follow_the_documented_order`, `remote_rows_toggle_flags`, `domain_fields_add_newest_first_and_refuse_duplicates`, `remote_pages_sit_under_remote_in_the_sidebar`, `compact_remote_pages_use_an_inline_selector`, `domain_list_adds_edits_and_deletes_in_place`; `ui::tests::remote_settings_render_pages_under_remote` | Pass |
+| 7 | README: Remote files, config example, Settings layout | Done |
+| 8 | `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` on Linux | Pass locally; CI pending |
+| 9 | Separate review | Pending |

@@ -29,22 +29,23 @@ enum General {
     TmuxTimeout,
     TmuxCopyAll,
     CheckpointInterval,
-    RemoteEnabled,
-    PollEnabled,
-    PollDelay,
-    HttpPage,
     RemoteHttp,
     RemoteHttps,
+    RemoteEnabled,
     FollowRedirects,
     MaxRedirects,
     RedirectsLeaveDomains,
     RedirectsHttpsToHttp,
+    PollEnabled,
+    PollDelay,
     AllowedDomains,
+    SkipVerification,
+    SkipDomains,
 }
 
 impl General {
     /// Every general row in display order; index `i` holds the variant with discriminant `i`.
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::DefaultLineEnding,
         Self::FindMatchRows,
         Self::DocumentLimit,
@@ -54,17 +55,18 @@ impl General {
         Self::TmuxTimeout,
         Self::TmuxCopyAll,
         Self::CheckpointInterval,
-        Self::RemoteEnabled,
-        Self::PollEnabled,
-        Self::PollDelay,
-        Self::HttpPage,
         Self::RemoteHttp,
         Self::RemoteHttps,
+        Self::RemoteEnabled,
         Self::FollowRedirects,
         Self::MaxRedirects,
         Self::RedirectsLeaveDomains,
         Self::RedirectsHttpsToHttp,
+        Self::PollEnabled,
+        Self::PollDelay,
         Self::AllowedDomains,
+        Self::SkipVerification,
+        Self::SkipDomains,
     ];
 
     /// The row at a list index, or `None` for shortcut rows.
@@ -84,49 +86,57 @@ impl General {
             Self::DocumentLimit | Self::LineLimit | Self::ParseTimeout => Section::Highlighting,
             Self::RemoteCopyLimit | Self::TmuxTimeout | Self::TmuxCopyAll => Section::Clipboard,
             Self::CheckpointInterval => Section::Recovery,
-            Self::RemoteEnabled
-            | Self::PollEnabled
-            | Self::PollDelay
-            | Self::HttpPage
-            | Self::RemoteHttp
+            Self::RemoteHttp
             | Self::RemoteHttps
+            | Self::RemoteEnabled
             | Self::FollowRedirects
             | Self::MaxRedirects
             | Self::RedirectsLeaveDomains
             | Self::RedirectsHttpsToHttp
-            | Self::AllowedDomains => Section::Remote,
+            | Self::PollEnabled
+            | Self::PollDelay
+            | Self::AllowedDomains
+            | Self::SkipVerification
+            | Self::SkipDomains => Section::Remote,
         }
     }
 
     /// The Remote page that lists this row, or `None` outside Remote.
     const fn remote_page(self) -> Option<RemotePage> {
         match self {
-            Self::RemoteEnabled | Self::PollEnabled | Self::PollDelay | Self::HttpPage => {
-                Some(RemotePage::Main)
-            }
-            Self::RemoteHttp
-            | Self::RemoteHttps
+            Self::RemoteHttp | Self::RemoteHttps => Some(RemotePage::Protocols),
+            Self::RemoteEnabled
             | Self::FollowRedirects
             | Self::MaxRedirects
             | Self::RedirectsLeaveDomains
             | Self::RedirectsHttpsToHttp
-            | Self::AllowedDomains => Some(RemotePage::Http),
+            | Self::PollEnabled
+            | Self::PollDelay
+            | Self::AllowedDomains
+            | Self::SkipVerification
+            | Self::SkipDomains => Some(RemotePage::Http),
             _ => None,
         }
     }
 
     /// The group heading shown above this row when it starts a group.
-    ///
-    /// Remote pages mirror the config tables: `[remote]` (General),
-    /// `[remote.polling]`, and `[remote.http]` with its `redirects` table.
     const fn heading(self) -> Option<&'static str> {
         match self {
+            Self::RemoteHttp => Some("HTTP"),
             Self::RemoteEnabled => Some("General"),
-            Self::PollEnabled => Some("Polling"),
-            Self::HttpPage => Some("Connections"),
-            Self::RemoteHttp => Some("Protocols"),
             Self::FollowRedirects => Some("Redirects"),
-            Self::AllowedDomains => Some("Access"),
+            Self::PollEnabled => Some("Polling"),
+            Self::AllowedDomains => Some("Allowed Domains"),
+            Self::SkipVerification => Some("SSL"),
+            _ => None,
+        }
+    }
+
+    /// The domain list page this row opens, if it is a link row.
+    const fn domain_list(self) -> Option<DomainList> {
+        match self {
+            Self::AllowedDomains => Some(DomainList::Allowed),
+            Self::SkipDomains => Some(DomainList::Skip),
             _ => None,
         }
     }
@@ -141,6 +151,7 @@ impl General {
             Self::RedirectsLeaveDomains => Some(Flag::LeaveDomains),
             Self::RedirectsHttpsToHttp => Some(Flag::HttpsToHttp),
             Self::PollEnabled => Some(Flag::PollEnabled),
+            Self::SkipVerification => Some(Flag::SkipVerification),
             _ => None,
         }
     }
@@ -161,27 +172,111 @@ impl General {
             | Self::TmuxCopyAll
             | Self::RemoteEnabled
             | Self::PollEnabled
-            | Self::HttpPage
             | Self::RemoteHttp
             | Self::RemoteHttps
             | Self::FollowRedirects
             | Self::RedirectsLeaveDomains
             | Self::RedirectsHttpsToHttp
-            | Self::AllowedDomains => None,
+            | Self::AllowedDomains
+            | Self::SkipVerification
+            | Self::SkipDomains => None,
         }
     }
 }
 
-/// A page of the Remote section. Its rows are contiguous in [`General::ALL`].
+/// A first-level page of the Remote section, listed under **Remote** in the
+/// sidebar. Its rows are contiguous in [`General::ALL`].
 ///
-/// The Allowed domains list is a third level, shown as [`Page::Domains`]
-/// while the Allowed domains row stays selected.
+/// The two domain lists are a further level, shown as [`Page::Domains`]
+/// while their link row stays selected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RemotePage {
-    /// `Remote`: General, Polling, and links to protocol pages.
-    Main,
-    /// `Remote › HTTP`: protocols, redirects, and the Allowed domains link.
+pub(crate) enum RemotePage {
+    /// `Remote › Protocols`: which protocols may be used.
+    Protocols,
+    /// `Remote › HTTP`: General, Redirects, Polling, Allowed Domains, SSL.
     Http,
+}
+
+impl RemotePage {
+    /// Every page, in sidebar order.
+    pub(crate) const ALL: [Self; 2] = [Self::Protocols, Self::Http];
+
+    /// Sidebar and breadcrumb label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Protocols => "Protocols",
+            Self::Http => "HTTP",
+        }
+    }
+}
+
+/// The second level of the Settings sidebar, listed under its section:
+/// a keyboard shortcut context or a Remote page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Group {
+    Shortcuts(Context),
+    Remote(RemotePage),
+}
+
+impl Group {
+    /// Sidebar and selector label.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Shortcuts(context) => group_label(context),
+            Self::Remote(page) => page.label(),
+        }
+    }
+
+    /// The section that lists this group.
+    pub(crate) const fn section(self) -> Section {
+        match self {
+            Self::Shortcuts(_) => Section::Keyboard,
+            Self::Remote(_) => Section::Remote,
+        }
+    }
+
+    /// Every group of `section`, in sidebar order; empty for sections without groups.
+    pub(crate) fn of(section: Section) -> Vec<Self> {
+        match section {
+            Section::Keyboard => Context::ALL.into_iter().map(Self::Shortcuts).collect(),
+            Section::Remote => RemotePage::ALL.into_iter().map(Self::Remote).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The group `delta` places away within its section, clamped to its ends.
+    fn adjacent(self, delta: isize) -> Self {
+        let groups = Self::of(self.section());
+        let index = groups.iter().position(|group| *group == self).unwrap_or(0);
+        groups[index.saturating_add_signed(delta).min(groups.len() - 1)]
+    }
+}
+
+/// Which domain list page is shown: both use the same `[ + ]`/`[ - ]` list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DomainList {
+    /// Remote › HTTP › Allowed domains (`remote.http.allowed_domains`).
+    Allowed,
+    /// Remote › HTTP › Only for these domains (`remote.http.ssl.domains`).
+    Skip,
+}
+
+impl DomainList {
+    /// Page title and link row label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed domains",
+            Self::Skip => "Only for these domains",
+        }
+    }
+
+    /// The explanation shown above the list.
+    const fn explanation(self) -> &'static str {
+        match self {
+            Self::Allowed => "Each domain also allows its subdomains",
+            Self::Skip => "Each domain also skips its subdomains",
+        }
+    }
 }
 
 /// The Find match rows stepper row, which the layout gives extra hit targets.
@@ -230,9 +325,6 @@ impl Operation {
         }
     }
 }
-
-/// Page title and row label of the Allowed domains list.
-const DOMAINS_LABEL: &str = "Allowed domains";
 
 /// Cells taken by a list row's `[ + ]` or `[ - ]` button and its gap.
 ///
@@ -494,7 +586,7 @@ impl Draft {
                 }
                 Page::Edit(Operation::Domain(DomainEdit::Add)) => !self.field.trim().is_empty(),
                 Page::Edit(Operation::Domain(DomainEdit::Edit(index))) => {
-                    self.revision.domains.get(index) != Some(&self.field)
+                    self.domains().get(index) != Some(&self.field)
                 }
                 Page::Edit(Operation::Add) | Page::Capture(Operation::Add) => {
                     !self.field.is_empty()
@@ -529,9 +621,19 @@ impl Draft {
                 );
             }
             General::AllowedDomains => {
-                return format!("{DOMAINS_LABEL} ({}) ›", self.revision.domains.len());
+                return format!(
+                    "{} ({}) ›",
+                    DomainList::Allowed.label(),
+                    self.revision.domains.len()
+                );
             }
-            General::HttpPage => return "HTTP ›".into(),
+            General::SkipDomains => {
+                return format!(
+                    "{} ({}) ›",
+                    DomainList::Skip.label(),
+                    self.revision.skip_domains.len()
+                );
+            }
             row if let Some(flag) = row.flag() => {
                 return format!(
                     "{} · {}",
@@ -637,14 +739,19 @@ impl Draft {
             Some(enabled)
         };
         self.revision.values.set_flag(flag, value);
-        self.feedback =
-            if flag == Flag::RemoteEnabled && enabled && self.revision.domains.is_empty() {
-                Some("Add Allowed domains under HTTP before opening URLs".into())
-            } else if flag == Flag::PollEnabled && !enabled {
-                Some("Saving turns polling off in every remote tab".into())
-            } else {
-                None
-            };
+        self.feedback = if flag == Flag::RemoteEnabled
+            && enabled
+            && self.revision.domains.is_empty()
+        {
+            Some("Add Allowed domains under HTTP before opening URLs".into())
+        } else if flag == Flag::SkipVerification && enabled && self.revision.skip_domains.is_empty()
+        {
+            Some("Add domains under Only for these domains; an empty list skips nothing".into())
+        } else if flag == Flag::PollEnabled && !enabled {
+            Some("Saving turns polling off in every remote tab".into())
+        } else {
+            None
+        };
     }
 
     /// Current draft height for the Find match list in either mode.
@@ -734,8 +841,33 @@ impl Draft {
         )
     }
 
+    /// The sidebar group shown as active, if the section has groups.
+    ///
+    /// Shortcut groups exist only in the shortcut list. Remote pages stay
+    /// marked on their domain list pages too.
+    pub(crate) fn group(&self) -> Option<Group> {
+        if let Some(context) = self.shortcut_group() {
+            return Some(Group::Shortcuts(context));
+        }
+        self.remote_page()
+            .filter(|_| self.show_sections())
+            .map(Group::Remote)
+    }
+
+    /// The first row of `group`.
+    fn group_start(&self, group: Group) -> usize {
+        match group {
+            Group::Shortcuts(context) => self.group_rows(context)[0],
+            Group::Remote(page) => General::ALL
+                .iter()
+                .find(|row| row.remote_page() == Some(page))
+                .expect("every Remote page has a row")
+                .index(),
+        }
+    }
+
     fn section_focus(&self) -> Control {
-        self.shortcut_group().map_or(
+        self.group().map_or(
             Control::SettingsSection(self.section()),
             Control::SettingsGroup,
         )
@@ -751,7 +883,30 @@ impl Draft {
         General::at(self.selected).and_then(General::remote_page)
     }
 
-    /// Whether the Allowed domains list, or one of its row edits, is shown.
+    /// The domain list the selected link row opens; Allowed domains otherwise.
+    pub(crate) fn domain_list(&self) -> DomainList {
+        General::at(self.selected)
+            .and_then(General::domain_list)
+            .unwrap_or(DomainList::Allowed)
+    }
+
+    /// The draft entries of [`Self::domain_list`].
+    fn domains(&self) -> &[String] {
+        match self.domain_list() {
+            DomainList::Allowed => &self.revision.domains,
+            DomainList::Skip => &self.revision.skip_domains,
+        }
+    }
+
+    /// The draft entries of [`Self::domain_list`], for editing.
+    fn domains_mut(&mut self) -> &mut Vec<String> {
+        match self.domain_list() {
+            DomainList::Allowed => &mut self.revision.domains,
+            DomainList::Skip => &mut self.revision.skip_domains,
+        }
+    }
+
+    /// Whether a domain list, or one of its row edits, is shown.
     pub(crate) fn domains_page(&self) -> bool {
         matches!(
             self.page,
@@ -796,13 +951,12 @@ impl Draft {
 
     /// Rows of the Allowed domains list in display order.
     pub(crate) fn domain_entries(&self) -> impl Iterator<Item = DomainEntry> {
-        std::iter::once(DomainEntry::Add)
-            .chain((0..self.revision.domains.len()).map(DomainEntry::Domain))
+        std::iter::once(DomainEntry::Add).chain((0..self.domains().len()).map(DomainEntry::Domain))
     }
 
     /// The draft's domain at `index`.
     pub(crate) fn domain_at(&self, index: usize) -> Option<&str> {
-        self.revision.domains.get(index).map(String::as_str)
+        self.domains().get(index).map(String::as_str)
     }
 
     /// The selected list index: a general row or a shortcut row.
@@ -837,11 +991,15 @@ impl Draft {
     fn breadcrumb(&self, compact: bool) -> String {
         let section = self.section().label(compact);
         match self.remote_page() {
-            Some(RemotePage::Http) if self.domains_page() => {
-                format!("{section} › HTTP › {DOMAINS_LABEL}")
+            Some(page) if self.domains_page() => {
+                format!(
+                    "{section} › {} › {}",
+                    page.label(),
+                    self.domain_list().label()
+                )
             }
-            Some(RemotePage::Http) => format!("{section} › HTTP"),
-            _ => section.into(),
+            Some(page) => format!("{section} › {}", page.label()),
+            None => section.into(),
         }
     }
 
@@ -900,12 +1058,26 @@ impl Draft {
         self.focus()
     }
 
+    /// Select the first row of `group`, for layout tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn selected_for_test(&mut self, group: Group) {
+        self.selected = self.group_start(group);
+    }
+
+    /// Show the Only for these domains page, for layout tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn open_skip_domains_for_test(&mut self) -> Control {
+        self.selected = General::SkipDomains.index();
+        self.page = Page::Domains;
+        self.focus()
+    }
+
     /// Move the Allowed domains cursor by `delta` rows, clamped to the list.
     fn move_domain(&mut self, delta: isize) {
         self.domain = self
             .domain
             .saturating_add_signed(delta)
-            .min(self.revision.domains.len());
+            .min(self.domains().len());
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1005,12 +1177,10 @@ impl Draft {
         }
         let mut result = vec![(footer, vec![B::Save, B::Discard, B::Exit])];
         match self.page {
-            Page::List | Page::Domains
-                if show_utilities && (writable || self.remote_page() == Some(RemotePage::Http)) =>
-            {
+            Page::List | Page::Domains if show_utilities && (writable || self.domains_page()) => {
                 let row = if compact { footer - 1 } else { footer };
                 let mut buttons = Vec::new();
-                if self.remote_page() == Some(RemotePage::Http) {
+                if self.domains_page() {
                     buttons.push(B::Back);
                 }
                 if writable {
@@ -1062,7 +1232,7 @@ impl Draft {
                 ]
             }
             Page::Domains | Page::DomainDelete(_) | Page::Edit(Operation::Domain(_)) => {
-                vec![(0, "Each domain also allows its subdomains".into())]
+                vec![(0, self.domain_list().explanation().into())]
             }
             Page::Edit(Operation::Scalar(scalar)) => vec![(
                 0,
@@ -1119,7 +1289,7 @@ impl Draft {
         let generation = self.generation.wrapping_add(1);
         *self = Self::new(service);
         self.selected = selected.min(self.count() - 1);
-        self.domain = domain.min(self.revision.domains.len());
+        self.domain = domain.min(self.domains().len());
         self.domain_text = domain_text;
         self.generation = generation;
     }
@@ -1218,8 +1388,7 @@ impl Draft {
                     DomainEdit::Edit(index) => Some(index),
                 };
                 if let Some(other) = self
-                    .revision
-                    .domains
+                    .domains()
                     .iter()
                     .enumerate()
                     .find(|(index, entry)| **entry == domain && Some(*index) != replacing)
@@ -1227,11 +1396,10 @@ impl Draft {
                     return Err(format!("{} is already listed", crate::text::safe(other.1)));
                 }
                 match replacing {
-                    None => self.revision.domains.insert(0, domain),
+                    None => self.domains_mut().insert(0, domain),
                     Some(index) => {
                         *self
-                            .revision
-                            .domains
+                            .domains_mut()
                             .get_mut(index)
                             .ok_or("That domain was removed")? = domain;
                     }
@@ -1464,17 +1632,33 @@ impl AppState {
                     self.settings_step_find_rows(movement == Movement::Right, layout);
                     return None;
                 }
-                if let Some(Control::SettingsGroup(_)) = self.focus {
-                    let inline = crate::ui::settings_groups_inline(area);
+                if let Some(Control::SettingsGroup(group)) = self.focus {
+                    let section = group.section();
+                    let inline = crate::ui::settings_groups_inline(area, section);
+                    let groups = Group::of(section);
+                    let first = groups.first() == Some(&group);
+                    let last = groups.last() == Some(&group);
                     let step = match movement {
+                        // In the sidebar, Up from the first group returns to
+                        // its section and Down from the last group moves on
+                        // to the next section.
+                        Movement::Up if !inline && first => {
+                            self.focus = Some(Control::SettingsSection(section));
+                            self.dirty = true;
+                            return None;
+                        }
+                        Movement::Down if !inline && last && section != Section::Keyboard => {
+                            self.settings_section(section.adjacent(1), layout);
+                            return None;
+                        }
                         Movement::Up if !inline => -1,
                         Movement::Down if !inline => 1,
                         Movement::Left if inline => -1,
                         Movement::Right if inline => 1,
-                        Movement::Home | Movement::Start => -(Context::ALL.len() as isize),
-                        Movement::End | Movement::Finish => Context::ALL.len() as isize,
+                        Movement::Home | Movement::Start => -(groups.len() as isize),
+                        Movement::End | Movement::Finish => groups.len() as isize,
                         Movement::Left | Movement::Up => {
-                            self.focus = Some(Control::SettingsSection(Section::Keyboard));
+                            self.focus = Some(Control::SettingsSection(section));
                             self.dirty = true;
                             return None;
                         }
@@ -1489,7 +1673,13 @@ impl AppState {
                     return None;
                 }
                 if let Some(Control::SettingsSection(section)) = self.focus {
-                    if section == Section::Keyboard && !compact && movement == Movement::Down {
+                    // The active section's groups sit directly below it.
+                    if section == draft.section()
+                        && draft.group().is_some()
+                        && !crate::ui::settings_groups_inline(area, section)
+                        && !compact
+                        && movement == Movement::Down
+                    {
                         self.focus = Some(draft.section_focus());
                         self.dirty = true;
                         return None;
@@ -1502,11 +1692,8 @@ impl AppState {
                         Movement::Home | Movement::Start => -(Section::ALL.len() as isize),
                         Movement::End | Movement::Finish => Section::ALL.len() as isize,
                         Movement::Right | Movement::Down => {
-                            self.focus = Some(
-                                draft
-                                    .shortcut_group()
-                                    .map_or(draft.focus(), Control::SettingsGroup),
-                            );
+                            self.focus =
+                                Some(draft.group().map_or(draft.focus(), Control::SettingsGroup));
                             self.dirty = true;
                             return None;
                         }
@@ -1560,15 +1747,6 @@ impl AppState {
                 }
                 if draft.page == Page::List
                     && matches!(self.focus, Some(Control::SettingsRow(_)))
-                    && movement == Movement::Left
-                    && !compact
-                    && draft.remote_page() == Some(RemotePage::Http)
-                {
-                    self.settings_up_level();
-                    return None;
-                }
-                if draft.page == Page::List
-                    && matches!(self.focus, Some(Control::SettingsRow(_)))
                     && (movement == Movement::Left && !compact
                         || movement == Movement::Up
                             && compact
@@ -1611,11 +1789,7 @@ impl AppState {
                 Some(Control::SettingsSection(section))
                     if layout.contains(Control::SettingsSection(section)) =>
                 {
-                    self.focus = Some(
-                        draft
-                            .shortcut_group()
-                            .map_or(draft.focus(), Control::SettingsGroup),
-                    );
+                    self.focus = Some(draft.group().map_or(draft.focus(), Control::SettingsGroup));
                     self.dirty = true;
                     return None;
                 }
@@ -1775,34 +1949,47 @@ impl AppState {
         }
     }
 
-    /// Select a shortcut group without changing any bindings in the working draft.
-    pub(super) fn settings_group(&mut self, group: Context) {
+    /// Select a sidebar group without changing the working draft.
+    ///
+    /// A shortcut group shows its bindings; a Remote page shows its rows,
+    /// leaving a domain list that has no field open.
+    pub(super) fn settings_group(&mut self, group: Group) {
         let Some(draft) = self.settings_ui.as_deref_mut() else {
             return;
         };
-        if let Some(active) = draft.shortcut_group() {
-            if active != group {
-                draft.selected = draft.group_rows(group)[0];
-                draft.chord = 0;
-                draft.generation = draft.generation.wrapping_add(1);
-            }
-            self.focus = Some(Control::SettingsGroup(group));
-            self.capture = None;
-            self.dirty = true;
+        let Some(active) = draft.group() else {
+            return;
+        };
+        if active.section() != group.section() {
+            return;
         }
+        if matches!(draft.page, Page::Edit(Operation::Domain(_))) {
+            // Commit or cancel the open field first.
+            self.focus = Some(Control::SettingsField);
+            self.dirty = true;
+            return;
+        }
+        if active != group || draft.domains_page() {
+            draft.selected = draft.group_start(group);
+            draft.chord = 0;
+            draft.field.clear();
+            if draft.domains_page() {
+                draft.feedback = None;
+                self.switch_settings(Page::List);
+            }
+        }
+        if let Some(draft) = self.settings_ui.as_deref_mut() {
+            draft.generation = draft.generation.wrapping_add(1);
+        }
+        self.focus = Some(Control::SettingsGroup(group));
+        self.capture = None;
+        self.dirty = true;
     }
 
-    /// Move through scopes in the same order for arrow keys, wheels, and the compact buttons.
+    /// Move through groups in the same order for arrow keys, wheels, and the compact buttons.
     pub(super) fn settings_group_adjacent(&mut self, step: isize) {
-        if let Some(group) = self
-            .settings_ui
-            .as_ref()
-            .and_then(|draft| draft.shortcut_group())
-        {
-            let index = (group as usize)
-                .saturating_add_signed(step)
-                .min(Context::ALL.len() - 1);
-            self.settings_group(Context::ALL[index]);
+        if let Some(group) = self.settings_ui.as_ref().and_then(|draft| draft.group()) {
+            self.settings_group(group.adjacent(step));
         }
     }
 
@@ -1913,9 +2100,6 @@ impl AppState {
             return;
         };
         match draft.page {
-            Page::List if draft.remote_page() == Some(RemotePage::Http) => {
-                self.settings_up_level();
-            }
             Page::List if !draft.dirty() => self.close_settings(),
             Page::List => self.settings_button(Button::Exit, layout),
             Page::Domains => self.switch_settings(Page::List),
@@ -1939,15 +2123,13 @@ impl AppState {
         }
     }
 
-    /// Return from `Remote › HTTP` to its link row, or from the domain list to its row.
+    /// Return from a domain list to its link row.
     fn settings_up_level(&mut self) {
-        let Some(draft) = self.settings_ui.as_deref_mut() else {
-            return;
-        };
-        if draft.domains_page() {
-            self.switch_settings(Page::List);
-        } else if draft.remote_page() == Some(RemotePage::Http) {
-            draft.selected = General::HttpPage.index();
+        if self
+            .settings_ui
+            .as_deref()
+            .is_some_and(|draft| draft.domains_page())
+        {
             self.switch_settings(Page::List);
         }
     }
@@ -1986,7 +2168,7 @@ impl AppState {
             Control::SettingsDomainRow(index) => {
                 draft.domain = index + 1;
                 draft.domain_text = true;
-                draft.field = draft.revision.domains[index].clone();
+                draft.field = draft.domains()[index].clone();
                 Page::Edit(Operation::Domain(DomainEdit::Edit(index)))
             }
             _ => return,
@@ -2076,10 +2258,7 @@ impl AppState {
                         draft.toggle_flag(flag);
                     }
                     self.switch_settings(Page::List);
-                } else if general == Some(General::HttpPage) {
-                    draft.selected = General::RemoteHttp.index();
-                    self.switch_settings(Page::List);
-                } else if general == Some(General::AllowedDomains) {
+                } else if general.and_then(General::domain_list).is_some() {
                     draft.domain = 0;
                     draft.domain_text = true;
                     draft.feedback = None;
@@ -2131,10 +2310,10 @@ impl AppState {
             }
             B::DomainDelete => {
                 if let Page::DomainDelete(index) = page
-                    && index < draft.revision.domains.len()
+                    && index < draft.domains().len()
                 {
-                    draft.revision.domains.remove(index);
-                    draft.domain = draft.domain.min(draft.revision.domains.len());
+                    draft.domains_mut().remove(index);
+                    draft.domain = draft.domain.min(draft.domains().len());
                 }
                 self.switch_settings(Page::Domains);
             }
@@ -2299,17 +2478,18 @@ mod tests {
             (Section::Clipboard, "tmux clipboard timeout"),
             (Section::Clipboard, "Copy to all tmux clients"),
             (Section::Recovery, "Checkpoint interval"),
-            (Section::Remote, "Open remote files · Off"),
-            (Section::Remote, "Poll remote tabs · Off"),
-            (Section::Remote, "Poll delay (s) 60"),
-            (Section::Remote, "HTTP ›"),
             (Section::Remote, "HTTP · On"),
             (Section::Remote, "HTTPS · On"),
+            (Section::Remote, "Open remote files · Off"),
             (Section::Remote, "Follow redirects · On"),
             (Section::Remote, "Max redirects 5"),
             (Section::Remote, "Redirects may leave allowed domains · Off"),
             (Section::Remote, "Allow HTTPS-to-HTTP redirects · Off"),
+            (Section::Remote, "Poll remote tabs · Off"),
+            (Section::Remote, "Poll delay (s) 60"),
             (Section::Remote, "Allowed domains (0) ›"),
+            (Section::Remote, "Skip SSL Verification · Off"),
+            (Section::Remote, "Only for these domains (0) ›"),
         ];
         assert_eq!(GENERAL_ROWS, expected.len());
         for (row, (section, label)) in expected.into_iter().enumerate() {
@@ -2350,6 +2530,18 @@ mod tests {
         assert_eq!(
             draft.feedback.as_deref(),
             Some("Saving turns polling off in every remote tab")
+        );
+        draft.toggle_flag(Flag::SkipVerification);
+        assert!(draft.revision.values.flag(Flag::SkipVerification));
+        assert_eq!(
+            draft.feedback.as_deref(),
+            Some("Add domains under Only for these domains; an empty list skips nothing")
+        );
+        assert!(draft.revision.remote_policy().skip_verification);
+        draft.toggle_flag(Flag::SkipVerification);
+        assert_eq!(
+            draft.revision.values.flag_override(Flag::SkipVerification),
+            None
         );
         assert!(draft.changed());
         let policy = draft.revision.remote_policy();
@@ -2421,6 +2613,35 @@ mod tests {
             draft.row_label(General::AllowedDomains.index()),
             "Allowed domains (2) ›"
         );
+
+        // Only for these domains is a separate list with the same rules.
+        draft.selected = General::SkipDomains.index();
+        assert_eq!(draft.domain_list(), DomainList::Skip);
+        for entry in ["Other.org", "lab.test"] {
+            draft.page = add;
+            draft.field = entry.into();
+            assert_eq!(draft.accept_field(), Ok(Page::Domains), "{entry}");
+        }
+        draft.page = add;
+        draft.field = "LAB.test".into();
+        assert_eq!(
+            draft.accept_field(),
+            Err("lab.test is already listed".into())
+        );
+        assert_eq!(draft.revision.skip_domains, ["lab.test", "other.org"]);
+        assert_eq!(
+            draft.revision.domains,
+            ["xn--bcher-kva.example", "other.org"],
+            "Allowed domains are untouched"
+        );
+        assert_eq!(
+            draft.row_label(General::SkipDomains.index()),
+            "Only for these domains (2) ›"
+        );
+        assert_eq!(
+            draft.revision.remote_policy().skip_domains,
+            ["lab.test", "other.org"]
+        );
     }
 
     /// Settings with a writable config directory, open on the Remote section.
@@ -2455,10 +2676,25 @@ mod tests {
         }
     }
 
-    /// Enter opens `Remote › HTTP` and the Allowed domains list; Esc and Back
-    /// each return one level, and the title shows where the user is.
+    /// Headings of the page shown, in order.
+    fn headings(app: &AppState) -> Vec<&'static str> {
+        app.settings_ui
+            .as_ref()
+            .unwrap()
+            .entries(30)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Heading(heading) => Some(heading),
+                ListEntry::Row(_) => None,
+            })
+            .collect()
+    }
+
+    /// Protocols and HTTP are listed under Remote in the sidebar and chosen
+    /// there by click and keyboard; the domain lists open a level deeper
+    /// and Esc returns one level; the title shows where the user is.
     #[test]
-    fn remote_pages_nest_with_breadcrumbs_and_return_one_level() {
+    fn remote_pages_sit_under_remote_in_the_sidebar() {
         let area = Rect::new(0, 0, 100, 30);
         let (mut app, _config) = remote_settings(area);
         let title = |app: &AppState| {
@@ -2467,72 +2703,158 @@ mod tests {
                 .unwrap()
                 .title(&app.settings, &app.config_location, 100)
         };
+        let protocols = Control::SettingsGroup(Group::Remote(RemotePage::Protocols));
+        let http = Control::SettingsGroup(Group::Remote(RemotePage::Http));
+
+        // Selecting Remote opens Protocols, listed under Remote.
         assert!(
-            title(&app).contains("Settings · Remote ·"),
+            title(&app).contains("Settings · Remote › Protocols ·"),
             "{}",
             title(&app)
         );
-        let draft = app.settings_ui.as_ref().unwrap();
-        let headings: Vec<_> = draft
-            .entries(20)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                ListEntry::Heading(heading) => Some(heading),
-                ListEntry::Row(_) => None,
-            })
-            .collect();
-        assert_eq!(headings, ["General", "Polling", "Connections"]);
-        assert_eq!(draft.entries(20).len(), 7);
-
-        app.focus = Some(Control::SettingsRow(General::RemoteEnabled.index()));
-        down(&mut app, area, 5);
+        assert_eq!(headings(&app), ["HTTP"]);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let remote = layout
+            .target_area(Control::SettingsSection(Section::Remote))
+            .unwrap();
+        let keys = layout
+            .target_area(Control::SettingsSection(Section::Keyboard))
+            .unwrap();
+        let first = layout.target_area(protocols).unwrap();
+        let second = layout.target_area(http).unwrap();
         assert_eq!(
-            app.settings_ui.as_ref().unwrap().selected,
-            General::HttpPage.index(),
-            "the cursor stops at the last row of the page"
+            (first.y, second.y, keys.y),
+            (remote.y + 1, remote.y + 2, remote.y + 3)
         );
-        command(&mut app, area, Command::Activate);
+        assert!(first.x > remote.x, "pages are indented under Remote");
+
+        // A click on HTTP shows its groups in the documented order.
+        app.settings_group(Group::Remote(RemotePage::Http));
+        assert!(title(&app).contains("Remote › HTTP ·"), "{}", title(&app));
+        assert_eq!(
+            headings(&app),
+            ["General", "Redirects", "Polling", "Allowed Domains", "SSL"]
+        );
         let draft = app.settings_ui.as_ref().unwrap();
-        assert_eq!(draft.selected, General::RemoteHttp.index());
-        assert!(title(&app).contains("Remote › HTTP"), "{}", title(&app));
-        assert_eq!(draft.page_rows(), General::RemoteHttp.index()..GENERAL_ROWS);
-        down(&mut app, area, 10);
+        assert_eq!(draft.selected, General::RemoteEnabled.index());
+        assert_eq!(
+            draft.page_rows(),
+            General::RemoteEnabled.index()..GENERAL_ROWS
+        );
+
+        // Left from a row reaches the page; Up walks pages, then the section.
+        app.focus = Some(Control::SettingsRow(General::RemoteEnabled.index()));
+        command(&mut app, area, Command::Move(Movement::Left, false));
+        assert_eq!(app.focus, Some(http));
+        command(&mut app, area, Command::Move(Movement::Up, false));
+        assert_eq!(app.focus, Some(protocols));
         assert_eq!(
             app.settings_ui.as_ref().unwrap().selected,
-            General::AllowedDomains.index()
+            General::RemoteHttp.index()
+        );
+        command(&mut app, area, Command::Move(Movement::Up, false));
+        assert_eq!(app.focus, Some(Control::SettingsSection(Section::Remote)));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        assert_eq!(app.focus, Some(protocols));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        assert_eq!(app.focus, Some(http));
+        command(&mut app, area, Command::Move(Movement::Right, false));
+        assert_eq!(
+            app.focus,
+            Some(Control::SettingsRow(General::RemoteEnabled.index()))
+        );
+
+        // The SSL list opens a level deeper; Esc returns to its row.
+        down(&mut app, area, 20);
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().selected,
+            General::SkipDomains.index(),
+            "the cursor stops at the last row of the page"
         );
         command(&mut app, area, Command::Activate);
         assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Domains);
         assert_eq!(app.focus, Some(Control::SettingsDomainAdd));
         assert!(
-            title(&app).contains("Remote › HTTP › Allowed domains"),
+            title(&app).contains("Remote › HTTP › Only for these domains"),
             "{}",
             title(&app)
         );
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(layout.contains(http), "the page stays listed");
+        assert!(layout.contains(Control::SettingsButton(Button::Back)));
         let narrow =
             app.settings_ui
                 .as_ref()
                 .unwrap()
                 .title(&app.settings, &app.config_location, 40);
         assert!(narrow.width() <= 38, "{narrow}");
-
         command(&mut app, area, Command::Cancel);
         assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::List);
         assert_eq!(
             app.focus,
-            Some(Control::SettingsRow(General::AllowedDomains.index()))
+            Some(Control::SettingsRow(General::SkipDomains.index()))
         );
         let layout = LayoutSnapshot::for_app(area, &app, 1);
-        app.settings_button(Button::Back, &layout);
-        assert_eq!(
-            app.settings_ui.as_ref().unwrap().selected,
-            General::HttpPage.index()
+        assert!(
+            !layout.contains(Control::SettingsButton(Button::Back)),
+            "first-level pages have no Back"
         );
+
+        // Choosing a page from a domain list leaves the list.
+        command(&mut app, area, Command::Activate);
+        app.settings_group(Group::Remote(RemotePage::Protocols));
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::List);
+        assert_eq!(draft.selected, General::RemoteHttp.index());
+
+        // Down from the last page moves on to the next section.
+        app.focus = Some(http);
+        app.settings_group(Group::Remote(RemotePage::Http));
+        command(&mut app, area, Command::Move(Movement::Down, false));
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().section(),
+            Section::Keyboard
+        );
+
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.settings_section(Section::Remote, &layout);
         command(&mut app, area, Command::Cancel);
         assert!(
             app.settings_ui.is_none(),
-            "Esc on the top page closes Settings"
+            "Esc on a first-level page closes Settings"
         );
+    }
+
+    /// Narrow panes choose Remote pages with a `‹ page ›` selector.
+    #[test]
+    fn compact_remote_pages_use_an_inline_selector() {
+        let area = Rect::new(0, 0, 50, 20);
+        let (mut app, _config) = remote_settings(area);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let selector = layout
+            .target_area(Control::SettingsGroup(Group::Remote(RemotePage::Protocols)))
+            .unwrap();
+        let next = layout
+            .target_area(Control::SettingsGroupStep(true))
+            .unwrap();
+        assert_eq!(selector.y, next.y);
+        let row = layout
+            .target_area(Control::SettingsRow(General::RemoteHttp.index()))
+            .unwrap();
+        assert!(row.y > selector.y + 1, "a heading sits between");
+        app.settings_group_adjacent(1);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.group(), Some(Group::Remote(RemotePage::Http)));
+        assert_eq!(draft.selected, General::RemoteEnabled.index());
+        // A short but wide pane also moves the pages into the body.
+        assert!(crate::ui::settings_groups_inline(
+            Rect::new(0, 0, 76, 10),
+            Section::Remote
+        ));
+        assert!(!crate::ui::settings_groups_inline(
+            Rect::new(0, 0, 76, 11),
+            Section::Remote
+        ));
     }
 
     /// Keyboard and mouse add, edit, and delete domains with in-row fields
