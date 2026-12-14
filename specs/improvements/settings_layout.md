@@ -1,7 +1,7 @@
 # Improvement Spec — Settings layout
 
-**Status** — Implemented and locally validated; awaiting CI on Linux and macOS.
-**Release** — Target package version `0.2.3`, approved by the user as a patch
+**Status** — Complete; CI green on Linux and macOS. Version finalized as `0.2.3`.
+**Release** — Final package version `0.2.3`, approved by the user as a patch
 from `0.2.2` on `main`.
 **Branch** — `enhance/settings_layout`, based on `main` at `cd878ea`.
 
@@ -73,7 +73,7 @@ moving a row means renumbering several of them, and the order of the
 
 ## Validation record
 
-Development version `0.2.3-dev.1`. Local environment: Ubuntu container,
+Validated as `0.2.3-dev.1`, then finalized to `0.2.3` with CI green (per the user's standing approval). Local environment: Ubuntu container,
 Rust 1.100.0.
 
 | Check | Result |
@@ -85,7 +85,7 @@ Rust 1.100.0.
 | A5 — 40×8 utilities | Reload and Restore Defaults appear in every section except Keyboard Shortcuts (checked with a throwaway probe); README updated. |
 | A6 — persistence | `settings/file.rs` and `Scalar` are unchanged; existing round-trip tests pass. |
 | A7 — `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -D warnings`, `cargo test --workspace --locked` | Pass locally (lib 375, terminal 127, other suites green; ignored tmux/X11 tests not run locally). |
-| CI (ubuntu-latest, macos-latest) | Pending. |
+| CI (ubuntu-latest, macos-latest) on `0.2.3-dev.1` (`03415fc`) | Both jobs pass, including the Linux tmux/X11 step. |
 
 Review: self-review following REVIEW.md (no separate reviewer used for this
 small refactor). Traced every former index constant to its replacement:
