@@ -593,3 +593,52 @@ fn https_proxies_are_verified_even_when_listed() {
         .to_string();
     assert!(error.contains("certificate"), "{error}");
 }
+
+/// The connector decides from ureq's view of the host; it must agree with
+/// the `Url` host the policy and the warning use, for case, ports, IPv6
+/// literals, and internationalised names.
+#[test]
+fn connector_and_policy_see_the_same_host() {
+    for (text, host) in [
+        ("HTTPS://LocalHost:8443/x", "localhost"),
+        ("https://[::1]/", "[::1]"),
+        ("https://[0:0::1]:9/", "[0:0::1]"),
+        ("https://[FE80::1]/", "[fe80::1]"),
+        ("https://Bücher.Example/a", "xn--bcher-kva.example"),
+        ("https://10.0.0.1:443/", "10.0.0.1"),
+    ] {
+        let url = Url::parse(text).unwrap();
+        assert_eq!(url.host, host, "{text}");
+        let uri: ureq::http::Uri = url.to_string().parse().unwrap();
+        assert_eq!(
+            uri.host().map(str::to_ascii_lowercase).as_deref(),
+            Some(host),
+            "{text}"
+        );
+    }
+    let policy = skipping(&[], &["[::1]", "localhost"]);
+    assert!(policy.skips_certificate("[::1]"));
+    assert!(!policy.skips_certificate("[::2]"));
+    assert!(
+        !policy.skips_certificate("[0:0::1]"),
+        "only the written form"
+    );
+    assert!(policy.skips_certificate("api.localhost"));
+}
+
+/// A real IPv6 connection: a listed `[::1]` accepts the untrusted
+/// certificate and an unlisted one is verified. Hosts without IPv6 (some
+/// containers) cannot run it; CI runners can.
+#[test]
+fn ipv6_literals_skip_only_when_listed() {
+    let Some(server) = Server::https_ipv6(vec![Route::ok("/x", None, b"secret")]) else {
+        eprintln!("skipping the connection: this host has no IPv6 loopback");
+        return;
+    };
+    let url = server.url("[::1]", "/x");
+    let (fetched, body) = fetch(&url, skipping(&["[::1]"], &["[::1]"])).unwrap();
+    assert_eq!(body, "secret");
+    assert_eq!(fetched.unverified, ["[::1]"]);
+    let error = fetch(&url, skipping(&["[::1]"], &["localhost"])).unwrap_err();
+    assert!(error.contains("certificate"), "{error}");
+}

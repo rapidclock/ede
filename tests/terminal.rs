@@ -1156,6 +1156,58 @@ fn clipboard_settings_validate_save_and_reload() {
     process.expect("Copy to all tmux clients · On");
 }
 
+/// Remote's pages are reached from the sidebar by keyboard, the SSL rows
+/// edit and save `[remote.http.ssl]`, and a 40×8 pane shows the page
+/// selector instead of sidebar rows.
+#[test]
+fn settings_ssl_skip_list_saves_from_the_remote_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        None,
+        Some(root.path()),
+        None,
+    );
+    process.resize(80, 24);
+    process.expect("New Scratch");
+    process.send(b"\x1b[15~");
+    process.expect("Default line ending");
+    process.click_label("[Remote]", 1);
+    process.expect("Remote › Protocols");
+    process.expect("HTTPS · On");
+    // Down walks the pages under Remote; Right enters the HTTP page's rows.
+    process.send(b"\x1b[B\x1b[B");
+    process.expect("Remote › HTTP");
+    process.send(b"\x1b[C");
+    process.expect(">Open remote files · Off");
+    process.send(&b"\x1b[B".repeat(8));
+    process.expect(">Skip SSL Verification · Off");
+    process.send(b"\r");
+    process.expect("Skip SSL Verification · On");
+    process.expect("an empty list skips nothing");
+    process.send(b"\x1b[B\r");
+    process.expect("Remote › HTTP › Only for these domains");
+    process.expect("Each domain also skips its subdomains");
+    process.send(b"\r");
+    process.send(b"*.Lab.Test\r");
+    process.expect("[ - ] lab.test");
+    process.send(b"\x1b");
+    process.expect(">Only for these domains (1) ›");
+    process.click_label("[Save]", 1);
+    process.expect_status("Settings saved");
+    let config = std::fs::read_to_string(root.path().join("ede/config.toml")).unwrap();
+    assert!(
+        config.contains("[remote.http.ssl]\nskip_verification = true\ndomains = [\"lab.test\"]"),
+        "{config}"
+    );
+    assert!(!config.contains("allowed_domains"), "{config}");
+
+    process.resize(40, 8);
+    process.expect("[HTTP");
+    process.expect("Only for these domains (1)");
+}
+
 /// Save commits a still-focused scalar, and a failed scalar edit survives a resize.
 #[test]
 fn settings_footer_saves_pending_value() {

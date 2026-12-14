@@ -877,6 +877,114 @@ mod tests {
         );
     }
 
+    /// The status warning follows the text shown: it appears when a body
+    /// arrived through a skipped certificate, survives an unchanged check,
+    /// clears when a verified body replaces the text, and does not return
+    /// when a later check fails because the skip was turned off.
+    #[test]
+    fn certificate_warning_follows_the_text_shown() {
+        let target = Server::https(vec![Route::ok("/x", Some("text/plain"), b"first\n")]);
+        let location = target.url("localhost", "/x");
+        let direct = Arc::new(AtomicU64::new(0));
+        let mode = direct.clone();
+        let feed = Server::scripted(move |seen: &Seen| {
+            if mode.load(Ordering::Acquire) == 0 {
+                Route::redirect(&seen.target, 302, &location)
+            } else {
+                Route::ok(&seen.target, Some("text/plain"), b"second\n")
+            }
+        });
+        let skipping = |skip: bool| {
+            Arc::new(Policy {
+                domains: vec!["127.0.0.1".into(), "localhost".into()],
+                skip_verification: skip,
+                skip_domains: vec!["localhost".into()],
+                ..(*policy()).clone()
+            })
+        };
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(true),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+        let request = Request {
+            url: Url::parse(&feed.url("127.0.0.1", "/feed")).unwrap(),
+            policy: skipping(true),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        wait(&mut owner, "first download", |owner| {
+            status(owner, tab).is_some_and(|status| status.stopped)
+        });
+        let message = |owner: &Coordinator| owner.tab.screen.message.clone();
+        assert_eq!(text(&owner, tab), "first\n");
+        assert_eq!(
+            message(&owner),
+            "Remote | Certificate not verified | Downloaded · 6 bytes · read-only"
+        );
+        let details = status(&owner, tab).unwrap().remote.unwrap().details();
+        assert!(details.contains("(certificate not verified)"), "{details}");
+        assert!(details.contains("Certificate: Not verified"), "{details}");
+
+        let check = |owner: &mut Coordinator, expected: Outcome| {
+            let before = feed.requests().len();
+            owner.refresh_remote(tab);
+            wait(owner, "a check", |owner| {
+                feed.requests().len() > before
+                    && poll_status(owner, tab).activity == Activity::Idle
+                    && last_outcome(owner, tab).is_some()
+            });
+            let outcome = last_outcome(owner, tab).unwrap();
+            assert!(
+                std::mem::discriminant(&outcome) == std::mem::discriminant(&expected),
+                "{outcome:?}"
+            );
+        };
+        check(&mut owner, Outcome::Unchanged);
+        assert!(
+            message(&owner).starts_with("Remote | Certificate not verified | Checked "),
+            "{}",
+            message(&owner)
+        );
+
+        direct.store(1, Ordering::Release);
+        check(&mut owner, Outcome::Updated);
+        assert_eq!(text(&owner, tab), "second\n");
+        assert!(
+            message(&owner).starts_with("Remote | Updated "),
+            "a verified body clears the warning: {}",
+            message(&owner)
+        );
+
+        direct.store(0, Ordering::Release);
+        owner.apply_remote_settings(RemoteSettings {
+            policy: skipping(false),
+            poll: false,
+            delay: Duration::from_secs(60),
+        });
+        check(&mut owner, Outcome::Failed(String::new()));
+        assert_eq!(
+            text(&owner, tab),
+            "second\n",
+            "a failed check keeps the text"
+        );
+        assert!(
+            message(&owner).starts_with("Remote | Check failed "),
+            "{}",
+            message(&owner)
+        );
+        assert!(
+            message(&owner).contains("certificate"),
+            "{}",
+            message(&owner)
+        );
+    }
+
     /// Without validators, an identical body is detected by its digest.
     #[test]
     fn identical_body_without_validators_is_unchanged() {

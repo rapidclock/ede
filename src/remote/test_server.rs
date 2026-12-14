@@ -119,6 +119,8 @@ pub(crate) struct Server {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     log: Arc<Mutex<Vec<Seen>>>,
+    /// The loopback address listened on, used to wake the accept loop.
+    address: std::net::IpAddr,
 }
 
 impl Server {
@@ -146,6 +148,11 @@ impl Server {
     /// given protocol version and optionally signing the handshake with a
     /// key that does not match the certificate.
     pub(crate) fn https_with(routes: Vec<Route>, tls: Tls) -> Self {
+        Self::start(fixed(routes), Some(Self::https_config(tls)))
+    }
+
+    /// The TLS server configuration for [`Self::https_with`].
+    fn https_config(tls: Tls) -> Arc<rustls::ServerConfig> {
         use rustls::{
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
             sign::CertifiedKey,
@@ -178,11 +185,27 @@ impl Server {
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(Fixed(certified)));
-        Self::start(fixed(routes), Some(Arc::new(config)))
+        Arc::new(config)
+    }
+
+    /// Serve HTTPS on the IPv6 loopback `[::1]`, or `None` where the host
+    /// has no IPv6.
+    pub(crate) fn https_ipv6(routes: Vec<Route>) -> Option<Self> {
+        let listener = TcpListener::bind("[::1]:0").ok()?;
+        let tls = Self::https_config(Tls::default());
+        Some(Self::serve_on(listener, fixed(routes), Some(tls)))
     }
 
     fn start(handler: Handler, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), handler, tls)
+    }
+
+    fn serve_on(
+        listener: TcpListener,
+        handler: Handler,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Self {
+        let address = listener.local_addr().unwrap().ip();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -218,6 +241,7 @@ impl Server {
             stop,
             worker: Some(worker),
             log,
+            address,
         }
     }
 
@@ -231,7 +255,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let _ = TcpStream::connect((self.address, self.port));
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

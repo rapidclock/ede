@@ -5348,6 +5348,80 @@ mod tests {
         }
     }
 
+    /// Remote's pages respond to clicks and the wheel in the sidebar, and
+    /// to the selector arrows in a compact pane.
+    #[test]
+    fn remote_pages_respond_to_the_mouse() {
+        use crate::app::settings_ui::{Group, RemotePage, Section};
+        fn press(app: &mut AppState, area: Rect, control: Control, kinds: &[MouseEventKind]) {
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            let target = layout.target_area(control).expect("visible control");
+            for kind in kinds {
+                app.input(
+                    crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                        kind: *kind,
+                        column: target.x + 1,
+                        row: target.y,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    }),
+                    &layout,
+                );
+            }
+        }
+        let click = [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ];
+        let group = |app: &AppState| app.settings_ui.as_ref().unwrap().group();
+        let protocols = Group::Remote(RemotePage::Protocols);
+        let http = Group::Remote(RemotePage::Http);
+
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        let area = Rect::new(0, 0, 80, 24);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(crate::input::Input::Command(Command::Settings), &workspace);
+        press(
+            &mut app,
+            area,
+            Control::SettingsSection(Section::Remote),
+            &click,
+        );
+        assert_eq!(group(&app), Some(protocols));
+        press(&mut app, area, Control::SettingsGroup(http), &click);
+        assert_eq!(group(&app), Some(http));
+        assert_eq!(app.focus, Some(Control::SettingsGroup(http)));
+        press(
+            &mut app,
+            area,
+            Control::SettingsGroup(http),
+            &[MouseEventKind::ScrollUp],
+        );
+        assert_eq!(
+            group(&app),
+            Some(protocols),
+            "the wheel moves between pages"
+        );
+        press(
+            &mut app,
+            area,
+            Control::SettingsGroup(protocols),
+            &[MouseEventKind::ScrollDown],
+        );
+        assert_eq!(group(&app), Some(http));
+
+        let area = Rect::new(0, 0, 50, 16);
+        press(&mut app, area, Control::SettingsGroupStep(false), &click);
+        assert_eq!(group(&app), Some(protocols));
+        press(&mut app, area, Control::SettingsGroupStep(false), &click);
+        assert_eq!(group(&app), Some(protocols), "the first page stays put");
+        press(&mut app, area, Control::SettingsGroupStep(true), &click);
+        assert_eq!(group(&app), Some(http));
+        let (layout, _) = draw(&mut app, area);
+        assert!(!layout.contains(Control::SettingsGroup(protocols)));
+    }
+
     /// Remote's pages render indented under it in the sidebar, the HTTP
     /// page shows the SSL rows, and a compact pane shows the page selector
     /// above the explanation of the SSL domain list.
