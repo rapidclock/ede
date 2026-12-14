@@ -30,15 +30,17 @@ existing worker limits, failure handling, and theme behavior.
   `[files.extensions]`.
 - A2. C and C++ color comments, strings and character literals, escapes,
   numbers, keywords, preprocessor directives, types, function names at
-  declarations and calls (including parenthesized names such as `(add)(1, 2)`),
-  fields, Boolean and null constants, and
-  upper-case identifiers as constants. Member calls such as `s.run()` color
+  declarations and calls (including parenthesized callees such as `(add)(1, 2)`
+  and `(s.run)(1)`), fields, Boolean and null constants, and upper-case
+  identifiers as constants. Member calls such as `s.run()` color
   `run` as a function, and plain field accesses color the field as a property.
   C++ also colors its own keywords, `auto`, `nullptr`, `this`, raw strings,
   template function and method names, qualified function names and
   destructors up to three scopes deep, methods declared in a class, qualified
   member calls such as `w.Base::draw()`, explicit destructor calls such as
-  `w.~Widget()`, and the operators `<=>`, `.*`, and `->*`. The casts
+  `w.~Widget()`, qualified destructor calls such as `Base::~Base()`, and
+  parenthesized member calls such as `(item.paint)()`, with qualified member
+  calls and destructor calls up to three scopes deep, and the operators `<=>`, `.*`, and `->*`. The casts
   `static_cast`, `dynamic_cast`, `const_cast`, `reinterpret_cast`, and
   `typeid` color as keywords, not functions. C keeps `auto` as a
   storage-class keyword. Macro bodies after `#define` are opaque preprocessor
@@ -92,9 +94,11 @@ for this release.
   `export module` and `import` misparse and color as types.
 - Java: record names, `@interface` names, and scoped annotations such as
   `@org.Foo` are uncolored.
-- Go: a key in a literal of a named map type, such as `type M map[string]int`
-  with `M{k: 1}`, colors as a property, because the grammar cannot tell it
-  from a struct. Keys in elided nested literals such as `[]Point{{X: 1}}` keep
+- Go: an identifier key in a literal of a named map, slice, or array type
+  colors as a property, because syntax alone cannot tell it from a struct.
+  Examples are `M{k: 1}` with `type M map[string]int`, `IDs{idx: 2}` with
+  `type IDs []int`, and `Arr{idx: 4}` with `type Arr [4]int`. Before this
+  release those keys were uncolored. Keys in elided nested literals such as `[]Point{{X: 1}}` keep
   their terminal color.
 - Go: interface method elements color as properties. Explicitly instantiated
   generic calls such as `Map[int, string](nil)` color the function as a type.
@@ -121,7 +125,10 @@ release builds were not run for this change.
   added the direct C call `add(p.xs`, parenthesized C names, qualified member
   and explicit destructor calls (with `item.Base::size` as a property control),
   all four casts and `typeid` as keywords, template function and method calls,
-  and `<=>`, `.*`, and `->*`.
+  and `<=>`, `.*`, and `->*`. Its re-review added parenthesized member calls
+  in C and C++, three-scope member calls through `.` and `->`, and a qualified
+  destructor call inside a derived class. Each has a plain-field property
+  control.
 - A3. `java_highlights_types_methods_annotations_and_literals` passes,
   including the constructor `Greeter()`, the single-letter constant `K` at
   its declaration and use, and `0b1010`.

@@ -62,8 +62,29 @@
         name: (field_identifier) @function))))
 (call_expression
   function: (field_expression
+    field: (qualified_identifier
+      name: (qualified_identifier
+        name: (qualified_identifier
+          name: (field_identifier) @function)))))
+(call_expression
+  function: (field_expression
     field: (destructor_name
       (identifier) @function)))
+(call_expression
+  function: (qualified_identifier
+    name: (destructor_name
+      (identifier) @function)))
+(call_expression
+  function: (qualified_identifier
+    name: (qualified_identifier
+      name: (destructor_name
+        (identifier) @function))))
+(call_expression
+  function: (qualified_identifier
+    name: (qualified_identifier
+      name: (qualified_identifier
+        name: (destructor_name
+          (identifier) @function)))))
 (template_function
   name: (identifier) @function)
 (template_method

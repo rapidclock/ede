@@ -11,6 +11,10 @@
 (call_expression
   function: (parenthesized_expression
     (identifier) @function))
+(call_expression
+  function: (parenthesized_expression
+    (field_expression
+      field: (field_identifier) @function)))
 (function_declarator
   declarator: (identifier) @function)
 (function_declarator
