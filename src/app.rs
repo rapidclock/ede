@@ -1775,10 +1775,10 @@ impl AppState {
             self.dirty = true;
         }
         let generation = self.settings_generation.wrapping_add(1);
-        if let Some(values) = self.settings.ready_values()
-            && editor
-                .as_deref_mut()
-                .is_none_or(|bridge| bridge.submit(Action::ApplySettings(values, generation)))
+        if let Some((values, policy)) = self.settings.ready_values()
+            && editor.as_deref_mut().is_none_or(|bridge| {
+                bridge.submit(Action::ApplySettings(values, Arc::new(policy), generation))
+            })
             && let Some(update) = self.settings.apply_ready()
         {
             self.settings_generation = generation;

@@ -17,6 +17,8 @@ pub(crate) struct StreamStatus {
     pub retry: bool,
     /// URL and response details of a remote tab; `None` for Stdin and Follow.
     pub remote: Option<Arc<crate::remote::Status>>,
+    /// Polling state of a remote tab; `None` for Stdin and Follow.
+    pub poll: Option<super::polling::PollStatus>,
 }
 
 impl Default for StreamStatus {
@@ -32,6 +34,7 @@ impl Default for StreamStatus {
             stopped: false,
             retry: false,
             remote: None,
+            poll: None,
         }
     }
 }
@@ -45,6 +48,8 @@ pub(super) struct LiveTab {
     pub syntax_due: std::time::Instant,
     /// Continue mapping appended text without rescanning an inactive stream's last line.
     pub(super) parked_checkpoints: Checkpoints,
+    /// Polling and Refresh state of a remote tab; `None` for Stdin and Follow.
+    pub(super) poll: Option<Box<super::polling::RemotePoll>>,
 }
 
 impl LiveTab {
@@ -176,9 +181,10 @@ impl Coordinator {
         let path = match &source {
             Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
+            Source::Check(_) => return Err(Error::InvalidRange),
         };
         let remote = match &source {
-            Source::Remote(request) => Some(request.url.clone()),
+            Source::Remote(request) => Some((request.url.clone(), request.env_proxy)),
             _ => None,
         };
         let source = match path.as_ref() {
@@ -186,7 +192,7 @@ impl Coordinator {
             None => source,
         };
         let id = self.admit_tab(path.clone())?;
-        let kind = if let Some(url) = &remote {
+        let kind = if let Some((url, _)) = &remote {
             super::shared::NewMembership::Stream(
                 crate::recovery::catalog::StreamSource::Remote,
                 url.label(),
@@ -216,7 +222,7 @@ impl Coordinator {
                     return Err(error);
                 }
             };
-        if let Some(url) = &remote {
+        if let Some((url, _)) = &remote {
             self.label_tab(id, Arc::from(url.label()));
         } else if path.is_none() {
             self.label_tab(id, Arc::from("Stdin"));
@@ -225,8 +231,15 @@ impl Coordinator {
         state.capability = crate::search::Capability::ReadOnly;
         state.input.read_only.store(true, Ordering::Release);
         state.screen.can_replace = false;
+        let poll = remote.as_ref().map(|(_, env_proxy)| {
+            Box::new(super::polling::RemotePoll::new(
+                self.remote.poll,
+                *env_proxy,
+            ))
+        });
+        let state = self.state_mut(id).expect("new source tab");
         state.screen.stream = Some(match remote {
-            Some(requested) => StreamStatus {
+            Some((requested, _)) => StreamStatus {
                 following: false,
                 phase: "Connecting",
                 remote: Some(Arc::new(crate::remote::Status {
@@ -247,7 +260,9 @@ impl Coordinator {
             protected_path: None,
             syntax_due: std::time::Instant::now(),
             parked_checkpoints: Checkpoints::default(),
+            poll,
         });
+        self.publish_poll(id);
         if focus {
             self.switch_tab(id)?;
         }
@@ -316,6 +331,13 @@ impl Coordinator {
                 self.publish_extent(id, snapshot)?;
             }
             if let Some(fetched) = update.remote {
+                if let Some(poll) = self
+                    .state_mut(id)
+                    .and_then(|state| state.live.as_mut())
+                    .and_then(|live| live.poll.as_mut())
+                {
+                    poll.validators = fetched.validators.clone();
+                }
                 let status = self.state_mut(id).unwrap().screen.stream.as_mut().unwrap();
                 if let Some(remote) = &mut status.remote {
                     Arc::make_mut(remote).fetched = Some(fetched);
@@ -332,8 +354,10 @@ impl Coordinator {
                 status.boundary = Some(reason);
             }
             let mut adoption = false;
+            let mut first_download_ended = false;
             if let Some(phase) = update.phase {
                 let state = self.state_mut(id).expect("source is still open");
+                first_download_ended = matches!(phase, Phase::Downloaded | Phase::Failed(_));
                 let status = state.screen.stream.as_mut().unwrap();
                 status.detail = None;
                 match phase {
@@ -374,7 +398,18 @@ impl Coordinator {
                         adoption = true;
                     }
                     Phase::OpenFailed(_) => unreachable!("handled above"),
+                    // Only a check reports these; checks run outside this reader.
+                    Phase::Unchanged | Phase::CheckFailed(_) => {}
                 }
+            }
+            if first_download_ended
+                && let Some(poll) = self
+                    .state_mut(id)
+                    .and_then(|state| state.live.as_mut())
+                    .and_then(|live| live.poll.as_mut())
+            {
+                poll.first_download_ended(update.digest);
+                self.publish_poll(id);
             }
             if adoption {
                 self.finish_stream(id)?;
@@ -571,15 +606,39 @@ impl TabState {
     }
 
     pub(super) fn describe_stream(&mut self) {
+        use super::polling::{Activity, Outcome};
         if let Some(status) = &self.screen.stream
             && status.remote.is_some()
         {
-            self.screen.message = match status.phase {
-                "Connecting" => "Remote | Connecting".into(),
-                "Downloading" => format!("Remote | {} bytes · read-only", status.retained),
-                phase => format!("Remote | {phase} · {} bytes · read-only", status.retained),
+            let bytes = status.retained;
+            let poll = status.poll.as_ref();
+            let last = poll.and_then(|poll| poll.last.as_ref());
+            self.screen.message = match (poll.map(|poll| poll.activity), last) {
+                (Some(Activity::Waiting), _) => "Remote | Waiting for a free live slot".into(),
+                (Some(Activity::Checking), _) => {
+                    format!("Remote | Checking · {bytes} bytes · read-only")
+                }
+                (_, Some((time, Outcome::Updated))) => {
+                    format!("Remote | Updated {time} · {bytes} bytes · read-only")
+                }
+                (_, Some((time, Outcome::Unchanged))) => {
+                    format!("Remote | Checked {time} · unchanged · {bytes} bytes · read-only")
+                }
+                (_, Some((time, Outcome::Failed(reason)))) => {
+                    format!("Remote | Check failed {time} · {reason}")
+                }
+                _ if let Some(saved) = poll.and_then(|poll| poll.cached.as_ref()) => {
+                    format!("Remote | Cached copy · saved {saved} · read-only")
+                }
+                _ => match status.phase {
+                    "Connecting" => "Remote | Connecting".into(),
+                    "Downloading" => format!("Remote | {bytes} bytes · read-only"),
+                    phase => format!("Remote | {phase} · {bytes} bytes · read-only"),
+                },
             };
-            if let Some(detail) = &status.detail {
+            if last.is_none()
+                && let Some(detail) = &status.detail
+            {
                 self.screen.message.push_str(&format!(" | {detail}"));
             }
         } else if let Some(status) = &self.screen.stream {
@@ -640,6 +699,7 @@ mod tests {
             url: Url::parse(&server.url("127.0.0.1", target)).unwrap(),
             policy: policy.clone(),
             env_proxy: false,
+            validators: Default::default(),
         };
         let mut owner = super::super::tests::coordinator(OpenOptions::default());
         let wait = |owner: &mut Coordinator, tab| {
@@ -729,6 +789,7 @@ mod tests {
                 ..Policy::default()
             }),
             env_proxy: false,
+            validators: Default::default(),
         };
         owner
             .add_stream(Source::Remote(Box::new(request)), true)

@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod clipboard;
+pub(crate) mod polling;
 mod recovery;
 mod refresh;
 use refresh::{Monitor, Watch};
@@ -261,6 +262,10 @@ pub(crate) enum Action {
     /// Open a read-only remote tab; the request carries the policy in force.
     OpenUrl(Box<crate::remote::Request>),
     ToggleFollow(TabId),
+    /// Flip a remote tab's Poll toggle.
+    TogglePoll(TabId),
+    /// Check a remote tab now.
+    RefreshRemote(TabId),
     RetryFinish(TabId),
     ExportRetained(TabId, PathBuf),
     New,
@@ -277,7 +282,8 @@ pub(crate) enum Action {
     RetryHighlighting(TabId),
     SyntaxTheme(Arc<str>),
     ReloadHighlighting,
-    ApplySettings(crate::settings::Values, u64),
+    /// Settings values, the Remote policy built from the same revision, and its generation.
+    ApplySettings(crate::settings::Values, Arc<crate::remote::Policy>, u64),
     RecoveryPage {
         generation: u64,
         cursor: Option<(u64, crate::recovery::Id)>,
@@ -1022,6 +1028,8 @@ struct Coordinator {
     settings_generation: u64,
     default_line_ending: document::Newline,
     clipboard_settings: crate::settings::Values,
+    /// Remote settings in force for checks of remote tabs.
+    remote: polling::RemoteSettings,
     export: Option<streams::Export>,
 }
 /// Text or staged bytes to insert in one replacement.
@@ -1095,6 +1103,7 @@ impl Coordinator {
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
             clipboard_settings: crate::settings::Values::default(),
+            remote: polling::RemoteSettings::default(),
             export: None,
         }
     }
@@ -1471,6 +1480,7 @@ impl Coordinator {
                 | self.receive()?
                 | self.poll_shared()?
                 | self.poll_streams()?
+                | self.poll_remote()?
                 | self.poll_export()?
                 | self.poll_opens()?
                 | self.poll_retention()?
@@ -1746,8 +1756,13 @@ impl Coordinator {
     }
 
     fn dispatch(&mut self, action: Action) -> Result<(), Error> {
-        if let Action::ApplySettings(values, generation) = action {
+        if let Action::ApplySettings(values, policy, generation) = action {
             self.settings_generation = generation;
+            self.apply_remote_settings(polling::RemoteSettings {
+                policy,
+                poll: values.flag(crate::settings::Flag::PollEnabled),
+                delay: values.poll_delay(),
+            });
             self.default_line_ending = values.default_line_ending();
             self.clipboard_settings = values;
             if let Some(retention) = &mut self.retention {
@@ -1963,6 +1978,8 @@ impl Coordinator {
                 self.add_stream(crate::stream::Source::Remote(request), true)?
             }
             Action::RetryFinish(tab) => self.retry_stream_finish(tab)?,
+            Action::TogglePoll(tab) => self.toggle_poll(tab),
+            Action::RefreshRemote(tab) => self.refresh_remote(tab),
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
             Action::ToggleFollow(tab) => {
                 let active = self.tab.screen.tab == Some(tab);
@@ -2621,13 +2638,19 @@ mod tests {
         worker.add_new().unwrap();
         let mut settings = crate::settings::Values::default();
         settings.default_line_ending = Some(document::Newline::CrLf);
-        worker.action(Action::ApplySettings(settings, 1)).unwrap();
+        worker
+            .action(Action::ApplySettings(settings, Default::default(), 1))
+            .unwrap();
         worker.action(Action::Command(Command::Paste)).unwrap();
         assert_eq!(contents(&mut worker), "one\r\ntwo\r\nthree\r\nfour");
         worker.action(Action::Command(Command::Undo)).unwrap();
         assert_eq!(contents(&mut worker), "");
         worker
-            .action(Action::ApplySettings(crate::settings::Values::default(), 2))
+            .action(Action::ApplySettings(
+                crate::settings::Values::default(),
+                Default::default(),
+                2,
+            ))
             .unwrap();
         worker.action(Action::Command(Command::Paste)).unwrap();
         assert_eq!(contents(&mut worker), "one\ntwo\nthree\nfour");
@@ -3547,7 +3570,9 @@ mod tests {
         assert_eq!(worker.tab.undo_views.len(), 1);
         let mut settings = crate::settings::Values::default();
         settings.set(crate::settings::Scalar::Timeout, Some(20));
-        worker.action(Action::ApplySettings(settings, 42)).unwrap();
+        worker
+            .action(Action::ApplySettings(settings, Default::default(), 42))
+            .unwrap();
         assert_eq!(worker.settings_generation, 42);
         assert!(
             worker.tab.pending_edit.is_some(),

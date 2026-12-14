@@ -226,9 +226,12 @@ impl Service {
         }
     }
 
-    /// The terminal owner admits these values ahead of further actions before publishing the map.
-    pub fn ready_values(&self) -> Option<super::Values> {
-        self.ready.as_ref().map(|(_, revision, _)| revision.values)
+    /// The terminal owner admits these values, and the Remote policy of the
+    /// same revision, ahead of further actions before publishing the map.
+    pub fn ready_values(&self) -> Option<(super::Values, crate::remote::Policy)> {
+        self.ready
+            .as_ref()
+            .map(|(_, revision, _)| (revision.values, revision.remote_policy()))
     }
 
     /// Make a successful and ordered revision visible in the terminal owner.
@@ -347,7 +350,7 @@ mod tests {
                 5,
                 "before editor admission"
             );
-            assert_eq!(service.ready_values().unwrap().get(Scalar::Checkpoint), 7);
+            assert_eq!(service.ready_values().unwrap().0.get(Scalar::Checkpoint), 7);
             assert_eq!(service.apply_ready(), Some(Update::ReadApplied));
             assert_eq!(service.applied.values.get(Scalar::Checkpoint), 7);
             assert!(service.user_config);

@@ -21,8 +21,11 @@ fn fetch(url: &str, policy: Policy) -> Result<(Fetched, String), String> {
         url: Url::parse(url)?,
         policy: Arc::new(policy),
         env_proxy: false,
+        validators: Validators::default(),
     };
-    let (fetched, mut body) = open(&request, &|| false)?;
+    let Response::Body(fetched, mut body) = open(&request, &|| false)? else {
+        return Err("unexpected 304".into());
+    };
     let mut text = String::new();
     body.read_to_string(&mut text).map_err(|e| e.to_string())?;
     Ok((fetched, text))
@@ -309,8 +312,56 @@ fn cancellation_stops_before_the_next_hop() {
         url: Url::parse(&server.url("127.0.0.1", "/x")).unwrap(),
         policy: Arc::new(policy(&["127.0.0.1"])),
         env_proxy: false,
+        validators: Validators::default(),
     };
     assert_eq!(open(&request, &|| true).err().as_deref(), Some("cancelled"));
+}
+
+/// A check sends the previous validators; `304` keeps them, a new `200`
+/// returns new ones, and a `304` to a request without validators is an error.
+#[test]
+fn conditional_requests_send_validators_and_accept_not_modified() {
+    let server = test_server::Server::scripted(|seen| {
+        if seen.header("if-none-match") == Some("\"v1\"") {
+            Route::status(&seen.target, 304)
+        } else {
+            let mut route = Route::ok(&seen.target, Some("text/plain"), b"v1 body");
+            route.headers.extend([
+                ("ETag".into(), "\"v1\"".into()),
+                (
+                    "Last-Modified".into(),
+                    "Mon, 14 Dec 2026 10:00:00 GMT".into(),
+                ),
+            ]);
+            route
+        }
+    });
+    let mut request = Request {
+        url: Url::parse(&server.url("127.0.0.1", "/f.txt")).unwrap(),
+        policy: Arc::new(policy(&["127.0.0.1"])),
+        env_proxy: false,
+        validators: Validators::default(),
+    };
+    let Ok(Response::Body(fetched, _)) = open(&request, &|| false) else {
+        panic!("first fetch returns the body");
+    };
+    assert_eq!(fetched.validators.etag.as_deref(), Some("\"v1\""));
+    request.validators = fetched.validators.clone();
+    let Ok(Response::NotModified(unchanged)) = open(&request, &|| false) else {
+        panic!("matching validators return 304");
+    };
+    assert_eq!(unchanged.validators, fetched.validators);
+    let seen = server.requests();
+    assert_eq!(seen[0].header("if-none-match"), None);
+    assert_eq!(seen[1].header("if-none-match"), Some("\"v1\""));
+    assert_eq!(
+        seen[1].header("if-modified-since"),
+        Some("Mon, 14 Dec 2026 10:00:00 GMT")
+    );
+
+    let plain = Server::http(vec![Route::status("/x", 304)]);
+    let error = fetch(&plain.url("127.0.0.1", "/x"), policy(&["127.0.0.1"])).unwrap_err();
+    assert!(error.contains("HTTP 304"), "{error}");
 }
 
 #[test]

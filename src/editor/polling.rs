@@ -1,0 +1,864 @@
+//! Polling and Refresh of remote tabs.
+//!
+//! A remote tab first downloads through its [`LiveTab`] reader. Once that
+//! download stops, the tab may be checked again: on a timer while its Poll
+//! toggle is on, or once when the user asks for Refresh. A check is a
+//! conditional GET ([`stream::Source::Check`]) that reads the whole body into
+//! a fresh capture before anything is shown:
+//!
+//! - `304 Not Modified`, or a body whose keyed digest matches the text shown,
+//!   leaves the tab untouched.
+//! - A changed body replaces the text in one step. The view keeps its top
+//!   line number (clamped), the selection is cleared, and search results for
+//!   the tab are dropped.
+//! - A failure keeps the old text and records why.
+//!
+//! The delay counts from the moment the previous check (or the first
+//! download) finished, so a tab never has more than one request in flight.
+//! A check holds one of the four live-source slots only while it runs; when
+//! none is free the tab waits and shows that it is waiting.
+//!
+//! [`RemoteSettings`] carries the Settings values in force. The Poll
+//! setting is a master switch: turning it off turns Poll off in every tab,
+//! turning it on changes no open tab, and new tabs start with Poll on only
+//! while it is on.
+
+use super::*;
+use crate::remote::{Fetched, Policy, Validators};
+use crate::stream::{self, Phase, Source};
+use std::time::SystemTime;
+
+/// The Remote settings the coordinator applies to every remote tab.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteSettings {
+    /// Checked at the start of every check, like an open.
+    pub policy: Arc<Policy>,
+    /// The Poll remote tabs master switch.
+    pub poll: bool,
+    /// Time from the end of one check to the start of the next.
+    pub delay: Duration,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        let values = crate::settings::Values::default();
+        Self {
+            policy: Arc::new(Policy::default()),
+            poll: values.flag(crate::settings::Flag::PollEnabled),
+            delay: values.poll_delay(),
+        }
+    }
+}
+
+/// What a tab is doing between checks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Activity {
+    /// No check is running or due.
+    #[default]
+    Idle,
+    /// A check is running.
+    Checking,
+    /// A check is due but every live slot is busy.
+    Waiting,
+}
+
+/// How the most recent check ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Outcome {
+    /// The body changed and replaced the text.
+    Updated,
+    /// `304`, or a body identical to the text shown.
+    Unchanged,
+    /// The check failed; the text shown is from an earlier download.
+    Failed(String),
+}
+
+/// Polling state shown in the status bar, the tab controls, and Tab Details.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PollStatus {
+    /// This tab's Poll toggle.
+    pub enabled: bool,
+    pub activity: Activity,
+    /// Local time and outcome of the most recent check.
+    pub last: Option<(String, Outcome)>,
+    /// Local time of the next scheduled check, while one is scheduled.
+    pub next: Option<String>,
+    /// The delay in force, in seconds.
+    pub delay: u64,
+    /// `YYYY-MM-DD HH:MM` the cached copy shown was saved, for a tab
+    /// restored after a restart that has not been refreshed yet.
+    pub cached: Option<String>,
+}
+
+/// A check in flight and what it has published so far.
+struct Check {
+    reader: stream::Reader,
+    snapshot: Option<Snapshot>,
+    fetched: Option<Fetched>,
+    digest: Option<u64>,
+}
+
+/// Coordinator-side polling state of one remote tab.
+pub(super) struct RemotePoll {
+    pub(super) enabled: bool,
+    check: Option<Check>,
+    waiting: bool,
+    /// Refresh asked for one check as soon as possible.
+    requested: bool,
+    /// When the last check, or the first download, finished.
+    finished: Option<Instant>,
+    /// Validators of the text shown.
+    pub(super) validators: Validators,
+    /// Digest of the text shown, when known.
+    pub(super) digest: Option<u64>,
+    /// Use proxy environment variables, as the first request did.
+    env_proxy: bool,
+    last: Option<(String, Outcome)>,
+    cached: Option<String>,
+}
+
+impl RemotePoll {
+    /// State for a tab whose first download is still running.
+    pub(super) fn new(enabled: bool, env_proxy: bool) -> Self {
+        Self {
+            enabled,
+            check: None,
+            waiting: false,
+            requested: false,
+            finished: None,
+            validators: Validators::default(),
+            digest: None,
+            env_proxy,
+            last: None,
+            cached: None,
+        }
+    }
+
+    /// State for a tab restored from its cached copy, ready for Refresh.
+    pub(super) fn restored(saved: String, validators: Validators, digest: Option<u64>) -> Self {
+        Self {
+            finished: Some(Instant::now()),
+            validators,
+            digest,
+            cached: Some(saved),
+            ..Self::new(false, true)
+        }
+    }
+
+    /// Whether a check is running or waiting for a slot.
+    fn busy(&self) -> bool {
+        self.check.is_some() || self.waiting
+    }
+
+    /// When the next timed check is due, if one is scheduled.
+    fn due(&self, settings: &RemoteSettings) -> Option<Instant> {
+        if !(self.enabled && settings.poll) || self.check.is_some() {
+            return None;
+        }
+        self.finished.map(|finished| finished + settings.delay)
+    }
+
+    /// The first download stopped: start timing the next check from now.
+    pub(super) fn first_download_ended(&mut self, digest: Option<u64>) {
+        self.finished = Some(Instant::now());
+        self.digest = digest;
+    }
+
+    fn status(&self, settings: &RemoteSettings, now: Instant) -> PollStatus {
+        let next = self.due(settings).map(|due| {
+            crate::clock::time_of_day(SystemTime::now() + due.saturating_duration_since(now))
+        });
+        PollStatus {
+            enabled: self.enabled,
+            activity: if self.check.is_some() {
+                Activity::Checking
+            } else if self.waiting {
+                Activity::Waiting
+            } else {
+                Activity::Idle
+            },
+            last: self.last.clone(),
+            next,
+            delay: settings.delay.as_secs(),
+            cached: self.cached.clone(),
+        }
+    }
+}
+
+impl Coordinator {
+    /// Apply new Remote settings to every remote tab.
+    ///
+    /// Turning the master switch off turns Poll off in every tab; a delay
+    /// change reschedules pending checks from their last finish time.
+    pub(super) fn apply_remote_settings(&mut self, settings: RemoteSettings) {
+        let switched_off = self.remote.poll && !settings.poll;
+        self.remote = settings;
+        for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
+            if let Some(poll) = self.remote_poll_mut(id) {
+                if switched_off {
+                    poll.enabled = false;
+                    poll.waiting &= poll.requested;
+                }
+                self.publish_poll(id);
+            }
+        }
+    }
+
+    fn remote_poll_mut(&mut self, id: TabId) -> Option<&mut RemotePoll> {
+        self.state_mut(id)?.live.as_mut()?.poll.as_deref_mut()
+    }
+
+    /// Copy one tab's polling state to its screen status and status text.
+    pub(super) fn publish_poll(&mut self, id: TabId) {
+        let settings = self.remote.clone();
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        let Some(poll) = state.live.as_ref().and_then(|live| live.poll.as_deref()) else {
+            return;
+        };
+        let status = poll.status(&settings, Instant::now());
+        if let Some(stream) = &mut state.screen.stream {
+            stream.poll = Some(status);
+        }
+        state.describe_stream();
+    }
+
+    /// Flip one tab's Poll toggle. Refused while the master switch is off.
+    pub(super) fn toggle_poll(&mut self, id: TabId) {
+        let master = self.remote.poll;
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return;
+        };
+        if !master && !poll.enabled {
+            if let Some(state) = self.state_mut(id) {
+                state.screen.message = POLL_OFF.into();
+            }
+            return;
+        }
+        poll.enabled = !poll.enabled;
+        if !poll.enabled && !poll.requested {
+            poll.waiting = false;
+        }
+        self.publish_poll(id);
+    }
+
+    /// Ask for one check now. Ignored while a check runs or waits.
+    pub(super) fn refresh_remote(&mut self, id: TabId) {
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return;
+        };
+        if poll.busy() || poll.finished.is_none() {
+            if let Some(state) = self.state_mut(id) {
+                state.screen.message = CHECK_RUNNING.into();
+            }
+            return;
+        }
+        poll.requested = true;
+        self.publish_poll(id);
+    }
+
+    /// Start due checks and apply finished ones. Returns whether anything changed.
+    pub(super) fn poll_remote(&mut self) -> Result<bool, Error> {
+        let mut changed = false;
+        let now = Instant::now();
+        for index in 0..self.tabs.len() {
+            let id = self.tabs[index].id;
+            if self.remote_poll_mut(id).is_none() {
+                continue;
+            }
+            // A search holding this tab's text sees no replacement until it ends.
+            if !self.search.holds_stream(id) {
+                changed |= self.receive_check(id)?;
+            }
+            changed |= self.start_due_check(id, now);
+        }
+        Ok(changed)
+    }
+
+    /// Start the tab's check if one is due and a live slot is free.
+    fn start_due_check(&mut self, id: TabId, now: Instant) -> bool {
+        let settings = self.remote.clone();
+        let url = self
+            .state(id)
+            .and_then(|state| state.screen.stream.as_ref())
+            .and_then(|stream| stream.remote.as_ref())
+            .map(|remote| remote.requested.clone());
+        let captures = self.service.captures();
+        let slots = self.reader_slots.clone();
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return false;
+        };
+        let due = poll.check.is_none()
+            && poll.finished.is_some()
+            && (poll.requested || poll.due(&settings).is_some_and(|due| now >= due));
+        if !due {
+            return false;
+        }
+        let Some(url) = url else {
+            return false;
+        };
+        let request = crate::remote::Request {
+            url,
+            policy: settings.policy.clone(),
+            env_proxy: poll.env_proxy,
+            validators: poll.validators.clone(),
+        };
+        let was_waiting = poll.waiting;
+        match stream::Reader::spawn(Source::Check(Box::new(request)), captures, &slots) {
+            Ok(reader) => {
+                poll.check = Some(Check {
+                    reader,
+                    snapshot: None,
+                    fetched: None,
+                    digest: None,
+                });
+                poll.waiting = false;
+                poll.requested = false;
+            }
+            Err(Error::ResourceLimit(_)) => {
+                poll.waiting = true;
+                if was_waiting {
+                    return false;
+                }
+            }
+            Err(error) => {
+                poll.requested = false;
+                poll.waiting = false;
+                poll.finished = Some(Instant::now());
+                poll.last = Some((clock_now(), Outcome::Failed(error.to_string())));
+            }
+        }
+        self.publish_poll(id);
+        true
+    }
+
+    /// Collect what the tab's running check published; apply it once it ends.
+    fn receive_check(&mut self, id: TabId) -> Result<bool, Error> {
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return Ok(false);
+        };
+        let Some(check) = &mut poll.check else {
+            return Ok(false);
+        };
+        let update = check.reader.latest();
+        if let Some(snapshot) = update.snapshot {
+            check.snapshot = Some(snapshot);
+        }
+        if let Some(fetched) = update.remote {
+            check.fetched = Some(fetched);
+        }
+        if update.digest.is_some() {
+            check.digest = update.digest;
+        }
+        let Some(phase) = update.phase else {
+            return Ok(false);
+        };
+        let outcome = match phase {
+            Phase::Downloaded => None,
+            Phase::Unchanged => Some(Outcome::Unchanged),
+            Phase::CheckFailed(reason) | Phase::Failed(reason) | Phase::OpenFailed(reason) => {
+                Some(Outcome::Failed(reason))
+            }
+            // A check publishes no progress; anything else is not terminal.
+            _ => return Ok(false),
+        };
+        let check = poll.check.take().expect("check in flight");
+        poll.finished = Some(Instant::now());
+        poll.cached = None;
+        let outcome = match outcome {
+            Some(Outcome::Unchanged) => {
+                if let Some(fetched) = check.fetched {
+                    poll.validators = fetched.validators;
+                }
+                Outcome::Unchanged
+            }
+            Some(failed) => failed,
+            None => {
+                let Some(snapshot) = check.snapshot else {
+                    return Err(Error::CorruptStorage);
+                };
+                let fetched = check.fetched;
+                if let Some(fetched) = &fetched {
+                    poll.validators = fetched.validators.clone();
+                }
+                let shown = self
+                    .state(id)
+                    .and_then(|state| state.live.as_ref())
+                    .and_then(|live| live.snapshot.as_ref())
+                    .map(Snapshot::len);
+                let poll = self.remote_poll_mut(id).expect("polled tab");
+                let same = check.digest.is_some()
+                    && check.digest == poll.digest
+                    && shown == Some(snapshot.len());
+                poll.digest = check.digest;
+                if let Some(fetched) = fetched {
+                    self.set_fetched(id, fetched);
+                }
+                if same {
+                    Outcome::Unchanged
+                } else {
+                    self.replace_extent(id, snapshot)?;
+                    Outcome::Updated
+                }
+            }
+        };
+        if let Some(poll) = self.remote_poll_mut(id) {
+            poll.last = Some((clock_now(), outcome));
+        }
+        self.publish_poll(id);
+        if self.tab.screen.tab == Some(id) && self.tab.screen.document.is_some() {
+            self.layout(false)?;
+        }
+        Ok(true)
+    }
+
+    /// Show a check's response details and re-detect the language.
+    fn set_fetched(&mut self, id: TabId, fetched: Fetched) {
+        let config = self.syntax.config();
+        if let Some(state) = self.state_mut(id) {
+            if let Some(remote) = state
+                .screen
+                .stream
+                .as_mut()
+                .and_then(|stream| stream.remote.as_mut())
+            {
+                Arc::make_mut(remote).fetched = Some(fetched);
+            }
+            state.resolve_syntax(&config);
+        }
+    }
+
+    /// Replace a remote tab's text with a completed check's snapshot.
+    ///
+    /// The view keeps its top line number, clamped to the new text, with the
+    /// caret at the start of that line and no selection.
+    fn replace_extent(&mut self, id: TabId, snapshot: Snapshot) -> Result<(), Error> {
+        let active = self.tab.screen.tab == Some(id);
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
+        let live = state.live.as_mut().ok_or(Error::Closed)?;
+        let len = snapshot.len();
+        let lines = snapshot.line_count();
+        let top = state.top.min(lines.saturating_sub(1));
+        let caret = Text::new(&snapshot, &Cancellation::default())
+            .line_bounds(top)
+            .map_or(0, |(start, _)| start);
+        live.syntax_due = Instant::now();
+        live.parked_checkpoints = Checkpoints::default();
+        if let Some(status) = &mut state.screen.stream {
+            status.retained = len + u64::from(snapshot.format().bom) * 3;
+            status.unseen = false;
+        }
+        state.top = top;
+        state.preferred = None;
+        state.screen.position.move_to(caret, false);
+        state.screen.document = Some(snapshot.document());
+        state.screen.loading = false;
+        state.screen.view = None;
+        state.screen.syntax_projection = None;
+        state.info = Some(DocumentInfo {
+            revision: snapshot.revision(),
+            dirty: false,
+            len,
+            lines,
+            path: state.screen.path.clone(),
+            content_id: 0,
+            history: 0,
+            history_begin: 0,
+            compaction_pending: false,
+            file_observation: None,
+        });
+        live.snapshot = Some(snapshot);
+        if !active {
+            state.parked_cursor = live.parked_cursor(caret);
+        } else {
+            self.cache = Checkpoints::default();
+        }
+        // Results and highlights for the old text no longer apply.
+        self.search.stream_promoted(id);
+        Ok(())
+    }
+}
+
+/// Shown when a tab's Poll is turned on while the master switch is off.
+pub(crate) const POLL_OFF: &str = "Polling is off (Settings > Remote)";
+/// Shown when Refresh is asked for while a check is running or waiting.
+pub(crate) const CHECK_RUNNING: &str = "Check already running";
+
+fn clock_now() -> String {
+    crate::clock::time_of_day(SystemTime::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{
+        Request, Url,
+        test_server::{Route, Seen, Server},
+    };
+    use std::sync::atomic::AtomicU64;
+
+    /// A server whose `/feed.txt` returns `version N` with ETag `"N"` and
+    /// answers `304` to a matching `If-None-Match`.
+    fn versioned() -> (Server, Arc<AtomicU64>) {
+        let version = Arc::new(AtomicU64::new(1));
+        let current = version.clone();
+        let server = Server::scripted(move |seen: &Seen| {
+            let version = current.load(Ordering::Acquire);
+            let tag = format!("\"{version}\"");
+            if seen.header("if-none-match") == Some(tag.as_str()) {
+                return Route::status(&seen.target, 304);
+            }
+            let mut route = Route::ok(
+                &seen.target,
+                Some("text/plain"),
+                format!("line one\nversion {version}\n").as_bytes(),
+            );
+            route.headers.push(("ETag".into(), tag));
+            route
+        });
+        (server, version)
+    }
+
+    fn policy() -> Arc<Policy> {
+        Arc::new(Policy {
+            enabled: true,
+            http: true,
+            https: true,
+            follow_redirects: true,
+            max_redirects: 5,
+            domains: vec!["127.0.0.1".into()],
+            ..Policy::default()
+        })
+    }
+
+    /// A coordinator polling every `delay`, with one remote tab of `target`.
+    fn open(server: &Server, target: &str, poll: bool, delay: Duration) -> (Coordinator, TabId) {
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        owner.apply_remote_settings(RemoteSettings {
+            policy: policy(),
+            poll,
+            delay,
+        });
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", target)).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        wait(&mut owner, "first download", |owner| {
+            status(owner, tab).is_some_and(|status| status.stopped)
+        });
+        (owner, tab)
+    }
+
+    fn status(owner: &Coordinator, tab: TabId) -> Option<StreamStatus> {
+        owner.state(tab)?.screen.stream.clone()
+    }
+
+    fn poll_status(owner: &Coordinator, tab: TabId) -> PollStatus {
+        status(owner, tab).unwrap().poll.unwrap()
+    }
+
+    fn text(owner: &Coordinator, tab: TabId) -> String {
+        let snapshot = owner
+            .state(tab)
+            .and_then(|state| state.live.as_ref())
+            .and_then(|live| live.snapshot.as_ref())
+            .unwrap();
+        snapshot
+            .read_window(document::ByteOffset(0), snapshot.len() as usize)
+            .unwrap()
+            .text()
+            .to_owned()
+    }
+
+    fn document(owner: &Coordinator, tab: TabId) -> DocumentId {
+        owner.state(tab).unwrap().screen.document.unwrap()
+    }
+
+    /// Drive the coordinator's background polling until `done` holds.
+    fn wait(owner: &mut Coordinator, what: &str, done: impl Fn(&Coordinator) -> bool) {
+        let end = crate::test_support::deadline();
+        while !done(owner) {
+            owner.poll_streams().unwrap();
+            owner.poll_remote().unwrap();
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn last_outcome(owner: &Coordinator, tab: TabId) -> Option<Outcome> {
+        poll_status(owner, tab).last.map(|(_, outcome)| outcome)
+    }
+
+    /// A changed body replaces the text; `304` and an identical body keep it.
+    #[test]
+    fn checks_replace_changed_text_and_keep_unchanged_text() {
+        let (server, version) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(20));
+        assert_eq!(text(&owner, tab), "line one\nversion 1\n");
+        assert!(
+            poll_status(&owner, tab).enabled,
+            "new tabs follow the master switch"
+        );
+        let first = document(&owner, tab);
+        owner.tab.screen.position.move_to(3, true);
+        owner.tab.top = 1;
+
+        wait(&mut owner, "a 304", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Unchanged)
+        });
+        assert_eq!(document(&owner, tab), first, "304 keeps the text");
+        assert!(owner.tab.screen.message.starts_with("Remote | Checked "));
+        assert!(
+            owner
+                .tab
+                .screen
+                .message
+                .ends_with(" · unchanged · 19 bytes · read-only")
+        );
+
+        version.store(22, Ordering::Release);
+        wait(&mut owner, "an update", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Updated)
+        });
+        assert_eq!(text(&owner, tab), "line one\nversion 22\n");
+        assert_ne!(document(&owner, tab), first);
+        let position = owner.tab.screen.position;
+        assert_eq!(
+            position.selection(),
+            9..9,
+            "selection cleared at the kept top line"
+        );
+        assert_eq!(owner.tab.top, 1);
+        assert!(
+            owner.tab.screen.message.starts_with("Remote | Updated "),
+            "{}",
+            owner.tab.screen.message
+        );
+        assert_eq!(status(&owner, tab).unwrap().retained, 20);
+        let requests = server.requests();
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|seen| seen.header("if-none-match").is_some())
+        );
+    }
+
+    /// Without validators, an identical body is detected by its digest.
+    #[test]
+    fn identical_body_without_validators_is_unchanged() {
+        let server = Server::http(vec![Route::ok("/same.txt", None, b"same\n")]);
+        let (mut owner, tab) = open(&server, "/same.txt", true, Duration::from_millis(10));
+        let first = document(&owner, tab);
+        wait(&mut owner, "two checks", |_| server.requests().len() >= 3);
+        wait(&mut owner, "the check to finish", |owner| {
+            poll_status(owner, tab).activity == Activity::Idle
+        });
+        assert_eq!(last_outcome(&owner, tab), Some(Outcome::Unchanged));
+        assert_eq!(document(&owner, tab), first);
+    }
+
+    /// A failed or truncated check keeps the text, and polling continues.
+    #[test]
+    fn failed_checks_keep_text_and_polling_continues() {
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = count.clone();
+        let server =
+            Server::scripted(
+                move |request: &Seen| match seen.fetch_add(1, Ordering::AcqRel) {
+                    0 => Route::ok(&request.target, None, b"good\n"),
+                    1 => Route::status(&request.target, 503),
+                    2 => Route {
+                        declared: Some(100),
+                        ..Route::ok(&request.target, None, b"partial")
+                    },
+                    _ => Route::ok(&request.target, None, b"fresh\n"),
+                },
+            );
+        let (mut owner, tab) = open(&server, "/f", true, Duration::from_millis(10));
+        wait(
+            &mut owner,
+            "a 503",
+            |owner| matches!(last_outcome(owner, tab), Some(Outcome::Failed(reason)) if reason.contains("503")),
+        );
+        assert_eq!(text(&owner, tab), "good\n");
+        assert!(
+            owner
+                .tab
+                .screen
+                .message
+                .starts_with("Remote | Check failed "),
+            "{}",
+            owner.tab.screen.message
+        );
+        wait(&mut owner, "a truncated body", |_| {
+            count.load(Ordering::Acquire) >= 3
+        });
+        wait(&mut owner, "the truncated check to end", |owner| {
+            poll_status(owner, tab).activity == Activity::Idle && count.load(Ordering::Acquire) == 3
+        });
+        assert!(matches!(
+            last_outcome(&owner, tab),
+            Some(Outcome::Failed(_))
+        ));
+        assert_eq!(
+            text(&owner, tab),
+            "good\n",
+            "a partial body never replaces text"
+        );
+        wait(&mut owner, "recovery", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Updated)
+        });
+        assert_eq!(text(&owner, tab), "fresh\n");
+    }
+
+    /// Checks never overlap, and each starts at least one delay after the
+    /// previous one finished.
+    #[test]
+    fn checks_are_serial_and_spaced_by_the_delay() {
+        use std::sync::atomic::AtomicUsize;
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (inside, peak) = (active.clone(), most.clone());
+        let server = Server::scripted(move |seen: &Seen| {
+            let now = inside.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(now, Ordering::AcqRel);
+            thread::sleep(Duration::from_millis(60));
+            inside.fetch_sub(1, Ordering::AcqRel);
+            Route::ok(&seen.target, None, b"slow\n")
+        });
+        let delay = Duration::from_millis(40);
+        let (mut owner, _tab) = open(&server, "/slow", true, delay);
+        wait(&mut owner, "four checks", |_| server.requests().len() >= 5);
+        assert_eq!(most.load(Ordering::Acquire), 1, "requests overlapped");
+        let arrivals: Vec<_> = server.requests().iter().map(|seen| seen.at).collect();
+        for pair in arrivals.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= delay + Duration::from_millis(60),
+                "a check started {gap:?} after the previous one"
+            );
+        }
+    }
+
+    /// The master switch turns every tab off; turning it on changes no tab;
+    /// a tab's toggle refuses while it is off.
+    #[test]
+    fn master_switch_turns_tabs_off_and_tabs_opt_back_in() {
+        let (server, _) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_secs(3600));
+        assert!(poll_status(&owner, tab).enabled);
+        assert!(poll_status(&owner, tab).next.is_some());
+        let settings = |poll| RemoteSettings {
+            policy: policy(),
+            poll,
+            delay: Duration::from_secs(3600),
+        };
+        owner.apply_remote_settings(settings(false));
+        assert!(!poll_status(&owner, tab).enabled);
+        assert_eq!(poll_status(&owner, tab).next, None);
+        owner.toggle_poll(tab);
+        assert!(!poll_status(&owner, tab).enabled);
+        assert_eq!(owner.tab.screen.message, POLL_OFF);
+        owner.apply_remote_settings(settings(true));
+        assert!(
+            !poll_status(&owner, tab).enabled,
+            "turning it on changes no tab"
+        );
+        owner.toggle_poll(tab);
+        assert!(poll_status(&owner, tab).enabled);
+        owner.toggle_poll(tab);
+        assert!(!poll_status(&owner, tab).enabled);
+    }
+
+    /// Refresh checks once with Poll off and is refused while a check runs.
+    #[test]
+    fn refresh_checks_once_and_refuses_while_running() {
+        let (server, version) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", false, Duration::from_millis(10));
+        assert!(!poll_status(&owner, tab).enabled);
+        thread::sleep(Duration::from_millis(30));
+        owner.poll_remote().unwrap();
+        assert_eq!(server.requests().len(), 1, "Poll off makes no timed checks");
+        version.store(2, Ordering::Release);
+        owner.refresh_remote(tab);
+        owner.poll_remote().unwrap();
+        assert_eq!(poll_status(&owner, tab).activity, Activity::Checking);
+        owner.refresh_remote(tab);
+        assert_eq!(owner.tab.screen.message, CHECK_RUNNING);
+        wait(&mut owner, "the refresh", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Updated)
+        });
+        thread::sleep(Duration::from_millis(30));
+        owner.poll_remote().unwrap();
+        assert_eq!(server.requests().len(), 2, "one Refresh makes one request");
+    }
+
+    /// A due check waits for a free live slot, shows it, and runs once one frees.
+    #[test]
+    fn due_check_waits_for_a_free_live_slot() {
+        let (server, _) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", false, Duration::from_secs(3600));
+        owner.reader_slots.store(4, Ordering::Release);
+        owner.refresh_remote(tab);
+        owner.poll_remote().unwrap();
+        assert_eq!(poll_status(&owner, tab).activity, Activity::Waiting);
+        assert_eq!(
+            owner.tab.screen.message,
+            "Remote | Waiting for a free live slot"
+        );
+        owner.refresh_remote(tab);
+        assert_eq!(owner.tab.screen.message, CHECK_RUNNING);
+        assert_eq!(server.requests().len(), 1);
+        owner.reader_slots.store(3, Ordering::Release);
+        wait(&mut owner, "the waiting check", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Unchanged)
+        });
+        assert_eq!(owner.reader_slots.load(Ordering::Acquire), 3);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    /// A delay change applies to open tabs from their last finish time.
+    #[test]
+    fn delay_change_reschedules_open_tabs() {
+        let (server, _) = versioned();
+        let (mut owner, _tab) = open(&server, "/feed.txt", true, Duration::from_secs(3600));
+        thread::sleep(Duration::from_millis(20));
+        owner.poll_remote().unwrap();
+        assert_eq!(server.requests().len(), 1);
+        owner.apply_remote_settings(RemoteSettings {
+            policy: policy(),
+            poll: true,
+            delay: Duration::from_millis(10),
+        });
+        wait(&mut owner, "a check at the new delay", |_| {
+            server.requests().len() >= 2
+        });
+    }
+
+    /// Closing a tab cancels its timer and any waiting check.
+    #[test]
+    fn closing_a_tab_stops_its_checks() {
+        let (server, _) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(30));
+        owner.reader_slots.store(4, Ordering::Release);
+        owner.refresh_remote(tab);
+        owner.poll_remote().unwrap();
+        owner.retire_shared_tab(tab).unwrap();
+        owner.remove_tab(tab).unwrap();
+        owner.reader_slots.store(0, Ordering::Release);
+        let end = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < end {
+            owner.poll_streams().unwrap();
+            owner.poll_remote().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.requests().len(), 1);
+    }
+}

@@ -327,8 +327,7 @@ pub(crate) struct Policy {
 
 impl Policy {
     /// Message shown when the feature is off.
-    pub(crate) const DISABLED: &'static str =
-        "Remote file opening is disabled (Settings > Remote Files)";
+    pub(crate) const DISABLED: &'static str = "Remote file opening is disabled (Settings > Remote)";
 
     fn allows_scheme(&self, scheme: Scheme) -> bool {
         match scheme {
@@ -348,13 +347,13 @@ impl Policy {
         }
         if !self.allows_scheme(url.scheme) {
             return Err(format!(
-                "{} is turned off in Settings > Remote Files",
+                "{} is turned off in Settings > Remote > HTTP",
                 url.scheme.id().to_ascii_uppercase()
             ));
         }
         if !self.allows_host(&url.host) {
             return Err(format!(
-                "{} is not in Allowed domains (Settings > Remote Files)",
+                "{} is not in Allowed domains (Settings > Remote > HTTP)",
                 url.host
             ));
         }
@@ -382,6 +381,23 @@ impl Policy {
     }
 }
 
+/// Cache validators from a previous `200 OK`, sent so an unchanged
+/// resource can answer `304 Not Modified` without a body.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Validators {
+    /// The `ETag` header, sent back as `If-None-Match`.
+    pub etag: Option<String>,
+    /// The `Last-Modified` header, sent back as `If-Modified-Since`.
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    /// Whether there is anything to send.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+}
+
 /// Everything needed to start one fetch on a background thread.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Request {
@@ -389,6 +405,9 @@ pub(crate) struct Request {
     pub policy: Arc<Policy>,
     /// Use `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`. Tests turn this off.
     pub env_proxy: bool,
+    /// Validators of the copy already shown; a check sends them so the
+    /// server may answer `304 Not Modified`. Empty for a first open.
+    pub validators: Validators,
 }
 
 impl Request {
@@ -398,6 +417,7 @@ impl Request {
             url,
             policy,
             env_proxy: true,
+            validators: Validators::default(),
         }
     }
 }
@@ -419,6 +439,8 @@ pub(crate) struct Fetched {
     pub hops: Vec<Hop>,
     pub status: u16,
     pub content_type: Option<String>,
+    /// Validators of this response, for the next check.
+    pub validators: Validators,
 }
 
 impl Fetched {
@@ -433,6 +455,14 @@ impl Fetched {
 
 /// The response body as a blocking reader.
 pub(crate) type Body = Box<dyn Read + Send>;
+
+/// What a fetch returned.
+pub(crate) enum Response {
+    /// `200 OK`, with the body still to read.
+    Body(Fetched, Body),
+    /// `304 Not Modified` to a request that sent validators: keep the copy shown.
+    NotModified(Fetched),
+}
 
 fn agent(env_proxy: bool) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -472,12 +502,11 @@ fn describe(error: ureq::Error) -> String {
 /// Fetch `request`, checking every redirect hop, and return the body reader.
 ///
 /// Blocks for at most the connect and response timeouts per hop, and stops
-/// between hops once `cancelled` returns true. Only a `200 OK` response
-/// opens; any other final status is an error.
-pub(crate) fn open(
-    request: &Request,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(Fetched, Body), String> {
+/// between hops once `cancelled` returns true. A `200 OK` returns its body.
+/// When the request carries validators, they are sent on every hop and a
+/// final `304 Not Modified` returns [`Response::NotModified`]. Any other
+/// final status is an error.
+pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Response, String> {
     let policy = &request.policy;
     policy.check_start(&request.url)?;
     let agent = agent(request.env_proxy);
@@ -488,11 +517,44 @@ pub(crate) fn open(
         if cancelled() {
             return Err("cancelled".into());
         }
-        let response = agent
-            .get(url.to_string())
+        let mut call = agent.get(url.to_string());
+        if let Some(etag) = &request.validators.etag {
+            call = call.header(ureq::http::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(modified) = &request.validators.last_modified {
+            call = call.header(ureq::http::header::IF_MODIFIED_SINCE, modified);
+        }
+        let response = call
             .call()
             .map_err(|error| format!("{url}: {}", describe(error)))?;
         let status = response.status();
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty() && value.len() <= 1024)
+                .map(str::to_owned)
+        };
+        let validators = Validators {
+            etag: header(ureq::http::header::ETAG),
+            last_modified: header(ureq::http::header::LAST_MODIFIED),
+        };
+        if status == ureq::http::StatusCode::NOT_MODIFIED && !request.validators.is_empty() {
+            return Ok(Response::NotModified(Fetched {
+                final_url: url,
+                hops,
+                status: status.as_u16(),
+                content_type: None,
+                // A 304 may omit validators; keep the ones that matched.
+                validators: Validators {
+                    etag: validators.etag.or_else(|| request.validators.etag.clone()),
+                    last_modified: validators
+                        .last_modified
+                        .or_else(|| request.validators.last_modified.clone()),
+                },
+            }));
+        }
         if status.is_redirection() && status.as_u16() != 304 {
             let location = response
                 .headers()
@@ -549,12 +611,13 @@ pub(crate) fn open(
             .mime_type()
             .map(|mime| mime.to_ascii_lowercase());
         let body: Body = Box::new(response.into_body().into_reader());
-        return Ok((
+        return Ok(Response::Body(
             Fetched {
                 final_url: url,
                 hops,
                 status: status.as_u16(),
                 content_type,
+                validators,
             },
             body,
         ));

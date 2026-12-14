@@ -1127,7 +1127,7 @@ mod tests {
         let mut settings = crate::settings::Values::default();
         settings.set(crate::settings::Scalar::RemoteCopyLimit, Some(8));
         settings.remote_copy_unit = Some(crate::settings::ClipboardUnit::Kb);
-        assert!(editor.submit(Action::ApplySettings(settings, 1)));
+        assert!(editor.submit(Action::ApplySettings(settings, Default::default(), 1)));
         assert!(editor.submit(Action::Insert("n".repeat(8193))));
         assert!(editor.submit(Action::Command(Command::SelectAll)));
         assert!(editor.submit(Action::Clipboard {

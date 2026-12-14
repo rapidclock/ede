@@ -2,7 +2,9 @@
 //!
 //! Each [`Route`] answers one exact request target (path and query) with a
 //! fixed status, headers, and body. Unknown targets get `404`. Every response
-//! closes its connection. [`Server::https`] wraps the same server in TLS with
+//! closes its connection. [`Server::scripted`] instead asks a handler for each
+//! response, so a test can change content between checks or answer
+//! conditional requests; every server logs the requests it receives. [`Server::https`] wraps the same server in TLS with
 //! a self-signed certificate for `localhost`/`127.0.0.1`, which the system
 //! trust store must reject.
 
@@ -10,11 +12,35 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
+
+/// One request as the server received it.
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    pub target: String,
+    /// Header names are lower-case.
+    pub headers: Vec<(String, String)>,
+    /// When the request line arrived.
+    pub at: Instant,
+}
+
+impl Seen {
+    /// The value of a header, by lower-case name.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Chooses the response to one request.
+pub(crate) type Handler = Arc<dyn Fn(&Seen) -> Route + Send + Sync>;
 
 /// One scripted response.
 #[derive(Clone)]
@@ -23,6 +49,8 @@ pub(crate) struct Route {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// A `Content-Length` larger than the body, to cut a download short.
+    pub declared: Option<usize>,
 }
 
 impl Route {
@@ -35,6 +63,7 @@ impl Route {
                 .map(|kind| vec![("Content-Type".into(), kind.into())])
                 .unwrap_or_default(),
             body: body.to_vec(),
+            declared: None,
         }
     }
 
@@ -45,6 +74,7 @@ impl Route {
             status,
             headers: vec![("Location".into(), location.into())],
             body: Vec::new(),
+            declared: None,
         }
     }
 
@@ -55,6 +85,7 @@ impl Route {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            declared: None,
         }
     }
 }
@@ -65,12 +96,23 @@ pub(crate) struct Server {
     tls: bool,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    log: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl Server {
     /// Serve plain HTTP on an ephemeral loopback port.
     pub(crate) fn http(routes: Vec<Route>) -> Self {
-        Self::start(routes, None)
+        Self::start(fixed(routes), None)
+    }
+
+    /// Serve plain HTTP, asking `handler` for every response.
+    pub(crate) fn scripted(handler: impl Fn(&Seen) -> Route + Send + Sync + 'static) -> Self {
+        Self::start(Arc::new(handler), None)
+    }
+
+    /// Every request received so far, in arrival order.
+    pub(crate) fn requests(&self) -> Vec<Seen> {
+        self.log.lock().unwrap().clone()
     }
 
     /// Serve HTTPS with the bundled self-signed test certificate.
@@ -91,33 +133,36 @@ impl Server {
             )),
         )
         .unwrap();
-        Self::start(routes, Some(Arc::new(config)))
+        Self::start(fixed(routes), Some(Arc::new(config)))
     }
 
-    fn start(routes: Vec<Route>, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
+    fn start(handler: Handler, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let secure = tls.is_some();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let requests = log.clone();
         let worker = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let routes = routes.clone();
+                let handler = handler.clone();
                 let tls = tls.clone();
+                let log = requests.clone();
                 thread::spawn(move || {
                     if let Some(config) = tls {
                         let Ok(connection) = rustls::ServerConnection::new(config) else {
                             return;
                         };
                         let mut stream = rustls::StreamOwned::new(connection, stream);
-                        let _ = serve(&mut stream, &routes);
+                        let _ = serve(&mut stream, &handler, &log);
                     } else {
                         let mut stream = stream;
-                        let _ = serve(&mut stream, &routes);
+                        let _ = serve(&mut stream, &handler, &log);
                     }
                 });
             }
@@ -127,6 +172,7 @@ impl Server {
             tls: secure,
             stop,
             worker: Some(worker),
+            log,
         }
     }
 
@@ -147,26 +193,47 @@ impl Drop for Server {
     }
 }
 
-fn serve(stream: &mut (impl Read + Write), routes: &[Route]) -> std::io::Result<()> {
+/// Answer each request with the route for its exact target, or `404`.
+fn fixed(routes: Vec<Route>) -> Handler {
+    Arc::new(move |seen: &Seen| {
+        routes
+            .iter()
+            .find(|route| route.target == seen.target)
+            .cloned()
+            .unwrap_or_else(|| Route::status(&seen.target, 404))
+    })
+}
+
+fn serve(
+    stream: &mut (impl Read + Write),
+    handler: &Handler,
+    log: &Mutex<Vec<Seen>>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut *stream);
     let mut request = String::new();
     reader.read_line(&mut request)?;
+    let at = Instant::now();
+    let mut headers = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
     }
-    let target = request.split_whitespace().nth(1).unwrap_or("/");
-    let route = routes
-        .iter()
-        .find(|route| route.target == target)
-        .cloned()
-        .unwrap_or_else(|| Route::status(target, 404));
+    let seen = Seen {
+        target: request.split_whitespace().nth(1).unwrap_or("/").to_owned(),
+        headers,
+        at,
+    };
+    log.lock().unwrap().push(seen.clone());
+    let route = handler(&seen);
     let mut head = format!(
         "HTTP/1.1 {} Status\r\nContent-Length: {}\r\nConnection: close\r\n",
         route.status,
-        route.body.len()
+        route.declared.unwrap_or(route.body.len())
     );
     for (name, value) in &route.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
