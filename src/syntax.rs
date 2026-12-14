@@ -121,6 +121,27 @@ impl Choice {
         }
     }
 
+    /// The name used for Auto detection of a tab.
+    ///
+    /// Local tabs use their path. A remote tab uses its URL's last path
+    /// segment when `config` recognizes it, and otherwise a name derived from
+    /// the response Content-Type, so `/api/data?x=1` served as JSON still
+    /// highlights as JSON.
+    pub(crate) fn detection_path<'a>(
+        path: Option<&'a Path>,
+        remote: Option<&'a crate::remote::Status>,
+        config: &Config,
+    ) -> Option<&'a Path> {
+        let Some(remote) = remote else {
+            return path;
+        };
+        remote
+            .name_hint()
+            .filter(|name| config.detect(name).is_some())
+            .or_else(|| remote.type_hint())
+            .or_else(|| remote.name_hint())
+    }
+
     /// Effective language label for the picker and Tab Details.
     pub(crate) fn name(self, path: Option<&Path>, config: &Config) -> &'static str {
         self.effective(path, config)

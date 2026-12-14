@@ -258,6 +258,8 @@ pub(crate) enum Action {
     FieldPaste(Arc<Spool>, u64),
     Open(PathBuf),
     Follow(PathBuf),
+    /// Open a read-only remote tab; the request carries the policy in force.
+    OpenUrl(Box<crate::remote::Request>),
     ToggleFollow(TabId),
     RetryFinish(TabId),
     ExportRetained(TabId, PathBuf),
@@ -485,6 +487,15 @@ pub(crate) struct Screen {
     pub pointer_press: Option<u64>,
 }
 impl Screen {
+    /// The name Auto language detection uses; see [`syntax::Choice::detection_path`].
+    pub(crate) fn detection_path(&self, config: &syntax::Config) -> Option<&Path> {
+        let remote = self
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.remote.as_deref());
+        syntax::Choice::detection_path(self.path.as_deref(), remote, config)
+    }
+
     /// Zero-based logical line and display column from the active viewport.
     pub(crate) fn cursor_coordinates(&self) -> Option<(u64, u64)> {
         self.view.as_ref().map(|view| (view.line, view.column))
@@ -1090,9 +1101,9 @@ impl Coordinator {
     /// Process lifecycle commands and asynchronous results in admission order.
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
-        if let Err(error) =
-            self.attach_startup(startup.source.is_some() || !startup.paths.is_empty())
-        {
+        if let Err(error) = self.attach_startup(
+            startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
+        ) {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
             return;
@@ -1948,6 +1959,9 @@ impl Coordinator {
             }
             Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
             Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
+            Action::OpenUrl(request) => {
+                self.add_stream(crate::stream::Source::Remote(request), true)?
+            }
             Action::RetryFinish(tab) => self.retry_stream_finish(tab)?,
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
             Action::ToggleFollow(tab) => {
@@ -3146,6 +3160,7 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
+                    urls: Vec::new(),
                     paths: vec![path.clone()],
                     source: None,
                 },

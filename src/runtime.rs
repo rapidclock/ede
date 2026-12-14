@@ -174,6 +174,7 @@ pub(crate) fn run(
         started: Instant::now(),
         ingress,
     };
+    let urls = launch.documents.urls.clone();
     let mut editor = Editor::new(
         launch.directory.clone(),
         launch.documents,
@@ -186,6 +187,7 @@ pub(crate) fn run(
     )?;
     let highlighting = editor.highlighting_process();
     let mut app = AppState::new();
+    app.startup_urls = urls;
     app.set_launch_directory(launch.directory);
     app.desktop_clipboard = launch.desktop_clipboard;
     app.config_location = launch.config;
@@ -623,6 +625,7 @@ fn effect(
                         | Action::SelectSession(_)
                         | Action::NewSession(_)
                         | Action::Follow(_)
+                        | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
                         | Action::CancelOpen(_)
@@ -823,6 +826,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
             },
@@ -862,6 +866,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
             },
@@ -958,6 +963,7 @@ mod tests {
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
                 crate::stream::Startup {
+                    urls: Vec::new(),
                     paths: Vec::new(),
                     source: None,
                 },
@@ -1064,6 +1070,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
             },
@@ -1732,6 +1739,7 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
+                urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()
             },

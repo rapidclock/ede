@@ -695,6 +695,74 @@ fn tabs_details_preserves_active_document() {
     assert!(process.wait().success());
 }
 
+/// Serve one fixed `200 OK` body on loopback until the test process exits.
+fn serve_once_per_connection(body: &'static [u8], content_type: &'static str) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    port
+}
+
+/// A URL argument opens a read-only `@` tab once Remote Files is enabled, and is
+/// refused with a clear message while it is off.
+#[test]
+fn remote_url_argument_opens_read_only_tab() {
+    let port = serve_once_per_connection(b"fn main() {}\n", "text/plain");
+    let url = format!("http://127.0.0.1:{port}/src/main.rs");
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("ede")).unwrap();
+
+    let mut disabled = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new(&url)],
+        None,
+        Some(root.path()),
+        None,
+    );
+    disabled.expect("Remote file opening is disabled");
+    disabled.send(b"\x1b");
+    disabled.expect_absent("Remote file opening is disabled");
+    disabled.send(b"\x11");
+    assert!(disabled.wait().success());
+
+    std::fs::write(
+        root.path().join("ede/config.toml"),
+        "[remote]\nenabled = true\nallowed_domains = ['127.0.0.1']\n",
+    )
+    .unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new(&url)],
+        None,
+        Some(root.path()),
+        None,
+    );
+    process.expect("@ main.rs");
+    process.expect_body("fn main() {}", support::timeout());
+    process.expect_status("Remote | Downloaded · 13 bytes · read-only");
+    process.send(b"x");
+    process.expect_body("fn main() {}", support::timeout());
+    process.expect_absent("xfn main");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+}
+
 /// Parked stream metadata stays live while an ordinary document owns the viewport.
 #[test]
 fn tab_details_tracks_parked_stream_without_switching() {
@@ -4814,7 +4882,8 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
             .unwrap()
             .contains("[editor]\ndefault_line_ending = \"crlf\"")
     );
-    process.resize(64, 8);
+    // The sidebar needs a row per section, so 64x9 is its smallest size.
+    process.resize(64, 9);
     process.click_label("[Keyboard Shortcuts]", 1);
     process.expect(">Keyboard Shortcuts<");
     process.expect("App commands");

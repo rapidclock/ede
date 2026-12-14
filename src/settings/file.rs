@@ -1,6 +1,6 @@
 //! Parse an entire settings revision and publish edits using a verified disk base.
 
-use super::{ClipboardMode, ClipboardUnit, Context, Revision, Scalar, values::Values};
+use super::{ClipboardMode, ClipboardUnit, Context, Flag, Revision, Scalar, values::Values};
 use crate::document::Newline;
 use nix::{
     errno::Errno,
@@ -27,6 +27,9 @@ const DEFAULT_LINE_ENDING: &str = "default_line_ending";
 const RETIRED_LITERAL_PASTE: &str = "literal_terminal_paste";
 const STAGED_NAME: &str = "revision";
 const LIMIT: u64 = 64 * 1024;
+const REMOTE: &str = "remote";
+const PROTOCOLS: &str = "protocols";
+const ALLOWED_DOMAINS: &str = "allowed_domains";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Identity {
@@ -248,6 +251,9 @@ fn parse(text: &str) -> io::Result<Revision> {
             settings.values.default_line_ending = Some(ending);
         }
     }
+    if let Some(remote) = table.remove(REMOTE) {
+        parse_remote(remote, &mut settings)?;
+    }
     for (name, entries) in table {
         if !matches!(name.as_str(), "recovery" | "highlighting") {
             return Err(invalid(format!("{name}: unknown setting")));
@@ -267,6 +273,121 @@ fn parse(text: &str) -> io::Result<Revision> {
         }
     }
     Ok(settings)
+}
+
+/// Read the `[remote]` table: flags, `protocols`, `max_redirects`, and `allowed_domains`.
+fn parse_remote(remote: Value, settings: &mut Revision) -> io::Result<()> {
+    let Value::Table(entries) = remote else {
+        return Err(invalid("remote: expected table"));
+    };
+    for (key, value) in entries {
+        let field = format!("remote.{key}");
+        if let Some(flag) = Flag::ALL.into_iter().find(|flag| flag.id() == Some(&key)) {
+            let enabled = value
+                .as_bool()
+                .ok_or_else(|| invalid(format!("{field}: expected boolean")))?;
+            settings.values.set_flag(flag, Some(enabled));
+            continue;
+        }
+        match key.as_str() {
+            PROTOCOLS => {
+                let Value::Array(items) = value else {
+                    return Err(invalid(format!("{field}: expected array")));
+                };
+                let mut protocols = Vec::new();
+                for item in items {
+                    let name = item
+                        .as_str()
+                        .filter(|name| matches!(*name, "http" | "https"))
+                        .ok_or_else(|| {
+                            invalid(format!("{field}: expected \"http\" or \"https\""))
+                        })?;
+                    if protocols.contains(&name.to_owned()) {
+                        return Err(invalid(format!("{field}: {name} is listed twice")));
+                    }
+                    protocols.push(name.to_owned());
+                }
+                for (flag, name) in [(Flag::Http, "http"), (Flag::Https, "https")] {
+                    settings
+                        .values
+                        .set_flag(flag, Some(protocols.iter().any(|p| p == name)));
+                }
+            }
+            ALLOWED_DOMAINS => {
+                let Value::Array(items) = value else {
+                    return Err(invalid(format!("{field}: expected array")));
+                };
+                let mut domains = items
+                    .iter()
+                    .map(|item| {
+                        let entry = item
+                            .as_str()
+                            .ok_or_else(|| invalid(format!("{field}: expected strings")))?;
+                        crate::remote::normalize_domain(entry)
+                            .map_err(|reason| invalid(format!("{field}: {reason}")))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                domains.sort();
+                domains.dedup();
+                settings.domains = domains;
+            }
+            _ if key == Scalar::MaxRedirects.id() => {
+                let scalar = Scalar::MaxRedirects;
+                let number = scalar
+                    .validate(value.as_integer().and_then(|n| u64::try_from(n).ok()))
+                    .map_err(invalid)?;
+                settings.values.set(scalar, Some(number));
+            }
+            _ => return Err(invalid(format!("{field}: unknown setting"))),
+        }
+    }
+    Ok(())
+}
+
+/// Write changed `[remote]` flags, protocols, and allowed domains, keeping other keys.
+fn serialize_remote(
+    doc: &mut DocumentMut,
+    previous: &Revision,
+    draft: &Revision,
+    comments: &mut String,
+) -> io::Result<()> {
+    for flag in Flag::ALL {
+        let Some(id) = flag.id() else { continue };
+        let updated = draft.values.flag_override(flag);
+        if previous.values.flag_override(flag) != updated {
+            let remote = table(doc.as_table_mut(), REMOTE)?;
+            match updated {
+                Some(enabled) => change(remote, id, toml_edit::value(enabled)),
+                None => remove(remote, id, comments),
+            }
+        }
+    }
+    let protocols =
+        |values: Values| [Flag::Http, Flag::Https].map(|flag| values.flag_override(flag));
+    if protocols(previous.values) != protocols(draft.values) {
+        let remote = table(doc.as_table_mut(), REMOTE)?;
+        if protocols(draft.values) == [None, None] {
+            remove(remote, PROTOCOLS, comments);
+        } else {
+            let mut array = Array::new();
+            for (flag, name) in [(Flag::Http, "http"), (Flag::Https, "https")] {
+                if draft.values.flag(flag) {
+                    array.push(name);
+                }
+            }
+            change(remote, PROTOCOLS, toml_edit::value(array));
+        }
+    }
+    if previous.domains != draft.domains {
+        let remote = table(doc.as_table_mut(), REMOTE)?;
+        if draft.domains.is_empty() {
+            remove(remote, ALLOWED_DOMAINS, comments);
+        } else {
+            let array: Array = draft.domains.iter().map(String::as_str).collect();
+            change(remote, ALLOWED_DOMAINS, toml_edit::value(array));
+        }
+    }
+    Ok(())
 }
 
 fn directory(path: &Path) -> io::Result<File> {
@@ -447,6 +568,7 @@ fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
             remove(editor, DEFAULT_LINE_ENDING, &mut comments);
         }
     }
+    serialize_remote(&mut doc, &previous, draft, &mut comments)?;
     for (before, after) in previous.map.rows.iter().zip(&draft.map.rows) {
         if before.override_keys == after.override_keys {
             continue;
@@ -839,6 +961,75 @@ mod tests {
         }
         assert!(parse("[editor]\ndefault_line_ending = 'cr'").is_err());
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
+    }
+
+    /// Remote Files settings parse, default securely, and round-trip without losing comments.
+    #[test]
+    fn remote_settings_parse_validate_and_round_trip() {
+        let defaults = parse("").unwrap().remote_policy();
+        assert!(!defaults.enabled);
+        assert!(defaults.http && defaults.https && defaults.follow_redirects);
+        assert_eq!(defaults.max_redirects, 5);
+        assert!(!defaults.leave_domains && !defaults.https_to_http);
+        assert!(defaults.domains.is_empty());
+
+        let text = "[remote]\nenabled = true # opt in\nprotocols = ['https']\n\
+                    max_redirects = 7\nredirects_https_to_http = true\n\
+                    allowed_domains = ['Example.com', '*.api.test', 'example.com']\n";
+        let parsed = parse(text).unwrap();
+        let policy = parsed.remote_policy();
+        assert!(policy.enabled && policy.https && !policy.http);
+        assert_eq!(policy.max_redirects, 7);
+        assert!(policy.https_to_http && !policy.leave_domains);
+        assert_eq!(policy.domains, ["api.test", "example.com"]);
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("config.toml"), text).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set_flag(Flag::Http, Some(true));
+        draft.values.set_flag(Flag::LeaveDomains, Some(true));
+        draft.values.set_flag(Flag::HttpsToHttp, None);
+        draft.domains = vec!["other.org".into()];
+        let saved = serialize(&base, &draft).unwrap();
+        assert!(saved.contains("# opt in"), "{saved}");
+        assert!(
+            saved.contains(r#"protocols = ["http", "https"]"#),
+            "{saved}"
+        );
+        assert!(
+            saved.contains("redirects_leave_allowed_domains = true"),
+            "{saved}"
+        );
+        assert!(!saved.contains("redirects_https_to_http"), "{saved}");
+        assert!(
+            saved.contains(r#"allowed_domains = ["other.org"]"#),
+            "{saved}"
+        );
+        assert_eq!(parse(&saved).unwrap(), draft);
+        let restored = serialize(&base, &Revision::default()).unwrap();
+        assert_eq!(parse(&restored).unwrap(), Revision::default());
+        assert!(!restored.contains(ALLOWED_DOMAINS));
+
+        for bad in [
+            "[remote]\nenabled = 'yes'",
+            "[remote]\nprotocols = ['ftp']",
+            "[remote]\nprotocols = ['http', 'http']",
+            "[remote]\nprotocols = 'http'",
+            "[remote]\nmax_redirects = 0",
+            "[remote]\nmax_redirects = 21",
+            "[remote]\nallowed_domains = ['http://example.com']",
+            "[remote]\nallowed_domains = [1]",
+            "[remote]\npoll = true",
+            "remote = 1",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(
+            !parse("[remote]\nprotocols = []")
+                .unwrap()
+                .remote_policy()
+                .http
+        );
     }
 
     /// Migrate the old draft key without dropping an existing private clipboard preference.

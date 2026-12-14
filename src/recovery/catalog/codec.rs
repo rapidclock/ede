@@ -137,6 +137,7 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
                     bytes.byte(match source {
                         StreamSource::Stdin => 1,
                         StreamSource::Follow => 2,
+                        StreamSource::Remote => 3,
                     });
                     bytes.string(label)?;
                 }
@@ -198,6 +199,7 @@ fn decode(mut data: &[u8]) -> io::Result<Record> {
                     source: match data.byte()? {
                         1 => StreamSource::Stdin,
                         2 => StreamSource::Follow,
+                        3 => StreamSource::Remote,
                         _ => return Err(invalid("Unknown session stream source")),
                     },
                     label: data.string()?,

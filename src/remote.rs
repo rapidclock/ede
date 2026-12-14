@@ -1,0 +1,628 @@
+//! Read-only fetching of `http://` and `https://` URLs for remote tabs.
+//!
+//! This module owns every rule that decides whether a URL may be fetched:
+//!
+//! - [`Url`] is a deliberately small parser for absolute HTTP(S) URLs and for
+//!   resolving a redirect `Location` against the URL that returned it. It
+//!   rejects user information (`user@host`), non-ASCII hosts, and every other
+//!   scheme, so the allowlist always sees the host that will be contacted.
+//! - [`Policy`] is a snapshot of the Remote Files settings taken when an open
+//!   starts. It checks the first URL and every redirect hop against the
+//!   enabled protocols, the allowed domains, and the no-downgrade rule.
+//! - [`open`] performs the blocking request with `ureq`, following redirects
+//!   itself (ureq's own redirect handling is disabled) so each hop is checked.
+//!   It returns the response details and a reader for the body; the stream
+//!   capture loop in [`crate::stream`] consumes that reader like any other
+//!   live source.
+//!
+//! HTTPS certificates are verified only by the operating system's trust store
+//! through `rustls-platform-verifier`, using the `aws-lc-rs` crypto provider.
+
+use std::{
+    fmt,
+    io::Read,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+/// Time allowed to establish a TCP and TLS connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed between sending a request and receiving its headers.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest pause allowed between two reads of a response body.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest accepted URL, matching common server limits.
+const MAX_URL: usize = 8192;
+/// Bounds accepted for the Max redirects setting.
+pub(crate) const MAX_REDIRECTS: u64 = 20;
+
+/// A supported URL scheme.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    /// The lower-case scheme name used in URLs and in the `protocols` setting.
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+/// An absolute `http` or `https` URL without user information or fragment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Url {
+    scheme: Scheme,
+    /// Lower-case ASCII host; IPv6 literals keep their brackets.
+    host: String,
+    port: Option<u16>,
+    /// Path and query, always starting with `/`.
+    target: String,
+}
+
+impl Url {
+    /// Parse an absolute URL as typed by a person or given on the command line.
+    ///
+    /// Surrounding whitespace is ignored and a `#fragment` is dropped, because
+    /// fragments are never sent to the server.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.len() > MAX_URL {
+            return Err(format!("URL is longer than {MAX_URL} bytes"));
+        }
+        if text.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err("URL contains spaces or control characters".into());
+        }
+        let (scheme, rest) = text
+            .split_once("://")
+            .ok_or("expected a URL starting with http:// or https://")?;
+        let scheme = if scheme.eq_ignore_ascii_case("http") {
+            Scheme::Http
+        } else if scheme.eq_ignore_ascii_case("https") {
+            Scheme::Https
+        } else {
+            return Err(format!(
+                "unsupported scheme {:?}; use http or https",
+                crate::text::safe(scheme)
+            ));
+        };
+        let rest = rest.split('#').next().unwrap_or_default();
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, target) = rest.split_at(end);
+        let (host, port) = authority_parts(authority)?;
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            target: normalize_target(target),
+        })
+    }
+
+    /// Resolve a redirect `Location` value relative to this URL.
+    ///
+    /// Supports absolute URLs, scheme-relative (`//host/path`), absolute-path
+    /// (`/path`), query-only (`?q`), and relative-path references.
+    pub(crate) fn resolve(&self, location: &str) -> Result<Self, String> {
+        let location = location.trim();
+        if let Some((scheme, _)) = location.split_once("://")
+            && !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Self::parse(location);
+        }
+        if let Some(rest) = location.strip_prefix("//") {
+            return Self::parse(&format!("{}://{rest}", self.scheme.id()));
+        }
+        if location.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err("redirect location contains spaces or control characters".into());
+        }
+        let location = location.split('#').next().unwrap_or_default();
+        let path = self.target.split('?').next().unwrap_or("/");
+        let target = if location.is_empty() {
+            self.target.clone()
+        } else if location.starts_with('/') {
+            location.to_owned()
+        } else if location.starts_with('?') {
+            format!("{path}{location}")
+        } else {
+            let directory = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+            format!("{directory}{location}")
+        };
+        Ok(Self {
+            target: normalize_target(&target),
+            ..self.clone()
+        })
+    }
+
+    /// The last non-empty path segment, used for the tab label and language detection.
+    pub(crate) fn file_name(&self) -> Option<&str> {
+        self.target
+            .split('?')
+            .next()
+            .and_then(|path| path.rsplit('/').find(|segment| !segment.is_empty()))
+    }
+
+    /// A short tab label: the last path segment, or the host for a bare site.
+    pub(crate) fn label(&self) -> String {
+        crate::text::safe(self.file_name().unwrap_or(&self.host))
+    }
+}
+
+impl fmt::Display for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}", self.scheme.id(), self.host)?;
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        f.write_str(&self.target)
+    }
+}
+
+/// Split `host[:port]`, rejecting credentials and anything that is not an ASCII host.
+fn authority_parts(authority: &str) -> Result<(String, Option<u16>), String> {
+    if authority.contains('@') {
+        return Err("URLs with a user name or password are not supported".into());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (literal, after) = rest.split_once(']').ok_or("unterminated IPv6 address")?;
+        literal
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address")?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or("invalid host")?),
+        };
+        (format!("[{}]", literal.to_ascii_lowercase()), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    let port = match port {
+        None | Some("") => None,
+        Some(port) => Some(
+            port.parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or("invalid port")?,
+        ),
+    };
+    let host = host.to_ascii_lowercase();
+    if !host.starts_with('[') {
+        validate_host(&host)?;
+    }
+    Ok((host, port))
+}
+
+/// Accept ASCII DNS names and IPv4 literals.
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("URL has no host".into());
+    }
+    if !host.is_ascii() {
+        return Err(
+            "internationalised host names are not supported; use the xn-- (punycode) form".into(),
+        );
+    }
+    let valid = host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid host {:?}", crate::text::safe(host)))
+    }
+}
+
+/// Ensure the request target starts with `/`.
+fn normalize_target(target: &str) -> String {
+    if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        format!("/{target}")
+    }
+}
+
+/// Normalize one Allowed domains entry: trim, lower-case, drop a leading `*.` or `.`.
+///
+/// Accepts a DNS name, an IPv4 literal, or a bracketed IPv6 literal.
+pub(crate) fn normalize_domain(entry: &str) -> Result<String, String> {
+    let entry = entry.trim().to_ascii_lowercase();
+    let entry = entry
+        .strip_prefix("*.")
+        .or_else(|| entry.strip_prefix('.'))
+        .unwrap_or(&entry)
+        .trim_end_matches('.');
+    if let Some(literal) = entry.strip_prefix('[').and_then(|e| e.strip_suffix(']')) {
+        literal
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("{entry:?} is not a valid IPv6 address"))?;
+        return Ok(entry.to_owned());
+    }
+    validate_host(entry).map_err(|_| {
+        format!(
+            "{:?} is not a domain name; use names like example.com",
+            crate::text::safe(entry)
+        )
+    })?;
+    Ok(entry.to_owned())
+}
+
+/// Parse a comma-separated Allowed domains field into a sorted, de-duplicated list.
+pub(crate) fn parse_domains(field: &str) -> Result<Vec<String>, String> {
+    let mut domains = field
+        .split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(normalize_domain)
+        .collect::<Result<Vec<_>, _>>()?;
+    domains.sort();
+    domains.dedup();
+    Ok(domains)
+}
+
+/// Whether `host` equals `domain` or is a subdomain of it on a dot boundary.
+///
+/// IP literals only ever match exactly, so `2.3.4` never allows `1.2.3.4`.
+pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    if host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok() {
+        return false;
+    }
+    host.strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// The Remote Files settings in force when an open started.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Policy {
+    pub enabled: bool,
+    pub http: bool,
+    pub https: bool,
+    pub follow_redirects: bool,
+    pub max_redirects: u64,
+    pub leave_domains: bool,
+    pub https_to_http: bool,
+    pub domains: Vec<String>,
+}
+
+impl Policy {
+    /// Message shown when the feature is off.
+    pub(crate) const DISABLED: &'static str =
+        "Remote file opening is disabled (Settings > Remote Files)";
+
+    fn allows_scheme(&self, scheme: Scheme) -> bool {
+        match scheme {
+            Scheme::Http => self.http,
+            Scheme::Https => self.https,
+        }
+    }
+
+    fn allows_host(&self, host: &str) -> bool {
+        self.domains.iter().any(|domain| host_matches(host, domain))
+    }
+
+    /// Check the URL a person asked for.
+    pub(crate) fn check_start(&self, url: &Url) -> Result<(), String> {
+        if !self.enabled {
+            return Err(Self::DISABLED.into());
+        }
+        if !self.allows_scheme(url.scheme) {
+            return Err(format!(
+                "{} is turned off in Settings > Remote Files",
+                url.scheme.id().to_ascii_uppercase()
+            ));
+        }
+        if !self.allows_host(&url.host) {
+            return Err(format!(
+                "{} is not in Allowed domains (Settings > Remote Files)",
+                url.host
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check one redirect hop from `from` to `to`.
+    pub(crate) fn check_hop(&self, from: &Url, to: &Url) -> Result<(), String> {
+        if !self.allows_scheme(to.scheme) {
+            return Err(format!(
+                "redirect to {to} uses {}, which is turned off",
+                to.scheme.id().to_ascii_uppercase()
+            ));
+        }
+        if from.scheme == Scheme::Https && to.scheme == Scheme::Http && !self.https_to_http {
+            return Err(format!("redirect from HTTPS to HTTP refused: {to}"));
+        }
+        if !self.leave_domains && !self.allows_host(&to.host) {
+            return Err(format!(
+                "redirect to {to} leaves Allowed domains ({} is not listed)",
+                to.host
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Everything needed to start one fetch on a background thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Request {
+    pub url: Url,
+    pub policy: Arc<Policy>,
+    /// Use `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`. Tests turn this off.
+    pub env_proxy: bool,
+}
+
+impl Request {
+    /// A request that honours proxy environment variables.
+    pub(crate) fn new(url: Url, policy: Arc<Policy>) -> Self {
+        Self {
+            url,
+            policy,
+            env_proxy: true,
+        }
+    }
+}
+
+/// One followed redirect: the status that redirected and the URL it led to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Hop {
+    /// The redirect target.
+    pub url: String,
+    pub status: u16,
+    /// A relaxed check the target needed, such as leaving the allowed domains.
+    pub note: Option<&'static str>,
+}
+
+/// Response details reported in Tab Details and used for language detection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Fetched {
+    pub final_url: Url,
+    pub hops: Vec<Hop>,
+    pub status: u16,
+    pub content_type: Option<String>,
+}
+
+impl Fetched {
+    /// A human description of how the connection was secured.
+    pub(crate) fn certificate(&self) -> &'static str {
+        match self.final_url.scheme {
+            Scheme::Https => "Verified by the system trust store",
+            Scheme::Http => "Not encrypted (HTTP)",
+        }
+    }
+}
+
+/// The response body as a blocking reader.
+pub(crate) type Body = Box<dyn Read + Send>;
+
+fn agent(env_proxy: bool) -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .proxy(if env_proxy {
+            ureq::Proxy::try_from_env()
+        } else {
+            None
+        })
+        .user_agent(concat!("ede/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent()
+}
+
+/// Describe a transport failure without ureq's internal type names.
+fn describe(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(_) => "timed out".into(),
+        ureq::Error::Rustls(error) => format!("TLS: {error}"),
+        ureq::Error::Io(error) => error.to_string(),
+        ureq::Error::ConnectProxyFailed(reason) => format!("proxy: {reason}"),
+        other => other.to_string(),
+    }
+}
+
+/// Fetch `request`, checking every redirect hop, and return the body reader.
+///
+/// Blocks for at most the connect and response timeouts per hop. Only a
+/// `200 OK` response opens; any other final status is an error.
+pub(crate) fn open(request: &Request) -> Result<(Fetched, Body), String> {
+    let policy = &request.policy;
+    policy.check_start(&request.url)?;
+    let agent = agent(request.env_proxy);
+    let mut url = request.url.clone();
+    let mut hops: Vec<Hop> = Vec::new();
+    let mut seen = vec![url.to_string()];
+    loop {
+        let response = agent
+            .get(url.to_string())
+            .call()
+            .map_err(|error| format!("{url}: {}", describe(error)))?;
+        let status = response.status();
+        if status.is_redirection() && status.as_u16() != 304 {
+            let location = response
+                .headers()
+                .get(ureq::http::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| format!("{url}: redirect {} without a location", status.as_u16()))?;
+            let next = url
+                .resolve(location)
+                .map_err(|error| format!("{url}: redirect: {error}"))?;
+            if !policy.follow_redirects {
+                return Err(format!(
+                    "{url} redirects ({}) to {next}; Follow redirects is off",
+                    status.as_u16()
+                ));
+            }
+            if hops.len() as u64 >= policy.max_redirects {
+                return Err(format!(
+                    "more than {} redirects; last target {next}",
+                    policy.max_redirects
+                ));
+            }
+            let key = next.to_string();
+            if seen.contains(&key) {
+                return Err(format!("redirect loop at {next}"));
+            }
+            policy.check_hop(&url, &next)?;
+            let note = if !policy.allows_host(&next.host) {
+                Some("left Allowed domains")
+            } else if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
+                Some("dropped from HTTPS to HTTP")
+            } else {
+                None
+            };
+            hops.push(Hop {
+                url: key.clone(),
+                status: status.as_u16(),
+                note,
+            });
+            seen.push(key);
+            url = next;
+            continue;
+        }
+        if status != ureq::http::StatusCode::OK {
+            return Err(format!(
+                "{url}: HTTP {} {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("")
+            )
+            .trim_end()
+            .to_owned());
+        }
+        let content_type = response
+            .body()
+            .mime_type()
+            .map(|mime| mime.to_ascii_lowercase());
+        let body: Body = Box::new(response.into_body().into_reader());
+        return Ok((
+            Fetched {
+                final_url: url,
+                hops,
+                status: status.as_u16(),
+                content_type,
+            },
+            body,
+        ));
+    }
+}
+
+/// A synthetic file name for a Content-Type, used when the URL path has no
+/// recognizable name. Returns `None` for unknown or generic types.
+pub(crate) fn content_type_name(content_type: &str) -> Option<&'static Path> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let name = match mime.as_str() {
+        "application/json" | "text/json" => "remote.json",
+        "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml" => "remote.yaml",
+        "application/toml" | "text/x-toml" => "remote.toml",
+        "application/xml" | "text/xml" => "remote.xml",
+        "text/html" | "application/xhtml+xml" => "remote.html",
+        "text/css" => "remote.css",
+        "text/javascript" | "application/javascript" | "application/ecmascript" => "remote.js",
+        "text/markdown" | "text/x-markdown" => "remote.md",
+        "text/x-python" | "application/x-python" | "text/x-script.python" => "remote.py",
+        "text/rust" | "text/x-rust" => "remote.rs",
+        "text/x-c" | "text/x-csrc" | "text/x-chdr" => "remote.c",
+        "text/x-c++" | "text/x-c++src" | "text/x-c++hdr" => "remote.cpp",
+        "text/x-java" | "text/x-java-source" => "remote.java",
+        "text/x-go" => "remote.go",
+        "text/csv" => "remote.csv",
+        "text/tab-separated-values" => "remote.tsv",
+        "text/x-rst" | "text/prs.fallenstein.rst" => "remote.rst",
+        other if other.ends_with("+json") => "remote.json",
+        other if other.ends_with("+xml") => "remote.xml",
+        _ => return None,
+    };
+    Some(Path::new(name))
+}
+
+/// Display and detection state of one remote tab.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Status {
+    /// The URL as requested.
+    pub requested: Url,
+    /// Response details, once the headers have arrived.
+    pub fetched: Option<Fetched>,
+}
+
+impl Status {
+    /// The URL whose path names the content: the final URL once known.
+    fn current(&self) -> &Url {
+        self.fetched
+            .as_ref()
+            .map_or(&self.requested, |fetched| &fetched.final_url)
+    }
+
+    /// File name taken from the final URL's last path segment.
+    pub(crate) fn name_hint(&self) -> Option<&Path> {
+        self.current().file_name().map(Path::new)
+    }
+
+    /// Synthetic file name from the Content-Type, if any.
+    pub(crate) fn type_hint(&self) -> Option<&'static Path> {
+        self.fetched
+            .as_ref()
+            .and_then(|fetched| fetched.content_type.as_deref())
+            .and_then(content_type_name)
+    }
+
+    /// Multi-line description for Tab Details.
+    pub(crate) fn details(&self) -> String {
+        let mut text = format!("URL: {}", crate::text::safe(&self.requested.to_string()));
+        if let Some(fetched) = &self.fetched {
+            for (index, hop) in fetched.hops.iter().enumerate() {
+                text.push_str(&format!(
+                    "\nRedirect {}: {} → {}",
+                    index + 1,
+                    hop.status,
+                    crate::text::safe(&hop.url)
+                ));
+                if let Some(note) = hop.note {
+                    text.push_str(&format!(" ({note})"));
+                }
+            }
+            text.push_str(&format!("\nHTTP status: {}", fetched.status));
+            if let Some(kind) = &fetched.content_type {
+                text.push_str(&format!("\nContent-Type: {}", crate::text::safe(kind)));
+            }
+            text.push_str(&format!("\nCertificate: {}", fetched.certificate()));
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_server;
+
+#[cfg(test)]
+mod tests;

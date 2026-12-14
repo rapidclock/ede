@@ -28,11 +28,16 @@ use std::{
 pub(crate) enum Source {
     Stdin(File),
     Follow(PathBuf),
+    /// A one-shot HTTP(S) download; the policy was checked when the open started
+    /// and is checked again for every redirect hop.
+    Remote(Box<crate::remote::Request>),
 }
 
 #[derive(Default)]
 pub(crate) struct Startup {
     pub paths: Vec<PathBuf>,
+    /// `http(s)://` arguments; the App opens them once settings have loaded.
+    pub urls: Vec<String>,
     pub source: Option<Source>,
 }
 
@@ -41,6 +46,8 @@ pub(crate) enum Phase {
     Reading(Option<String>),
     Waiting(Option<String>),
     Finishing,
+    /// A remote body ended normally; the tab stays read-only and keeps its text.
+    Downloaded,
     Finished(CaptureAdoption),
     FinishFailed(String),
     Failed(String),
@@ -53,6 +60,8 @@ pub(crate) struct Update {
     pub phase: Option<Phase>,
     pub boundary: Option<(u64, &'static str)>,
     pub protected_path: Option<PathBuf>,
+    /// Response details of a remote source, published once its headers arrive.
+    pub remote: Option<crate::remote::Fetched>,
 }
 
 pub(crate) struct Reader {
@@ -252,6 +261,7 @@ fn ready_read(file: &mut File, buffer: &mut [u8], cancel: &Cancellation) -> io::
 enum Input {
     Pipe(Pipe),
     Follower(Box<follow::Follower>),
+    Remote(crate::remote::Body),
 }
 
 fn capture(
@@ -263,6 +273,13 @@ fn capture(
     let mut source = match source {
         Source::Stdin(stdin) => Input::Pipe(Pipe::start(stdin, cancel)?),
         Source::Follow(path) => Input::Follower(Box::new(follow::Follower::open(path)?)),
+        Source::Remote(request) => {
+            let (fetched, body) = crate::remote::open(&request)
+                .map_err(|reason| Error::Io(io::Error::other(reason)))?;
+            cancel.check()?;
+            update(latest, |out| out.remote = Some(fetched));
+            Input::Remote(body)
+        }
     };
     let mut data = factory.open()?;
     update(latest, |out| {
@@ -294,6 +311,10 @@ fn capture(
                     block = filled;
                     (count, None)
                 }
+                Input::Remote(body) => (
+                    remote_read(body, &mut block[PREFIX..PREFIX + capacity])?,
+                    None,
+                ),
                 Input::Follower(follower) => {
                     match follower.read(&mut block[PREFIX..PREFIX + capacity])? {
                         follow::Read::Idle(next) => {
@@ -395,6 +416,10 @@ fn capture(
         }
     })();
     match result {
+        Ok(()) if matches!(source, Input::Remote(_)) => {
+            update(latest, |out| out.phase = Some(Phase::Downloaded));
+            Ok(None)
+        }
         Ok(()) => {
             update(latest, |out| out.phase = Some(Phase::Finishing));
             // The pipe owner drops its descriptor before sending the EOF block.
@@ -446,6 +471,16 @@ fn finish(
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return,
             }
+        }
+    }
+}
+
+/// Read the next block of a remote body, retrying interrupted reads.
+fn remote_read(body: &mut crate::remote::Body, buffer: &mut [u8]) -> Result<usize, Error> {
+    loop {
+        match body.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return Ok(result?),
         }
     }
 }

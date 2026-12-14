@@ -39,9 +39,13 @@ impl Category {
         use Command as C;
         match context {
             Context::Global => match command {
-                C::New | C::Open | C::Save | C::SaveAs | C::RetryRefresh | C::Recovery => {
-                    Self::Files
-                }
+                C::New
+                | C::Open
+                | C::OpenUrl
+                | C::Save
+                | C::SaveAs
+                | C::RetryRefresh
+                | C::Recovery => Self::Files,
                 C::Tabs | C::PreviousTab | C::NextTab | C::CloseTab | C::TabDetails => Self::Tabs,
                 C::Find
                 | C::Replace
