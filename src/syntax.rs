@@ -71,6 +71,14 @@ const LANGUAGES: &[Language] = &[
     Language::new("rst", "reStructuredText", &["rst", "rest"]),
     Language::new("csv", "CSV", &["csv"]),
     Language::new("tsv", "TSV", &["tsv"]),
+    Language::new("c", "C", &["c", "h"]),
+    Language::new(
+        "cpp",
+        "C++",
+        &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++"],
+    ),
+    Language::new("java", "Java", &["java"]),
+    Language::new("go", "Go", &["go"]),
 ];
 
 /// Auto follows the committed filename. Manual choices last until the tab closes.

@@ -3472,7 +3472,7 @@ mod tests {
             );
             if kind == MouseEventKind::Up(MouseButton::Left) {
                 assert!(
-                    matches!(intent, Some(Intent::Editor(Action::SetLanguage(TabId(1), choice))) if choice.name(None, &app.screen.syntax_config) == "TSV")
+                    matches!(intent, Some(Intent::Editor(Action::SetLanguage(TabId(1), choice))) if choice.name(None, &app.screen.syntax_config) == "Go")
                 );
             } else {
                 assert!(intent.is_none());

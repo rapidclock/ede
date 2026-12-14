@@ -6435,7 +6435,7 @@ fn syntax_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Co
     }
 }
 
-/// A1–A3: opening files applies the bundled language and colors through the terminal.
+/// Opening files applies each newer bundled language and colors it through the terminal.
 #[test]
 fn new_syntax_formats_are_detected_and_selectable() {
     let directory = tempfile::tempdir().unwrap();
@@ -6447,7 +6447,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
             1,
             0,
             13,
-            2,
+            6,
         ),
         (
             "guide.ReSt",
@@ -6456,10 +6456,15 @@ fn new_syntax_formats_are_detected_and_selectable() {
             1,
             0,
             13,
-            2,
+            6,
         ),
-        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 1),
-        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 0),
+        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 5),
+        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 4),
+        ("lib.H", "C", "static int x;\n", 1, 0, 14, 3),
+        ("Lib.HPP", "C++", "class A {};\n", 1, 0, 14, 2),
+        ("widget.Cc", "C++", "class A {};\n", 1, 0, 14, 2),
+        ("Main.JAVA", "Java", "class A {}\n", 1, 0, 14, 1),
+        ("main.Go", "Go", "package main\n", 1, 0, 14, 0),
     ] {
         let path = directory.path().join(filename);
         std::fs::write(&path, source).unwrap();

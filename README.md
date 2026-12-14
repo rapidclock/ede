@@ -678,6 +678,14 @@ literals, comments, directives, and references. CSV (`.csv`) and TSV
 (`.tsv`) distinguish separators, quoted fields, numbers, and Boolean values.
 Separators inside quoted fields use the quoted field's color.
 
+C (`.c`, `.h`), C++ (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`,
+`.h++`), Java (`.java`), and Go (`.go`) highlight comments, strings,
+characters, numbers, keywords, types, functions and methods at declarations
+and calls, fields, constants, and operators. C and C++ also color preprocessor
+directives, and Java colors annotations. Macro bodies after `#define` keep their
+terminal color. Headers ending in `.h` open as C; add `h = "cpp"` under
+`[files.extensions]` to treat them as C++.
+
 Custom themes can set each category directly. An explicit `markup` override
 also supplies heading, emphasis, link, task box, and table heading colors that
 have no override of their own. Ordered lists inherit an explicitly configured
@@ -686,7 +694,8 @@ supplies unspecified list markers, quote markers, code delimiters, and
 separators. Explicit `code` supplies an unspecified `fence_language`.
 
 Language IDs are `markdown`, `toml`, `yaml`, `json`, `javascript`, `typescript`,
-`python`, `rust`, `ini`, `xml`, `html`, `css`, `rst`, `csv`, and `tsv`.
+`python`, `rust`, `ini`, `xml`, `html`, `css`, `rst`, `csv`, `tsv`, `c`,
+`cpp`, `java`, and `go`.
 Association targets can also be `plain`. Exact basenames take precedence over
 custom extensions and bundled extensions. Extensions and fence aliases fold
 ASCII case. The fence aliases `text` and `plain` always use neutral code styling.

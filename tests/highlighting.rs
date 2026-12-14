@@ -16,6 +16,22 @@ const SEPARATOR: u8 = 34;
 const RST: u8 = 13;
 const CSV: u8 = 14;
 const TSV: u8 = 15;
+const C: u8 = 16;
+const CPP: u8 = 17;
+const JAVA: u8 = 18;
+const GO: u8 = 19;
+/// The Markdown inline query follows every registered language on the wire.
+const MARKDOWN_INLINE: u8 = 20;
+const STRING: u8 = 1;
+const NUMBER: u8 = 2;
+const KEYWORD: u8 = 3;
+const TYPE: u8 = 4;
+const PROPERTY: u8 = 5;
+const FUNCTION: u8 = 7;
+const CONSTANT: u8 = 8;
+const OPERATOR: u8 = 9;
+const VARIABLE: u8 = 11;
+const ATTRIBUTE: u8 = 13;
 
 /// Build a worker request from original logical bytes and one scalar-aligned viewport.
 fn request(language: u8, text: &str, rules: &[(u8, &str)]) -> Vec<u8> {
@@ -144,6 +160,10 @@ fn installed_worker_highlights_all_bundled_languages() {
         (RST, "Résumé\n======\n", "Résumé", HEADING_1),
         (CSV, "name,42", "42", 2),
         (TSV, "name\t42", "42", 2),
+        (C, "int main(void) { return 0; }", "main", FUNCTION),
+        (CPP, "auto x = nullptr;", "nullptr", CONSTANT),
+        (JAVA, "class A { void run() {} }", "run", FUNCTION),
+        (GO, "package main\nfunc main() {}\n", "func", KEYWORD),
     ] {
         let reply = Reply::parse(run_worker(request(id, source, &[])));
         assert_eq!(
@@ -244,6 +264,249 @@ fn markdown_fences_use_new_languages_and_custom_queries() {
     assert_eq!(reply.at(source, "42"), Some(5));
     assert_eq!(reply.at(source, "\ttrue"), Some(SEPARATOR));
     assert_eq!(reply.at(source, "true"), Some(8));
+}
+
+/// Assert the first occurrence of each token against its expected wire category.
+fn assert_tokens(language: u8, source: &str, expected: &[(&str, Option<u8>)]) {
+    let reply = Reply::parse(run_worker(request(language, source, &[])));
+    for &(token, category) in expected {
+        assert_eq!(reply.at(source, token), category, "{token:?}: {reply:?}");
+    }
+}
+
+/// A2/A5: C colors declarations, member calls, fields, literals, and the preprocessor.
+#[test]
+fn c_highlights_declarations_calls_fields_and_literals() {
+    let source = concat!(
+        "#include <stdio.h>\n",
+        "#define MAX_LEN 16\n",
+        "/* note */\n",
+        "static const char *name = \"hi\\n\";\n",
+        "struct point { int xs; double *weights; };\n",
+        "auto int add(int left, int right) { return left + right; }\n",
+        "int main(void) {\n",
+        "    struct point p = { .xs = 1 };\n",
+        "    char letter = 'z';\n",
+        "    bool ok = true;\n",
+        "    void *none = NULL;\n",
+        "    p.xs = add(p.xs, MAX_LEN);\n",
+        "    ops.run(local);\n",
+        "    return 0x1F;\n",
+        "}\n",
+    );
+    assert_tokens(
+        C,
+        source,
+        &[
+            ("#include", Some(KEYWORD)),
+            ("<stdio.h>", Some(STRING)),
+            ("#define", Some(KEYWORD)),
+            ("MAX_LEN", Some(CONSTANT)),
+            // The grammar keeps macro bodies as opaque preprocessor text.
+            ("16", None),
+            ("/* note */", Some(0)),
+            ("static", Some(KEYWORD)),
+            ("char", Some(TYPE)),
+            ("\"hi", Some(STRING)),
+            ("\\n", Some(STRING)),
+            ("point", Some(TYPE)),
+            ("xs;", Some(PROPERTY)),
+            ("weights", Some(PROPERTY)),
+            ("auto", Some(KEYWORD)),
+            ("add", Some(FUNCTION)),
+            ("left", None),
+            ("+", Some(OPERATOR)),
+            ("xs = 1", Some(PROPERTY)),
+            ("'z'", Some(STRING)),
+            ("true", Some(CONSTANT)),
+            ("NULL", Some(CONSTANT)),
+            ("xs = add", Some(PROPERTY)),
+            ("ops", None),
+            ("run", Some(FUNCTION)),
+            ("local", None),
+            ("return", Some(KEYWORD)),
+            ("0x1F", Some(NUMBER)),
+        ],
+    );
+}
+
+/// A2/A5: C++ adds classes, methods, qualified names, templates, and its own literals.
+#[test]
+fn cpp_highlights_classes_methods_and_qualified_names() {
+    let source = concat!(
+        "#include <vector>\n",
+        "namespace App {\n",
+        "class Widget {\n",
+        "public:\n",
+        "    virtual void draw() const;\n",
+        "    int count;\n",
+        "};\n",
+        "}\n",
+        "void App::Widget::draw() const {\n",
+        "    auto self = this;\n",
+        "    std::vector<int> items;\n",
+        "    items.push_back(42);\n",
+        "    App::Widget *pointer = nullptr;\n",
+        "    auto raw = R\"(text)\";\n",
+        "    std::sort(items.begin(), items.end());\n",
+        "    bool ok = false && MAX_SIZE;\n",
+        "    // done\n",
+        "}\n",
+    );
+    assert_tokens(
+        CPP,
+        source,
+        &[
+            ("#include", Some(KEYWORD)),
+            ("namespace", Some(KEYWORD)),
+            ("App", Some(TYPE)),
+            ("class", Some(KEYWORD)),
+            ("Widget", Some(TYPE)),
+            ("public", Some(KEYWORD)),
+            ("virtual", Some(KEYWORD)),
+            ("void", Some(TYPE)),
+            ("draw", Some(FUNCTION)),
+            ("count", Some(PROPERTY)),
+            ("draw() const {", Some(FUNCTION)),
+            ("auto", Some(TYPE)),
+            ("self", None),
+            ("this", Some(VARIABLE)),
+            ("std", None),
+            ("push_back", Some(FUNCTION)),
+            ("42", Some(NUMBER)),
+            ("nullptr", Some(CONSTANT)),
+            ("R\"(text)\"", Some(STRING)),
+            ("sort", Some(FUNCTION)),
+            ("begin", Some(FUNCTION)),
+            ("false", Some(CONSTANT)),
+            ("MAX_SIZE", Some(CONSTANT)),
+            ("// done", Some(0)),
+        ],
+    );
+}
+
+/// A3/A5: Java colors types, methods, annotations, literals, and constants.
+#[test]
+fn java_highlights_types_methods_annotations_and_literals() {
+    let source = concat!(
+        "package demo;\n",
+        "import java.util.List;\n",
+        "/** Doc */\n",
+        "@Deprecated\n",
+        "public class Greeter extends Base {\n",
+        "    private static final int MAX_COUNT = 3;\n",
+        "    // line\n",
+        "    public Greeter() { super(); }\n",
+        "    String greet(char letter) {\n",
+        "        String local = \"hi\\t\";\n",
+        "        boolean ok = true;\n",
+        "        Object none = null;\n",
+        "        items.add(local);\n",
+        "        return Math.max(1, 2.5) + 'x';\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_tokens(
+        JAVA,
+        source,
+        &[
+            ("package", Some(KEYWORD)),
+            ("import", Some(KEYWORD)),
+            ("/** Doc */", Some(0)),
+            ("@", Some(OPERATOR)),
+            ("Deprecated", Some(ATTRIBUTE)),
+            ("Greeter", Some(TYPE)),
+            ("extends", Some(KEYWORD)),
+            ("Base", Some(TYPE)),
+            ("int", Some(TYPE)),
+            ("MAX_COUNT", Some(CONSTANT)),
+            ("3;", Some(NUMBER)),
+            ("// line", Some(0)),
+            ("super", Some(FUNCTION)),
+            ("String", Some(TYPE)),
+            ("greet", Some(FUNCTION)),
+            ("letter", None),
+            ("\"hi", Some(STRING)),
+            ("\\t", Some(STRING)),
+            ("boolean", Some(TYPE)),
+            ("true", Some(CONSTANT)),
+            ("null", Some(CONSTANT)),
+            ("items", None),
+            ("add", Some(FUNCTION)),
+            ("Math", Some(TYPE)),
+            ("max", Some(FUNCTION)),
+            ("2.5", Some(NUMBER)),
+            ("'x'", Some(STRING)),
+        ],
+    );
+}
+
+/// A4/A5: Go method names outrank the generic field capture at declarations and calls.
+#[test]
+fn go_highlights_methods_builtins_and_literals() {
+    let source = concat!(
+        "package main\n\n",
+        "import \"fmt\"\n\n",
+        "// Shape is documented.\n",
+        "type Point struct {\n",
+        "\tX int\n",
+        "}\n\n",
+        "func (p *Point) Scale(factor float64) {\n",
+        "\tlocal := factor * 2.5i\n",
+        "\tp.X = len(fmt.Sprintf(\"%d\\n\", 'r'))\n",
+        "\tp.Scale(1)\n",
+        "\tvar err error = nil\n",
+        "\t_ = local == true || iota == 0\n",
+        "}\n",
+    );
+    assert_tokens(
+        GO,
+        source,
+        &[
+            ("package", Some(KEYWORD)),
+            ("\"fmt\"", Some(STRING)),
+            ("// Shape", Some(0)),
+            ("Point", Some(TYPE)),
+            ("struct", Some(KEYWORD)),
+            ("X int", Some(PROPERTY)),
+            ("int\n", Some(TYPE)),
+            ("func", Some(KEYWORD)),
+            ("Scale", Some(FUNCTION)),
+            ("float64", Some(TYPE)),
+            ("local", None),
+            (":=", Some(OPERATOR)),
+            ("2.5i", Some(NUMBER)),
+            ("X = len", Some(PROPERTY)),
+            ("len", Some(FUNCTION)),
+            ("fmt.", None),
+            ("Sprintf", Some(FUNCTION)),
+            ("\\n", Some(STRING)),
+            ("'r'", Some(STRING)),
+            ("Scale(1)", Some(FUNCTION)),
+            ("err", None),
+            ("nil", Some(CONSTANT)),
+            ("true", Some(CONSTANT)),
+            ("iota", Some(CONSTANT)),
+        ],
+    );
+}
+
+/// A1: Markdown fences accept the new extensions as aliases and honor custom queries.
+#[test]
+fn markdown_fences_use_c_family_java_and_go() {
+    let source = concat!(
+        "```C\nint first(void);\n```\n\n",
+        "```c++\nauto second = nullptr;\n```\n\n",
+        "```java\nclass Third {}\n```\n\n",
+        "```go\nvar fourth = nil\n```\n",
+    );
+    let rules = &[(GO, "(identifier) @tag")];
+    let reply = Reply::parse(run_worker(request(1, source, rules)));
+    assert_eq!(reply.at(source, "first"), Some(FUNCTION), "{reply:?}");
+    assert_eq!(reply.at(source, "nullptr"), Some(CONSTANT), "{reply:?}");
+    assert_eq!(reply.at(source, "Third"), Some(TYPE), "{reply:?}");
+    assert_eq!(reply.at(source, "fourth"), Some(12), "{reply:?}");
+    assert_eq!(reply.at(source, "nil"), Some(CONSTANT), "{reply:?}");
 }
 
 /// H02/H09: nested original-byte offsets, unknown HTML type, and custom capture order.
@@ -364,7 +627,7 @@ fn markdown_inline_query_and_string_interpolations() {
     let reply = Reply::parse(run_worker(request(
         1,
         source,
-        &[(16, "(emphasis) @keyword")],
+        &[(MARKDOWN_INLINE, "(emphasis) @keyword")],
     )));
     assert_eq!(reply.at(source, "*remark*"), Some(3));
     assert_eq!(reply.at(source, "`literal`"), Some(CODE_DELIMITER));
