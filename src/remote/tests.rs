@@ -359,6 +359,20 @@ fn conditional_requests_send_validators_and_accept_not_modified() {
         Some("Mon, 14 Dec 2026 10:00:00 GMT")
     );
 
+    // Through a redirect, only the server that issued them sees them.
+    let front = Server::http(vec![Route::redirect(
+        "/f.txt",
+        302,
+        &server.url("127.0.0.1", "/f.txt"),
+    )]);
+    request.url = Url::parse(&front.url("127.0.0.1", "/f.txt")).unwrap();
+    assert!(matches!(
+        open(&request, &|| false),
+        Ok(Response::NotModified(_))
+    ));
+    assert_eq!(front.requests()[0].header("if-none-match"), None);
+    assert_eq!(server.requests()[2].header("if-none-match"), Some("\"v1\""));
+
     let plain = Server::http(vec![Route::status("/x", 304)]);
     let error = fetch(&plain.url("127.0.0.1", "/x"), policy(&["127.0.0.1"])).unwrap_err();
     assert!(error.contains("HTTP 304"), "{error}");

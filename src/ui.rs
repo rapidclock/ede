@@ -344,7 +344,8 @@ pub(crate) struct Signature {
     switching: Option<u64>,
     search: Option<search::Signature>,
     search_minimized: bool,
-    stream: bool,
+    /// Labels of the live-tab controls: their widths size the buttons.
+    stream: Option<String>,
     stream_confirmation: bool,
     settings_epoch: u64,
     settings_page: u64,
@@ -603,7 +604,8 @@ impl LayoutSnapshot {
             switching: app.switching,
             search: app.search.open.then(|| search::Signature::new(app)),
             search_minimized: app.search.minimized,
-            stream: app.screen.stream.is_some(),
+            stream: (app.screen.stream.is_some() || app.details_stream().is_some())
+                .then(|| stream_signature(app)),
             stream_confirmation: app.stream_confirmation.is_some(),
             settings_epoch: app.settings_generation,
             settings_page: app.settings_ui.as_ref().map_or(0, |draft| draft.generation),
@@ -1277,11 +1279,21 @@ impl LayoutSnapshot {
                     } else {
                         &[(Control::DetailsFollow, 13)]
                     };
-                    let mut x = overlay.x + 13;
+                    // Fixed slots keep buttons still while labels change;
+                    // a narrow dialog packs them instead, and a button that
+                    // still does not fit inside the frame is left out.
+                    let inner = overlay.right().saturating_sub(1);
+                    let start = overlay.x + 13;
+                    let slots: u16 = controls.iter().map(|(_, slot)| slot + 1).sum();
+                    let packed = start + slots > inner + 1;
+                    let mut x = start;
                     for &(control, slot) in controls {
                         let width = stream_label(app, control).width() as u16 + 2;
+                        if x + width > inner {
+                            break;
+                        }
                         result.add(control, Rect::new(x, y, width, 1));
-                        x += slot + 1;
+                        x += if packed { width } else { slot } + 1;
                     }
                 }
             }
@@ -3227,6 +3239,19 @@ const HIGHLIGHT_STYLE: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 
 /// Text inside a button's brackets, fitted to the button's laid-out width.
+/// Every live-tab control label, so a layout is rebuilt when one changes
+/// width (Poll: Off → Waiting, Follow: On → Off).
+fn stream_signature(app: &AppState) -> String {
+    [
+        Control::ToggleFollow,
+        Control::TogglePoll,
+        Control::DetailsFollow,
+        Control::DetailsPoll,
+    ]
+    .map(|control| stream_label(app, control))
+    .join("|")
+}
+
 /// Narrowest workspace that shows a live tab's top-right buttons.
 pub(crate) const MIN_STREAM_CONTROLS_WIDTH: u16 = 40;
 /// Cells reserved at the right of the status bar for its stream toggle.
@@ -4998,6 +5023,84 @@ mod tests {
         let (layout, _) = draw(&mut app, Rect::new(0, 0, 40, 24));
         assert!(layout.contains(Control::ToggleFollow));
         assert!(!layout.contains(Control::StatusFollow));
+    }
+
+    /// A label that changes width rebuilds the layout, so a reused layout
+    /// never clips `[Poll: Waiting]` or `[Follow: Off]`.
+    #[test]
+    fn stream_label_changes_rebuild_the_layout() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.stream = Some(remote_stream(PollStatus::default()));
+        let before = LayoutSnapshot::signature(&app);
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Waiting;
+        assert_ne!(LayoutSnapshot::signature(&app), before);
+
+        app.screen.stream = Some(crate::editor::StreamStatus::default());
+        let before = LayoutSnapshot::signature(&app);
+        app.screen.stream.as_mut().unwrap().following = false;
+        assert_ne!(LayoutSnapshot::signature(&app), before);
+    }
+
+    /// At the 40-column minimum, Tab Details keeps its buttons inside the frame.
+    #[test]
+    fn tab_details_buttons_stay_inside_a_narrow_dialog() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "data.json")].into();
+        app.screen.stream = Some(remote_stream(PollStatus::default()));
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(1)),
+            from_tabs: false,
+        });
+        for width in [40, 41, 42, 80] {
+            for activity in [Activity::Idle, Activity::Waiting] {
+                app.screen
+                    .stream
+                    .as_mut()
+                    .unwrap()
+                    .poll
+                    .as_mut()
+                    .unwrap()
+                    .activity = activity;
+                let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+                let close = layout.target_area(Control::DetailsClose).unwrap();
+                // The frame's right border is two cells inside the screen.
+                let inner = width - 3;
+                assert!(layout.contains(Control::DetailsPoll), "{width}");
+                for control in [Control::DetailsPoll, Control::DetailsRefresh] {
+                    if let Some(area) = layout.target_area(control) {
+                        assert!(area.right() <= inner, "{width} {control:?} {area:?}");
+                        assert_eq!(area.y, close.y);
+                    }
+                }
+            }
+            assert!(layout_has_refresh(&mut app, width));
+        }
+    }
+
+    fn layout_has_refresh(app: &mut AppState, width: u16) -> bool {
+        use crate::editor::polling::Activity;
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Idle;
+        draw(app, Rect::new(0, 0, width, 24))
+            .0
+            .contains(Control::DetailsRefresh)
     }
 
     /// Tab Details shows a remote tab's polling state and offers Poll and

@@ -96,7 +96,8 @@ turn it on again. A new delay applies to every open tab. Poll and Refresh are
 also in the status bar, Tab Details, and the **Streams** menu (**Poll Remote
 Tab**, **Refresh Now**).
 
-Each check sends the `ETag` and `Last-Modified` validators from the copy shown.
+Each check sends the `ETag` and `Last-Modified` validators from the copy shown
+to the server that issued them.
 A `304 Not Modified` answer, or a body identical to the text shown, leaves the
 tab as it is: `Remote | Checked HH:MM:SS · unchanged · N bytes · read-only`. A
 changed body replaces the text in one step, keeps the top line, and clears the

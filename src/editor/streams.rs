@@ -307,6 +307,28 @@ impl Coordinator {
                 live.protected_path = update.protected_path;
             }
             changed = true;
+            // A restored tab whose cached copy cannot be read keeps its row
+            // and cache: the failure may be transient, and Refresh still works.
+            if let Some(Phase::OpenFailed(reason)) = &update.phase
+                && let Some(poll) = self
+                    .state_mut(id)
+                    .and_then(|state| state.live.as_mut())
+                    .and_then(|live| live.poll.as_mut())
+                    .filter(|poll| poll.is_restored())
+            {
+                // Nothing is shown, so the next check must fetch the body.
+                poll.validators = crate::remote::Validators::default();
+                poll.first_download_ended(None);
+                let state = self.state_mut(id).expect("restored tab");
+                state.screen.loading = false;
+                if let Some(status) = &mut state.screen.stream {
+                    status.phase = "Cached copy unavailable";
+                    status.stopped = true;
+                    status.detail = Some(reason.clone());
+                }
+                self.publish_poll(id);
+                continue;
+            }
             if let Some(phase) = &update.phase
                 && let Phase::OpenFailed(reason) = phase
             {
@@ -419,6 +441,11 @@ impl Coordinator {
                 // A restored tab's copy is already cached; only a complete
                 // download replaces it.
                 let save = downloaded && !poll.is_restored();
+                if !downloaded {
+                    // Validators describe the whole body; a partial one must
+                    // not let the next check answer 304 and keep it.
+                    poll.validators = crate::remote::Validators::default();
+                }
                 poll.first_download_ended(update.digest);
                 if save {
                     self.save_remote_cache(id);
@@ -641,7 +668,10 @@ impl TabState {
                 (_, Some((time, Outcome::Failed(reason)))) => {
                     format!("Remote | Check failed {time} · {reason}")
                 }
-                _ if let Some(saved) = poll.and_then(|poll| poll.cached.as_ref()) => {
+                // A failed or partial cached read reports its phase instead.
+                _ if status.detail.is_none()
+                    && let Some(saved) = poll.and_then(|poll| poll.cached.as_ref()) =>
+                {
                     format!("Remote | Cached copy · saved {saved} · read-only")
                 }
                 _ => match status.phase {

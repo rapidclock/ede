@@ -152,6 +152,14 @@ impl Url {
     }
 
     /// A short tab label: the last path segment, or the host for a bare site.
+    /// `host[:port]`, naming the server this URL reaches.
+    pub(crate) fn origin(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         crate::text::safe(self.file_name().unwrap_or(&self.host))
     }
@@ -389,6 +397,9 @@ pub(crate) struct Validators {
     pub etag: Option<String>,
     /// The `Last-Modified` header, sent back as `If-Modified-Since`.
     pub last_modified: Option<String>,
+    /// `host[:port]` of the server that issued them. Validators are sent
+    /// only to that server, never to another host met on a redirect.
+    pub origin: Option<String>,
 }
 
 impl Validators {
@@ -518,11 +529,18 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
             return Err("cancelled".into());
         }
         let mut call = agent.get(url.to_string());
-        if let Some(etag) = &request.validators.etag {
-            call = call.header(ureq::http::header::IF_NONE_MATCH, etag);
-        }
-        if let Some(modified) = &request.validators.last_modified {
-            call = call.header(ureq::http::header::IF_MODIFIED_SINCE, modified);
+        let issuer = request
+            .validators
+            .origin
+            .as_deref()
+            .is_none_or(|origin| origin == url.origin());
+        if issuer {
+            if let Some(etag) = &request.validators.etag {
+                call = call.header(ureq::http::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(modified) = &request.validators.last_modified {
+                call = call.header(ureq::http::header::IF_MODIFIED_SINCE, modified);
+            }
         }
         let response = call
             .call()
@@ -539,8 +557,12 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
         let validators = Validators {
             etag: header(ureq::http::header::ETAG),
             last_modified: header(ureq::http::header::LAST_MODIFIED),
+            origin: Some(url.origin()),
         };
-        if status == ureq::http::StatusCode::NOT_MODIFIED && !request.validators.is_empty() {
+        if status == ureq::http::StatusCode::NOT_MODIFIED
+            && issuer
+            && !request.validators.is_empty()
+        {
             return Ok(Response::NotModified(Fetched {
                 final_url: url,
                 hops,
@@ -552,6 +574,7 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
                     last_modified: validators
                         .last_modified
                         .or_else(|| request.validators.last_modified.clone()),
+                    origin: validators.origin,
                 },
             }));
         }

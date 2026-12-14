@@ -261,6 +261,24 @@ Where the implementation differs from or refines the requested outcome:
     `Cached copy not saved: reason`.
 - **IDNA in Tab Details.** URLs keep only their converted (`xn--`) host;
   Tab Details shows that form rather than the original Unicode spelling.
+- **Validators** go only to the server that issued them (`host[:port]`), not
+  to other hosts on a redirect chain. They are dropped after an incomplete
+  first download or an unreadable cached copy, so the next check fetches the
+  whole body instead of answering `304` for text that is not shown.
+- **Find after an update.** A replaced body drops the tab's current match and
+  highlights; Find All rows from the old text stay listed until the next
+  search (they are not re-run).
+- **Unreadable cache.** If the cached copy cannot be opened, the tab and its
+  row stay, the status reads `Remote | Cached copy unavailable · …`, and
+  Refresh fetches the body. A partial cached read shows its phase rather than
+  `Cached copy`.
+- **Quit** finishes cache writes still in progress before deciding which tabs
+  will come back, and polling stops once Quit is ready.
+- **Known limitations.** A failed cache write is retried only with the next
+  changed body; an unchanged check does not rewrite the stored validators
+  (the digest still detects an identical body after a restore). A 0.2.4
+  window running on the same profile cannot read catalog rows of kind 4 or
+  the new config tables, and refuses changes rather than losing data.
 
 ## Acceptance criteria
 
@@ -305,13 +323,13 @@ macOS is covered by CI only.
 | # | Check | Result |
 | --- | --- | --- |
 | — | Spec drafted; decisions approved | 2026-12-14 |
-| 1 | `editor::polling::tests::checks_are_serial_and_spaced_by_the_delay`; mutation allowing overlapping checks fails with "requests overlapped" | Pass |
+| 1 | `editor::polling::tests::checks_are_serial_and_spaced_by_the_delay` (real clock: asserts no overlap and a minimum gap of one delay, rather than a controlled clock); mutation allowing overlapping checks fails with "requests overlapped" | Pass |
 | 2 | `checks_replace_changed_text_and_keep_unchanged_text`, `identical_body_without_validators_is_unchanged`, `failed_checks_keep_text_and_polling_continues`; mutation letting a partial body replace the text fails the outcome assertion | Pass |
 | 3 | `master_switch_turns_tabs_off_and_tabs_opt_back_in`; `ui::tests::live_tab_controls_sit_top_right_and_act_on_the_tab` (refusal while off) | Pass |
 | 4 | `delay_change_reschedules_open_tabs` | Pass |
 | 5 | `due_check_waits_for_a_free_live_slot` | Pass |
 | 6 | `refresh_checks_once_and_refuses_while_running`; UI refusal in `live_tab_controls_sit_top_right_and_act_on_the_tab` | Pass |
-| 7 | `closing_a_tab_stops_its_checks` | Pass |
+| 7 | `closing_a_tab_stops_its_checks` (waiting), `closing_a_tab_during_a_check_frees_its_slot` (running check); a pending timer is dropped with the tab state | Pass |
 | 8 | `live_tab_controls_sit_top_right_and_act_on_the_tab`, `tab_details_describe_polling_and_act_on_their_tab`, `status_bar_preserves_visible_feedback_and_controls` | Pass |
 | 9 | `remote_tabs_restore_from_their_cache_after_a_restart`, `remote_rows_without_a_cache_are_not_restored`, `recovery::catalog::codec::tests::remote_rows_round_trip_and_0_2_4_rows_still_decode`; mutations dropping cache objects from catalog tracking and removing the Quit exemption each fail the restore test | Pass |
 | 10 | `settings::file::tests::remote_settings_parse_validate_and_round_trip`, `flat_remote_settings_from_0_2_4_load_and_migrate_on_save` | Pass |
@@ -319,4 +337,4 @@ macOS is covered by CI only.
 | 12 | `remote::tests::internationalised_hosts_convert_to_punycode`, `domain_entries_are_normalized_and_validated` | Pass |
 | 13 | README rewritten; `settings::keys::tests::documented_default_catalog_matches_dispatch` | Pass |
 | 14 | `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (lib 419 + integration; tmux tests ignored as on `main`) on Linux; terminal tests `remote_tab_returns_from_its_cache_after_a_restart` (real restart) and `piped_input_displays_incrementally_and_becomes_editable_at_eof` (Follow toggle) added | Pass locally; CI pending |
-| 15 | Separate review per `REVIEW.md` | Pending |
+| 15 | Separate review per `REVIEW.md` (fresh agent, base `6ecbfc0`, head `a35241e`). Confirmed: (1) layout not rebuilt when Poll/Follow labels change width; (2) Tab Details buttons past the frame at 40–42 columns; (3) an unreadable cache deleted the restored row; (4) stale "Incomplete download" after an update. Also addressed: partial cached read shown as `Cached copy`, polling during Quit, validators sent across redirect hosts, missing doc comments. Fixed with tests `stream_label_changes_rebuild_the_layout`, `tab_details_buttons_stay_inside_a_narrow_dialog`, `an_unreadable_cache_keeps_the_restored_tab`, `an_update_supersedes_an_incomplete_first_download` (which also caught validators kept after a partial body), and the redirect case in `conditional_requests_send_validators_and_accept_not_modified`. Remaining items are listed under Known limitations. | Fixed; re-check pending |

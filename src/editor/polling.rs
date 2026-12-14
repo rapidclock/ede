@@ -85,6 +85,7 @@ pub(crate) enum Outcome {
 pub(crate) struct PollStatus {
     /// This tab's Poll toggle.
     pub enabled: bool,
+    /// Whether a check is running, waiting for a slot, or neither.
     pub activity: Activity,
     /// Local time and outcome of the most recent check.
     pub last: Option<(String, Outcome)>,
@@ -136,16 +137,23 @@ impl PollStatus {
 
 /// A check in flight and what it has published so far.
 struct Check {
+    /// The [`Source::Check`] reader; dropping it cancels the request.
     reader: stream::Reader,
+    /// The complete body, published only once it has all arrived.
     snapshot: Option<Snapshot>,
+    /// Response details, including the new validators.
     fetched: Option<Fetched>,
+    /// Keyed digest of the body, compared with the text shown.
     digest: Option<u64>,
 }
 
 /// Coordinator-side polling state of one remote tab.
 pub(super) struct RemotePoll {
+    /// This tab's Poll toggle.
     pub(super) enabled: bool,
+    /// The check in flight, if any.
     check: Option<Check>,
+    /// A check is due but no live slot was free.
     waiting: bool,
     /// Refresh asked for one check as soon as possible.
     requested: bool,
@@ -157,11 +165,14 @@ pub(super) struct RemotePoll {
     pub(super) digest: Option<u64>,
     /// Use proxy environment variables, as the first request did.
     env_proxy: bool,
+    /// Local time and outcome of the last check.
     last: Option<(String, Outcome)>,
+    /// When the cached copy shown was saved, until the first check.
     cached: Option<String>,
     /// The cached body being written, and whether newer text is waiting.
     save: Option<CacheSave>,
     save_again: bool,
+    /// Why the last cache write failed, shown in Tab Details.
     cache_error: Option<String>,
 }
 
@@ -317,6 +328,10 @@ impl Coordinator {
 
     /// Start due checks and apply finished ones. Returns whether anything changed.
     pub(super) fn poll_remote(&mut self) -> Result<bool, Error> {
+        // Once Quit is ready, nothing new may start or replace text.
+        if self.quit_ready {
+            return Ok(false);
+        }
         let mut changed = false;
         let now = Instant::now();
         for index in 0..self.tabs.len() {
@@ -440,6 +455,7 @@ impl Coordinator {
         let validators = Validators {
             etag: details.etag.clone(),
             last_modified: details.last_modified.clone(),
+            origin: Some(final_url.origin()),
         };
         let saved = crate::clock::date_minute(UNIX_EPOCH + Duration::from_secs(details.saved));
         let reader = stream::Reader::spawn(
@@ -652,6 +668,11 @@ impl Coordinator {
         if let Some(status) = &mut state.screen.stream {
             status.retained = len + u64::from(snapshot.format().bom) * 3;
             status.unseen = false;
+            // A complete body supersedes an earlier failed or partial read.
+            status.phase = "Downloaded";
+            status.stopped = true;
+            status.detail = None;
+            status.boundary = None;
         }
         state.top = top;
         state.preferred = None;
@@ -922,6 +943,64 @@ mod tests {
         assert_eq!(text(&owner, tab), "fresh\n");
     }
 
+    /// Closing a tab while its check runs frees the slot and stops polling.
+    #[test]
+    fn closing_a_tab_during_a_check_frees_its_slot() {
+        let (server, _) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(5));
+        owner.refresh_remote(tab);
+        owner.poll_remote().unwrap();
+        assert_eq!(poll_status(&owner, tab).activity, Activity::Checking);
+        owner.retire_shared_tab(tab).unwrap();
+        owner.remove_tab(tab).unwrap();
+        let end = crate::test_support::deadline();
+        while owner.reader_slots.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < end, "the check kept its slot");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let requests = server.requests().len();
+        let end = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < end {
+            owner.poll_streams().unwrap();
+            owner.poll_remote().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.requests().len(), requests);
+        assert!(requests <= 2);
+    }
+
+    /// A complete check after an incomplete first download clears the
+    /// failure that Tab Details would otherwise keep showing.
+    #[test]
+    fn an_update_supersedes_an_incomplete_first_download() {
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = count.clone();
+        let server = Server::scripted(move |request: &Seen| {
+            if seen.fetch_add(1, Ordering::AcqRel) == 0 {
+                let mut route = Route {
+                    declared: Some(100),
+                    ..Route::ok(&request.target, None, b"part")
+                };
+                route.headers.push(("ETag".into(), "\"1\"".into()));
+                route
+            } else if request.header("if-none-match").is_some() {
+                // Would keep the partial text if validators were sent.
+                Route::status(&request.target, 304)
+            } else {
+                Route::ok(&request.target, None, b"whole\n")
+            }
+        });
+        let (mut owner, tab) = open(&server, "/f", false, Duration::from_secs(3600));
+        assert_eq!(status(&owner, tab).unwrap().phase, "Incomplete download");
+        owner.refresh_remote(tab);
+        wait(&mut owner, "the update", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Updated)
+        });
+        assert_eq!(text(&owner, tab), "whole\n");
+        let status = status(&owner, tab).unwrap();
+        assert_eq!((status.phase, status.detail), ("Downloaded", None));
+    }
+
     /// Checks never overlap, and each starts at least one delay after the
     /// previous one finished.
     #[test]
@@ -1180,6 +1259,57 @@ mod tests {
         second.retire_shared_tab(tab).unwrap();
         second.remove_tab(tab).unwrap();
         assert!(objects(&options).is_empty(), "closing deletes the cache");
+    }
+
+    /// A cached copy that cannot be read leaves the tab, its row, and
+    /// Refresh in place rather than deleting them.
+    #[test]
+    fn an_unreadable_cache_keeps_the_restored_tab() {
+        let (server, _) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut first = shared_window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        first
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = first.tab.screen.tab.unwrap();
+        wait(&mut first, "the cache to be saved", |first| {
+            first.remote_cache_saved(tab)
+        });
+        drop(first);
+        let cached = objects(&options);
+        // The object vanishes, as if the read failed.
+        std::fs::remove_file(&cached[0]).unwrap();
+
+        let mut second = shared_window(&options);
+        let tab = second.tab.screen.tab.expect("the remote tab is back");
+        wait(&mut second, "the failed read", |second| {
+            status(second, tab).is_some_and(|status| status.stopped)
+        });
+        assert!(
+            second
+                .tab
+                .screen
+                .message
+                .starts_with("Remote | Cached copy unavailable"),
+            "{}",
+            second.tab.screen.message
+        );
+        assert!(second.remote_cache_saved(tab), "the row is kept");
+        second.refresh_remote(tab);
+        wait(&mut second, "a refresh", |second| {
+            last_outcome(second, tab).is_some()
+        });
+        assert_eq!(text(&second, tab), "line one\nversion 1\n");
     }
 
     /// Without a cached body, a remote row is reaped like a 0.2.4 stream.
