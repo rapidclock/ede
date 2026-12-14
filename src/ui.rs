@@ -124,7 +124,22 @@ pub(crate) enum Control {
     RecoveryPrevious,
     RecoveryNext,
     RetryRefresh,
+    /// `[Follow: On|Off]` at the top right of a Stdin or Follow tab.
     ToggleFollow,
+    /// `[Poll: On|Off|Waiting]` at the top right of a remote tab.
+    TogglePoll,
+    /// `[Refresh]` left of a remote tab's Poll toggle.
+    RefreshRemote,
+    /// The clickable `Follow: On|Off` segment at the right of the status bar.
+    StatusFollow,
+    /// The clickable `Poll: On|Off|Waiting` segment at the right of the status bar.
+    StatusPoll,
+    /// Tab Details' Follow toggle for the tab it describes.
+    DetailsFollow,
+    /// Tab Details' Poll toggle for the tab it describes.
+    DetailsPoll,
+    /// Tab Details' Refresh button for the tab it describes.
+    DetailsRefresh,
     RecoveryErrorRetry,
     RecoveryErrorCancel,
     PickerList,
@@ -189,7 +204,11 @@ impl Control {
             Self::RetryRefresh => Some(Command::RetryRefresh),
             Self::WelcomeOpen => Some(Command::Open),
             Self::WelcomeNew => Some(Command::New),
-            Self::ToggleFollow => Some(Command::ToggleFollow),
+            Self::ToggleFollow | Self::StatusFollow | Self::DetailsFollow => {
+                Some(Command::ToggleFollow)
+            }
+            Self::TogglePoll | Self::StatusPoll | Self::DetailsPoll => Some(Command::TogglePoll),
+            Self::RefreshRemote | Self::DetailsRefresh => Some(Command::RefreshRemote),
             Self::Menu => Some(Command::Menu),
             Self::SaveErrorAs => Some(Command::SaveAs),
             Self::KeepEditing => Some(Command::Cancel),
@@ -244,7 +263,15 @@ impl Control {
             Self::RecoveryPrevious => "Prev",
             Self::RecoveryNext => "Next",
             Self::RetryRefresh => "Retry refresh",
-            Self::ToggleFollow => "Pause View",
+            // Stream controls take their text from the tab; see `stream_label`.
+            Self::ToggleFollow
+            | Self::TogglePoll
+            | Self::RefreshRemote
+            | Self::StatusFollow
+            | Self::StatusPoll
+            | Self::DetailsFollow
+            | Self::DetailsPoll
+            | Self::DetailsRefresh => "",
             Self::RecoveryErrorRetry => "Retry",
             Self::RecoveryErrorCancel => "Cancel quit",
             Self::Tabs => "Tabs",
@@ -639,17 +666,8 @@ impl LayoutSnapshot {
                 } else {
                     result.add(Control::Content, result.content());
                 }
-                if app
-                    .screen
-                    .stream
-                    .as_ref()
-                    .is_some_and(|stream| stream.remote.is_none())
-                    && area.width >= 64
-                {
-                    result.add(
-                        Control::ToggleFollow,
-                        Rect::new(area.right() - 16, area.bottom() - 1, 16, 1),
-                    );
+                if let Some(stream) = &app.screen.stream {
+                    result.add_stream_controls(app, stream.remote.is_some());
                 }
                 if app.search.open {
                     result.add_search_window(app);
@@ -1251,12 +1269,63 @@ impl LayoutSnapshot {
                 result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, 9, 1));
                 if app.details_refresh_target().is_some() {
                     result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
+                } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
+                    && let Some(stream) = app.details_stream()
+                {
+                    let controls: &[(Control, u16)] = if stream.remote.is_some() {
+                        &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
+                    } else {
+                        &[(Control::DetailsFollow, 13)]
+                    };
+                    let mut x = overlay.x + 13;
+                    for &(control, slot) in controls {
+                        let width = stream_label(app, control).width() as u16 + 2;
+                        result.add(control, Rect::new(x, y, width, 1));
+                        x += slot + 1;
+                    }
                 }
             }
             None => {}
         }
         result
     }
+    /// Lay out a live tab's controls: the top-right buttons on the rule
+    /// under the tab strip, and the status-bar toggle.
+    ///
+    /// Remote tabs get `[Refresh] [Poll: …]`; Stdin and Follow tabs get
+    /// `[Follow: …]`. Each button sits right-aligned in a fixed slot, so a
+    /// label change never moves its neighbour. The buttons need 40 columns
+    /// and the status segment 64.
+    fn add_stream_controls(&mut self, app: &AppState, remote: bool) {
+        let area = self.area;
+        if area.width >= MIN_STREAM_CONTROLS_WIDTH {
+            let y = self.upper_rule().y;
+            let controls: &[(Control, u16)] = if remote {
+                &[(Control::RefreshRemote, 9), (Control::TogglePoll, 15)]
+            } else {
+                &[(Control::ToggleFollow, 13)]
+            };
+            let mut right = area.right();
+            for &(control, slot) in controls.iter().rev() {
+                let width = stream_label(app, control).width() as u16 + 2;
+                self.add(control, Rect::new(right - width, y, width, 1));
+                right -= slot + 1;
+            }
+        }
+        if area.width >= 64 {
+            let control = if remote {
+                Control::StatusPoll
+            } else {
+                Control::StatusFollow
+            };
+            let width = stream_label(app, control).width() as u16;
+            self.add(
+                control,
+                Rect::new(area.right() - width, area.bottom() - 1, width, 1),
+            );
+        }
+    }
+
     /// Lay out the one-row section header of a narrow or short Settings pane.
     ///
     /// Labels never change with width. When all six fit, they show with
@@ -2105,6 +2174,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             row,
         );
     }
+    // The live-tab controls sit on a blank stretch at the right of the rule.
+    let rule = layout.upper_rule();
+    if let Some(left) = [
+        Control::RefreshRemote,
+        Control::TogglePoll,
+        Control::ToggleFollow,
+    ]
+    .into_iter()
+    .filter_map(|control| layout.target_area(control))
+    .filter(|area| area.y == rule.y)
+    .map(|area| area.x)
+    .min()
+    {
+        let start = left.saturating_sub(1).max(rule.x);
+        frame.render_widget(Clear, Rect::new(start, rule.y, rule.right() - start, 1));
+    }
     if app.screen.tabs.is_empty()
         && let Some(button) = layout
             .target_area(Control::Sessions)
@@ -2771,16 +2856,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         index == dialog.highlight,
                     )
                 }),
-            (Control::ToggleFollow, _) => app.screen.stream.as_ref().map(|status| {
-                (
-                    if status.following {
-                        "Pause View".into()
-                    } else {
-                        "Resume Follow".into()
-                    },
-                    app.focus == Some(Control::ToggleFollow),
-                )
-            }),
+            (Control::StatusFollow | Control::StatusPoll, _) => Some((
+                stream_label(app, target.control),
+                app.focus == Some(target.control),
+            )),
             (Control::PickerOpen, Some(Modal::Open(dialog))) => {
                 let label = dialog.mode.label();
                 let focused = app.focus == Some(Control::PickerOpen);
@@ -2938,11 +3017,16 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
 /// Give feedback the full width up to the follow control before placing document fields.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let status = layout.status_row();
-    let follow = layout.target_area(Control::ToggleFollow);
+    let follow = layout
+        .target_area(Control::StatusFollow)
+        .or_else(|| layout.target_area(Control::StatusPoll));
     let start = layout
         .target_area(Control::UseDefaults)
         .map_or(status.x, |control| control.right());
-    let end = follow.map_or(status.right(), |control| control.x);
+    // A fixed slot keeps messages from moving when the toggle's text changes.
+    let end = follow.map_or(status.right(), |_| {
+        status.right().saturating_sub(STATUS_TOGGLE_SLOT)
+    });
     let width = end - start;
     let row = Rect::new(start, status.y, width, 1);
     let messages = footer_messages(app, layout, width);
@@ -3143,9 +3227,50 @@ const HIGHLIGHT_STYLE: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 
 /// Text inside a button's brackets, fitted to the button's laid-out width.
+/// Narrowest workspace that shows a live tab's top-right buttons.
+pub(crate) const MIN_STREAM_CONTROLS_WIDTH: u16 = 40;
+/// Cells reserved at the right of the status bar for its stream toggle.
+const STATUS_TOGGLE_SLOT: u16 = 16;
+
+/// Text of a live tab's control, from the state of the tab it acts on.
+///
+/// Workspace and status-bar controls act on the active tab; Tab Details
+/// controls act on the tab the dialog describes.
+pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
+    use crate::editor::polling::Activity;
+    let stream = match control {
+        Control::DetailsFollow | Control::DetailsPoll | Control::DetailsRefresh => {
+            app.details_stream()
+        }
+        _ => app.screen.stream.as_ref(),
+    };
+    let on = |on: bool| if on { "On" } else { "Off" };
+    match control {
+        Control::RefreshRemote | Control::DetailsRefresh => "Refresh".into(),
+        Control::ToggleFollow | Control::DetailsFollow | Control::StatusFollow => format!(
+            "Follow: {}",
+            on(stream.is_some_and(|stream| stream.following))
+        ),
+        _ => {
+            let poll = stream.and_then(|stream| stream.poll.as_ref());
+            if poll.is_some_and(|poll| poll.activity == Activity::Waiting) {
+                "Poll: Waiting".into()
+            } else {
+                format!("Poll: {}", on(poll.is_some_and(|poll| poll.enabled)))
+            }
+        }
+    }
+}
+
 fn button_label(app: &AppState, target: &Target) -> String {
     let cells = target.area.width.saturating_sub(2);
     match target.control {
+        Control::ToggleFollow
+        | Control::TogglePoll
+        | Control::RefreshRemote
+        | Control::DetailsFollow
+        | Control::DetailsPoll
+        | Control::DetailsRefresh => stream_label(app, target.control),
         Control::Sessions => app.screen.session.as_ref().map_or_else(
             || target.control.label().to_owned(),
             |session| fit_cells(&safe(&session.label), cells),
@@ -4563,7 +4688,7 @@ mod tests {
                         app = AppState::new();
                         app.screen.tab = Some(TabId(1));
                         app.screen.stream = Some(StreamStatus::default());
-                        app.focus = Some(Control::ToggleFollow);
+                        app.focus = Some(Control::StatusFollow);
                         set_status(&mut app, Severity::Info, "Ready");
                     }
                     _ => unreachable!(),
@@ -4579,7 +4704,7 @@ mod tests {
                     failures.push(format!("{width} {state}: expected {prefix:?} in {row:?}"));
                 }
                 let cursor = row
-                    .split_once("Pause View")
+                    .split_once("Follow: ")
                     .map_or(row.as_str(), |(head, _)| head);
                 if width >= cursor_at && !cursor.trim_end().ends_with("│ Ln …, Col …") {
                     failures.push(format!("{width} {state}: missing right-aligned position"));
@@ -4595,11 +4720,11 @@ mod tests {
                 if state == "follow" {
                     assert_eq!(
                         layout.hit(width - 1, 23),
-                        (width == 80).then_some(Control::ToggleFollow)
+                        (width == 80).then_some(Control::StatusFollow)
                     );
-                    assert_eq!(row.contains("Pause View"), width == 80);
+                    assert_eq!(row.ends_with("Follow: On"), width == 80);
                     if width == 80 {
-                        assert!(buffer[(64, 23)].modifier.contains(Modifier::BOLD));
+                        assert!(buffer[(70, 23)].modifier.contains(Modifier::BOLD));
                     }
                 }
             }
@@ -4719,6 +4844,206 @@ mod tests {
                 assert_eq!(layout.hit(width, height), None);
             }
         }
+    }
+
+    /// Click a control anywhere on screen and return what it asks for.
+    fn press_control(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> String {
+        let area = layout.target_area(control).expect("visible control");
+        let mut intent = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            intent = app.input(
+                crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                    kind,
+                    column: area.x,
+                    row: area.y,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                }),
+                layout,
+            );
+        }
+        describe(intent)
+    }
+
+    /// The editor action an intent carries, as `Debug` text, or `None`.
+    fn describe(intent: Option<Intent>) -> String {
+        match intent {
+            Some(Intent::Editor(action)) => format!("{action:?}"),
+            None => "None".into(),
+            Some(other) => format!("{other:?}"),
+        }
+    }
+
+    fn remote_stream(poll: crate::editor::polling::PollStatus) -> crate::editor::StreamStatus {
+        crate::editor::StreamStatus {
+            remote: Some(std::sync::Arc::new(crate::remote::Status {
+                requested: crate::remote::Url::parse("https://example.com/data.json").unwrap(),
+                fetched: None,
+            })),
+            stopped: true,
+            poll: Some(poll),
+            ..Default::default()
+        }
+    }
+
+    /// Live tabs put their toggles at the top right of the rule under the
+    /// tab strip, in fixed slots, with a status-bar twin; both act on the
+    /// active tab, and the buttons hide below 40 columns.
+    #[test]
+    fn live_tab_controls_sit_top_right_and_act_on_the_tab() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "data.json")].into();
+        app.screen.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 60,
+            ..Default::default()
+        }));
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let poll = layout.target_area(Control::TogglePoll).unwrap();
+        let refresh = layout.target_area(Control::RefreshRemote).unwrap();
+        assert_eq!(poll.y, 1, "the rule under the tab strip");
+        assert_eq!((poll.right(), poll.width), (80, 10));
+        assert_eq!((refresh.right(), refresh.y), (80 - 16, 1));
+        assert!(
+            line(&buffer, 1).ends_with("[Refresh]      [Poll: On]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert!(line(&buffer, 1).ends_with("─ [Refresh]      [Poll: On]"));
+        assert!(line(&buffer, 23).ends_with("Poll: On"));
+        assert_eq!(layout.target_area(Control::StatusPoll).unwrap().y, 23);
+
+        // A wider label keeps Refresh where it was.
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Waiting;
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert_eq!(layout.target_area(Control::RefreshRemote), Some(refresh));
+        assert!(
+            line(&buffer, 1).ends_with("[Refresh] [Poll: Waiting]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::RefreshRemote),
+            "None",
+            "a waiting check refuses Refresh"
+        );
+        assert_eq!(app.status.text(), crate::editor::polling::CHECK_RUNNING);
+
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Idle;
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(
+            press_control(&mut app, &layout, Control::TogglePoll),
+            "TogglePoll(TabId(1))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::StatusPoll),
+            "TogglePoll(TabId(1))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::RefreshRemote),
+            "RefreshRemote(TabId(1))"
+        );
+
+        // Turning Poll on is refused while the master switch is off.
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(
+            press_control(&mut app, &layout, Control::TogglePoll),
+            "None"
+        );
+        assert_eq!(app.status.text(), crate::editor::polling::POLL_OFF);
+
+        // Stdin and Follow tabs get Follow alone.
+        app.screen.stream = Some(crate::editor::StreamStatus::default());
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::TogglePoll));
+        assert!(
+            line(&buffer, 1).ends_with("[Follow: On]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::ToggleFollow),
+            "ToggleFollow(TabId(1))"
+        );
+
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 39, 24));
+        assert!(!layout.contains(Control::ToggleFollow));
+        assert!(!layout.contains(Control::StatusFollow));
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 40, 24));
+        assert!(layout.contains(Control::ToggleFollow));
+        assert!(!layout.contains(Control::StatusFollow));
+    }
+
+    /// Tab Details shows a remote tab's polling state and offers Poll and
+    /// Refresh for the tab it describes, even when that tab is parked.
+    #[test]
+    fn tab_details_describe_polling_and_act_on_their_tab() {
+        use crate::editor::polling::{Outcome, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        let mut parked = TabSummary::sample(TabId(2), "data.json");
+        parked.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 90,
+            last: Some(("10:00:00".into(), Outcome::Failed("timed out".into()))),
+            next: Some("10:01:30".into()),
+            ..Default::default()
+        }));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+        });
+        let text = app.tab_details();
+        assert!(text.contains("Poll: on; delay 90 s"), "{text}");
+        assert!(
+            text.contains("Last check: 10:00:00, failed: timed out"),
+            "{text}"
+        );
+        assert!(text.contains("Next check: 10:01:30"), "{text}");
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::DetailsFollow));
+        assert_eq!(
+            press_control(&mut app, &layout, Control::DetailsPoll),
+            "TogglePoll(TabId(2))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::DetailsRefresh),
+            "RefreshRemote(TabId(2))"
+        );
+        assert_eq!(
+            describe(app.input(
+                crate::input::Input::Command(crate::command::Command::TogglePoll),
+                &layout
+            )),
+            "TogglePoll(TabId(2))"
+        );
     }
 
     /// Remote tabs carry the `@` marker and no other styling.

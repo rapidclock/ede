@@ -243,6 +243,8 @@ impl Default for Keymap {
             C::OpenUrl,
             C::FollowFile,
             C::ToggleFollow,
+            C::TogglePoll,
+            C::RefreshRemote,
             C::RetryFinish,
             C::ExportRetained,
             C::Sessions,

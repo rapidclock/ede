@@ -497,6 +497,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
 | `global` | `recovery` | — |
+| `global` | `refresh_remote` | — |
 | `global` | `reload_highlighting` | — |
 | `global` | `reload_settings` | — |
 | `global` | `replace` | Ctrl+H / Shift+Cmd+H |
@@ -514,6 +515,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `tab_details` | — |
 | `global` | `tabs` | — |
 | `global` | `toggle_follow` | — |
+| `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
 | `editor` | `cancel` | Escape |
 | `editor` | `copy` | Ctrl+C / Cmd+C |

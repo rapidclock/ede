@@ -90,6 +90,35 @@ pub(crate) struct PollStatus {
     pub cached: Option<String>,
 }
 
+impl PollStatus {
+    /// Lines describing polling for Tab Details: toggle and delay, the last
+    /// check, the next one, and the cached copy shown, if any.
+    pub(crate) fn details(&self) -> String {
+        let state = match (self.enabled, self.activity) {
+            (_, Activity::Checking) => "checking now",
+            (_, Activity::Waiting) => "waiting for a free live slot",
+            (true, Activity::Idle) => "on",
+            (false, Activity::Idle) => "off",
+        };
+        let mut text = format!("Poll: {state}; delay {} s", self.delay);
+        if let Some((time, outcome)) = &self.last {
+            let outcome = match outcome {
+                Outcome::Updated => "updated".into(),
+                Outcome::Unchanged => "unchanged".into(),
+                Outcome::Failed(reason) => format!("failed: {}", crate::text::safe(reason)),
+            };
+            text.push_str(&format!("\nLast check: {time}, {outcome}"));
+        }
+        if let Some(next) = &self.next {
+            text.push_str(&format!("\nNext check: {next}"));
+        }
+        if let Some(saved) = &self.cached {
+            text.push_str(&format!("\nShowing the cached copy saved {saved}"));
+        }
+        text
+    }
+}
+
 /// A check in flight and what it has published so far.
 struct Check {
     reader: stream::Reader,
