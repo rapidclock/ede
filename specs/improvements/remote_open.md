@@ -1,8 +1,8 @@
 # Improvement Spec — Open remote files (HTTP and HTTPS)
 
-**Status** — Implemented and CI green on Linux and macOS at `0.2.4`, but on
-hold: the deviations below were chosen during implementation and are not yet
-approved by the user. Do not merge until they are confirmed or reverted.
+**Status** — Complete; CI green on Linux and macOS at `0.2.4`. The user
+accepted merging with the deviations below as they are (2026-12-14) and will
+reverse them in a later release.
 **Release** — Final package version `0.2.4`, a patch from `0.2.3` on `main`,
 finalized after both CI jobs passed on `0.2.4-dev.1`, as agreed with the user.
 **Branch** — `enhance/remote_open`, based on `main` at `6397938` (0.2.3).
@@ -126,10 +126,11 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
   sends it with `Action::OpenUrl`, so a redirect is always checked against
   the settings in force when the open started.
 
-## Deviations from the assessment (open questions, not approved)
+## Deviations from the assessment (accepted for 0.2.4, to be reverted)
 
 Each of these was decided during implementation without the user's approval.
-The user is choosing which to keep and which to revert to the assessment.
+The user accepted them for 0.2.4 only and plans to undo them in a later
+release; they are not approved design decisions.
 
 - Config is one flat `[remote]` table rather than `[remote.redirects]`; the
   0.2.5 polling keys join the same table.
