@@ -1996,6 +1996,29 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(2));
         }
     }
+    /// Wait until the first document row starts with `text`.
+    ///
+    /// Use this after a burst of scroll input: an intermediate frame can already
+    /// show a target row while later wheel events are still being applied, and a
+    /// click aimed at that frame is rejected as stale. Only the final viewport
+    /// puts the expected row at the top.
+    #[track_caller]
+    fn expect_top_row(&mut self, text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.drain();
+            let top = self.parser.screen().rows(0, 80).nth(2).unwrap_or_default();
+            if top.starts_with(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first document row is not {text:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
     /// Wait for plain shell output or a synchronization marker produced after application exit.
     fn expect_raw(&mut self, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
@@ -5566,9 +5589,10 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     process.expect_status("Ln 1, Col 1");
     process.click_label("003", 1);
     process.expect_status("Ln 4, Col 5");
+    // 30 notches of 3 rows settle with row 090 at the top.
     process.send(b"\x1b[<65;1;3M".repeat(30).as_slice());
+    process.expect_top_row("row 090");
     let (row, column) = process.label_position("093");
-    process.expect_absent("row 003");
     process.expect_status("Ln 4, Col 5");
     mouse_clicks(&mut process, column + 2, row, button, 1);
     expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
@@ -5578,8 +5602,8 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     mouse_clicks(&mut process, column + 2, row, 0, 1);
     process.expect_status("Ln 94, Col 7");
     process.send(b"\x1b[<64;1;3M".repeat(30).as_slice());
+    process.expect_top_row("row 000");
     let (row, column) = process.label_position("003");
-    process.expect_absent("row 093");
     process.expect_status("Ln 94, Col 7");
     mouse_clicks(&mut process, column, row, button, 1);
     expect_mouse_copy(&mut process, &content[offset(3, 4)..offset(93, 6)]);
