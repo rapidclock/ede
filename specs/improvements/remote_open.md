@@ -1,6 +1,8 @@
 # Improvement Spec — Open remote files (HTTP and HTTPS)
 
-**Status** — Complete; CI green on Linux and macOS. Version finalized as `0.2.4`.
+**Status** — Implemented and CI green on Linux and macOS at `0.2.4`, but on
+hold: the deviations below were chosen during implementation and are not yet
+approved by the user. Do not merge until they are confirmed or reverted.
 **Release** — Final package version `0.2.4`, a patch from `0.2.3` on `main`,
 finalized after both CI jobs passed on `0.2.4-dev.1`, as agreed with the user.
 **Branch** — `enhance/remote_open`, based on `main` at `6397938` (0.2.3).
@@ -124,7 +126,10 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
   sends it with `Action::OpenUrl`, so a redirect is always checked against
   the settings in force when the open started.
 
-## Deviations from the assessment
+## Deviations from the assessment (open questions, not approved)
+
+Each of these was decided during implementation without the user's approval.
+The user is choosing which to keep and which to revert to the assessment.
 
 - Config is one flat `[remote]` table rather than `[remote.redirects]`; the
   0.2.5 polling keys join the same table.
@@ -132,8 +137,14 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
 - Allowed domains is an inline comma-separated field, not a list page.
 - Internationalised host names are not converted to punycode; they are
   rejected with a message asking for the `xn--` form.
+  The assessment called for converting them before matching (needs the
+  `idna` crate); the recommendation is to do that.
 - The compact label for Remote Files is **Web** so the header fits at 40
-  columns; the 64×8 pane now uses the compact header.
+  columns. The 64×8 pane now uses the compact header because six sidebar
+  rows do not fit (forced by geometry; a scrolling sidebar is the
+  alternative).
+- TLS uses rustls's `aws-lc-rs` provider rather than `ring`, because rustls
+  0.23.48 deprecated its `ring` provider (no post-quantum key exchange).
 
 ## Limitations
 
