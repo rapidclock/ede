@@ -71,6 +71,20 @@ jobs:
           ulimit -Sn 256
           cargo test --workspace --locked
 
+      # These tests are #[ignore]d because they need tmux 3.4+ or Xvfb. Run them
+      # on Linux so the tmux clipboard route and the X11 backend stay covered.
+      # tmux_mouse_copy_reaches_attached_client is skipped: tmux 3.4 on Linux
+      # does not deliver its Alt-click press to the pane (see
+      # specs/defects/unrun_ignored_tests.md).
+      - name: Run tmux and X11 integration tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux xvfb
+          tmux -V
+          cargo test --locked --test desktop_clipboard -- --ignored
+          cargo test --locked --test terminal -- --ignored tmux --skip tmux_mouse_copy_reaches_attached_client
+
       - name: Build storage benchmark (Linux)
         if: runner.os == 'Linux'
         shell: bash

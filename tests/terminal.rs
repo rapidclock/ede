@@ -5735,8 +5735,18 @@ fn large_paste_memory_benchmark() {
 struct TmuxServer(std::path::PathBuf);
 
 impl TmuxServer {
+    /// Build a tmux command for this isolated server.
+    ///
+    /// tmux only treats clients and panes as UTF-8 under a UTF-8 locale. A
+    /// runner with an unset or `C` locale draws wide characters as `_` and box
+    /// lines as ACS letters, so text assertions would fail for reasons
+    /// unrelated to the editor. Supply `C.UTF-8` only when the inherited
+    /// locale is not UTF-8, keeping a developer's own UTF-8 locale untouched.
     fn command(&self) -> Command {
         let mut command = Command::new("tmux");
+        if !inherited_locale_is_utf8() {
+            command.env("LC_ALL", "C.UTF-8");
+        }
         command
             .arg("-S")
             .arg(&self.0)
@@ -5785,6 +5795,17 @@ impl TmuxServer {
             .env("XDG_CONFIG_HOME", root);
         command
     }
+}
+
+/// Whether the effective `LC_CTYPE` from the environment names a UTF-8 codeset.
+fn inherited_locale_is_utf8() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        .is_some_and(|locale| {
+            let locale = locale.to_ascii_lowercase();
+            locale.contains("utf-8") || locale.contains("utf8")
+        })
 }
 
 impl Drop for TmuxServer {
