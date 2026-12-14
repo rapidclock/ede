@@ -615,7 +615,8 @@ fn settings_outside_click_protects_unaccepted_text() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
+    show_recovery(&mut process, "[Rec]");
     process.send(b"\r\x7f7\x1b[<0;40;8M\x1b[<0;40;8m");
     process.expect(">Keep Editing<");
     process.send(b"\x1b[<0;40;8M\x1b[<0;40;8m");
@@ -743,14 +744,15 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     process.expect_absent("Document limit");
     process.expect_absent("[Config]");
+    show_recovery(&mut process, "[Rec]");
     process.send(b"\r\x7fx");
-    process.click_label("[Limits]", 1);
+    process.click_label("[Syntax]", 1);
     process.expect("Enter a whole number from 1 to 3600");
     process.send(b"\x7f9");
-    process.click_label("[Limits]", 1);
+    process.click_label("[Syntax]", 1);
     process.expect("Document limit");
     process.expect_absent("Checkpoint interval");
     process.click_label("[Keys]", 1);
@@ -829,7 +831,7 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.send(b"\x1b[B\x1b[B\x1b[B");
     process.expect("3600");
     process.send(b"\x1b");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     process.click_label("[Keys]", 1);
     process.click_label("[›]", 2);
     process.expect("Focused buttons");
@@ -911,27 +913,27 @@ fn actions_settings_preserves_menu_focus_at_minimum_size() {
     process.expect("Actions (wheel/arrows)");
     process.send(b"\x1b[<0;17;1M\x1b[<0;17;1m");
     process.expect_absent("Actions (wheel/arrows)");
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Default line ending");
     process.click_label("[Menu]", 1);
     process.expect("Actions (wheel/arrows)");
     process.send(&b"\x1b[<65;5;3M".repeat(6));
     process.expect("Reload Settings");
     mouse_clicks(&mut process, 18, 3, 0, 1); // The Settings command column.
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     mouse_clicks(&mut process, 40, 8, 0, 1);
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Default line ending");
     process.expect(">Menu<");
     process.send(b"\r");
     process.send(&b"\x1b[B".repeat(6));
     process.send(b"\x1b[C\r");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     process.send(b"\x1b");
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Default line ending");
     process.expect(">Menu<");
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     process.send(b"\x1b");
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Default line ending");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1050,7 +1052,8 @@ fn settings_footer_saves_pending_value() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
+    show_recovery(&mut process, "[Rec]");
     process.send(b"\r\x7f7");
     process.click_label("[Save]", 1);
     process.expect_status("Settings saved");
@@ -2919,6 +2922,8 @@ fn settings_keyboard_save_round_trips_at_minimum_size() {
     process.expect_status("User config");
     process.resize(40, 8);
     process.send(b"\x1b[20~");
+    process.expect("Default line ending");
+    show_recovery(&mut process, "[Rec]");
     process.expect("Checkpoint interval (s) 5");
     process.send(b"\r");
     process.expect("Range 1–3600");
@@ -2939,6 +2944,8 @@ fn settings_keyboard_save_round_trips_at_minimum_size() {
     let mut restarted = start();
     restarted.expect_status("User config");
     restarted.send(b"\x1b[20~");
+    restarted.expect("Default line ending");
+    show_recovery(&mut restarted, "[Recovery]");
     restarted.expect("Checkpoint interval (s) 2");
     restarted.click_label("Restore Defaults", 1);
     restarted.expect("Checkpoint interval (s) 5");
@@ -2980,7 +2987,7 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.expect_status("No open tabs");
     process.resize(40, 8);
     process.send(b"\x1b[20~");
-    process.expect("Checkpoint interval (s)");
+    process.expect("Default line ending");
     process.click_label("[Keys]", 1);
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
     process.click_label("Activate button", 1);
@@ -3175,7 +3182,7 @@ fn workspace_header_rejects_stale_release_after_resize() {
     process.send(format!("\x1b[<0;{menu};1m").as_bytes());
     // F5 opens Settings from the workspace. An open Actions pane consumes it.
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
     process.send(b"\x1b");
     process.expect(">Menu<");
     process.send(b"\x11");
@@ -4380,7 +4387,8 @@ fn clipboard_opt_out_survives_save_and_restore_defaults_removes_it() {
     let mut process = launch(false);
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
-    process.expect("Checkpoint interval");
+    process.expect("Default line ending");
+    show_recovery(&mut process, "[Recovery]");
     process.send(b"\r\x7f2\t\r");
     process.expect_status("Settings saved");
     assert!(
@@ -4389,7 +4397,7 @@ fn clipboard_opt_out_survives_save_and_restore_defaults_removes_it() {
             .contains("copy_to_system = false # private")
     );
     process.send(b"\x1b");
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Settings ·");
 
     let check_private = |process: &mut PtyChild| {
         process.reset_output();
@@ -4417,7 +4425,7 @@ fn clipboard_opt_out_survives_save_and_restore_defaults_removes_it() {
             .contains("copy_to_system")
     );
     process.send(b"\x1b");
-    process.expect_absent("Checkpoint interval");
+    process.expect_absent("Settings ·");
     process.send(b"\x01\x03");
     process.expect_raw("\x1b]52;c;YWJj\x1b\\");
     process.send(b"\x11");
@@ -4787,10 +4795,10 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.resize(40, 8);
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
+    // Settings opens on Editor with Default line ending focused.
     process.expect("[Editor]");
-    process.send(b"\x1b[Z\x1b[C\x1b[C");
     process.expect("Default line ending · LF");
-    process.send(b"\r\r");
+    process.send(b"\r");
     process.expect("Default line ending · CRLF");
     assert!(!config.exists());
     process.click_label("[Discard]", 1);
@@ -5636,6 +5644,21 @@ fn mouse_copy_editor(directory: &tempfile::TempDir, paths: &[&std::path::Path]) 
 }
 
 /// Send complete clicks together to avoid depending on delays between test actions.
+/// Show the Recovery section of an open Settings pane and focus its first row.
+///
+/// Settings opens on Editor. `label` is the section selector as drawn: `[Rec]`
+/// in the compact header or `[Recovery]` in the sidebar.
+fn show_recovery(process: &mut PtyChild, label: &str) {
+    process.click_label(label, 1);
+    process.expect("Checkpoint interval");
+    // Down leaves the compact header for the rows; Right leaves the sidebar.
+    process.send(if label == "[Rec]" {
+        b"\x1b[B"
+    } else {
+        b"\x1b[C"
+    });
+}
+
 fn mouse_clicks(process: &mut PtyChild, column: usize, row: usize, button: u8, count: usize) {
     let click = format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m");
     process.send(click.repeat(count).as_bytes());
