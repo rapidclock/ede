@@ -125,6 +125,15 @@ impl Analysis {
                         check(deadline)?;
                         for capture in found.captures() {
                             let name = names[capture.index as usize];
+                            let mut capture = *capture;
+                            if !custom && name == FUNCTION_TARGET {
+                                // C-family callees and declarators resolve to the name they call
+                                // or declare. Anything else, such as a function pointer, stays.
+                                match function_name(capture.node) {
+                                    Some(node) => capture.node = node,
+                                    None => continue,
+                                }
+                            }
                             let category = if custom
                                 || matches!(
                                     layer.grammar,
@@ -161,7 +170,8 @@ impl Analysis {
                                     layer.depth,
                                     false,
                                     usize::MAX - range.len(),
-                                    category == Some(Category::Property),
+                                    category == Some(Category::Property)
+                                        && !query_order_decides(layer.grammar),
                                     usize::MAX - found.pattern_index,
                                 )
                             };
@@ -236,17 +246,11 @@ impl Analysis {
             return Err(Fallback::Output);
         }
         check(deadline)?;
-        let (grammar, source) = grammar(id);
+        let (grammar, parts) = grammar(id);
         if !self.queries.contains_key(id) {
-            let extra = match id {
-                "json" => r#"["{" "}" "[" "]" ":" ","] @punctuation.delimiter"#,
-                "css" => "(declaration (plain_value) @constant)",
-                _ => "",
-            };
-            let built_in = if extra.is_empty() {
-                Query::new(&grammar, source)
-            } else {
-                Query::new(&grammar, &format!("{source}\n{extra}"))
+            let built_in = match parts {
+                [source] => Query::new(&grammar, source),
+                _ => Query::new(&grammar, &parts.join("\n")),
             }
             .map_err(|_| Fallback::Worker)?;
             let custom = rules
@@ -671,67 +675,156 @@ fn builtin_category(name: &str) -> Option<Category> {
     })
 }
 
-/// Bundled generated grammars and their default highlighting queries.
-fn grammar(id: &str) -> (Grammar, &'static str) {
+/// Built-in queries that rank captures on one node purely by pattern order.
+///
+/// Older bundled languages let a property capture win a tie on the same node,
+/// which keeps keys distinct from the generic string capture. The C family, Java,
+/// and Go queries instead list specific patterns, such as method names, before
+/// the generic field capture, so the earliest pattern must win.
+fn query_order_decides(grammar: &str) -> bool {
+    matches!(grammar, "c" | "cpp" | "java" | "go")
+}
+
+/// Capture name in the C-family queries for a whole callee or function declarator.
+/// The engine colors only the name that [`function_name`] finds inside it.
+const FUNCTION_TARGET: &str = "function.target";
+
+/// Follow a C or C++ callee or function declarator down to the identifier that
+/// names the function, through any depth of qualification, member access,
+/// parentheses, templates, and destructor names. Comments inside them, such as
+/// `(/*note*/ f)()`, are skipped. Dependent names such as `obj.template f<T>()`
+/// stop here; the C++ query's `template_function` and `template_method`
+/// captures color them, along with template references outside calls.
+///
+/// For example, `w.a::b::Base::draw`, `(p->~Widget)`, `std::sort`, and
+/// `make<int>` resolve to `draw`, `Widget`, `sort`, and `make`. Other shapes,
+/// such as the pointer in `(*callback)(x)` or a call's result in `f()()`, name
+/// no function and return `None`.
+fn function_name(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        node = match node.kind() {
+            "identifier" | "field_identifier" => return Some(node),
+            "qualified_identifier" | "template_function" | "template_method" => {
+                node.child_by_field_name("name")?
+            }
+            "field_expression" => node.child_by_field_name("field")?,
+            "parenthesized_expression" | "parenthesized_declarator" | "destructor_name" => {
+                first_named_content(node)?
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The first named child that is part of the syntax itself. Tree-sitter lists
+/// extras such as comments among named children.
+fn first_named_content(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+}
+
+/// Shared C and C++ patterns. Each grammar adds its own tokens around them.
+const C_FAMILY: &str = include_str!("queries/c-family.scm");
+
+/// Bundled generated grammars and the ordered parts of their default highlighting
+/// queries. Parts are joined with newlines, so their patterns keep this order.
+/// Smaller nodes win first; among captures on one node, earlier patterns win,
+/// except that properties win for grammars where `query_order_decides` is false.
+fn grammar(id: &str) -> (Grammar, &'static [&'static str]) {
     match id {
         "markdown" => (
             tree_sitter_md::LANGUAGE.into(),
-            include_str!("queries/markdown.scm"),
+            &[include_str!("queries/markdown.scm")],
         ),
         INLINE => (
             tree_sitter_md::INLINE_LANGUAGE.into(),
-            include_str!("queries/markdown-inline.scm"),
+            &[include_str!("queries/markdown-inline.scm")],
         ),
         "toml" => (
             tree_sitter_toml_ng::LANGUAGE.into(),
-            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+            &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
         ),
         "yaml" => (
             tree_sitter_yaml::LANGUAGE.into(),
-            tree_sitter_yaml::HIGHLIGHTS_QUERY,
+            &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
         ),
         "json" => (
             tree_sitter_json::LANGUAGE.into(),
-            tree_sitter_json::HIGHLIGHTS_QUERY,
+            &[
+                tree_sitter_json::HIGHLIGHTS_QUERY,
+                r#"["{" "}" "[" "]" ":" ","] @punctuation.delimiter"#,
+            ],
         ),
         "javascript" => (
             tree_sitter_javascript::LANGUAGE.into(),
-            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            &[tree_sitter_javascript::HIGHLIGHT_QUERY],
         ),
         "typescript" => (
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            include_str!("queries/typescript.scm"),
+            &[include_str!("queries/typescript.scm")],
         ),
         "python" => (
             tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY,
+            &[tree_sitter_python::HIGHLIGHTS_QUERY],
         ),
         "rust" => (
             tree_sitter_rust::LANGUAGE.into(),
-            tree_sitter_rust::HIGHLIGHTS_QUERY,
+            &[tree_sitter_rust::HIGHLIGHTS_QUERY],
         ),
         "ini" => (
             tree_sitter_ini::LANGUAGE.into(),
-            tree_sitter_ini::HIGHLIGHTS_QUERY,
+            &[tree_sitter_ini::HIGHLIGHTS_QUERY],
         ),
         "xml" => (
             tree_sitter_xml::LANGUAGE_XML.into(),
-            tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+            &[tree_sitter_xml::XML_HIGHLIGHT_QUERY],
         ),
         "html" => (
             tree_sitter_html::LANGUAGE.into(),
-            tree_sitter_html::HIGHLIGHTS_QUERY,
+            &[tree_sitter_html::HIGHLIGHTS_QUERY],
         ),
         "css" => (
             tree_sitter_css::LANGUAGE.into(),
-            tree_sitter_css::HIGHLIGHTS_QUERY,
+            &[
+                tree_sitter_css::HIGHLIGHTS_QUERY,
+                "(declaration (plain_value) @constant)",
+            ],
         ),
         "rst" => (
             tree_sitter_rst::LANGUAGE.into(),
-            include_str!("queries/rst.scm"),
+            &[include_str!("queries/rst.scm")],
         ),
-        "csv" => (delimited::CSV.into(), include_str!("queries/delimited.scm")),
-        "tsv" => (delimited::TSV.into(), include_str!("queries/delimited.scm")),
+        "csv" => (
+            delimited::CSV.into(),
+            &[include_str!("queries/delimited.scm")],
+        ),
+        "tsv" => (
+            delimited::TSV.into(),
+            &[include_str!("queries/delimited.scm")],
+        ),
+        "c" => (
+            tree_sitter_c::LANGUAGE.into(),
+            &[C_FAMILY, include_str!("queries/c.scm")],
+        ),
+        "cpp" => (
+            tree_sitter_cpp::LANGUAGE.into(),
+            &[include_str!("queries/cpp.scm"), C_FAMILY],
+        ),
+        "java" => (
+            tree_sitter_java::LANGUAGE.into(),
+            &[
+                tree_sitter_java::HIGHLIGHTS_QUERY,
+                include_str!("queries/java.scm"),
+            ],
+        ),
+        "go" => (
+            tree_sitter_go::LANGUAGE.into(),
+            &[
+                tree_sitter_go::HIGHLIGHTS_QUERY,
+                include_str!("queries/go.scm"),
+            ],
+        ),
         _ => unreachable!("registered grammar"),
     }
 }

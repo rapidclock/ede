@@ -14,7 +14,7 @@ pub(crate) use worker::{
     ProcessControl, Session, WORK_CHARGE, Work, WorkerResult, read_config, validate_config,
 };
 
-use std::path::Path;
+use std::{path::Path, sync::LazyLock};
 
 /// Native suffixes, stable configuration identifiers, and display names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +71,14 @@ const LANGUAGES: &[Language] = &[
     Language::new("rst", "reStructuredText", &["rst", "rest"]),
     Language::new("csv", "CSV", &["csv"]),
     Language::new("tsv", "TSV", &["tsv"]),
+    Language::new("c", "C", &["c", "h"]),
+    Language::new(
+        "cpp",
+        "C++",
+        &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++"],
+    ),
+    Language::new("java", "Java", &["java"]),
+    Language::new("go", "Go", &["go"]),
 ];
 
 /// Auto follows the committed filename. Manual choices last until the tab closes.
@@ -83,11 +91,21 @@ pub(crate) enum Choice {
 }
 
 impl Choice {
-    /// Iterate over the picker options in display order.
+    /// Iterate over the picker options in display order: Auto, Plain Text, then
+    /// every language sorted by its label, ignoring ASCII case.
+    ///
+    /// Picker rows are positions in this order. Worker protocol codes use the
+    /// registration order in `LANGUAGES` instead, so sorting here changes no
+    /// wire code.
     pub(crate) fn options() -> impl Iterator<Item = Self> {
+        static SORTED: LazyLock<Vec<&'static Language>> = LazyLock::new(|| {
+            let mut sorted: Vec<_> = LANGUAGES.iter().collect();
+            sorted.sort_by_key(|language| language.label.to_ascii_lowercase());
+            sorted
+        });
         [Self::Auto, Self::Plain]
             .into_iter()
-            .chain(LANGUAGES.iter().map(Self::Syntax))
+            .chain(SORTED.iter().copied().map(Self::Syntax))
     }
 
     /// Resolve the actual parser from this choice and the active associations.
@@ -309,4 +327,47 @@ pub(crate) fn project_snapshot_for_test(
     analysis
         .project(&projection::GlyphRun::collect(view).unwrap(), deadline)
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Choice;
+
+    /// The picker lists Auto and Plain Text first, then languages by label, ignoring case.
+    #[test]
+    fn picker_lists_languages_alphabetically() {
+        let names: Vec<_> = Choice::options()
+            .map(|choice| match choice {
+                Choice::Auto => "Auto",
+                Choice::Plain => "Plain Text",
+                Choice::Syntax(language) => language.label,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Auto",
+                "Plain Text",
+                "C",
+                "C++",
+                "CSS",
+                "CSV",
+                "Go",
+                "HTML",
+                "INI",
+                "Java",
+                "JavaScript",
+                "JSON",
+                "Markdown",
+                "Python",
+                "reStructuredText",
+                "Rust",
+                "TOML",
+                "TSV",
+                "TypeScript",
+                "XML",
+                "YAML",
+            ]
+        );
+    }
 }

@@ -1422,7 +1422,7 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
 
     run_action(&mut process, "Highlighting", 0);
     process.expect("Auto (TypeScript)");
-    process.send(&[b"\x1b[B".repeat(5).as_slice(), b"\r"].concat());
+    process.send(&[b"\x1b[B".repeat(11).as_slice(), b"\r"].concat());
     show_language("Language: JSON (Manual)", &mut process);
     process.send(b"\x0e");
     process.expect("Untitled 1");
@@ -6435,7 +6435,7 @@ fn syntax_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Co
     }
 }
 
-/// A1–A3: opening files applies the bundled language and colors through the terminal.
+/// Opening files applies each newer bundled language and colors it through the terminal.
 #[test]
 fn new_syntax_formats_are_detected_and_selectable() {
     let directory = tempfile::tempdir().unwrap();
@@ -6447,7 +6447,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
             1,
             0,
             13,
-            2,
+            6,
         ),
         (
             "guide.ReSt",
@@ -6456,10 +6456,15 @@ fn new_syntax_formats_are_detected_and_selectable() {
             1,
             0,
             13,
-            2,
+            6,
         ),
-        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 1),
-        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 0),
+        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 15),
+        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 3),
+        ("lib.H", "C", "static int x;\n", 1, 0, 14, 18),
+        ("Lib.HPP", "C++", "class A {};\n", 1, 0, 14, 17),
+        ("widget.Cc", "C++", "class A {};\n", 1, 0, 14, 17),
+        ("Main.JAVA", "Java", "class A {}\n", 1, 0, 14, 11),
+        ("main.Go", "Go", "package main\n", 1, 0, 14, 14),
     ] {
         let path = directory.path().join(filename);
         std::fs::write(&path, source).unwrap();
@@ -6483,7 +6488,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
 
         run_action(&mut process, "Highlighting", 0);
         process.expect(&format!("Auto ({language})"));
-        process.send(b"\x1b[F"); // End selects the final bundled language.
+        process.send(b"\x1b[F"); // End selects the last language alphabetically.
         for _ in 0..picker_up {
             process.send(b"\x1b[A");
         }
@@ -6497,6 +6502,38 @@ fn new_syntax_formats_are_detected_and_selectable() {
         assert!(process.wait().success());
         process.assert_restored();
     }
+}
+
+/// A1: an extension association moves `.h` headers from C to C++.
+#[test]
+fn header_association_selects_cpp() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("highlighting.toml"),
+        "[files.extensions]\nh = 'cpp'\n",
+    )
+    .unwrap();
+    let path = directory.path().join("widget.h");
+    std::fs::write(&path, "class Widget {};\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&path],
+        None,
+        Some(directory.path()),
+        None,
+    );
+    process.expect_body("class Widget {};", TIMEOUT);
+    run_action(&mut process, "Tabs", 2);
+    process.expect("Language: C++ (Auto)");
+    process.send(b"\x1b");
+    process.expect_absent("Language: C++ (Auto)");
+    // `class` is only a keyword in C++. Row 2 is the first body row.
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// K06: Safe startup keeps bundled syntax, reports the config path and rejects reload.

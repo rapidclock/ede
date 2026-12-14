@@ -619,7 +619,8 @@ that a command starts unbound and is available when its surface permits it.
 ## Syntax highlighting
 
 Open a supported file to color its editable source. **F2 → Language…** selects
-Auto, Plain Text, or a language for the current tab. **F2 → Syntax Theme…**
+Auto, Plain Text, or a language for the current tab. Languages are listed
+alphabetically. **F2 → Syntax Theme…**
 chooses a session-wide palette. Tab Details shows the language and highlighting
 state. If a file exceeds the size, line, time, or worker memory limit, the whole
 revision uses plain text. Use **Retry Highlighting** to retry an analysis failure.
@@ -678,6 +679,14 @@ literals, comments, directives, and references. CSV (`.csv`) and TSV
 (`.tsv`) distinguish separators, quoted fields, numbers, and Boolean values.
 Separators inside quoted fields use the quoted field's color.
 
+C (`.c`, `.h`), C++ (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`,
+`.h++`), Java (`.java`), and Go (`.go`) highlight comments, strings,
+characters, numbers, keywords, types, functions and methods at declarations
+and calls, and constants. C, C++, and Go also color fields and operators. C
+and C++ color preprocessor directives, and Java colors annotations. Macro
+bodies after `#define` keep their terminal color. Headers ending in `.h` open as C; add `h = "cpp"` under
+`[files.extensions]` to treat them as C++.
+
 Custom themes can set each category directly. An explicit `markup` override
 also supplies heading, emphasis, link, task box, and table heading colors that
 have no override of their own. Ordered lists inherit an explicitly configured
@@ -686,7 +695,8 @@ supplies unspecified list markers, quote markers, code delimiters, and
 separators. Explicit `code` supplies an unspecified `fence_language`.
 
 Language IDs are `markdown`, `toml`, `yaml`, `json`, `javascript`, `typescript`,
-`python`, `rust`, `ini`, `xml`, `html`, `css`, `rst`, `csv`, and `tsv`.
+`python`, `rust`, `ini`, `xml`, `html`, `css`, `rst`, `csv`, `tsv`, `c`,
+`cpp`, `java`, and `go`.
 Association targets can also be `plain`. Exact basenames take precedence over
 custom extensions and bundled extensions. Extensions and fence aliases fold
 ASCII case. The fence aliases `text` and `plain` always use neutral code styling.
