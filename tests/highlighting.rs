@@ -357,6 +357,7 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
         "    // done\n",
         "}\n",
         "App::Widget::~Widget() {}\n",
+        "a::b::W::~W() {}\n",
     );
     assert_tokens(
         CPP,
@@ -388,6 +389,8 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
             ("MAX_SIZE", Some(CONSTANT)),
             ("// done", Some(0)),
             ("Widget() {}", Some(FUNCTION)),
+            // A single capital would otherwise match the upper-case constant rule.
+            ("W() {}", Some(FUNCTION)),
         ],
     );
 }

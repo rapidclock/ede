@@ -38,8 +38,8 @@ approves a direction.
   upper-case identifiers as constants. Member calls such as `s.run()` color
   `run` as a function, and plain field accesses color the field as a property.
   C++ also colors its own keywords, `auto`, `nullptr`, `this`, raw strings,
-  template function names, qualified function names up to three scopes deep,
-  destructors, and methods declared in a class. C keeps `auto` as a
+  template function names, qualified function names and destructors up to
+  three scopes deep, and methods declared in a class. C keeps `auto` as a
   storage-class keyword. Macro bodies after `#define` are opaque preprocessor
   text in the grammar and keep their terminal color.
 - A3. Java colors comments, strings, characters, escapes, numbers, keywords,
@@ -152,8 +152,8 @@ release builds were not run for this change.
 - A2. `c_highlights_declarations_calls_fields_and_literals` and
   `cpp_highlights_classes_methods_and_qualified_names` assert each listed
   category, including member calls versus field accesses, the lower-case
-  `nullptr` through the null-literal pattern, a three-scope call, and an
-  out-of-class destructor.
+  `nullptr` through the null-literal pattern, a three-scope call, and
+  out-of-class destructors two and three scopes deep.
 - A3. `java_highlights_types_methods_annotations_and_literals` passes.
 - A4. `go_highlights_methods_builtins_and_literals` passes, including `Scale`
   as a function at its declaration and call.
@@ -171,7 +171,9 @@ release builds were not run for this change.
 - Independent review read `REVIEW.md` and found no high-severity issues. It
   reported README overstatement for Java, shallow C++ qualified names and
   destructors, a weak `NULL` assertion, doc-comment wording, and an inaccurate
-  cap claim in the proposal. All are fixed above. It recorded the upstream gaps
+  cap claim in the proposal. All are fixed above. Its re-review found only
+  that destructors stopped at two scopes; a three-scope pattern and test now
+  cover them. It recorded the upstream gaps
   listed under Known limitations.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test --workspace -- --test-threads=4` passed. Ignored stress and
