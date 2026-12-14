@@ -36,11 +36,12 @@ existing worker limits, failure handling, and theme behavior.
   `run` as a function, and plain field accesses color the field as a property.
   C++ also colors its own keywords, `auto`, `nullptr`, `this`, raw strings,
   template function and method names, qualified function names and
-  destructors up to three scopes deep, methods declared in a class, qualified
-  member calls such as `w.Base::draw()`, explicit destructor calls such as
-  `w.~Widget()`, qualified destructor calls such as `Base::~Base()`, and
-  parenthesized member calls such as `(item.paint)()`, with qualified member
-  calls and destructor calls up to three scopes deep, and the operators `<=>`, `.*`, and `->*`. The casts
+  destructors, methods declared in a class, qualified member calls such as
+  `w.Base::draw()`, explicit destructor calls such as `w.~Widget()`, qualified
+  destructor calls such as `Base::~Base()`, and parenthesized member calls such
+  as `(item.paint)()` and `(w.a::b::Base::paint)()`. Qualification depth is
+  unlimited. Function pointers such as `(*hook)(1)` keep their terminal color.
+  C++ also colors the operators `<=>`, `.*`, and `->*`. The casts
   `static_cast`, `dynamic_cast`, `const_cast`, `reinterpret_cast`, and
   `typeid` color as keywords, not functions. C keeps `auto` as a
   storage-class keyword. Macro bodies after `#define` are opaque preprocessor
@@ -63,6 +64,14 @@ existing worker limits, failure handling, and theme behavior.
   `tree-sitter-cpp` 0.23.4, `tree-sitter-java` 0.23.5, and `tree-sitter-go`
   0.25.0, each pinned exactly like the other grammars. Document detection and
   IDs in the README.
+- A7. **Language…** lists Auto and Plain Text first, then every language
+  sorted by its label, ignoring case: C, C++, CSS, CSV, Go, HTML, INI, Java,
+  JavaScript, JSON, Markdown, Python, reStructuredText, Rust, TOML, TSV,
+  TypeScript, XML, YAML. Worker protocol codes keep registration order.
+  (Requested by the user during PR review.)
+- A8. Compiling each bundled query stays far below the 250 ms analysis
+  budget, so a C or C++ file does not fall back to plain text on first
+  analysis.
 
 ## Implementation
 
@@ -75,6 +84,18 @@ existing worker limits, failure handling, and theme behavior.
   tokens that exist in only one grammar. C++ compiles `cpp.scm` before
   `c-family.scm`. Java and Go use the upstream queries followed by ede's
   `java.scm` and `go.scm` additions, so upstream patterns keep precedence.
+- C and C++ function names use one capture, `@function.target`, on every
+  call's callee and every function declarator. `function_name` in the engine
+  follows qualified identifiers, member access, parentheses, templates, and
+  destructor names down to the name and colors only that identifier. Other
+  shapes, such as function pointers, stay uncolored. Earlier revisions used
+  one query pattern per nesting shape. Against the C++ grammar each nested
+  pattern cost about 10–30 ms to compile, so the C++ query took 130–155 ms
+  of the 250 ms analysis budget, and highlighting tests timed out
+  intermittently on a 4-core Linux container. The two broad patterns bring
+  the whole C++ query to about 10 ms in a release build.
+- The picker sorts a copy of the registrations once (`Choice::options`). Wire
+  codes still come from `LANGUAGES` order.
 - Each built-in query is assembled from a list of parts. The JSON and CSS
   additions move from a separate match into those lists.
 - Language codes on the worker protocol are positions in the registration list.
@@ -90,8 +111,7 @@ for this release.
   extensions such as `__extension__` and `__thread` are uncolored.
   `_Static_assert` and `typeof` color as functions, and `_Thread_local` as a
   type.
-- C++: qualified names nested more than three scopes deep are uncolored.
-  `export module` and `import` misparse and color as types.
+- C++: `export module` and `import` misparse and color as types.
 - Java: record names, `@interface` names, and scoped annotations such as
   `@org.Foo` are uncolored.
 - Go: an identifier key in a literal of a named map, slice, or array type
@@ -161,6 +181,27 @@ release builds were not run for this change.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test --workspace -- --test-threads=4` passed. Ignored stress and
   desktop-clipboard tests stayed disabled, as in the normal suite.
+- A2/A8. Owner re-review of `1181091`: parenthesized qualified member calls
+  (`(w.a::b::Base::paint)()`, `(p->Base::paint)()`) colored as properties.
+  New assertions for `shade`, `blend`, `fill`, and `Ghost` failed (`shade`
+  was a property) before the fix. While fixing it, a 15-run loop of
+  `cargo test --test highlighting` failed in 10 runs with the per-shape
+  patterns. The worker returned a timeout instead of ranges. At `1181091` it
+  failed 1 of 12. Query compile timing (release, Linux x86_64): C++
+  130 ms at `1181091`, 155 ms with the per-shape fix, and about 10 ms with
+  `@function.target`. After the change, 20 of 20 loop runs passed.
+- The resolver adds a four-scope call `a::b::c::d::deep()`, a four-scope member
+  call, and function-pointer controls `(*hook)(1)` and `int (*hook)(int)`.
+  With `function_name` forced to return `None`, the C, C++, worker, and fence
+  tests fail.
+- A7. Unit test `syntax::tests::picker_lists_languages_alphabetically`
+  failed on the registration order and passes sorted. The picker unit test
+  now expects YAML last. Terminal tests select languages at their sorted
+  positions.
+- The owner's one-time macOS failure of
+  `clipboard_settings_validate_save_and_reload` did not reproduce in 25
+  isolated Linux runs. That test involves no syntax highlighting. It is
+  tracked separately.
 - Version: `0.2.1-dev.1` in the manifest and lockfile. Finalizing to `0.2.1`
   awaits explicit approval.
 

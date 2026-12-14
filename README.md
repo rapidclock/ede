@@ -619,7 +619,8 @@ that a command starts unbound and is available when its surface permits it.
 ## Syntax highlighting
 
 Open a supported file to color its editable source. **F2 → Language…** selects
-Auto, Plain Text, or a language for the current tab. **F2 → Syntax Theme…**
+Auto, Plain Text, or a language for the current tab. Languages are listed
+alphabetically. **F2 → Syntax Theme…**
 chooses a session-wide palette. Tab Details shows the language and highlighting
 state. If a file exceeds the size, line, time, or worker memory limit, the whole
 revision uses plain text. Use **Retry Highlighting** to retry an analysis failure.

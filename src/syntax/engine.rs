@@ -125,6 +125,15 @@ impl Analysis {
                         check(deadline)?;
                         for capture in found.captures() {
                             let name = names[capture.index as usize];
+                            let mut capture = *capture;
+                            if !custom && name == FUNCTION_TARGET {
+                                // C-family callees and declarators resolve to the name they call
+                                // or declare. Anything else, such as a function pointer, stays.
+                                match function_name(capture.node) {
+                                    Some(node) => capture.node = node,
+                                    None => continue,
+                                }
+                            }
                             let category = if custom
                                 || matches!(
                                     layer.grammar,
@@ -674,6 +683,34 @@ fn builtin_category(name: &str) -> Option<Category> {
 /// the generic field capture, so the earliest pattern must win.
 fn query_order_decides(grammar: &str) -> bool {
     matches!(grammar, "c" | "cpp" | "java" | "go")
+}
+
+/// Capture name in the C-family queries for a whole callee or function declarator.
+/// The engine colors only the name that [`function_name`] finds inside it.
+const FUNCTION_TARGET: &str = "function.target";
+
+/// Follow a C or C++ callee or function declarator down to the identifier that
+/// names the function, through any depth of qualification, member access,
+/// parentheses, templates, and destructor names.
+///
+/// For example, `w.a::b::Base::draw`, `(p->~Widget)`, `std::sort`, and
+/// `make<int>` resolve to `draw`, `Widget`, `sort`, and `make`. Other shapes,
+/// such as the pointer in `(*callback)(x)` or a call's result in `f()()`, name
+/// no function and return `None`.
+fn function_name(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        node = match node.kind() {
+            "identifier" | "field_identifier" => return Some(node),
+            "qualified_identifier" | "template_function" | "template_method" => {
+                node.child_by_field_name("name")?
+            }
+            "field_expression" => node.child_by_field_name("field")?,
+            "parenthesized_expression" | "parenthesized_declarator" | "destructor_name" => {
+                node.named_child(0)?
+            }
+            _ => return None,
+        };
+    }
 }
 
 /// Shared C and C++ patterns. Each grammar adds its own tokens around them.

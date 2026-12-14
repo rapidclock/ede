@@ -3,23 +3,14 @@
 ; so specific patterns precede generic ones.
 
 ; Functions outrank the generic field and constant captures on the same node.
+; `@function.target` marks a whole callee or declarator; the engine colors only
+; the function name inside it, at any depth of qualification, member access,
+; parentheses, templates, or destructor names. Two broad patterns compile far
+; faster against the C++ grammar than one pattern per nesting shape.
 (call_expression
-  function: (identifier) @function)
-(call_expression
-  function: (field_expression
-    field: (field_identifier) @function))
-(call_expression
-  function: (parenthesized_expression
-    (identifier) @function))
-(call_expression
-  function: (parenthesized_expression
-    (field_expression
-      field: (field_identifier) @function)))
+  function: (_) @function.target)
 (function_declarator
-  declarator: (identifier) @function)
-(function_declarator
-  declarator: (parenthesized_declarator
-    (identifier) @function))
+  declarator: (_) @function.target)
 (preproc_function_def
   name: (identifier) @function)
 

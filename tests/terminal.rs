@@ -1422,7 +1422,7 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
 
     run_action(&mut process, "Highlighting", 0);
     process.expect("Auto (TypeScript)");
-    process.send(&[b"\x1b[B".repeat(5).as_slice(), b"\r"].concat());
+    process.send(&[b"\x1b[B".repeat(11).as_slice(), b"\r"].concat());
     show_language("Language: JSON (Manual)", &mut process);
     process.send(b"\x0e");
     process.expect("Untitled 1");
@@ -6458,13 +6458,13 @@ fn new_syntax_formats_are_detected_and_selectable() {
             13,
             6,
         ),
-        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 5),
-        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 4),
-        ("lib.H", "C", "static int x;\n", 1, 0, 14, 3),
-        ("Lib.HPP", "C++", "class A {};\n", 1, 0, 14, 2),
-        ("widget.Cc", "C++", "class A {};\n", 1, 0, 14, 2),
-        ("Main.JAVA", "Java", "class A {}\n", 1, 0, 14, 1),
-        ("main.Go", "Go", "package main\n", 1, 0, 14, 0),
+        ("items.CSV", "CSV", "item,42\n", 1, 5, 13, 15),
+        ("items.TSV", "TSV", "0\titem\n", 1, 0, 13, 3),
+        ("lib.H", "C", "static int x;\n", 1, 0, 14, 18),
+        ("Lib.HPP", "C++", "class A {};\n", 1, 0, 14, 17),
+        ("widget.Cc", "C++", "class A {};\n", 1, 0, 14, 17),
+        ("Main.JAVA", "Java", "class A {}\n", 1, 0, 14, 11),
+        ("main.Go", "Go", "package main\n", 1, 0, 14, 14),
     ] {
         let path = directory.path().join(filename);
         std::fs::write(&path, source).unwrap();
@@ -6488,7 +6488,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
 
         run_action(&mut process, "Highlighting", 0);
         process.expect(&format!("Auto ({language})"));
-        process.send(b"\x1b[F"); // End selects the final bundled language.
+        process.send(b"\x1b[F"); // End selects the last language alphabetically.
         for _ in 0..picker_up {
             process.send(b"\x1b[A");
         }
