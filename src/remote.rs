@@ -4,8 +4,9 @@
 //!
 //! - [`Url`] is a deliberately small parser for absolute HTTP(S) URLs and for
 //!   resolving a redirect `Location` against the URL that returned it. It
-//!   rejects user information (`user@host`), non-ASCII hosts, and every other
-//!   scheme, so the allowlist always sees the host that will be contacted.
+//!   rejects user information (`user@host`) and every other scheme, and
+//!   converts internationalised host names to punycode, so the allowlist
+//!   always sees the host that will be contacted.
 //! - [`Policy`] is a snapshot of the Remote Files settings taken when an open
 //!   starts. It checks the first URL and every redirect hop against the
 //!   enabled protocols, the allowed domains, and the no-downgrade rule.
@@ -196,22 +197,37 @@ fn authority_parts(authority: &str) -> Result<(String, Option<u16>), String> {
                 .ok_or("invalid port")?,
         ),
     };
-    let host = host.to_ascii_lowercase();
-    if !host.starts_with('[') {
+    let host = if host.starts_with('[') {
+        host
+    } else {
+        let host = to_ascii_host(&host)?;
         validate_host(&host)?;
-    }
+        host
+    };
     Ok((host, port))
+}
+
+/// Convert a host name to its lower-case ASCII form.
+///
+/// Internationalised names are converted to punycode (`bücher.example` becomes
+/// `xn--bcher-kva.example`) with UTS #46 processing, so the allowlist and the
+/// request always see the name that DNS resolves.
+fn to_ascii_host(host: &str) -> Result<String, String> {
+    if host.is_ascii() {
+        return Ok(host.to_ascii_lowercase());
+    }
+    idna::domain_to_ascii(host).map_err(|_| {
+        format!(
+            "invalid internationalised host {:?}",
+            crate::text::safe(host)
+        )
+    })
 }
 
 /// Accept ASCII DNS names and IPv4 literals.
 fn validate_host(host: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("URL has no host".into());
-    }
-    if !host.is_ascii() {
-        return Err(
-            "internationalised host names are not supported; use the xn-- (punycode) form".into(),
-        );
     }
     let valid = host.len() <= 253
         && host.split('.').all(|label| {
@@ -249,6 +265,18 @@ pub(crate) fn normalize_domain(entry: &str) -> Result<String, String> {
         .or_else(|| entry.strip_prefix('.'))
         .unwrap_or(&entry)
         .trim_end_matches('.');
+    let converted;
+    let entry = if entry.is_ascii() {
+        entry
+    } else {
+        converted = to_ascii_host(entry).map_err(|_| {
+            format!(
+                "{:?} is not a domain name; use names like example.com",
+                crate::text::safe(entry)
+            )
+        })?;
+        converted.as_str()
+    };
     if let Some(literal) = entry.strip_prefix('[').and_then(|e| e.strip_suffix(']')) {
         literal
             .parse::<Ipv6Addr>()
@@ -262,18 +290,6 @@ pub(crate) fn normalize_domain(entry: &str) -> Result<String, String> {
         )
     })?;
     Ok(entry.to_owned())
-}
-
-/// Parse a comma-separated Allowed domains field into a sorted, de-duplicated list.
-pub(crate) fn parse_domains(field: &str) -> Result<Vec<String>, String> {
-    let mut domains = field
-        .split(',')
-        .filter(|entry| !entry.trim().is_empty())
-        .map(normalize_domain)
-        .collect::<Result<Vec<_>, _>>()?;
-    domains.sort();
-    domains.dedup();
-    Ok(domains)
 }
 
 /// Whether `host` equals `domain` or is a subdomain of it on a dot boundary.

@@ -14,10 +14,11 @@ pub(crate) enum Scalar {
     RemoteCopyLimit,
     TmuxTimeout,
     MaxRedirects,
+    PollDelay,
 }
 
 impl Scalar {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Checkpoint,
         Self::Document,
         Self::Line,
@@ -26,14 +27,17 @@ impl Scalar {
         Self::RemoteCopyLimit,
         Self::TmuxTimeout,
         Self::MaxRedirects,
+        Self::PollDelay,
     ];
 
+    /// Dotted TOML table path holding the key, such as `remote.http.redirects`.
     pub const fn table(self) -> &'static str {
         match self {
             Self::Checkpoint => "recovery",
             Self::FindMatchRows => "editor",
             Self::RemoteCopyLimit | Self::TmuxTimeout => "clipboard",
-            Self::MaxRedirects => "remote",
+            Self::MaxRedirects => REDIRECTS,
+            Self::PollDelay => POLLING,
             _ => "highlighting",
         }
     }
@@ -47,7 +51,8 @@ impl Scalar {
             Self::FindMatchRows => "find_match_rows",
             Self::RemoteCopyLimit => "remote_copy_limit",
             Self::TmuxTimeout => "tmux_timeout",
-            Self::MaxRedirects => "max_redirects",
+            Self::MaxRedirects => "max",
+            Self::PollDelay => "delay_seconds",
         }
     }
 
@@ -61,6 +66,7 @@ impl Scalar {
             Self::RemoteCopyLimit => "Remote copy limit",
             Self::TmuxTimeout => "tmux clipboard timeout",
             Self::MaxRedirects => "Max redirects",
+            Self::PollDelay => "Poll delay (s)",
         }
     }
 
@@ -74,6 +80,15 @@ impl Scalar {
             Self::RemoteCopyLimit => 10,
             Self::TmuxTimeout => 2,
             Self::MaxRedirects => 5,
+            Self::PollDelay => 60,
+        }
+    }
+
+    /// Smallest accepted value.
+    pub const fn minimum(self) -> u64 {
+        match self {
+            Self::PollDelay => 10,
+            _ => 1,
         }
     }
 
@@ -83,6 +98,7 @@ impl Scalar {
             Self::FindMatchRows => 10,
             Self::RemoteCopyLimit | Self::TmuxTimeout => i64::MAX as u64,
             Self::MaxRedirects => crate::remote::MAX_REDIRECTS,
+            Self::PollDelay => 10_000,
             _ => self.default(),
         }
     }
@@ -90,22 +106,34 @@ impl Scalar {
     /// Report a qualified diagnostic and reuse the same range for UI and TOML.
     pub fn validate(self, value: Option<u64>) -> Result<u64, String> {
         value
-            .filter(|value| (1..=self.maximum()).contains(value))
+            .filter(|value| (self.minimum()..=self.maximum()).contains(value))
             .ok_or_else(|| {
                 format!(
-                    "{}.{}: expected an integer from 1 to {}",
+                    "{}.{}: expected an integer from {} to {}",
                     self.table(),
                     self.id(),
+                    self.minimum(),
                     self.maximum()
                 )
             })
     }
 }
 
-/// On/off settings of the Remote Files section, in display order.
+/// `[remote]`: the master switch for opening remote files.
+pub(crate) const REMOTE: &str = "remote";
+/// `[remote.polling]`: the polling master switch and delay.
+pub(crate) const POLLING: &str = "remote.polling";
+/// `[remote.http]`: protocols and allowed domains.
+pub(crate) const HTTP: &str = "remote.http";
+/// `[remote.http.redirects]`: redirect rules.
+pub(crate) const REDIRECTS: &str = "remote.http.redirects";
+
+/// On/off settings of the Remote section, in display order.
 ///
-/// HTTP and HTTPS are stored together as the `remote.protocols` array; every
-/// other flag is a boolean key of the `[remote]` table named by [`Flag::id`].
+/// HTTP and HTTPS are stored together as the `remote.http.protocols` array;
+/// every other flag is a boolean key named by [`Flag::key`]. Files written by
+/// 0.2.4 kept the redirect flags directly in `[remote]` under
+/// [`Flag::legacy_id`]; those still load.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Flag {
     RemoteEnabled,
@@ -114,26 +142,39 @@ pub(crate) enum Flag {
     FollowRedirects,
     LeaveDomains,
     HttpsToHttp,
+    PollEnabled,
 }
 
 impl Flag {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::RemoteEnabled,
         Self::Http,
         Self::Https,
         Self::FollowRedirects,
         Self::LeaveDomains,
         Self::HttpsToHttp,
+        Self::PollEnabled,
     ];
 
-    /// The boolean key in `[remote]`, or `None` for the two protocol flags.
-    pub const fn id(self) -> Option<&'static str> {
+    /// The dotted table and boolean key, or `None` for the two protocol flags.
+    pub const fn key(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::RemoteEnabled => Some("enabled"),
+            Self::RemoteEnabled => Some((REMOTE, "enabled")),
+            Self::FollowRedirects => Some((REDIRECTS, "follow")),
+            Self::LeaveDomains => Some((REDIRECTS, "leave_allowed_domains")),
+            Self::HttpsToHttp => Some((REDIRECTS, "https_to_http")),
+            Self::PollEnabled => Some((POLLING, "enabled")),
+            Self::Http | Self::Https => None,
+        }
+    }
+
+    /// The 0.2.4 key directly in `[remote]`, for flags that moved.
+    pub const fn legacy_id(self) -> Option<&'static str> {
+        match self {
             Self::FollowRedirects => Some("follow_redirects"),
             Self::LeaveDomains => Some("redirects_leave_allowed_domains"),
             Self::HttpsToHttp => Some("redirects_https_to_http"),
-            Self::Http | Self::Https => None,
+            _ => None,
         }
     }
 
@@ -146,6 +187,7 @@ impl Flag {
             Self::FollowRedirects => "Follow redirects",
             Self::LeaveDomains => "Redirects may leave allowed domains",
             Self::HttpsToHttp => "Allow HTTPS-to-HTTP redirects",
+            Self::PollEnabled => "Poll remote tabs",
         }
     }
 
@@ -253,6 +295,11 @@ impl Values {
 
     pub fn flag(self, flag: Flag) -> bool {
         self.flag_override(flag).unwrap_or(flag.default())
+    }
+
+    /// Delay between the end of one remote check and the start of the next.
+    pub fn poll_delay(self) -> Duration {
+        Duration::from_secs(self.get(Scalar::PollDelay))
     }
 
     pub fn checkpoint(self) -> Duration {

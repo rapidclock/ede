@@ -1,6 +1,6 @@
 # Improvement Spec — Remote tabs: polling, tab controls, and restore
 
-**Status** — Draft for approval. No tests or implementation yet.
+**Status** — Approved 2026-12-14; implementation in progress.
 **Release** — Target `0.2.5`, a patch from `0.2.4` on `main` (confirmed).
 Development builds use `0.2.5-dev.N`; the final `0.2.5` is set once both CI
 jobs are green on the ready PR (approved in advance by the user).
@@ -214,8 +214,10 @@ https_to_http = false
   40 columns.
 - Allowed domains list with `[ + ]` / `[ - ]`, inline Add/Delete/Save with
   Cancel, newest first, duplicates refused.
-- Remote › HTTP › Allowed domains page structure — **proposed, awaiting
-  approval**.
+- Remote › HTTP › Allowed domains page structure; General and Polling stay
+  at the Remote level.
+- Allowed domains keep the entered order (newest first); duplicates in the
+  file are rejected.
 
 ## Acceptance criteria
 

@@ -950,7 +950,12 @@ impl Draft {
                 Ok(Page::List)
             }
             Page::Edit(Operation::Domains) => {
-                self.revision.domains = crate::remote::parse_domains(&self.field)?;
+                self.revision.domains = self
+                    .field
+                    .split(',')
+                    .filter(|entry| !entry.trim().is_empty())
+                    .map(crate::remote::normalize_domain)
+                    .collect::<Result<_, _>>()?;
                 Ok(Page::List)
             }
             Page::Edit(operation) => {
