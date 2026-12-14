@@ -70,6 +70,15 @@ impl AppState {
         })
     }
 
+    /// Live-source status of the tab an open Tab Details dialog describes,
+    /// whether it is active or parked.
+    pub(crate) fn details_stream(&self) -> Option<&crate::editor::StreamStatus> {
+        let Some(Modal::TabDetails { tab: Some(tab), .. }) = self.modal else {
+            return None;
+        };
+        self.stream_status(tab)
+    }
+
     /// Report the status of the tab that the open Details dialog describes.
     pub(crate) fn details_line_ending(&self) -> Option<(TabId, crate::editor::LineEndingStatus)> {
         let Some(Modal::TabDetails { tab: Some(id), .. }) = self.modal else {

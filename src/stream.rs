@@ -12,11 +12,12 @@ use nix::{
 };
 use std::{
     fs::File,
+    hash::{BuildHasher, Hasher, RandomState},
     io::{self, Read},
     os::fd::AsFd,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -31,6 +32,15 @@ pub(crate) enum Source {
     /// A one-shot HTTP(S) download; the policy was checked when the open started
     /// and is checked again for every redirect hop.
     Remote(Box<crate::remote::Request>),
+    /// One poll or Refresh of an open remote tab. The whole body is read
+    /// into a new capture before anything is published, so a failed or
+    /// partial download never replaces the text shown; a failure reports
+    /// [`Phase::CheckFailed`] and never removes the tab.
+    Check(Box<crate::remote::Request>),
+    /// A restored remote tab's cached body in the recovery store. Read once,
+    /// published whole like a check, and ending in [`Phase::Downloaded`]. It
+    /// takes no live slot: it is a local file read that finishes on its own.
+    Cached(PathBuf),
 }
 
 #[derive(Default)]
@@ -48,6 +58,10 @@ pub(crate) enum Phase {
     Finishing,
     /// A remote body ended normally; the tab stays read-only and keeps its text.
     Downloaded,
+    /// A check got `304 Not Modified`; the text shown is current.
+    Unchanged,
+    /// A check failed before its body was complete; the text shown stays.
+    CheckFailed(String),
     Finished(CaptureAdoption),
     FinishFailed(String),
     Failed(String),
@@ -62,6 +76,16 @@ pub(crate) struct Update {
     pub protected_path: Option<PathBuf>,
     /// Response details of a remote source, published once its headers arrive.
     pub remote: Option<crate::remote::Fetched>,
+    /// Keyed digest of a complete remote body, published with
+    /// [`Phase::Downloaded`]; equal digests mean an unchanged body.
+    pub digest: Option<u64>,
+}
+
+/// Hash keys shared by every digest in this process, so two downloads can
+/// be compared but a server cannot predict collisions.
+fn digest_keys() -> &'static RandomState {
+    static KEYS: OnceLock<RandomState> = OnceLock::new();
+    KEYS.get_or_init(RandomState::new)
 }
 
 pub(crate) struct Reader {
@@ -91,12 +115,17 @@ impl Reader {
         captures: CaptureFactory,
         slots: &Arc<AtomicUsize>,
     ) -> Result<Self, Error> {
-        slots
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used < 4).then_some(used + 1)
-            })
-            .map_err(|_| Error::ResourceLimit("four live input sources"))?;
-        let slot = Slot(slots.clone());
+        let slot = if matches!(source, Source::Cached(_)) {
+            None
+        } else {
+            slots
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    (used < 4).then_some(used + 1)
+                })
+                .map_err(|_| Error::ResourceLimit("four live input sources"))?;
+            Some(Slot(slots.clone()))
+        };
+        let check = matches!(source, Source::Check(_));
         let cancel = Cancellation::default();
         let source_cancel = cancel.clone();
         let latest = Arc::new(Mutex::new(Update::default()));
@@ -110,6 +139,9 @@ impl Reader {
                 match result {
                     Ok(Some(capture)) => finish(capture, &source_cancel, &output, retries),
                     Ok(None) => {}
+                    Err(error) if check => update(&output, |out| {
+                        out.phase = Some(Phase::CheckFailed(error.to_string()))
+                    }),
                     Err(error) => update(&output, |out| {
                         out.phase = Some(Phase::OpenFailed(error.to_string()))
                     }),
@@ -270,26 +302,45 @@ fn capture(
     cancel: &Cancellation,
     latest: &Mutex<Update>,
 ) -> Result<Option<Capture>, Error> {
+    // Checks and cached bodies publish their text only once it is complete.
+    let whole = matches!(source, Source::Check(_) | Source::Cached(_));
+    let check = matches!(source, Source::Check(_));
     let mut source = match source {
+        Source::Cached(path) => Input::Remote(Box::new(File::open(path)?)),
         Source::Stdin(stdin) => Input::Pipe(Pipe::start(stdin, cancel)?),
         Source::Follow(path) => Input::Follower(Box::new(follow::Follower::open(path)?)),
-        Source::Remote(request) => {
-            let (fetched, body) = crate::remote::open(&request, &|| cancel.is_cancelled())
+        Source::Remote(request) | Source::Check(request) => {
+            let response = crate::remote::open(&request, &|| cancel.is_cancelled())
                 .map_err(|reason| Error::Io(io::Error::other(reason)))?;
             cancel.check()?;
-            update(latest, |out| out.remote = Some(fetched));
-            Input::Remote(body)
+            match response {
+                crate::remote::Response::Body(fetched, body) => {
+                    update(latest, |out| out.remote = Some(fetched));
+                    Input::Remote(body)
+                }
+                crate::remote::Response::NotModified(fetched) => {
+                    update(latest, |out| {
+                        out.remote = Some(fetched);
+                        out.phase = Some(Phase::Unchanged);
+                    });
+                    return Ok(None);
+                }
+            }
         }
     };
     let mut data = factory.open()?;
-    update(latest, |out| {
-        out.phase = Some(Phase::Reading(None));
-        if let Input::Follower(follower) = &source {
-            out.protected_path = Some(follower.resolved().to_owned());
-        }
-    });
-    let initial = data.snapshot()?;
-    update(latest, |out| out.snapshot = Some(initial));
+    // A check publishes nothing until its body is complete.
+    if !whole {
+        update(latest, |out| {
+            out.phase = Some(Phase::Reading(None));
+            if let Input::Follower(follower) = &source {
+                out.protected_path = Some(follower.resolved().to_owned());
+            }
+        });
+        let initial = data.snapshot()?;
+        update(latest, |out| out.snapshot = Some(initial));
+    }
+    let mut digest = digest_keys().build_hasher();
     let mut decoder = Decoder::default();
     let mut block = vec![0; PREFIX + BLOCK].into_boxed_slice();
     let mut generations = 1;
@@ -385,8 +436,11 @@ fn capture(
                     if retained > usize::from(bom) * 3 {
                         last = Some(bytes[retained - 1]);
                     }
-                    let snapshot = data.snapshot()?;
-                    update(latest, |out| out.snapshot = Some(snapshot));
+                    digest.write(&bytes[..retained]);
+                    if !whole {
+                        let snapshot = data.snapshot()?;
+                        update(latest, |out| out.snapshot = Some(snapshot));
+                    }
                 }
                 if retained < bytes.len() {
                     return Err(Error::ResourceLimit("stream retention quota"));
@@ -417,7 +471,20 @@ fn capture(
     })();
     match result {
         Ok(()) if matches!(source, Input::Remote(_)) => {
-            update(latest, |out| out.phase = Some(Phase::Downloaded));
+            let snapshot = if whole { Some(data.snapshot()?) } else { None };
+            update(latest, |out| {
+                if snapshot.is_some() {
+                    out.snapshot = snapshot;
+                }
+                out.digest = Some(digest.finish());
+                out.phase = Some(Phase::Downloaded);
+            });
+            Ok(None)
+        }
+        Err(error) if check => {
+            update(latest, |out| {
+                out.phase = Some(Phase::CheckFailed(error.to_string()))
+            });
             Ok(None)
         }
         Ok(()) => {

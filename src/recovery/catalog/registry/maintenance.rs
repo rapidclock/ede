@@ -4,14 +4,21 @@ use super::{Id, Options, Reader, Record, Tab, instance_directory, instance_is_li
 use crate::recovery::catalog::TabKind;
 use std::{fs, io, path::Path};
 
+/// The recovery-store object a row keeps alive: a scratch's text or a
+/// remote tab's cached body.
 pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
-    if let TabKind::Scratch {
-        creator, object, ..
-    } = tab.kind
-    {
-        Some((creator, object))
-    } else {
-        None
+    match &tab.kind {
+        TabKind::Scratch {
+            creator, object, ..
+        } => Some((*creator, *object)),
+        TabKind::Stream {
+            remote: Some(remote),
+            ..
+        } => remote
+            .cache
+            .as_ref()
+            .map(|cache| (cache.creator, cache.object)),
+        _ => None,
     }
 }
 

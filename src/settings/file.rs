@@ -1,6 +1,9 @@
 //! Parse an entire settings revision and publish edits using a verified disk base.
 
-use super::{ClipboardMode, ClipboardUnit, Context, Flag, Revision, Scalar, values::Values};
+use super::{
+    ClipboardMode, ClipboardUnit, Context, Flag, Revision, Scalar,
+    values::{HTTP, POLLING, REDIRECTS, REMOTE, Values},
+};
 use crate::document::Newline;
 use nix::{
     errno::Errno,
@@ -27,9 +30,10 @@ const DEFAULT_LINE_ENDING: &str = "default_line_ending";
 const RETIRED_LITERAL_PASTE: &str = "literal_terminal_paste";
 const STAGED_NAME: &str = "revision";
 const LIMIT: u64 = 64 * 1024;
-const REMOTE: &str = "remote";
 const PROTOCOLS: &str = "protocols";
 const ALLOWED_DOMAINS: &str = "allowed_domains";
+/// 0.2.4 stored Max redirects directly in `[remote]` under this key.
+const LEGACY_MAX_REDIRECTS: &str = "max_redirects";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Identity {
@@ -275,22 +279,99 @@ fn parse(text: &str) -> io::Result<Revision> {
     Ok(settings)
 }
 
-/// Read the `[remote]` table: flags, `protocols`, `max_redirects`, and `allowed_domains`.
+/// A value in the Remote tables, independent of where the file stored it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteTarget {
+    Flag(Flag),
+    Scalar(Scalar),
+    Protocols,
+    Domains,
+}
+
+impl RemoteTarget {
+    /// The value stored under `key` in the table at the dotted `path`.
+    ///
+    /// Keys of the 0.2.4 flat `[remote]` layout map to the same targets.
+    fn find(path: &str, key: &str) -> Option<Self> {
+        if let Some(flag) = Flag::ALL.into_iter().find(|flag| {
+            flag.key() == Some((path, key)) || (path == REMOTE && flag.legacy_id() == Some(key))
+        }) {
+            return Some(Self::Flag(flag));
+        }
+        if let Some(scalar) = Scalar::ALL
+            .into_iter()
+            .find(|scalar| scalar.table() == path && scalar.id() == key)
+        {
+            return Some(Self::Scalar(scalar));
+        }
+        match (path, key) {
+            (REMOTE, LEGACY_MAX_REDIRECTS) => Some(Self::Scalar(Scalar::MaxRedirects)),
+            (HTTP | REMOTE, PROTOCOLS) => Some(Self::Protocols),
+            (HTTP | REMOTE, ALLOWED_DOMAINS) => Some(Self::Domains),
+            _ => None,
+        }
+    }
+}
+
+/// Sub-tables nested under the Remote tables, as (parent, key, path).
+const REMOTE_TABLES: [(&str, &str, &str); 3] = [
+    (REMOTE, "polling", POLLING),
+    (REMOTE, "http", HTTP),
+    (HTTP, "redirects", REDIRECTS),
+];
+
+/// Read `[remote]` and its `polling`, `http`, and `http.redirects` sub-tables.
+///
+/// The 0.2.4 flat keys in `[remote]` still load. A file that sets one value
+/// both there and in its new place is rejected, naming both keys.
 fn parse_remote(remote: Value, settings: &mut Revision) -> io::Result<()> {
-    let Value::Table(entries) = remote else {
-        return Err(invalid("remote: expected table"));
+    let mut seen = Vec::new();
+    parse_remote_table(REMOTE, remote, settings, &mut seen)
+}
+
+fn parse_remote_table(
+    path: &str,
+    table: Value,
+    settings: &mut Revision,
+    seen: &mut Vec<(RemoteTarget, String)>,
+) -> io::Result<()> {
+    let Value::Table(entries) = table else {
+        return Err(invalid(format!("{path}: expected table")));
     };
     for (key, value) in entries {
-        let field = format!("remote.{key}");
-        if let Some(flag) = Flag::ALL.into_iter().find(|flag| flag.id() == Some(&key)) {
-            let enabled = value
-                .as_bool()
-                .ok_or_else(|| invalid(format!("{field}: expected boolean")))?;
-            settings.values.set_flag(flag, Some(enabled));
+        let field = format!("{path}.{key}");
+        if let Some((_, _, child)) = REMOTE_TABLES
+            .iter()
+            .find(|(parent, name, _)| *parent == path && *name == key)
+        {
+            parse_remote_table(child, value, settings, seen)?;
             continue;
         }
-        match key.as_str() {
-            PROTOCOLS => {
+        let target = RemoteTarget::find(path, &key)
+            .ok_or_else(|| invalid(format!("{field}: unknown setting")))?;
+        if let Some((_, other)) = seen.iter().find(|(earlier, _)| *earlier == target) {
+            return Err(invalid(format!(
+                "{field}: also set as {other}; keep only one"
+            )));
+        }
+        match target {
+            RemoteTarget::Flag(flag) => {
+                let enabled = value
+                    .as_bool()
+                    .ok_or_else(|| invalid(format!("{field}: expected boolean")))?;
+                settings.values.set_flag(flag, Some(enabled));
+            }
+            RemoteTarget::Scalar(scalar) => {
+                let number = scalar
+                    .validate(value.as_integer().and_then(|n| u64::try_from(n).ok()))
+                    .map_err(|reason| {
+                        // Name the key as written, which may be a 0.2.4 key.
+                        let range = reason.split_once(": ").map_or(reason.as_str(), |(_, r)| r);
+                        invalid(format!("{field}: {range}"))
+                    })?;
+                settings.values.set(scalar, Some(number));
+            }
+            RemoteTarget::Protocols => {
                 let Value::Array(items) = value else {
                     return Err(invalid(format!("{field}: expected array")));
                 };
@@ -313,61 +394,98 @@ fn parse_remote(remote: Value, settings: &mut Revision) -> io::Result<()> {
                         .set_flag(flag, Some(protocols.iter().any(|p| p == name)));
                 }
             }
-            ALLOWED_DOMAINS => {
+            RemoteTarget::Domains => {
                 let Value::Array(items) = value else {
                     return Err(invalid(format!("{field}: expected array")));
                 };
-                let mut domains = items
-                    .iter()
-                    .map(|item| {
-                        let entry = item
-                            .as_str()
-                            .ok_or_else(|| invalid(format!("{field}: expected strings")))?;
-                        crate::remote::normalize_domain(entry)
-                            .map_err(|reason| invalid(format!("{field}: {reason}")))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                domains.sort();
-                domains.dedup();
+                let mut domains: Vec<String> = Vec::with_capacity(items.len());
+                for item in items {
+                    let entry = item
+                        .as_str()
+                        .ok_or_else(|| invalid(format!("{field}: expected strings")))?;
+                    let domain = crate::remote::normalize_domain(entry)
+                        .map_err(|reason| invalid(format!("{field}: {reason}")))?;
+                    if domains.contains(&domain) {
+                        return Err(invalid(format!(
+                            "{field}: {} is listed twice",
+                            crate::text::safe(&domain)
+                        )));
+                    }
+                    domains.push(domain);
+                }
                 settings.domains = domains;
             }
-            _ if key == Scalar::MaxRedirects.id() => {
-                let scalar = Scalar::MaxRedirects;
-                let number = scalar
-                    .validate(value.as_integer().and_then(|n| u64::try_from(n).ok()))
-                    .map_err(invalid)?;
-                settings.values.set(scalar, Some(number));
-            }
-            _ => return Err(invalid(format!("{field}: unknown setting"))),
         }
+        seen.push((target, field));
     }
     Ok(())
 }
 
-/// Write changed `[remote]` flags, protocols, and allowed domains, keeping other keys.
+/// Every key of the 0.2.4 flat `[remote]` layout that moved to a sub-table.
+fn legacy_remote_keys() -> impl Iterator<Item = &'static str> {
+    Flag::ALL.into_iter().filter_map(Flag::legacy_id).chain([
+        LEGACY_MAX_REDIRECTS,
+        PROTOCOLS,
+        ALLOWED_DOMAINS,
+    ])
+}
+
+/// Write changed Remote settings into `[remote]` and its sub-tables.
+///
+/// When the file still uses 0.2.4 flat keys, they are removed and every
+/// explicit Remote value is written in the new layout, so one save migrates
+/// the file.
 fn serialize_remote(
     doc: &mut DocumentMut,
     previous: &Revision,
     draft: &Revision,
     comments: &mut String,
 ) -> io::Result<()> {
+    let mut base = previous.clone();
+    if let Some(remote) = doc.get_mut(REMOTE).and_then(Item::as_table_like_mut)
+        && legacy_remote_keys().any(|key| remote.contains_key(key))
+    {
+        for key in legacy_remote_keys() {
+            remove(remote, key, comments);
+        }
+        // Treat the moved values as unset so the comparison below rewrites them.
+        for flag in Flag::ALL {
+            if flag.legacy_id().is_some() || flag.key().is_none() {
+                base.values.set_flag(flag, None);
+            }
+        }
+        base.values.set(Scalar::MaxRedirects, None);
+        base.domains.clear();
+    }
     for flag in Flag::ALL {
-        let Some(id) = flag.id() else { continue };
+        let Some((path, id)) = flag.key() else {
+            continue;
+        };
         let updated = draft.values.flag_override(flag);
-        if previous.values.flag_override(flag) != updated {
-            let remote = table(doc.as_table_mut(), REMOTE)?;
+        if base.values.flag_override(flag) != updated {
+            let section = table_path(doc.as_table_mut(), path)?;
             match updated {
-                Some(enabled) => change(remote, id, toml_edit::value(enabled)),
-                None => remove(remote, id, comments),
+                Some(enabled) => change(section, id, toml_edit::value(enabled)),
+                None => remove(section, id, comments),
+            }
+        }
+    }
+    for scalar in remote_scalars() {
+        let updated = draft.values.override_value(scalar);
+        if base.values.override_value(scalar) != updated {
+            let section = table_path(doc.as_table_mut(), scalar.table())?;
+            match updated {
+                Some(value) => change(section, scalar.id(), toml_edit::value(value as i64)),
+                None => remove(section, scalar.id(), comments),
             }
         }
     }
     let protocols =
         |values: Values| [Flag::Http, Flag::Https].map(|flag| values.flag_override(flag));
-    if protocols(previous.values) != protocols(draft.values) {
-        let remote = table(doc.as_table_mut(), REMOTE)?;
+    if protocols(base.values) != protocols(draft.values) {
+        let http = table_path(doc.as_table_mut(), HTTP)?;
         if protocols(draft.values) == [None, None] {
-            remove(remote, PROTOCOLS, comments);
+            remove(http, PROTOCOLS, comments);
         } else {
             let mut array = Array::new();
             for (flag, name) in [(Flag::Http, "http"), (Flag::Https, "https")] {
@@ -375,19 +493,46 @@ fn serialize_remote(
                     array.push(name);
                 }
             }
-            change(remote, PROTOCOLS, toml_edit::value(array));
+            change(http, PROTOCOLS, toml_edit::value(array));
         }
     }
-    if previous.domains != draft.domains {
-        let remote = table(doc.as_table_mut(), REMOTE)?;
+    if base.domains != draft.domains {
+        let http = table_path(doc.as_table_mut(), HTTP)?;
         if draft.domains.is_empty() {
-            remove(remote, ALLOWED_DOMAINS, comments);
+            remove(http, ALLOWED_DOMAINS, comments);
         } else {
             let array: Array = draft.domains.iter().map(String::as_str).collect();
-            change(remote, ALLOWED_DOMAINS, toml_edit::value(array));
+            change(http, ALLOWED_DOMAINS, toml_edit::value(array));
         }
     }
     Ok(())
+}
+
+/// Scalars stored in the Remote tables; [`serialize_remote`] writes them.
+fn remote_scalars() -> impl Iterator<Item = Scalar> {
+    Scalar::ALL
+        .into_iter()
+        .filter(|scalar| scalar.table().split('.').next() == Some(REMOTE))
+}
+
+/// Find or create the table at a dotted path such as `remote.http.redirects`.
+///
+/// New tables are implicit, so a parent that only holds sub-tables gets no
+/// empty header of its own.
+fn table_path<'a>(root: &'a mut dyn TableLike, path: &str) -> io::Result<&'a mut dyn TableLike> {
+    let mut current = root;
+    for name in path.split('.') {
+        if !current.contains_key(name) {
+            let mut created = toml_edit::Table::new();
+            created.set_implicit(true);
+            current.insert(name, Item::Table(created));
+        }
+        current = current
+            .get_mut(name)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| invalid(format!("{path}: expected editable TOML table")))?;
+    }
+    Ok(current)
 }
 
 fn directory(path: &Path) -> io::Result<File> {
@@ -612,7 +757,10 @@ fn edit_scalars(
     draft: Values,
     comments: &mut String,
 ) -> io::Result<()> {
-    for setting in Scalar::ALL {
+    for setting in Scalar::ALL
+        .into_iter()
+        .filter(|setting| !remote_scalars().any(|remote| remote == *setting))
+    {
         let updated = draft.override_value(setting);
         if previous.override_value(setting) != updated {
             let section = table(doc, setting.table())?;
@@ -963,25 +1111,36 @@ mod tests {
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
     }
 
-    /// Remote Files settings parse, default securely, and round-trip without losing comments.
+    /// Remote settings parse, default securely, and round-trip without losing comments.
     #[test]
     fn remote_settings_parse_validate_and_round_trip() {
-        let defaults = parse("").unwrap().remote_policy();
-        assert!(!defaults.enabled);
-        assert!(defaults.http && defaults.https && defaults.follow_redirects);
-        assert_eq!(defaults.max_redirects, 5);
-        assert!(!defaults.leave_domains && !defaults.https_to_http);
-        assert!(defaults.domains.is_empty());
+        let defaults = parse("").unwrap();
+        let policy = defaults.remote_policy();
+        assert!(!policy.enabled);
+        assert!(policy.http && policy.https && policy.follow_redirects);
+        assert_eq!(policy.max_redirects, 5);
+        assert!(!policy.leave_domains && !policy.https_to_http);
+        assert!(policy.domains.is_empty());
+        assert!(!defaults.values.flag(Flag::PollEnabled));
+        assert_eq!(defaults.values.poll_delay().as_secs(), 60);
 
-        let text = "[remote]\nenabled = true # opt in\nprotocols = ['https']\n\
-                    max_redirects = 7\nredirects_https_to_http = true\n\
-                    allowed_domains = ['Example.com', '*.api.test', 'example.com']\n";
+        let text = "[remote]\nenabled = true # opt in\n\n\
+                    [remote.polling]\nenabled = true\ndelay_seconds = 15\n\n\
+                    [remote.http]\nprotocols = ['https']\n\
+                    allowed_domains = ['Zeta.example', '*.api.test', 'bücher.example']\n\n\
+                    [remote.http.redirects]\nmax = 7\nhttps_to_http = true\n";
         let parsed = parse(text).unwrap();
         let policy = parsed.remote_policy();
         assert!(policy.enabled && policy.https && !policy.http);
         assert_eq!(policy.max_redirects, 7);
         assert!(policy.https_to_http && !policy.leave_domains);
-        assert_eq!(policy.domains, ["api.test", "example.com"]);
+        assert_eq!(
+            policy.domains,
+            ["zeta.example", "api.test", "xn--bcher-kva.example"],
+            "entries keep the file order"
+        );
+        assert!(parsed.values.flag(Flag::PollEnabled));
+        assert_eq!(parsed.values.poll_delay().as_secs(), 15);
 
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("config.toml"), text).unwrap();
@@ -989,20 +1148,19 @@ mod tests {
         draft.values.set_flag(Flag::Http, Some(true));
         draft.values.set_flag(Flag::LeaveDomains, Some(true));
         draft.values.set_flag(Flag::HttpsToHttp, None);
-        draft.domains = vec!["other.org".into()];
+        draft.values.set(Scalar::PollDelay, Some(10_000));
+        draft.domains = vec!["new.org".into(), "other.org".into()];
         let saved = serialize(&base, &draft).unwrap();
         assert!(saved.contains("# opt in"), "{saved}");
+        assert!(saved.contains("delay_seconds = 10000"), "{saved}");
         assert!(
             saved.contains(r#"protocols = ["http", "https"]"#),
             "{saved}"
         );
+        assert!(saved.contains("leave_allowed_domains = true"), "{saved}");
+        assert!(!saved.contains("https_to_http"), "{saved}");
         assert!(
-            saved.contains("redirects_leave_allowed_domains = true"),
-            "{saved}"
-        );
-        assert!(!saved.contains("redirects_https_to_http"), "{saved}");
-        assert!(
-            saved.contains(r#"allowed_domains = ["other.org"]"#),
+            saved.contains(r#"allowed_domains = ["new.org", "other.org"]"#),
             "{saved}"
         );
         assert_eq!(parse(&saved).unwrap(), draft);
@@ -1010,26 +1168,129 @@ mod tests {
         assert_eq!(parse(&restored).unwrap(), Revision::default());
         assert!(!restored.contains(ALLOWED_DOMAINS));
 
-        for bad in [
-            "[remote]\nenabled = 'yes'",
-            "[remote]\nprotocols = ['ftp']",
-            "[remote]\nprotocols = ['http', 'http']",
-            "[remote]\nprotocols = 'http'",
-            "[remote]\nmax_redirects = 0",
-            "[remote]\nmax_redirects = 21",
-            "[remote]\nallowed_domains = ['http://example.com']",
-            "[remote]\nallowed_domains = [1]",
-            "[remote]\npoll = true",
-            "remote = 1",
+        for (bad, field) in [
+            ("[remote]\nenabled = 'yes'", "remote.enabled"),
+            (
+                "[remote.http]\nprotocols = ['ftp']",
+                "remote.http.protocols",
+            ),
+            (
+                "[remote.http]\nprotocols = ['http', 'http']",
+                "remote.http.protocols",
+            ),
+            ("[remote.http]\nprotocols = 'http'", "remote.http.protocols"),
+            (
+                "[remote.http.redirects]\nmax = 0",
+                "remote.http.redirects.max",
+            ),
+            (
+                "[remote.http.redirects]\nmax = 21",
+                "remote.http.redirects.max",
+            ),
+            (
+                "[remote.polling]\ndelay_seconds = 9",
+                "remote.polling.delay_seconds",
+            ),
+            (
+                "[remote.polling]\ndelay_seconds = 10001",
+                "remote.polling.delay_seconds",
+            ),
+            ("[remote.polling]\nenabled = 1", "remote.polling.enabled"),
+            (
+                "[remote.http]\nallowed_domains = ['http://example.com']",
+                "remote.http.allowed_domains",
+            ),
+            (
+                "[remote.http]\nallowed_domains = [1]",
+                "remote.http.allowed_domains",
+            ),
+            (
+                "[remote.http]\nallowed_domains = ['a.com', 'A.com']",
+                "a.com is listed twice",
+            ),
+            ("[remote]\npoll = true", "remote.poll"),
+            ("[remote]\npolling = true", "remote.polling"),
+            (
+                "[remote.http.redirects]\nfollow_redirects = true",
+                "unknown",
+            ),
+            ("remote = 1", "remote"),
+            (
+                "[remote]\nmax_redirects = 3\n[remote.http.redirects]\nmax = 4",
+                "keep only one",
+            ),
+            (
+                "[remote]\nallowed_domains = ['a.com']\n[remote.http]\nallowed_domains = []",
+                "keep only one",
+            ),
+            (
+                "[remote]\nfollow_redirects = false\n[remote.http.redirects]\nfollow = true",
+                "keep only one",
+            ),
         ] {
-            assert!(parse(bad).is_err(), "{bad}");
+            let error = parse(bad).unwrap_err().to_string();
+            assert!(error.contains(field), "{bad}: {error}");
         }
         assert!(
-            !parse("[remote]\nprotocols = []")
+            !parse("[remote.http]\nprotocols = []")
                 .unwrap()
                 .remote_policy()
                 .http
         );
+    }
+
+    /// A 0.2.4 flat `[remote]` table loads, and the next save moves it to the new layout.
+    #[test]
+    fn flat_remote_settings_from_0_2_4_load_and_migrate_on_save() {
+        let text = "[remote]\nenabled = true # opt in\nprotocols = ['https']\n\
+                    follow_redirects = false\nmax_redirects = 7\n\
+                    redirects_leave_allowed_domains = true\nredirects_https_to_http = true\n\
+                    allowed_domains = ['b.com', 'a.com'] # mine\n";
+        let parsed = parse(text).unwrap();
+        let policy = parsed.remote_policy();
+        assert!(policy.enabled && policy.https && !policy.http);
+        assert!(!policy.follow_redirects && policy.leave_domains && policy.https_to_http);
+        assert_eq!(policy.max_redirects, 7);
+        assert_eq!(policy.domains, ["b.com", "a.com"]);
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("config.toml"), text).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set_flag(Flag::PollEnabled, Some(true));
+        let saved = serialize(&base, &draft).unwrap();
+        assert_eq!(parse(&saved).unwrap(), draft, "{saved}");
+        for legacy in [
+            "follow_redirects",
+            "max_redirects",
+            "redirects_leave_allowed_domains",
+            "redirects_https_to_http",
+        ] {
+            assert!(!saved.contains(legacy), "{legacy} stayed: {saved}");
+        }
+        let doc: Table = saved.parse().unwrap();
+        let remote = doc["remote"].as_table().unwrap();
+        assert_eq!(remote["enabled"].as_bool(), Some(true));
+        assert!(!remote.contains_key(PROTOCOLS) && !remote.contains_key(ALLOWED_DOMAINS));
+        let http = remote["http"].as_table().unwrap();
+        assert_eq!(http[PROTOCOLS].as_array().unwrap().len(), 1);
+        assert_eq!(http[ALLOWED_DOMAINS].as_array().unwrap().len(), 2);
+        let redirects = http["redirects"].as_table().unwrap();
+        assert_eq!(redirects["follow"].as_bool(), Some(false));
+        assert_eq!(redirects["max"].as_integer(), Some(7));
+        assert_eq!(redirects["leave_allowed_domains"].as_bool(), Some(true));
+        assert_eq!(redirects["https_to_http"].as_bool(), Some(true));
+        assert_eq!(remote["polling"]["enabled"].as_bool(), Some(true));
+        assert!(saved.contains("# opt in"), "{saved}");
+        assert!(
+            saved.contains("# mine"),
+            "comments of moved keys are kept: {saved}"
+        );
+
+        // A new file gets no empty `[remote]` header for sub-tables alone.
+        let mut draft = Revision::default();
+        draft.values.set(Scalar::PollDelay, Some(30));
+        let saved = serialize(&Base::Missing, &draft).unwrap();
+        assert_eq!(saved.trim(), "[remote.polling]\ndelay_seconds = 30");
     }
 
     /// Migrate the old draft key without dropping an existing private clipboard preference.
@@ -1088,12 +1349,12 @@ mod tests {
             .into_iter()
             .filter(|scalar| scalar.table() != "clipboard")
         {
-            for valid in [1, scalar.maximum()] {
+            for valid in [scalar.minimum(), scalar.maximum()] {
                 let text = format!("[{}]\n{} = {valid}", scalar.table(), scalar.id());
                 assert_eq!(parse(&text).unwrap().values.get(scalar), valid);
             }
             for bad in [
-                "0".to_owned(),
+                (scalar.minimum() - 1).to_string(),
                 (scalar.maximum() + 1).to_string(),
                 "-1".into(),
                 "1.0".into(),

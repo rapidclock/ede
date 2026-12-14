@@ -17,6 +17,7 @@ pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveGate, MoveRequest};
 mod refresh_scratch;
+pub(super) mod remote_cache;
 mod retained;
 mod save;
 pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
@@ -95,6 +96,8 @@ pub(super) enum NewMembership {
     Named(PathBuf),
     EmptyScratch,
     Stream(StreamSource, String),
+    /// A remote tab's label and requested URL.
+    Remote(String, String),
 }
 
 /// One background refresh of the catalog.
@@ -445,6 +448,7 @@ impl Coordinator {
                     Default::default(),
                 ),
                 NewMembership::Stream(source, label) => NewTab::Stream(source, label),
+                NewMembership::Remote(label, url) => NewTab::Remote(label, url),
             };
             transact_tab(registry, TabChange::Add { session, id, kind })
         })?;
@@ -994,6 +998,7 @@ impl Coordinator {
         let mut loading = true;
         let mut label = None;
         let mut path_hint = None;
+        let mut restore = None;
         match &row.kind {
             TabKind::Named { path, .. } => {
                 state.screen.path = Some(path.clone());
@@ -1019,6 +1024,15 @@ impl Coordinator {
                 state.screen.message = "This read-only stream is open in another window".into();
                 label = Some(Arc::from(format!("{source} (another window)")));
             }
+            // An own remote row this window has no source for was adopted
+            // from a window that exited: show its cached body.
+            TabKind::Stream {
+                remote: Some(remote),
+                ..
+            } if remote.cache.is_some() && state.live.is_none() => {
+                loading = false;
+                restore = Some(remote.clone());
+            }
             TabKind::Stream { .. } => return Ok(()),
         }
         if initial {
@@ -1032,6 +1046,13 @@ impl Coordinator {
                 tab.path_hint = path_hint;
             }
             tab.shared = Some(AttachedTab::new(row, loading));
+        }
+        if let Some(remote) = restore
+            && let Err(error) = self.restore_remote(id, &remote)
+            && let Some(state) = self.state_mut(id)
+        {
+            state.screen.loading = false;
+            state.screen.message = format!("Cached copy unavailable: {error}");
         }
         Ok(())
     }

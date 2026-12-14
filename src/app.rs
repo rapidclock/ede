@@ -573,6 +573,9 @@ impl AppState {
                 stream.phase,
                 remote.details()
             ));
+            if let Some(poll) = &stream.poll {
+                label.push_str(&format!("\n{}", poll.details()));
+            }
             if let Some(detail) = &stream.detail {
                 label.push_str(&format!("\n{}", crate::text::safe(detail)));
             }
@@ -1442,7 +1445,80 @@ impl AppState {
         self.show_open_error();
     }
 
-    /// Check a typed or command-line URL against the applied Remote Files settings.
+    /// The stream status of `tab`, whether or not it is the active tab.
+    pub(crate) fn stream_status(&self, tab: TabId) -> Option<&crate::editor::StreamStatus> {
+        if self.screen.tab == Some(tab) {
+            self.screen.stream.as_ref()
+        } else {
+            self.screen
+                .tabs
+                .iter()
+                .find(|entry| entry.id == tab)?
+                .stream
+                .as_ref()
+        }
+    }
+
+    /// Flip Follow of a Stdin or Follow tab, or say why not.
+    pub(crate) fn follow_intent(&mut self, tab: TabId) -> Option<Intent> {
+        if self
+            .stream_status(tab)
+            .is_some_and(|status| status.remote.is_none())
+        {
+            return Some(Intent::Editor(Action::ToggleFollow(tab)));
+        }
+        self.message("Follow applies to Stdin and Follow tabs");
+        None
+    }
+
+    /// Flip Poll of a remote tab, or say why not.
+    ///
+    /// Turning Poll on is refused while Settings > Remote > Poll remote tabs
+    /// is off; turning it off is always allowed.
+    pub(crate) fn poll_intent(&mut self, tab: TabId) -> Option<Intent> {
+        let Some(poll) = self
+            .stream_status(tab)
+            .and_then(|status| status.poll.as_ref())
+        else {
+            self.message("Poll applies to remote tabs");
+            return None;
+        };
+        if !poll.enabled
+            && !self
+                .settings
+                .applied
+                .values
+                .flag(crate::settings::Flag::PollEnabled)
+        {
+            self.message(crate::editor::polling::POLL_OFF);
+            return None;
+        }
+        Some(Intent::Editor(Action::TogglePoll(tab)))
+    }
+
+    /// Check a remote tab now, or say why not.
+    pub(crate) fn refresh_intent(&mut self, tab: TabId) -> Option<Intent> {
+        use crate::editor::polling::Activity;
+        let Some(status) = self
+            .stream_status(tab)
+            .filter(|status| status.remote.is_some())
+        else {
+            self.message("Refresh applies to remote tabs");
+            return None;
+        };
+        if !status.stopped
+            || status
+                .poll
+                .as_ref()
+                .is_some_and(|poll| poll.activity != Activity::Idle)
+        {
+            self.message(crate::editor::polling::CHECK_RUNNING);
+            return None;
+        }
+        Some(Intent::Editor(Action::RefreshRemote(tab)))
+    }
+
+    /// Check a typed or command-line URL against the applied Remote settings.
     pub(crate) fn remote_request(&self, text: &str) -> Result<crate::remote::Request, String> {
         let url = crate::remote::Url::parse(text)?;
         let policy = self.settings.applied.remote_policy();
@@ -1775,10 +1851,10 @@ impl AppState {
             self.dirty = true;
         }
         let generation = self.settings_generation.wrapping_add(1);
-        if let Some(values) = self.settings.ready_values()
-            && editor
-                .as_deref_mut()
-                .is_none_or(|bridge| bridge.submit(Action::ApplySettings(values, generation)))
+        if let Some((values, policy)) = self.settings.ready_values()
+            && editor.as_deref_mut().is_none_or(|bridge| {
+                bridge.submit(Action::ApplySettings(values, Arc::new(policy), generation))
+            })
             && let Some(update) = self.settings.apply_ready()
         {
             self.settings_generation = generation;
@@ -2363,6 +2439,33 @@ impl AppState {
                 self.dirty = true;
                 return None;
             }
+            let details_tab = match self.modal {
+                Some(Modal::TabDetails { tab, .. }) => tab,
+                Some(Modal::Details(_)) => self.screen.tab,
+                _ => None,
+            };
+            let activate = matches!(command, Command::Activate | Command::Newline);
+            let stream_command = match (command, self.focus) {
+                (Command::TogglePoll, _) => Some(Control::DetailsPoll),
+                (Command::RefreshRemote, _) => Some(Control::DetailsRefresh),
+                (Command::ToggleFollow, _) => Some(Control::DetailsFollow),
+                (
+                    _,
+                    Some(
+                        focus @ (Control::DetailsPoll
+                        | Control::DetailsRefresh
+                        | Control::DetailsFollow),
+                    ),
+                ) if activate => Some(focus),
+                _ => None,
+            };
+            if let (Some(control), Some(tab)) = (stream_command, details_tab) {
+                return match control {
+                    Control::DetailsPoll => self.poll_intent(tab),
+                    Control::DetailsRefresh => self.refresh_intent(tab),
+                    _ => self.follow_intent(tab),
+                };
+            }
             if command == Command::RetryRefresh
                 || (matches!(command, Command::Activate | Command::Newline)
                     && self.focus == Some(Control::RetryRefresh))
@@ -2576,13 +2679,9 @@ impl AppState {
             Command::RetryHighlighting => {
                 Some(Intent::Editor(Action::RetryHighlighting(self.screen.tab?)))
             }
-            Command::ToggleFollow => self
-                .screen
-                .stream
-                .as_ref()
-                .filter(|status| status.remote.is_none())
-                .and(self.screen.tab)
-                .map(|tab| Intent::Editor(Action::ToggleFollow(tab))),
+            Command::ToggleFollow => self.follow_intent(self.screen.tab?),
+            Command::TogglePoll => self.poll_intent(self.screen.tab?),
+            Command::RefreshRemote => self.refresh_intent(self.screen.tab?),
             Command::RetryFinish => self
                 .screen
                 .stream
@@ -3104,7 +3203,9 @@ impl AppState {
                         // Activate the clicked control, not another focused button.
                         if !matches!(
                             capture.control,
-                            Control::TabClose(_) | Control::SettingsFindRowsStep(_)
+                            Control::TabClose(_)
+                                | Control::SettingsFindRowsStep(_)
+                                | Control::SettingsSectionStep(_)
                         ) {
                             self.focus = Some(capture.control);
                         }
@@ -3118,6 +3219,13 @@ impl AppState {
                             self.settings_group_adjacent(if next { 1 } else { -1 });
                         } else if let Control::SettingsFindRowsStep(increase) = capture.control {
                             self.settings_step_find_rows(increase, layout);
+                        } else if let Control::SettingsSectionStep(next) = capture.control {
+                            self.settings_section_step(next, layout);
+                        } else if let control @ (Control::SettingsDomainAdd
+                        | Control::SettingsDomainRemove(_)
+                        | Control::SettingsDomainRow(_)) = capture.control
+                        {
+                            self.settings_domain(control, layout);
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
                         } else if let Control::SettingsUnitButton(row) = capture.control {
@@ -3650,7 +3758,7 @@ mod tests {
         }
     }
 
-    /// Open URL… validates against Remote Files settings before reaching the editor,
+    /// Open URL… validates against Remote settings before reaching the editor,
     /// and Tab Details describes a remote tab.
     #[test]
     fn open_url_checks_settings_and_details_describe_remote_tabs() {

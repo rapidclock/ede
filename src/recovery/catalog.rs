@@ -61,8 +61,50 @@ pub(crate) enum TabKind {
         owner: Id,
         source: StreamSource,
         label: String,
+        /// What a remote tab needs to come back after a restart; `None` for
+        /// Stdin and Follow, and for remote rows written by ede 0.2.4.
+        remote: Option<Box<RemoteRow>>,
     },
 }
+
+/// The URL of a remote tab and its last good body, if one was saved.
+///
+/// A remote row whose owner has exited is adopted by the next window that
+/// attaches its session when it has a cache, and reaped like other streams
+/// when it has none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteRow {
+    /// The URL as requested.
+    pub(crate) url: String,
+    pub(crate) cache: Option<RemoteCache>,
+}
+
+/// A remote tab's last good body: an immutable object in the recovery store
+/// plus the response details needed to show it and to check it again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteCache {
+    pub(crate) creator: Id,
+    pub(crate) object: Id,
+    /// Text bytes, excluding a stored byte-order mark.
+    pub(crate) len: u64,
+    pub(crate) details: RemoteDetails,
+}
+
+/// Response details stored with a remote tab's cached body.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RemoteDetails {
+    /// Seconds since the Unix epoch when the body was saved.
+    pub(crate) saved: u64,
+    /// The URL the body came from, after redirects.
+    pub(crate) final_url: String,
+    pub(crate) content_type: Option<String>,
+    /// Validators sent with the first check after a restore.
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+}
+
+/// Largest remote body kept for restore.
+pub(crate) const REMOTE_CACHE_LIMIT: u64 = 2 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StreamSource {

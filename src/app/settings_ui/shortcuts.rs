@@ -57,9 +57,12 @@ impl Category {
                 C::Language | C::SyntaxTheme | C::ReloadHighlighting | C::RetryHighlighting => {
                     Self::Highlighting
                 }
-                C::FollowFile | C::ToggleFollow | C::RetryFinish | C::ExportRetained => {
-                    Self::Streams
-                }
+                C::FollowFile
+                | C::ToggleFollow
+                | C::TogglePoll
+                | C::RefreshRemote
+                | C::RetryFinish
+                | C::ExportRetained => Self::Streams,
                 _ => Self::Other,
             },
             Context::Editor => match command {

@@ -8,7 +8,10 @@ use crate::{
     document::{ByteOffset, Cancellation, IoPoint, Snapshot},
     recovery::{
         Id, Options, View,
-        catalog::{Binding, SavedView, StreamSource, TabKind},
+        catalog::{
+            Binding, REMOTE_CACHE_LIMIT, RemoteCache, RemoteDetails, RemoteRow, SavedView,
+            StreamSource, TabKind,
+        },
         check_cancel, document_error, lock_file, private_open,
     },
 };
@@ -48,6 +51,8 @@ pub(crate) enum NewTab {
     Named(PathBuf),
     Scratch(ScratchCheckpoint, View),
     Stream(StreamSource, String),
+    /// A remote tab: its label and requested URL. The cache comes later.
+    Remote(String, String),
 }
 
 /// A separately synchronized immutable object that can be installed after admission.
@@ -63,6 +68,11 @@ pub(crate) struct ScratchCheckpoint {
 pub(crate) struct ObjectWriter(Options, Id);
 
 impl ObjectWriter {
+    /// Where the object `object` written by instance `creator` is stored.
+    pub(crate) fn object_path(&self, creator: Id, object: Id) -> PathBuf {
+        self.0.object_path(creator, object)
+    }
+
     pub(crate) fn prepare(
         &self,
         snapshot: Option<&Snapshot>,
@@ -133,6 +143,23 @@ pub(crate) enum TabChange {
         view: SavedView,
     },
     RestoreRetained(TabAuthority),
+    /// Take over a remote row whose owner has exited, to restore its cache.
+    Adopt(TabAuthority, Id),
+    /// Replace an owned remote row's cached body. The row's membership is
+    /// unchanged, so the owner's authority stays valid.
+    RemoteCache {
+        at: TabAuthority,
+        object: ScratchCheckpoint,
+        details: RemoteDetails,
+    },
+}
+
+/// A stream row whose owner has exited, and whether it can be restored.
+pub(crate) struct DeadStream {
+    pub(crate) at: TabAuthority,
+    pub(crate) owner: Id,
+    /// A remote row with a cached body: adopt it instead of reaping it.
+    pub(crate) restorable: bool,
 }
 
 impl Registry {
@@ -147,16 +174,20 @@ impl Registry {
         Ok(tab)
     }
     /// Look for a dead stream lease independently of the generation counter.
-    pub(crate) fn dead_stream(&self, session: Id) -> io::Result<Option<(TabAuthority, Id)>> {
+    pub(crate) fn dead_stream(&self, session: Id) -> io::Result<Option<DeadStream>> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         for row in Reader::open(&self.path())? {
             if let Record::Tab(tab) = row?
                 && tab.session == session
-                && let TabKind::Stream { owner, .. } = tab.kind
-                && owner != self.instance
-                && !instance_is_live(&self.options.root.join("instances"), owner)?
+                && let TabKind::Stream { owner, remote, .. } = &tab.kind
+                && *owner != self.instance
+                && !instance_is_live(&self.options.root.join("instances"), *owner)?
             {
-                return Ok(Some((TabAuthority::from(&tab), owner)));
+                return Ok(Some(DeadStream {
+                    at: TabAuthority::from(&tab),
+                    owner: *owner,
+                    restorable: remote.as_ref().is_some_and(|remote| remote.cache.is_some()),
+                }));
             }
         }
         Ok(None)
@@ -482,6 +513,76 @@ impl Registry {
                     }),
                 )
             }
+            TabChange::Adopt(at, owner) => {
+                let mut tab = require_tab(path, at)?;
+                let TabKind::Stream {
+                    owner: actual,
+                    remote: Some(remote),
+                    ..
+                } = &mut tab.kind
+                else {
+                    return Err(stale_tab());
+                };
+                if *actual != owner
+                    || remote.cache.is_none()
+                    || instance_is_live(&self.options.root.join("instances"), owner)?
+                {
+                    return Err(stale_tab());
+                }
+                *actual = self.instance;
+                // Peers see a new membership and drop their "another window" view.
+                tab.membership = generation;
+                let mut session = require_session(path, at.session)?;
+                session.membership = generation;
+                (
+                    Some(session),
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::RemoteCache {
+                at,
+                object,
+                details,
+            } => {
+                let mut tab = require_tab(path, at)?;
+                let TabKind::Stream {
+                    owner,
+                    remote: Some(remote),
+                    ..
+                } = &mut tab.kind
+                else {
+                    return Err(stale_tab());
+                };
+                if *owner != self.instance || object.len > REMOTE_CACHE_LIMIT {
+                    return Err(stale_tab());
+                }
+                let ScratchCheckpoint {
+                    staged,
+                    object,
+                    len,
+                    ..
+                } = object;
+                staged
+                    .persist_noclobber(self.options.object_path(self.instance, object))
+                    .map_err(|error| error.error)?;
+                File::open(self.options.root.join("objects"))?.sync_all()?;
+                remote.cache = Some(RemoteCache {
+                    creator: self.instance,
+                    object,
+                    len,
+                    details,
+                });
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
             TabChange::RestoreRetained(at) => {
                 let mut tab = require_tab(path, at)?;
                 self.check_peer_work(at.id, true)?;
@@ -536,6 +637,16 @@ impl Registry {
                     owner: self.instance,
                     source,
                     label,
+                    remote: None,
+                },
+                None,
+            ),
+            NewTab::Remote(label, url) => (
+                TabKind::Stream {
+                    owner: self.instance,
+                    source: StreamSource::Remote,
+                    label,
+                    remote: Some(Box::new(RemoteRow { url, cache: None })),
                 },
                 None,
             ),

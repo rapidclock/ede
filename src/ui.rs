@@ -62,6 +62,14 @@ pub(crate) enum Control {
     SettingsGroup(Context),
     SettingsGroupStep(bool),
     SettingsFindRowsStep(bool),
+    /// A compact-header arrow that selects the previous (`false`) or next section.
+    SettingsSectionStep(bool),
+    /// The `[ + ]` button at the top of the Allowed domains list.
+    SettingsDomainAdd,
+    /// The `[ - ]` button of the domain at this index.
+    SettingsDomainRemove(usize),
+    /// The text of the domain at this index; activating it edits the entry.
+    SettingsDomainRow(usize),
     UseDefaults,
     Search(u8),
     SearchSurface,
@@ -116,7 +124,22 @@ pub(crate) enum Control {
     RecoveryPrevious,
     RecoveryNext,
     RetryRefresh,
+    /// `[Follow: On|Off]` at the top right of a Stdin or Follow tab.
     ToggleFollow,
+    /// `[Poll: On|Off|Waiting]` at the top right of a remote tab.
+    TogglePoll,
+    /// `[Refresh]` left of a remote tab's Poll toggle.
+    RefreshRemote,
+    /// The clickable `Follow: On|Off` segment at the right of the status bar.
+    StatusFollow,
+    /// The clickable `Poll: On|Off|Waiting` segment at the right of the status bar.
+    StatusPoll,
+    /// Tab Details' Follow toggle for the tab it describes.
+    DetailsFollow,
+    /// Tab Details' Poll toggle for the tab it describes.
+    DetailsPoll,
+    /// Tab Details' Refresh button for the tab it describes.
+    DetailsRefresh,
     RecoveryErrorRetry,
     RecoveryErrorCancel,
     PickerList,
@@ -157,6 +180,10 @@ impl Control {
             | Self::SettingsGroup(_)
             | Self::SettingsGroupStep(_)
             | Self::SettingsFindRowsStep(_)
+            | Self::SettingsSectionStep(_)
+            | Self::SettingsDomainAdd
+            | Self::SettingsDomainRemove(_)
+            | Self::SettingsDomainRow(_)
             | Self::PaneOutside
             | Self::SearchSurface
             | Self::TabClose(_)
@@ -177,7 +204,11 @@ impl Control {
             Self::RetryRefresh => Some(Command::RetryRefresh),
             Self::WelcomeOpen => Some(Command::Open),
             Self::WelcomeNew => Some(Command::New),
-            Self::ToggleFollow => Some(Command::ToggleFollow),
+            Self::ToggleFollow | Self::StatusFollow | Self::DetailsFollow => {
+                Some(Command::ToggleFollow)
+            }
+            Self::TogglePoll | Self::StatusPoll | Self::DetailsPoll => Some(Command::TogglePoll),
+            Self::RefreshRemote | Self::DetailsRefresh => Some(Command::RefreshRemote),
             Self::Menu => Some(Command::Menu),
             Self::SaveErrorAs => Some(Command::SaveAs),
             Self::KeepEditing => Some(Command::Cancel),
@@ -207,6 +238,11 @@ impl Control {
             Self::SettingsGroupStep(true) => "›",
             Self::SettingsFindRowsStep(false) => "−",
             Self::SettingsFindRowsStep(true) => "+",
+            Self::SettingsSectionStep(false) => "‹",
+            Self::SettingsSectionStep(true) => "›",
+            Self::SettingsDomainAdd => "+",
+            Self::SettingsDomainRemove(_) => "-",
+            Self::SettingsDomainRow(_) => "",
             Self::UseDefaults => "Use defaults for this session",
             Self::WelcomeOpen => "Open File",
             Self::WelcomeNew => "New Scratch",
@@ -227,7 +263,15 @@ impl Control {
             Self::RecoveryPrevious => "Prev",
             Self::RecoveryNext => "Next",
             Self::RetryRefresh => "Retry refresh",
-            Self::ToggleFollow => "Pause View",
+            // Stream controls take their text from the tab; see `stream_label`.
+            Self::ToggleFollow
+            | Self::TogglePoll
+            | Self::RefreshRemote
+            | Self::StatusFollow
+            | Self::StatusPoll
+            | Self::DetailsFollow
+            | Self::DetailsPoll
+            | Self::DetailsRefresh => "",
             Self::RecoveryErrorRetry => "Retry",
             Self::RecoveryErrorCancel => "Cancel quit",
             Self::Tabs => "Tabs",
@@ -300,7 +344,8 @@ pub(crate) struct Signature {
     switching: Option<u64>,
     search: Option<search::Signature>,
     search_minimized: bool,
-    stream: bool,
+    /// Labels of the live-tab controls: their widths size the buttons.
+    stream: Option<String>,
     stream_confirmation: bool,
     settings_epoch: u64,
     settings_page: u64,
@@ -559,7 +604,8 @@ impl LayoutSnapshot {
             switching: app.switching,
             search: app.search.open.then(|| search::Signature::new(app)),
             search_minimized: app.search.minimized,
-            stream: app.screen.stream.is_some(),
+            stream: (app.screen.stream.is_some() || app.details_stream().is_some())
+                .then(|| stream_signature(app)),
             stream_confirmation: app.stream_confirmation.is_some(),
             settings_epoch: app.settings_generation,
             settings_page: app.settings_ui.as_ref().map_or(0, |draft| draft.generation),
@@ -622,17 +668,8 @@ impl LayoutSnapshot {
                 } else {
                     result.add(Control::Content, result.content());
                 }
-                if app
-                    .screen
-                    .stream
-                    .as_ref()
-                    .is_some_and(|stream| stream.remote.is_none())
-                    && area.width >= 64
-                {
-                    result.add(
-                        Control::ToggleFollow,
-                        Rect::new(area.right() - 16, area.bottom() - 1, 16, 1),
-                    );
+                if let Some(stream) = &app.screen.stream {
+                    result.add_stream_controls(app, stream.remote.is_some());
                 }
                 if app.search.open {
                     result.add_search_window(app);
@@ -678,19 +715,20 @@ impl LayoutSnapshot {
             Some(Modal::Settings) => {
                 if let Some(draft) = &app.settings_ui {
                     let compact = settings_compact(overlay);
-                    let gap = settings_header_gap(overlay);
                     let writable = app.config_location.user_directory().is_some();
                     let body = settings_body(overlay, draft);
                     let inline = draft.inline_field();
                     if draft.show_sections() {
-                        let mut x = overlay.x + 1;
-                        for (row, section) in settings_ui::Section::ALL.into_iter().enumerate() {
-                            let width = section.label(compact).width() as u16 + 2;
-                            let y = overlay.y + 1 + if compact { 0 } else { row as u16 };
-                            result
-                                .add(Control::SettingsSection(section), Rect::new(x, y, width, 1));
-                            if compact {
-                                x += width + gap;
+                        if compact {
+                            result.add_settings_header(overlay, draft.section());
+                        } else {
+                            for (row, section) in settings_ui::Section::ALL.into_iter().enumerate()
+                            {
+                                let width = section.label(false).width() as u16 + 2;
+                                result.add(
+                                    Control::SettingsSection(section),
+                                    Rect::new(overlay.x + 1, overlay.y + 1 + row as u16, width, 1),
+                                );
                             }
                         }
                         if let Some(group) = draft.shortcut_group() {
@@ -698,7 +736,15 @@ impl LayoutSnapshot {
                         }
                         let rows = settings_entries_area(overlay, body, draft, writable);
                         result.list_rows = rows.height;
-                        for (offset, entry) in draft.entries(rows.height).into_iter().enumerate() {
+                        if draft.domains_page() {
+                            result.add_domain_list(rows, draft, writable);
+                        }
+                        let entries = if draft.domains_page() {
+                            Vec::new()
+                        } else {
+                            draft.entries(rows.height)
+                        };
+                        for (offset, entry) in entries.into_iter().enumerate() {
                             let settings_ui::ListEntry::Row(row) = entry else {
                                 continue;
                             };
@@ -1225,12 +1271,160 @@ impl LayoutSnapshot {
                 result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, 9, 1));
                 if app.details_refresh_target().is_some() {
                     result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
+                } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
+                    && let Some(stream) = app.details_stream()
+                {
+                    let controls: &[(Control, u16)] = if stream.remote.is_some() {
+                        &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
+                    } else {
+                        &[(Control::DetailsFollow, 13)]
+                    };
+                    // Fixed slots keep buttons still while labels change;
+                    // a narrow dialog packs them instead, and a button that
+                    // still does not fit inside the frame is left out.
+                    let inner = overlay.right().saturating_sub(1);
+                    let start = overlay.x + 13;
+                    let slots: u16 = controls.iter().map(|(_, slot)| slot + 1).sum();
+                    let packed = start + slots > inner + 1;
+                    let mut x = start;
+                    for &(control, slot) in controls {
+                        let width = stream_label(app, control).width() as u16 + 2;
+                        if x + width > inner {
+                            break;
+                        }
+                        result.add(control, Rect::new(x, y, width, 1));
+                        x += if packed { width } else { slot } + 1;
+                    }
                 }
             }
             None => {}
         }
         result
     }
+    /// Lay out a live tab's controls: the top-right buttons on the rule
+    /// under the tab strip, and the status-bar toggle.
+    ///
+    /// Remote tabs get `[Refresh] [Poll: …]`; Stdin and Follow tabs get
+    /// `[Follow: …]`. Each button sits right-aligned in a fixed slot, so a
+    /// label change never moves its neighbour. The buttons need 40 columns
+    /// and the status segment 64.
+    fn add_stream_controls(&mut self, app: &AppState, remote: bool) {
+        let area = self.area;
+        if area.width >= MIN_STREAM_CONTROLS_WIDTH {
+            let y = self.upper_rule().y;
+            let controls: &[(Control, u16)] = if remote {
+                &[(Control::RefreshRemote, 9), (Control::TogglePoll, 15)]
+            } else {
+                &[(Control::ToggleFollow, 13)]
+            };
+            let mut right = area.right();
+            for &(control, slot) in controls.iter().rev() {
+                let width = stream_label(app, control).width() as u16 + 2;
+                self.add(control, Rect::new(right - width, y, width, 1));
+                right -= slot + 1;
+            }
+        }
+        if area.width >= 64 {
+            let control = if remote {
+                Control::StatusPoll
+            } else {
+                Control::StatusFollow
+            };
+            let width = stream_label(app, control).width() as u16;
+            self.add(
+                control,
+                Rect::new(area.right() - width, area.bottom() - 1, width, 1),
+            );
+        }
+    }
+
+    /// Lay out the one-row section header of a narrow or short Settings pane.
+    ///
+    /// Labels never change with width. When all six fit, they show with
+    /// one-cell gaps (or none, when only that fits). Otherwise `‹` and `›`
+    /// arrows frame a window of sections that always includes the active one.
+    fn add_settings_header(&mut self, overlay: Rect, active: settings_ui::Section) {
+        let y = overlay.y + 1;
+        let (shown, gap, arrows) = settings_header(overlay, active);
+        let mut x = overlay.x + 1;
+        if arrows {
+            self.add(Control::SettingsSectionStep(false), Rect::new(x, y, 1, 1));
+            self.add(
+                Control::SettingsSectionStep(true),
+                Rect::new(overlay.right() - 2, y, 1, 1),
+            );
+            x += 2;
+        }
+        for section in &settings_ui::Section::ALL[shown] {
+            let width = section.label(true).width() as u16 + 2;
+            self.add(
+                Control::SettingsSection(*section),
+                Rect::new(x, y, width, 1),
+            );
+            x += width + gap;
+        }
+    }
+
+    /// Lay out the Allowed domains list: `[ + ]`, then one row per domain.
+    ///
+    /// Text and fields start [`settings_ui::DOMAIN_INDENT`] cells in on every
+    /// row, so hiding a `[ + ]` or `[ - ]` never shifts them. A row's field or
+    /// confirmation buttons sit at its right end. The list scrolls to keep
+    /// the cursor visible.
+    fn add_domain_list(&mut self, rows: Rect, draft: &settings_ui::Draft, writable: bool) {
+        use settings_ui::{Button as B, DomainEntry, DomainRow};
+        let entries: Vec<_> = draft.domain_entries().collect();
+        let height = usize::from(rows.height);
+        let start = list_start(draft.domain_cursor(), rows.height)
+            .min(entries.len().saturating_sub(height));
+        let text_x = rows.x + settings_ui::DOMAIN_INDENT;
+        for (offset, entry) in entries.into_iter().skip(start).take(height).enumerate() {
+            let y = rows.y + offset as u16;
+            let state = draft.domain_row_state(entry);
+            let buttons = match state {
+                DomainRow::Idle => Vec::new(),
+                DomainRow::Field(commit) => vec![commit, B::DomainCancel],
+                DomainRow::Confirm => vec![B::DomainDelete, B::DomainCancel],
+            };
+            let cells: u16 = buttons
+                .iter()
+                .map(|button| button.label().width() as u16 + 3)
+                .sum::<u16>()
+                .saturating_sub(1);
+            let mut x = rows.right().saturating_sub(cells);
+            let text = Rect::new(
+                text_x,
+                y,
+                x.saturating_sub(text_x + u16::from(cells > 0)),
+                1,
+            );
+            match (entry, state) {
+                (DomainEntry::Add, DomainRow::Idle) if writable => {
+                    self.add(Control::SettingsDomainAdd, Rect::new(rows.x, y, 5, 1));
+                }
+                (DomainEntry::Domain(index), DomainRow::Idle) => {
+                    if writable {
+                        self.add(
+                            Control::SettingsDomainRemove(index),
+                            Rect::new(rows.x, y, 5, 1),
+                        );
+                    }
+                    self.add(Control::SettingsDomainRow(index), text);
+                }
+                (DomainEntry::Domain(index), DomainRow::Confirm) => {
+                    self.add(Control::SettingsDomainRow(index), text);
+                }
+                (_, DomainRow::Field(_)) => self.add(Control::SettingsField, text),
+                _ => {}
+            }
+            for button in buttons {
+                let width = button.label().width() as u16 + 2;
+                self.add(Control::SettingsButton(button), Rect::new(x, y, width, 1));
+                x += width + 1;
+            }
+        }
+    }
+
     /// Use a sidebar list when it fits and previous/next controls otherwise.
     fn add_shortcut_groups(&mut self, overlay: Rect, body: Rect, group: Context) {
         if settings_groups_inline(overlay) {
@@ -1495,17 +1689,23 @@ impl LayoutSnapshot {
         &self,
         current: Option<Control>,
         backwards: bool,
-        section: settings_ui::Section,
-        group: Option<Context>,
-        row: Control,
-        selected: usize,
+        draft: &settings_ui::Draft,
     ) -> Option<Control> {
+        let (section, group, row) = (draft.section(), draft.shortcut_group(), draft.focus());
+        let (selected, domain) = (draft.selected(), draft.domain_cursor());
         self.next_when(current, backwards, |control| match control {
             Control::SettingsSection(active) => active == section,
             Control::SettingsGroup(active) => Some(active) == group,
-            Control::SettingsGroupStep(_) | Control::SettingsFindRowsStep(_) => false,
+            Control::SettingsGroupStep(_)
+            | Control::SettingsFindRowsStep(_)
+            | Control::SettingsSectionStep(_) => false,
             Control::SettingsField | Control::SettingsRow(_) => control == row,
             Control::SettingsUnitButton(index) => index == selected,
+            // Tab visits the cursor row's `[ + ]`/`[ - ]` and text, not every row.
+            Control::SettingsDomainAdd => domain == 0,
+            Control::SettingsDomainRemove(index) | Control::SettingsDomainRow(index) => {
+                index + 1 == domain
+            }
             _ => true,
         })
     }
@@ -1552,14 +1752,45 @@ pub(crate) fn settings_compact(overlay: Rect) -> bool {
         || overlay.height < settings_ui::Section::ALL.len() as u16 + 2
 }
 
-/// Cells between compact header labels: one when every label fits that way, else none.
-fn settings_header_gap(overlay: Rect) -> u16 {
-    let labels: u16 = settings_ui::Section::ALL
+/// Sections shown in the compact header, the cells between them, and
+/// whether `‹`/`›` arrows frame them.
+///
+/// Every label is shown when they fit with one-cell gaps, or else with none.
+/// Otherwise the window is the first that fits between the arrows and
+/// includes `active`, so the header only scrolls as far as it must.
+fn settings_header(
+    overlay: Rect,
+    active: settings_ui::Section,
+) -> (std::ops::Range<usize>, u16, bool) {
+    let widths: Vec<u16> = settings_ui::Section::ALL
         .iter()
         .map(|section| section.label(true).width() as u16 + 2)
-        .sum();
-    let gaps = settings_ui::Section::ALL.len() as u16 - 1;
-    u16::from(labels + gaps <= overlay.width.saturating_sub(2))
+        .collect();
+    let count = widths.len();
+    let room = overlay.width.saturating_sub(2);
+    let labels: u16 = widths.iter().sum();
+    if labels + count as u16 - 1 <= room {
+        return (0..count, 1, false);
+    }
+    if labels <= room {
+        return (0..count, 0, false);
+    }
+    // One arrow and one gap on each side.
+    let room = room.saturating_sub(4);
+    let end_from = |start: usize| {
+        let mut used = 0;
+        let mut end = start;
+        while end < count && used + widths[end] + u16::from(end > start) <= room {
+            used += widths[end] + u16::from(end > start);
+            end += 1;
+        }
+        end.max(start + 1)
+    };
+    let active = active as usize;
+    let start = (0..=active)
+        .find(|&start| end_from(start) > active)
+        .unwrap_or(active);
+    (start..end_from(start), 1, true)
 }
 
 /// A group in the sidebar needs space below the sections and above the footer.
@@ -1609,7 +1840,8 @@ fn settings_entries_area(
     let before = if draft.shortcut_group().is_some() {
         1 + u16::from(settings_groups_inline(overlay))
     } else {
-        u16::from(draft.inline_field().is_some())
+        // A field's range hint, or the domain list's explanation, takes a row.
+        u16::from(draft.inline_field().is_some() || draft.domains_page())
     };
     let after = u16::from(compact && writable && settings_utilities(overlay, draft));
     Rect::new(
@@ -1953,6 +2185,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Block::new().borders(Borders::TOP).style(STATUS_BAR_STYLE),
             row,
         );
+    }
+    // The live-tab controls sit on a blank stretch at the right of the rule.
+    let rule = layout.upper_rule();
+    if let Some(left) = [
+        Control::RefreshRemote,
+        Control::TogglePoll,
+        Control::ToggleFollow,
+    ]
+    .into_iter()
+    .filter_map(|control| layout.target_area(control))
+    .filter(|area| area.y == rule.y)
+    .map(|area| area.x)
+    .min()
+    {
+        let start = left.saturating_sub(1).max(rule.x);
+        frame.render_widget(Clear, Rect::new(start, rule.y, rule.right() - start, 1));
     }
     if app.screen.tabs.is_empty()
         && let Some(button) = layout
@@ -2620,16 +2868,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         index == dialog.highlight,
                     )
                 }),
-            (Control::ToggleFollow, _) => app.screen.stream.as_ref().map(|status| {
-                (
-                    if status.following {
-                        "Pause View".into()
-                    } else {
-                        "Resume Follow".into()
-                    },
-                    app.focus == Some(Control::ToggleFollow),
-                )
-            }),
+            (Control::StatusFollow | Control::StatusPoll, _) => Some((
+                stream_label(app, target.control),
+                app.focus == Some(target.control),
+            )),
             (Control::PickerOpen, Some(Modal::Open(dialog))) => {
                 let label = dialog.mode.label();
                 let focused = app.focus == Some(Control::PickerOpen);
@@ -2787,11 +3029,16 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
 /// Give feedback the full width up to the follow control before placing document fields.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let status = layout.status_row();
-    let follow = layout.target_area(Control::ToggleFollow);
+    let follow = layout
+        .target_area(Control::StatusFollow)
+        .or_else(|| layout.target_area(Control::StatusPoll));
     let start = layout
         .target_area(Control::UseDefaults)
         .map_or(status.x, |control| control.right());
-    let end = follow.map_or(status.right(), |control| control.x);
+    // A fixed slot keeps messages from moving when the toggle's text changes.
+    let end = follow.map_or(status.right(), |_| {
+        status.right().saturating_sub(STATUS_TOGGLE_SLOT)
+    });
     let width = end - start;
     let row = Rect::new(start, status.y, width, 1);
     let messages = footer_messages(app, layout, width);
@@ -2992,9 +3239,63 @@ const HIGHLIGHT_STYLE: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 
 /// Text inside a button's brackets, fitted to the button's laid-out width.
+/// Every live-tab control label, so a layout is rebuilt when one changes
+/// width (Poll: Off → Waiting, Follow: On → Off).
+fn stream_signature(app: &AppState) -> String {
+    [
+        Control::ToggleFollow,
+        Control::TogglePoll,
+        Control::DetailsFollow,
+        Control::DetailsPoll,
+    ]
+    .map(|control| stream_label(app, control))
+    .join("|")
+}
+
+/// Narrowest workspace that shows a live tab's top-right buttons.
+pub(crate) const MIN_STREAM_CONTROLS_WIDTH: u16 = 40;
+/// Cells reserved at the right of the status bar for its stream toggle.
+const STATUS_TOGGLE_SLOT: u16 = 16;
+
+/// Text of a live tab's control, from the state of the tab it acts on.
+///
+/// Workspace and status-bar controls act on the active tab; Tab Details
+/// controls act on the tab the dialog describes.
+pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
+    use crate::editor::polling::Activity;
+    let stream = match control {
+        Control::DetailsFollow | Control::DetailsPoll | Control::DetailsRefresh => {
+            app.details_stream()
+        }
+        _ => app.screen.stream.as_ref(),
+    };
+    let on = |on: bool| if on { "On" } else { "Off" };
+    match control {
+        Control::RefreshRemote | Control::DetailsRefresh => "Refresh".into(),
+        Control::ToggleFollow | Control::DetailsFollow | Control::StatusFollow => format!(
+            "Follow: {}",
+            on(stream.is_some_and(|stream| stream.following))
+        ),
+        _ => {
+            let poll = stream.and_then(|stream| stream.poll.as_ref());
+            if poll.is_some_and(|poll| poll.activity == Activity::Waiting) {
+                "Poll: Waiting".into()
+            } else {
+                format!("Poll: {}", on(poll.is_some_and(|poll| poll.enabled)))
+            }
+        }
+    }
+}
+
 fn button_label(app: &AppState, target: &Target) -> String {
     let cells = target.area.width.saturating_sub(2);
     match target.control {
+        Control::ToggleFollow
+        | Control::TogglePoll
+        | Control::RefreshRemote
+        | Control::DetailsFollow
+        | Control::DetailsPoll
+        | Control::DetailsRefresh => stream_label(app, target.control),
         Control::Sessions => app.screen.session.as_ref().map_or_else(
             || target.control.label().to_owned(),
             |session| fit_cells(&safe(&session.label), cells),
@@ -3070,6 +3371,18 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             }
         }
     }
+    if draft.show_sections() && draft.shortcut_group().is_none() && !draft.domains_page() {
+        let writable = app.config_location.user_directory().is_some();
+        let rows = settings_entries_area(overlay, body, draft, writable);
+        for (offset, entry) in draft.entries(layout.list_rows()).into_iter().enumerate() {
+            if let settings_ui::ListEntry::Heading(heading) = entry {
+                frame.render_widget(
+                    Paragraph::new(heading).style(Style::default().add_modifier(Modifier::BOLD)),
+                    Rect::new(rows.x, rows.y + offset as u16, rows.width, 1),
+                );
+            }
+        }
+    }
     for (row, text) in draft.lines(&app.settings) {
         frame.render_widget(
             Paragraph::new(text),
@@ -3078,8 +3391,14 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
     if let Some(message) = app.settings_feedback() {
         let details = layout.contains(Control::SettingsButton(settings_ui::Button::Diagnostic));
+        // Domain entry errors are shown in red while the list is open.
+        let style = if draft.domains_page() {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
         frame.render_widget(
-            Paragraph::new(safe(message)).style(Style::default().add_modifier(Modifier::BOLD)),
+            Paragraph::new(safe(message)).style(style),
             Rect::new(
                 overlay.x + 1,
                 overlay.bottom() - 1,
@@ -3102,8 +3421,10 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 use settings_ui::Button as B;
                 let (open, close) = if focus { ('>', '<') } else { ('[', ']') };
                 let foreground = match button {
-                    B::Save | B::SaveAndExit => Some(Color::Green),
-                    B::Discard | B::DiscardAndExit | B::DiscardCapture => Some(Color::Red),
+                    B::Save | B::SaveAndExit | B::DomainAdd | B::DomainSave => Some(Color::Green),
+                    B::Discard | B::DiscardAndExit | B::DiscardCapture | B::DomainDelete => {
+                        Some(Color::Red)
+                    }
                     _ => None,
                 };
                 frame.render_widget(
@@ -3146,6 +3467,43 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             Control::SettingsGroupStep(_) => {
                 frame.render_widget(
                     Paragraph::new(format!("[{}]", target.control.label())),
+                    target.area,
+                );
+            }
+            Control::SettingsSectionStep(next) => {
+                // Dim an arrow with no hidden section on its side.
+                let hidden = !layout.contains(Control::SettingsSection(if next {
+                    *settings_ui::Section::ALL.last().expect("sections")
+                } else {
+                    settings_ui::Section::ALL[0]
+                }));
+                let style = if hidden {
+                    Style::default()
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                };
+                frame.render_widget(
+                    Paragraph::new(target.control.label()).style(style),
+                    target.area,
+                );
+            }
+            Control::SettingsDomainAdd | Control::SettingsDomainRemove(_) => {
+                let color = if target.control == Control::SettingsDomainAdd {
+                    Color::Green
+                } else {
+                    Color::Red
+                };
+                let (open, close) = if focus { ('>', '<') } else { ('[', ']') };
+                frame.render_widget(
+                    Paragraph::new(format!("{open} {} {close}", target.control.label()))
+                        .style(button_style(Some(color), focus)),
+                    target.area,
+                );
+            }
+            Control::SettingsDomainRow(index) => {
+                let text = draft.domain_at(index).map(safe).unwrap_or_default();
+                frame.render_widget(
+                    Paragraph::new(fit_cells(&text, target.area.width)).style(style),
                     target.area,
                 );
             }
@@ -4355,7 +4713,7 @@ mod tests {
                         app = AppState::new();
                         app.screen.tab = Some(TabId(1));
                         app.screen.stream = Some(StreamStatus::default());
-                        app.focus = Some(Control::ToggleFollow);
+                        app.focus = Some(Control::StatusFollow);
                         set_status(&mut app, Severity::Info, "Ready");
                     }
                     _ => unreachable!(),
@@ -4371,7 +4729,7 @@ mod tests {
                     failures.push(format!("{width} {state}: expected {prefix:?} in {row:?}"));
                 }
                 let cursor = row
-                    .split_once("Pause View")
+                    .split_once("Follow: ")
                     .map_or(row.as_str(), |(head, _)| head);
                 if width >= cursor_at && !cursor.trim_end().ends_with("│ Ln …, Col …") {
                     failures.push(format!("{width} {state}: missing right-aligned position"));
@@ -4387,11 +4745,11 @@ mod tests {
                 if state == "follow" {
                     assert_eq!(
                         layout.hit(width - 1, 23),
-                        (width == 80).then_some(Control::ToggleFollow)
+                        (width == 80).then_some(Control::StatusFollow)
                     );
-                    assert_eq!(row.contains("Pause View"), width == 80);
+                    assert_eq!(row.ends_with("Follow: On"), width == 80);
                     if width == 80 {
-                        assert!(buffer[(64, 23)].modifier.contains(Modifier::BOLD));
+                        assert!(buffer[(70, 23)].modifier.contains(Modifier::BOLD));
                     }
                 }
             }
@@ -4513,6 +4871,284 @@ mod tests {
         }
     }
 
+    /// Click a control anywhere on screen and return what it asks for.
+    fn press_control(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> String {
+        let area = layout.target_area(control).expect("visible control");
+        let mut intent = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            intent = app.input(
+                crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                    kind,
+                    column: area.x,
+                    row: area.y,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                }),
+                layout,
+            );
+        }
+        describe(intent)
+    }
+
+    /// The editor action an intent carries, as `Debug` text, or `None`.
+    fn describe(intent: Option<Intent>) -> String {
+        match intent {
+            Some(Intent::Editor(action)) => format!("{action:?}"),
+            None => "None".into(),
+            Some(other) => format!("{other:?}"),
+        }
+    }
+
+    fn remote_stream(poll: crate::editor::polling::PollStatus) -> crate::editor::StreamStatus {
+        crate::editor::StreamStatus {
+            remote: Some(std::sync::Arc::new(crate::remote::Status {
+                requested: crate::remote::Url::parse("https://example.com/data.json").unwrap(),
+                fetched: None,
+            })),
+            stopped: true,
+            poll: Some(poll),
+            ..Default::default()
+        }
+    }
+
+    /// Live tabs put their toggles at the top right of the rule under the
+    /// tab strip, in fixed slots, with a status-bar twin; both act on the
+    /// active tab, and the buttons hide below 40 columns.
+    #[test]
+    fn live_tab_controls_sit_top_right_and_act_on_the_tab() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "data.json")].into();
+        app.screen.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 60,
+            ..Default::default()
+        }));
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let poll = layout.target_area(Control::TogglePoll).unwrap();
+        let refresh = layout.target_area(Control::RefreshRemote).unwrap();
+        assert_eq!(poll.y, 1, "the rule under the tab strip");
+        assert_eq!((poll.right(), poll.width), (80, 10));
+        assert_eq!((refresh.right(), refresh.y), (80 - 16, 1));
+        assert!(
+            line(&buffer, 1).ends_with("[Refresh]      [Poll: On]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert!(line(&buffer, 1).ends_with("─ [Refresh]      [Poll: On]"));
+        assert!(line(&buffer, 23).ends_with("Poll: On"));
+        assert_eq!(layout.target_area(Control::StatusPoll).unwrap().y, 23);
+
+        // A wider label keeps Refresh where it was.
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Waiting;
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert_eq!(layout.target_area(Control::RefreshRemote), Some(refresh));
+        assert!(
+            line(&buffer, 1).ends_with("[Refresh] [Poll: Waiting]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::RefreshRemote),
+            "None",
+            "a waiting check refuses Refresh"
+        );
+        assert_eq!(app.status.text(), crate::editor::polling::CHECK_RUNNING);
+
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Idle;
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(
+            press_control(&mut app, &layout, Control::TogglePoll),
+            "TogglePoll(TabId(1))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::StatusPoll),
+            "TogglePoll(TabId(1))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::RefreshRemote),
+            "RefreshRemote(TabId(1))"
+        );
+
+        // Turning Poll on is refused while the master switch is off.
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        let (layout, _) = draw(&mut app, WIDE);
+        assert_eq!(
+            press_control(&mut app, &layout, Control::TogglePoll),
+            "None"
+        );
+        assert_eq!(app.status.text(), crate::editor::polling::POLL_OFF);
+
+        // Stdin and Follow tabs get Follow alone.
+        app.screen.stream = Some(crate::editor::StreamStatus::default());
+        let (layout, buffer) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::TogglePoll));
+        assert!(
+            line(&buffer, 1).ends_with("[Follow: On]"),
+            "{}",
+            line(&buffer, 1)
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::ToggleFollow),
+            "ToggleFollow(TabId(1))"
+        );
+
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 39, 24));
+        assert!(!layout.contains(Control::ToggleFollow));
+        assert!(!layout.contains(Control::StatusFollow));
+        let (layout, _) = draw(&mut app, Rect::new(0, 0, 40, 24));
+        assert!(layout.contains(Control::ToggleFollow));
+        assert!(!layout.contains(Control::StatusFollow));
+    }
+
+    /// A label that changes width rebuilds the layout, so a reused layout
+    /// never clips `[Poll: Waiting]` or `[Follow: Off]`.
+    #[test]
+    fn stream_label_changes_rebuild_the_layout() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.stream = Some(remote_stream(PollStatus::default()));
+        let before = LayoutSnapshot::signature(&app);
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Waiting;
+        assert_ne!(LayoutSnapshot::signature(&app), before);
+
+        app.screen.stream = Some(crate::editor::StreamStatus::default());
+        let before = LayoutSnapshot::signature(&app);
+        app.screen.stream.as_mut().unwrap().following = false;
+        assert_ne!(LayoutSnapshot::signature(&app), before);
+    }
+
+    /// At the 40-column minimum, Tab Details keeps its buttons inside the frame.
+    #[test]
+    fn tab_details_buttons_stay_inside_a_narrow_dialog() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "data.json")].into();
+        app.screen.stream = Some(remote_stream(PollStatus::default()));
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(1)),
+            from_tabs: false,
+        });
+        for width in [40, 41, 42, 80] {
+            for activity in [Activity::Idle, Activity::Waiting] {
+                app.screen
+                    .stream
+                    .as_mut()
+                    .unwrap()
+                    .poll
+                    .as_mut()
+                    .unwrap()
+                    .activity = activity;
+                let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+                let close = layout.target_area(Control::DetailsClose).unwrap();
+                // The frame's right border is two cells inside the screen.
+                let inner = width - 3;
+                assert!(layout.contains(Control::DetailsPoll), "{width}");
+                for control in [Control::DetailsPoll, Control::DetailsRefresh] {
+                    if let Some(area) = layout.target_area(control) {
+                        assert!(area.right() <= inner, "{width} {control:?} {area:?}");
+                        assert_eq!(area.y, close.y);
+                    }
+                }
+            }
+            assert!(layout_has_refresh(&mut app, width));
+        }
+    }
+
+    fn layout_has_refresh(app: &mut AppState, width: u16) -> bool {
+        use crate::editor::polling::Activity;
+        app.screen
+            .stream
+            .as_mut()
+            .unwrap()
+            .poll
+            .as_mut()
+            .unwrap()
+            .activity = Activity::Idle;
+        draw(app, Rect::new(0, 0, width, 24))
+            .0
+            .contains(Control::DetailsRefresh)
+    }
+
+    /// Tab Details shows a remote tab's polling state and offers Poll and
+    /// Refresh for the tab it describes, even when that tab is parked.
+    #[test]
+    fn tab_details_describe_polling_and_act_on_their_tab() {
+        use crate::editor::polling::{Outcome, PollStatus};
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        let mut parked = TabSummary::sample(TabId(2), "data.json");
+        parked.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 90,
+            last: Some(("10:00:00".into(), Outcome::Failed("timed out".into()))),
+            next: Some("10:01:30".into()),
+            ..Default::default()
+        }));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+        });
+        let text = app.tab_details();
+        assert!(text.contains("Poll: on; delay 90 s"), "{text}");
+        assert!(
+            text.contains("Last check: 10:00:00, failed: timed out"),
+            "{text}"
+        );
+        assert!(text.contains("Next check: 10:01:30"), "{text}");
+        let (layout, _) = draw(&mut app, WIDE);
+        assert!(!layout.contains(Control::DetailsFollow));
+        assert_eq!(
+            press_control(&mut app, &layout, Control::DetailsPoll),
+            "TogglePoll(TabId(2))"
+        );
+        assert_eq!(
+            press_control(&mut app, &layout, Control::DetailsRefresh),
+            "RefreshRemote(TabId(2))"
+        );
+        assert_eq!(
+            describe(app.input(
+                crate::input::Input::Command(crate::command::Command::TogglePoll),
+                &layout
+            )),
+            "TogglePoll(TabId(2))"
+        );
+    }
+
     /// Remote tabs carry the `@` marker and no other styling.
     #[test]
     fn remote_tabs_are_marked_with_at() {
@@ -4559,9 +5195,26 @@ mod tests {
             let editor = area_of(Control::SettingsSection(Section::Editor));
             let limits = area_of(Control::SettingsSection(Section::Highlighting));
             let recovery = area_of(Control::SettingsSection(Section::Recovery));
-            let remote = area_of(Control::SettingsSection(Section::Remote));
-            let keys = area_of(Control::SettingsSection(Section::Keyboard));
             let value = area_of(Control::SettingsRow(0));
+            // At 40 columns the compact header scrolls; Remote and Keys are past the arrow.
+            let scrolled = layout.contains(Control::SettingsSectionStep(true));
+            assert_eq!(scrolled, width == 40, "{width}x{height}");
+            if scrolled {
+                assert!(!layout.contains(Control::SettingsSection(Section::Keyboard)));
+                let next = area_of(Control::SettingsSectionStep(true));
+                assert!(recovery.right() < next.x && next.right() < overlay.right());
+                assert_eq!(editor.x, area_of(Control::SettingsSectionStep(false)).x + 2);
+            }
+            let remote = if scrolled {
+                Rect::new(overlay.right() - 2, editor.y, 1, 1)
+            } else {
+                area_of(Control::SettingsSection(Section::Remote))
+            };
+            let keys = if scrolled {
+                remote
+            } else {
+                area_of(Control::SettingsSection(Section::Keyboard))
+            };
             // The sidebar needs one row per section; shorter panes use the header.
             assert_eq!(
                 settings_compact(overlay),
@@ -4570,7 +5223,7 @@ mod tests {
             );
             if settings_compact(overlay) {
                 assert!(editor.x < limits.x && limits.x < recovery.x && value.y > limits.y);
-                assert!(recovery.x < remote.x && remote.x < keys.x);
+                assert!(recovery.x < remote.x && remote.x <= keys.x);
                 assert!(keys.right() < overlay.right(), "header fits at {width}");
             } else {
                 assert!(editor.y < limits.y && limits.y < recovery.y && value.x > limits.right());
@@ -4591,6 +5244,110 @@ mod tests {
             assert_eq!(buffer[(value.x, value.y)].symbol(), ">");
         }
     }
+    /// The scrolled compact header keeps the active section visible, its
+    /// arrows step through sections, and labels never change with width.
+    #[test]
+    fn compact_settings_header_scrolls_to_the_active_section() {
+        use crate::input::Input;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+        use settings_ui::Section;
+
+        let mut app = AppState::new();
+        let area = Rect::new(0, 0, 40, 8);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(Input::Command(Command::Settings), &workspace);
+        for (step, expected) in [
+            (true, Section::Highlighting),
+            (true, Section::Clipboard),
+            (true, Section::Recovery),
+            (true, Section::Remote),
+            (true, Section::Keyboard),
+            (false, Section::Remote),
+        ] {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let arrow = layout
+                .target_area(Control::SettingsSectionStep(step))
+                .unwrap();
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: arrow.x,
+                    row: arrow.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: arrow.x,
+                    row: arrow.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            assert_eq!(app.settings_ui.as_ref().unwrap().section(), expected);
+            let layout = LayoutSnapshot::for_app(area, &app, 2);
+            let active = layout
+                .target_area(Control::SettingsSection(expected))
+                .expect("the active section stays visible");
+            assert!(active.right() <= layout.overlay.unwrap().right() - 3);
+        }
+        let (_, buffer) = draw(&mut app, area);
+        assert!(line(&buffer, 1).contains("Remote<"), "{}", line(&buffer, 1));
+        assert!(!line(&buffer, 1).contains("Web"));
+        for width in [44, 48, 80] {
+            let overlay = Rect::new(0, 0, width, 8);
+            let (shown, gap, arrows) = settings_header(overlay, Section::Editor);
+            assert_eq!((shown, arrows), (0..6, false), "{width}");
+            assert_eq!(gap, u16::from(width >= 48), "{width}");
+        }
+    }
+
+    /// The Allowed domains page draws a green `[ + ]`, red `[ - ]` buttons,
+    /// and aligned text, and scrolls to keep the cursor visible.
+    #[test]
+    fn domain_list_renders_colored_buttons_and_scrolls() {
+        use crate::{command::Movement, input::Input};
+
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        app.settings.applied.domains = (0..12).map(|i| format!("d{i}.example")).collect();
+        let area = Rect::new(0, 0, 80, 14);
+        let workspace = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(Input::Command(Command::Settings), &workspace);
+        app.focus = Some(app.settings_ui.as_mut().unwrap().open_domains_for_test());
+        assert!(app.settings_ui.as_ref().unwrap().domains_page());
+        let (layout, buffer) = draw(&mut app, area);
+        let plus = layout.target_area(Control::SettingsDomainAdd).unwrap();
+        let minus = layout
+            .target_area(Control::SettingsDomainRemove(0))
+            .unwrap();
+        assert_eq!(buffer[(plus.x + 2, plus.y)].symbol(), "+");
+        assert_eq!(buffer[(plus.x + 2, plus.y)].fg, Color::Green);
+        assert_eq!(buffer[(minus.x + 2, minus.y)].symbol(), "-");
+        assert_eq!(buffer[(minus.x + 2, minus.y)].fg, Color::Red);
+        let row = line(&buffer, minus.y);
+        assert!(row.contains("[ - ] d0.example"), "{row}");
+        assert!(line(&buffer, plus.y - 1).contains("also allows its subdomains"));
+        assert!(
+            !layout.contains(Control::SettingsDomainRow(11)),
+            "list is longer than the pane"
+        );
+        for _ in 0..12 {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(
+                Input::Command(Command::Move(Movement::Down, false)),
+                &layout,
+            );
+        }
+        let (layout, _) = draw(&mut app, area);
+        assert_eq!(app.focus, Some(Control::SettingsDomainRow(11)));
+        assert!(layout.contains(Control::SettingsDomainRow(11)));
+        assert!(!layout.contains(Control::SettingsDomainAdd));
+    }
+
     /// A wide Unicode run clipped at both sides paints exact selected occupied cells.
     #[test]
     fn unicode_run_clipping_and_selection() {

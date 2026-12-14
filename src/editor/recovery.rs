@@ -1140,7 +1140,9 @@ pub(super) mod tests {
 
         let mut updated = Values::default();
         updated.set(Scalar::Checkpoint, Some(12));
-        worker.action(Action::ApplySettings(updated, 7)).unwrap();
+        worker
+            .action(Action::ApplySettings(updated, Default::default(), 7))
+            .unwrap();
         assert_eq!(worker.retention.as_ref().unwrap().due, due);
         worker.action(Action::Insert(" after".into())).unwrap();
         worker.begin_retained_quit(88);

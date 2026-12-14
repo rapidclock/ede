@@ -48,6 +48,8 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         &[
             Command::FollowFile,
             Command::ToggleFollow,
+            Command::TogglePoll,
+            Command::RefreshRemote,
             Command::RetryFinish,
             Command::ExportRetained,
         ],

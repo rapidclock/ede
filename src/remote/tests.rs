@@ -21,8 +21,11 @@ fn fetch(url: &str, policy: Policy) -> Result<(Fetched, String), String> {
         url: Url::parse(url)?,
         policy: Arc::new(policy),
         env_proxy: false,
+        validators: Validators::default(),
     };
-    let (fetched, mut body) = open(&request, &|| false)?;
+    let Response::Body(fetched, mut body) = open(&request, &|| false)? else {
+        return Err("unexpected 304".into());
+    };
     let mut text = String::new();
     body.read_to_string(&mut text).map_err(|e| e.to_string())?;
     Ok((fetched, text))
@@ -54,7 +57,6 @@ fn rejects_credentials_other_schemes_and_bad_hosts() {
         "example.com/a",
         "http://user:pw@example.com/",
         "http://user@example.com/",
-        "http://exämple.com/",
         "http:///path",
         "http://example.com:0/",
         "http://example.com:99999/",
@@ -65,11 +67,37 @@ fn rejects_credentials_other_schemes_and_bad_hosts() {
     ] {
         assert!(Url::parse(text).is_err(), "{text} should be rejected");
     }
-    assert!(
-        Url::parse("http://exämple.com/")
-            .unwrap_err()
-            .contains("xn--")
+}
+
+/// Internationalised host names become punycode before any allowlist check.
+#[test]
+fn internationalised_hosts_convert_to_punycode() {
+    let url = Url::parse("https://Bücher.Example/x").unwrap();
+    assert_eq!(url.to_string(), "https://xn--bcher-kva.example/x");
+    assert_eq!(
+        normalize_domain("BÜCHER.example").unwrap(),
+        "xn--bcher-kva.example"
     );
+    assert_eq!(
+        normalize_domain("*.bücher.example").unwrap(),
+        "xn--bcher-kva.example"
+    );
+    assert!(host_matches(
+        "api.xn--bcher-kva.example",
+        "xn--bcher-kva.example"
+    ));
+    assert!(!host_matches(
+        "xn--xbcher-kva.example",
+        "xn--bcher-kva.example"
+    ));
+    let policy = Policy {
+        enabled: true,
+        https: true,
+        domains: vec![normalize_domain("bücher.example").unwrap()],
+        ..Policy::default()
+    };
+    assert!(policy.check_start(&url).is_ok());
+    assert!(Url::parse("http://a\u{200b}\u{0}.com/").is_err());
 }
 
 #[test]
@@ -112,24 +140,25 @@ fn domains_match_themselves_and_subdomains_on_a_dot_boundary() {
 }
 
 #[test]
-fn domain_field_is_normalized_and_validated() {
-    assert_eq!(
-        parse_domains(" Example.com, *.api.example.org ,, .x.io., example.com").unwrap(),
-        ["api.example.org", "example.com", "x.io"]
-    );
-    assert_eq!(
-        parse_domains("[::1], 127.0.0.1").unwrap(),
-        ["127.0.0.1", "[::1]"]
-    );
-    assert_eq!(parse_domains("").unwrap(), Vec::<String>::new());
+fn domain_entries_are_normalized_and_validated() {
+    for (entry, expected) in [
+        (" Example.com", "example.com"),
+        ("*.api.example.org ", "api.example.org"),
+        (".x.io.", "x.io"),
+        ("[::1]", "[::1]"),
+        ("127.0.0.1", "127.0.0.1"),
+    ] {
+        assert_eq!(normalize_domain(entry).unwrap(), expected, "{entry}");
+    }
     for bad in [
         "http://example.com",
         "exa mple.com",
         "a/b",
         "[nope]",
-        "ü.com",
+        "",
+        "a..b",
     ] {
-        assert!(parse_domains(bad).is_err(), "{bad}");
+        assert!(normalize_domain(bad).is_err(), "{bad}");
     }
 }
 
@@ -283,8 +312,70 @@ fn cancellation_stops_before_the_next_hop() {
         url: Url::parse(&server.url("127.0.0.1", "/x")).unwrap(),
         policy: Arc::new(policy(&["127.0.0.1"])),
         env_proxy: false,
+        validators: Validators::default(),
     };
     assert_eq!(open(&request, &|| true).err().as_deref(), Some("cancelled"));
+}
+
+/// A check sends the previous validators; `304` keeps them, a new `200`
+/// returns new ones, and a `304` to a request without validators is an error.
+#[test]
+fn conditional_requests_send_validators_and_accept_not_modified() {
+    let server = test_server::Server::scripted(|seen| {
+        if seen.header("if-none-match") == Some("\"v1\"") {
+            Route::status(&seen.target, 304)
+        } else {
+            let mut route = Route::ok(&seen.target, Some("text/plain"), b"v1 body");
+            route.headers.extend([
+                ("ETag".into(), "\"v1\"".into()),
+                (
+                    "Last-Modified".into(),
+                    "Mon, 14 Dec 2026 10:00:00 GMT".into(),
+                ),
+            ]);
+            route
+        }
+    });
+    let mut request = Request {
+        url: Url::parse(&server.url("127.0.0.1", "/f.txt")).unwrap(),
+        policy: Arc::new(policy(&["127.0.0.1"])),
+        env_proxy: false,
+        validators: Validators::default(),
+    };
+    let Ok(Response::Body(fetched, _)) = open(&request, &|| false) else {
+        panic!("first fetch returns the body");
+    };
+    assert_eq!(fetched.validators.etag.as_deref(), Some("\"v1\""));
+    request.validators = fetched.validators.clone();
+    let Ok(Response::NotModified(unchanged)) = open(&request, &|| false) else {
+        panic!("matching validators return 304");
+    };
+    assert_eq!(unchanged.validators, fetched.validators);
+    let seen = server.requests();
+    assert_eq!(seen[0].header("if-none-match"), None);
+    assert_eq!(seen[1].header("if-none-match"), Some("\"v1\""));
+    assert_eq!(
+        seen[1].header("if-modified-since"),
+        Some("Mon, 14 Dec 2026 10:00:00 GMT")
+    );
+
+    // Through a redirect, only the server that issued them sees them.
+    let front = Server::http(vec![Route::redirect(
+        "/f.txt",
+        302,
+        &server.url("127.0.0.1", "/f.txt"),
+    )]);
+    request.url = Url::parse(&front.url("127.0.0.1", "/f.txt")).unwrap();
+    assert!(matches!(
+        open(&request, &|| false),
+        Ok(Response::NotModified(_))
+    ));
+    assert_eq!(front.requests()[0].header("if-none-match"), None);
+    assert_eq!(server.requests()[2].header("if-none-match"), Some("\"v1\""));
+
+    let plain = Server::http(vec![Route::status("/x", 304)]);
+    let error = fetch(&plain.url("127.0.0.1", "/x"), policy(&["127.0.0.1"])).unwrap_err();
+    assert!(error.contains("HTTP 304"), "{error}");
 }
 
 #[test]

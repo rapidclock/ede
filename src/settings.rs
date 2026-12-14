@@ -26,7 +26,7 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    /// Snapshot the Remote Files settings that govern one open.
+    /// Snapshot the Remote settings that govern one open.
     pub(crate) fn remote_policy(&self) -> crate::remote::Policy {
         let values = self.values;
         crate::remote::Policy {

@@ -717,7 +717,7 @@ fn serve_once_per_connection(body: &'static [u8], content_type: &'static str) ->
     port
 }
 
-/// A URL argument opens a read-only `@` tab once Remote Files is enabled, and is
+/// A URL argument opens a read-only `@` tab once Remote is enabled, and is
 /// refused with a clear message while it is off.
 #[test]
 fn remote_url_argument_opens_read_only_tab() {
@@ -744,23 +744,71 @@ fn remote_url_argument_opens_read_only_tab() {
         "[remote]\nenabled = true\nallowed_domains = ['127.0.0.1']\n",
     )
     .unwrap();
+    let state = root.path().join("state");
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
         [std::ffi::OsStr::new(&url)],
-        None,
+        Some(&state),
         Some(root.path()),
         None,
     );
     process.expect("@ main.rs");
     process.expect_body("fn main() {}", support::timeout());
     process.expect_status("Remote | Downloaded · 13 bytes · read-only");
+    process.expect("[Refresh]");
+    process.expect("[Poll: Off]");
     process.send(b"x");
     process.expect_body("fn main() {}", support::timeout());
     process.expect_absent("xfn main");
+    // Quit does not ask: the tab's body is cached and it comes back.
     process.send(b"\x11");
-    process.expect("discard retained stream history");
-    process.send(b"\x1b[Z\r");
     assert!(process.wait().success());
+}
+
+/// A remote tab opened in the default session comes back after a restart with
+/// its cached copy and Poll off, and Refresh fetches it again.
+#[test]
+fn remote_tab_returns_from_its_cache_after_a_restart() {
+    let port = serve_once_per_connection(b"fn main() {}\n", "text/plain");
+    let url = format!("http://127.0.0.1:{port}/src/main.rs");
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("ede")).unwrap();
+    std::fs::write(
+        root.path().join("ede/config.toml"),
+        "[remote]\nenabled = true\n\n[remote.http]\nallowed_domains = ['127.0.0.1']\n",
+    )
+    .unwrap();
+    let state = root.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&state),
+            Some(root.path()),
+            None,
+        )
+    };
+
+    let mut process = launch();
+    process.expect_status("No open tabs");
+    run_action(&mut process, "File", 2);
+    process.send(url.as_bytes());
+    process.send(b"\r");
+    process.expect("@ main.rs");
+    process.expect_status("Remote | Downloaded · 13 bytes · read-only");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    let mut restored = launch();
+    restored.expect("@ main.rs");
+    restored.expect_body("fn main() {}", support::timeout());
+    restored.expect_status("Remote | Cached copy · saved ");
+    restored.expect("[Poll: Off]");
+    restored.click_label("[Refresh]", 1);
+    restored.expect_status("Checked ");
+    restored.expect_status("unchanged · 13 bytes");
+    restored.send(b"\x11");
+    assert!(restored.wait().success());
 }
 
 /// Parked stream metadata stays live while an ordinary document owns the viewport.
@@ -823,7 +871,8 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.click_label("[Syntax]", 1);
     process.expect("Document limit");
     process.expect_absent("Checkpoint interval");
-    process.click_label("[Keys]", 1);
+    // The compact header scrolls: step past Clip, Rec, and Remote to Keys.
+    process.click_label("›", 4);
     process.expect("Command");
     process.expect("Shortcut");
     process.expect("App commands");
@@ -900,7 +949,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.expect("3600");
     process.send(b"\x1b");
     process.expect("Default line ending");
-    process.click_label("[Keys]", 1);
+    process.click_label("›", 5);
+    process.expect(">Keys<");
     process.click_label("[›]", 2);
     process.expect("Focused buttons");
     process.click_label("Activate button", 1);
@@ -2416,13 +2466,14 @@ fn piped_input_displays_incrementally_and_becomes_editable_at_eof() {
     writer.write_all(b"\xef").unwrap();
     writer.write_all(b"\xbb\xbflead\r").unwrap();
     process.expect("lead");
+    process.expect("[Follow: On]");
     process.send(b"X");
     process.expect_status("Document is read-only");
     writer.write_all(b"\n\xf0\x9f").unwrap();
     writer.write_all(b"\x8c\x8d tail").unwrap();
     drop(writer);
     process.expect("Editable scratch");
-    process.expect_absent("Pause View");
+    process.expect_absent("[Follow:");
     process.send(b"!");
     process.expect("tail!");
     process.send(b"\x13");
@@ -3056,7 +3107,8 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.resize(40, 8);
     process.send(b"\x1b[20~");
     process.expect("Default line ending");
-    process.click_label("[Keys]", 1);
+    process.click_label("›", 5);
+    process.expect(">Keys<");
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
     process.click_label("Activate button", 1);
     process.expect("1/1 Enter (Default)");
@@ -4042,14 +4094,14 @@ fn export_picker_cancels_and_publishes_only_to_a_new_path() {
     process.expect_body("retained stream payload", support::timeout());
     writer.write_all(b"\xff").unwrap();
     process.expect_status("Incomplete capture");
-    run_action(&mut process, "Streams", 3);
+    run_action(&mut process, "Streams", 5);
     process.expect("Export Retained Copy (new path)");
     process.expect("Only the committed prefix will be copied.");
     process.send(destination.as_os_str().as_encoded_bytes());
     process.send(b"\x1b");
     process.expect_absent("Export Retained Copy (new path)");
     assert!(!destination.exists());
-    run_action(&mut process, "Streams", 3);
+    run_action(&mut process, "Streams", 5);
     process.expect("Export Retained Copy (new path)");
     process.send(b"\x1b[200~");
     process.send(destination.as_os_str().as_encoded_bytes());

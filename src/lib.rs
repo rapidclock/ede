@@ -4,6 +4,7 @@
 
 mod app;
 mod clipboard;
+mod clock;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use clipboard::macos_worker;
