@@ -685,6 +685,17 @@ impl TabState {
             {
                 self.screen.message.push_str(&format!(" | {detail}"));
             }
+            // Lead with the warning so a narrow status bar keeps it.
+            if status
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.fetched.as_ref())
+                .is_some_and(crate::remote::Fetched::certificate_skipped)
+            {
+                self.screen
+                    .message
+                    .insert_str("Remote | ".len(), "Certificate not verified | ");
+            }
         } else if let Some(status) = &self.screen.stream {
             let view = if status.following {
                 "Following"
@@ -815,6 +826,77 @@ mod tests {
             Path::new("remote.json"),
             "Content-Type names an unrecognized path"
         );
+    }
+
+    /// A tab fetched with Skip SSL Verification warns in its status and
+    /// describes the skipped check in Tab Details; a verified fetch does not.
+    #[test]
+    fn skipped_certificates_warn_in_status_and_details() {
+        use crate::remote::{
+            Policy, Request, Url,
+            test_server::{Route, Server},
+        };
+        let secure = Server::https(vec![Route::ok("/a.txt", None, b"secret\n")]);
+        let plain = Server::http(vec![Route::ok("/b.txt", None, b"plain\n")]);
+        let policy = Arc::new(Policy {
+            enabled: true,
+            http: true,
+            https: true,
+            follow_redirects: true,
+            max_redirects: 5,
+            domains: vec!["localhost".into(), "127.0.0.1".into()],
+            skip_verification: true,
+            skip_domains: vec!["localhost".into()],
+            ..Policy::default()
+        });
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let mut open = |url: String| {
+            let request = Request {
+                url: Url::parse(&url).unwrap(),
+                policy: policy.clone(),
+                env_proxy: false,
+                validators: Default::default(),
+            };
+            owner
+                .add_stream(Source::Remote(Box::new(request)), true)
+                .unwrap();
+            let tab = owner.tab.screen.tab.unwrap();
+            let end = crate::test_support::deadline();
+            while owner
+                .state(tab)
+                .and_then(|state| state.screen.stream.as_ref())
+                .is_none_or(|status| !status.stopped)
+            {
+                owner.poll_streams().unwrap();
+                assert!(Instant::now() < end, "download did not finish");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let state = owner.state(tab).unwrap();
+            let details = state
+                .screen
+                .stream
+                .as_ref()
+                .unwrap()
+                .remote
+                .clone()
+                .unwrap();
+            (state.screen.message.clone(), details.details())
+        };
+        let (message, details) = open(secure.url("localhost", "/a.txt"));
+        assert_eq!(
+            message,
+            "Remote | Certificate not verified | Downloaded · 7 bytes · read-only"
+        );
+        assert!(
+            details.contains(
+                "Certificate: Not verified (Skip SSL Verification); \
+                 encrypted, handshake signature checked"
+            ),
+            "{details}"
+        );
+        let (message, details) = open(plain.url("127.0.0.1", "/b.txt"));
+        assert_eq!(message, "Remote | Downloaded · 6 bytes · read-only");
+        assert!(details.contains("Certificate: Not encrypted (HTTP)"));
     }
 
     /// A refused or failed fetch removes the tab and reports why.

@@ -331,6 +331,12 @@ pub(crate) struct Policy {
     pub leave_domains: bool,
     pub https_to_http: bool,
     pub domains: Vec<String>,
+    /// Skip SSL Verification: certificates of hosts matching
+    /// [`Self::skip_domains`] are not validated.
+    pub skip_verification: bool,
+    /// Only for these domains: the hosts (and their subdomains) whose
+    /// certificates are skipped while [`Self::skip_verification`] is on.
+    pub skip_domains: Vec<String>,
 }
 
 impl Policy {
@@ -346,6 +352,19 @@ impl Policy {
 
     fn allows_host(&self, host: &str) -> bool {
         self.domains.iter().any(|domain| host_matches(host, domain))
+    }
+
+    /// Whether a connection to `host` accepts any certificate.
+    ///
+    /// True only while Skip SSL Verification is on and `host` matches an
+    /// entry of Only for these domains by the [`host_matches`] rules. An
+    /// empty list skips nothing.
+    pub(crate) fn skips_certificate(&self, host: &str) -> bool {
+        self.skip_verification
+            && self
+                .skip_domains
+                .iter()
+                .any(|domain| host_matches(host, domain))
     }
 
     /// Check the URL a person asked for.
@@ -452,15 +471,29 @@ pub(crate) struct Fetched {
     pub content_type: Option<String>,
     /// Validators of this response, for the next check.
     pub validators: Validators,
+    /// Hosts reached over HTTPS without verifying their certificate, in
+    /// the order the request met them (the first URL, then redirect hops).
+    pub unverified: Vec<String>,
+    /// Rebuilt from a cached copy after a restart: no connection was made.
+    pub cached: bool,
 }
 
 impl Fetched {
     /// A human description of how the connection was secured.
     pub(crate) fn certificate(&self) -> &'static str {
         match self.final_url.scheme {
-            Scheme::Https => "Verified by the system trust store",
+            _ if self.cached => "Cached copy (not checked since restart)",
             Scheme::Http => "Not encrypted (HTTP)",
+            Scheme::Https if self.unverified.contains(&self.final_url.host) => {
+                "Not verified (Skip SSL Verification); encrypted, handshake signature checked"
+            }
+            Scheme::Https => "Verified by the system trust store",
         }
+    }
+
+    /// Whether any connection of this request skipped certificate checks.
+    pub(crate) fn certificate_skipped(&self) -> bool {
+        !self.unverified.is_empty()
     }
 }
 
@@ -475,14 +508,20 @@ pub(crate) enum Response {
     NotModified(Fetched),
 }
 
-fn agent(env_proxy: bool) -> ureq::Agent {
+/// The ureq agent for one open or check.
+///
+/// Certificates are verified by the system trust store, except that while
+/// the policy skips any host, connections to those hosts go through
+/// [`tls::agent`], which checks only handshake signatures.
+fn agent(policy: &Arc<Policy>, env_proxy: bool) -> Result<ureq::Agent, String> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unversioned_rustls_crypto_provider(provider.clone())
         .build();
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .max_redirects(0)
         .http_status_as_error(false)
@@ -495,8 +534,12 @@ fn agent(env_proxy: bool) -> ureq::Agent {
             None
         })
         .user_agent(concat!("ede/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .new_agent()
+        .build();
+    if policy.skip_verification && !policy.skip_domains.is_empty() {
+        tls::agent(config, policy.clone(), provider)
+    } else {
+        Ok(config.new_agent())
+    }
 }
 
 /// Describe a transport failure without ureq's internal type names.
@@ -520,13 +563,21 @@ fn describe(error: ureq::Error) -> String {
 pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Response, String> {
     let policy = &request.policy;
     policy.check_start(&request.url)?;
-    let agent = agent(request.env_proxy);
+    let agent = agent(policy, request.env_proxy)?;
     let mut url = request.url.clone();
     let mut hops: Vec<Hop> = Vec::new();
     let mut seen = vec![url.to_string()];
+    let mut unverified: Vec<String> = Vec::new();
     loop {
         if cancelled() {
             return Err("cancelled".into());
+        }
+        // The connector makes the same decision for this connection.
+        if url.scheme == Scheme::Https
+            && policy.skips_certificate(&url.host)
+            && !unverified.contains(&url.host)
+        {
+            unverified.push(url.host.clone());
         }
         let mut call = agent.get(url.to_string());
         let issuer = request
@@ -576,6 +627,8 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
                         .or_else(|| request.validators.last_modified.clone()),
                     origin: validators.origin,
                 },
+                unverified,
+                cached: false,
             }));
         }
         if status.is_redirection() && status.as_u16() != 304 {
@@ -608,6 +661,8 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
                 Some("left Allowed domains")
             } else if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
                 Some("dropped from HTTPS to HTTP")
+            } else if next.scheme == Scheme::Https && policy.skips_certificate(&next.host) {
+                Some("certificate not verified")
             } else {
                 None
             };
@@ -641,6 +696,8 @@ pub(crate) fn open(request: &Request, cancelled: &dyn Fn() -> bool) -> Result<Re
                 status: status.as_u16(),
                 content_type,
                 validators,
+                unverified,
+                cached: false,
             },
             body,
         ));
@@ -731,10 +788,22 @@ impl Status {
                 text.push_str(&format!("\nContent-Type: {}", crate::text::safe(kind)));
             }
             text.push_str(&format!("\nCertificate: {}", fetched.certificate()));
+            if fetched
+                .unverified
+                .iter()
+                .any(|host| *host != fetched.final_url.host)
+            {
+                text.push_str(&format!(
+                    "\nCertificates not verified: {}",
+                    crate::text::safe(&fetched.unverified.join(", "))
+                ));
+            }
         }
         text
     }
 }
+
+mod tls;
 
 #[cfg(test)]
 pub(crate) mod test_server;

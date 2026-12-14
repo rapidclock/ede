@@ -21,8 +21,11 @@ pub(crate) use values::{ClipboardMode, ClipboardUnit, Flag, Scalar, SyntaxLimits
 pub(crate) struct Revision {
     pub map: keys::Keymap,
     pub values: Values,
-    /// Normalized, sorted `remote.allowed_domains`; empty when unset.
+    /// Normalized `remote.http.allowed_domains`, in file order; empty when unset.
     pub domains: Vec<String>,
+    /// Normalized `remote.http.ssl.domains`, in file order: the hosts whose
+    /// certificates are skipped while Skip SSL Verification is on.
+    pub skip_domains: Vec<String>,
 }
 
 impl Revision {
@@ -38,6 +41,8 @@ impl Revision {
             leave_domains: values.flag(Flag::LeaveDomains),
             https_to_http: values.flag(Flag::HttpsToHttp),
             domains: self.domains.clone(),
+            skip_verification: values.flag(Flag::SkipVerification),
+            skip_domains: self.skip_domains.clone(),
         }
     }
 }

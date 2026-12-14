@@ -90,6 +90,28 @@ impl Route {
     }
 }
 
+/// TLS options for [`Server::https_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Tls {
+    /// Offer only TLS 1.2 instead of only TLS 1.3.
+    pub tls12: bool,
+    /// Sign the handshake with a key that does not match the certificate.
+    pub mismatched_key: bool,
+}
+
+/// Always presents one certified key, whatever name the client asks for.
+#[derive(Debug)]
+struct Fixed(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for Fixed {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
 /// A running server; dropping it stops the accept loop.
 pub(crate) struct Server {
     pub port: u16,
@@ -117,22 +139,45 @@ impl Server {
 
     /// Serve HTTPS with the bundled self-signed test certificate.
     pub(crate) fn https(routes: Vec<Route>) -> Self {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
+        Self::https_with(routes, Tls::default())
+    }
+
+    /// Serve HTTPS with the bundled self-signed certificate, limited to the
+    /// given protocol version and optionally signing the handshake with a
+    /// key that does not match the certificate.
+    pub(crate) fn https_with(routes: Vec<Route>, tls: Tls) -> Self {
+        use rustls::{
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+            sign::CertifiedKey,
+        };
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let versions: &[&rustls::SupportedProtocolVersion] = if tls.tls12 {
+            &[&rustls::version::TLS12]
+        } else {
+            &[&rustls::version::TLS13]
+        };
+        let key: &[u8] = if tls.mismatched_key {
+            include_bytes!("testdata/other_key.der")
+        } else {
+            include_bytes!("testdata/key.der")
+        };
+        let signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())))
+            .unwrap();
+        // `CertifiedKey::new` does not check that the key matches the
+        // certificate, which the mismatched case relies on.
+        let certified = Arc::new(CertifiedKey::new(
             vec![CertificateDer::from(
                 include_bytes!("testdata/cert.der").to_vec(),
             )],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                include_bytes!("testdata/key.der").to_vec(),
-            )),
-        )
-        .unwrap();
+            signer,
+        ));
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Fixed(certified)));
         Self::start(fixed(routes), Some(Arc::new(config)))
     }
 

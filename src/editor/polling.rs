@@ -482,6 +482,8 @@ impl Coordinator {
                     status: 200,
                     content_type: details.content_type.clone(),
                     validators: validators.clone(),
+                    unverified: Vec::new(),
+                    cached: true,
                 }),
             })),
             ..StreamStatus::default()

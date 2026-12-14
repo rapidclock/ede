@@ -1,6 +1,6 @@
 //! Unit tests for URL rules, the redirect policy, and fetching from local servers.
 
-use super::test_server::{Route, Server};
+use super::test_server::{Route, Server, Tls};
 use super::*;
 
 fn policy(domains: &[&str]) -> Policy {
@@ -13,6 +13,17 @@ fn policy(domains: &[&str]) -> Policy {
         leave_domains: false,
         https_to_http: false,
         domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+        skip_verification: false,
+        skip_domains: Vec::new(),
+    }
+}
+
+/// `policy(domains)` with Skip SSL Verification on for `skipped`.
+fn skipping(domains: &[&str], skipped: &[&str]) -> Policy {
+    Policy {
+        skip_verification: true,
+        skip_domains: skipped.iter().map(|d| (*d).to_owned()).collect(),
+        ..policy(domains)
     }
 }
 
@@ -392,4 +403,112 @@ fn https_with_an_untrusted_certificate_fails() {
     let server = Server::https(vec![Route::ok("/x", None, b"secret")]);
     let error = fetch(&server.url("localhost", "/x"), policy(&["localhost"])).unwrap_err();
     assert!(error.contains("certificate"), "{error}");
+}
+
+#[test]
+fn skipped_hosts_accept_untrusted_certificates_over_tls13_and_tls12() {
+    for tls12 in [false, true] {
+        let server = Server::https_with(
+            vec![Route::ok("/x", None, b"secret")],
+            Tls {
+                tls12,
+                ..Tls::default()
+            },
+        );
+        let url = server.url("localhost", "/x");
+        let (fetched, body) = fetch(&url, skipping(&["localhost"], &["localhost"]))
+            .unwrap_or_else(|error| panic!("tls12={tls12}: {error}"));
+        assert_eq!(body, "secret");
+        assert_eq!(fetched.unverified, vec!["localhost".to_owned()]);
+        assert!(fetched.certificate().starts_with("Not verified"));
+        // A subdomain entry does not cover its parent.
+        let error = fetch(&url, skipping(&["localhost"], &["a.localhost"])).unwrap_err();
+        assert!(error.contains("certificate"), "{error}");
+    }
+}
+
+#[test]
+fn skip_needs_the_switch_and_a_listed_host() {
+    let server = Server::https(vec![Route::ok("/x", None, b"secret")]);
+    let url = server.url("localhost", "/x");
+    for (name, policy) in [
+        ("switch off", {
+            let mut policy = skipping(&["localhost"], &["localhost"]);
+            policy.skip_verification = false;
+            policy
+        }),
+        ("empty list", skipping(&["localhost"], &[])),
+        ("other host", skipping(&["localhost"], &["example.com"])),
+        ("suffix only", skipping(&["localhost"], &["calhost"])),
+    ] {
+        let error = fetch(&url, policy).unwrap_err();
+        assert!(error.contains("certificate"), "{name}: {error}");
+    }
+    // The skip list never grants access by itself.
+    let error = fetch(&url, skipping(&["example.com"], &["localhost"])).unwrap_err();
+    assert!(error.contains("Allowed domains"), "{error}");
+}
+
+#[test]
+fn mismatched_handshake_signatures_fail_even_when_skipped() {
+    for tls12 in [false, true] {
+        let server = Server::https_with(
+            vec![Route::ok("/x", None, b"secret")],
+            Tls {
+                tls12,
+                mismatched_key: true,
+            },
+        );
+        let error = fetch(
+            &server.url("localhost", "/x"),
+            skipping(&["localhost"], &["localhost"]),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("https://localhost"), "{error}");
+        assert!(
+            error.to_ascii_lowercase().contains("signature"),
+            "tls12={tls12}: {error}"
+        );
+    }
+}
+
+#[test]
+fn redirects_leaving_the_skip_list_are_verified() {
+    let target = Server::https(vec![Route::ok("/x", None, b"secret")]);
+    let start = Server::https(vec![Route::redirect(
+        "/start",
+        302,
+        &target.url("127.0.0.1", "/x"),
+    )]);
+    let url = start.url("localhost", "/start");
+    let allowed = ["localhost", "127.0.0.1"];
+    // The first host is skipped; the redirect target is not, and fails.
+    let error = fetch(&url, skipping(&allowed, &["localhost"])).unwrap_err();
+    assert!(error.starts_with("https://127.0.0.1"), "{error}");
+    assert!(error.contains("certificate"), "{error}");
+    // Listing both reaches the body and reports both hosts.
+    let (fetched, body) = fetch(&url, skipping(&allowed, &allowed)).unwrap();
+    assert_eq!(body, "secret");
+    assert_eq!(fetched.unverified, vec!["localhost", "127.0.0.1"]);
+    assert_eq!(
+        fetched.hops[0].note,
+        Some("certificate not verified"),
+        "{:?}",
+        fetched.hops
+    );
+}
+
+#[test]
+fn skip_matching_follows_the_allowlist_rules() {
+    let policy = skipping(&[], &["example.com", "10.0.0.1"]);
+    assert!(policy.skips_certificate("example.com"));
+    assert!(policy.skips_certificate("api.example.com"));
+    assert!(!policy.skips_certificate("badexample.com"));
+    assert!(policy.skips_certificate("10.0.0.1"));
+    assert!(!policy.skips_certificate("1.10.0.0.1"));
+    let off = Policy {
+        skip_verification: false,
+        ..policy
+    };
+    assert!(!off.skips_certificate("example.com"));
 }
