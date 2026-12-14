@@ -274,11 +274,7 @@ fn spawn(task: impl FnOnce() -> Reply + Send + 'static) -> std::io::Result<JoinH
 mod tests {
     use super::*;
     use crate::settings::Scalar;
-    use std::{
-        fs,
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
+    use std::{fs, sync::mpsc, time::Instant};
 
     fn fixture() -> (tempfile::TempDir, Location) {
         let root = tempfile::tempdir().unwrap();
@@ -290,7 +286,7 @@ mod tests {
     }
 
     fn wait_finished(service: &Service) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = crate::test_support::deadline();
         while !service.task.as_ref().unwrap().worker.is_finished() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -309,7 +305,7 @@ mod tests {
             service.task = Some(Task {
                 operation: Operation::Read { obsolete: false },
                 worker: spawn(move || {
-                    held.recv_timeout(Duration::from_secs(3)).unwrap();
+                    held.recv_timeout(crate::test_support::timeout()).unwrap();
                     if stale_success {
                         Ok((old, Base::Missing))
                     } else {
@@ -372,7 +368,7 @@ mod tests {
             operation: Operation::Write(grant),
             worker: spawn(move || {
                 file::save(&path, &Base::Missing, candidate, || {
-                    held.recv_timeout(Duration::from_secs(3)).unwrap();
+                    held.recv_timeout(crate::test_support::timeout()).unwrap();
                     permit.grant()
                 })
             })
@@ -410,7 +406,7 @@ mod tests {
                         file::save(&path, &Base::Missing, Revision::default(), || {
                             let authorized = granted_first && authority.grant();
                             staged.send(()).unwrap();
-                            held.recv_timeout(Duration::from_secs(3)).unwrap();
+                            held.recv_timeout(crate::test_support::timeout()).unwrap();
                             if granted_first {
                                 authorized
                             } else {
@@ -420,7 +416,9 @@ mod tests {
                     })
                     .unwrap(),
                 });
-                at_grant.recv_timeout(Duration::from_secs(3)).unwrap();
+                at_grant
+                    .recv_timeout(crate::test_support::timeout())
+                    .unwrap();
                 if shutdown {
                     assert!(
                         service.exit(&location).is_none(),

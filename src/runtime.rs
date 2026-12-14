@@ -914,14 +914,14 @@ mod tests {
                     self.release
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(crate::test_support::timeout())
                         .map_err(io::Error::other)?;
                 }
                 Ok(())
             }
         }
         let acknowledged = |editor: &Editor| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             let mut last = None;
             loop {
                 if let Some(screen) = editor.screen() {
@@ -980,7 +980,7 @@ mod tests {
                 .unwrap();
                 let previous = app.settings_generation;
                 app.settings.reload();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = crate::test_support::deadline();
                 while app.settings_generation == previous {
                     app.poll_settings(Some(editor));
                     assert!(Instant::now() < deadline, "settings did not apply");
@@ -1000,7 +1000,9 @@ mod tests {
             };
             gate.armed.store(true, Ordering::Release);
             assert!(editor.submit(copy));
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             // The test retains status, not a rendered frame. Multiple editor fixtures
             // share the process-wide two-layout budget while tests run in parallel.
             app.screen.view = None;
@@ -1035,7 +1037,7 @@ mod tests {
             acknowledged(&editor);
             let destination = root.path().join("round-trip.txt");
             assert!(editor.submit(Action::Save(Some(destination.clone()))));
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             while !std::fs::read_to_string(&destination).is_ok_and(|text| text == "held copy text")
             {
                 assert!(
@@ -1071,7 +1073,7 @@ mod tests {
         )
         .unwrap();
         let ack = |editor: &Editor| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             let mut last = None;
             loop {
                 if let Some(screen) = editor.screen() {
@@ -1751,7 +1753,7 @@ mod tests {
         let mut host = Fake::new(vec![]);
         let area = Rect::new(0, 0, 80, 24);
         let wait_for = |bridge: &Editor, accept: &dyn Fn(&crate::editor::Screen) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             loop {
                 if let Some(screen) = bridge.screen()
                     && accept(&screen)
@@ -1799,7 +1801,9 @@ mod tests {
         send(Input::Text("apple".into()), &mut app, &mut bridge);
         send(Input::Command(Command::Newline), &mut app, &mut bridge);
         let submission = bridge.sequence();
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         app.update(wait_for(&bridge, &|screen| screen.search.busy), false);
         for restore in [true, false] {
             send(
@@ -1834,7 +1838,9 @@ mod tests {
         send(Input::Command(Command::Newline), &mut app, &mut bridge);
         let submission = bridge.sequence();
         assert!(
-            reveal_reached.recv_timeout(Duration::from_secs(5)).is_ok(),
+            reveal_reached
+                .recv_timeout(crate::test_support::timeout())
+                .is_ok(),
             "search never reached its reveal read; screen {:?}, events {:?}",
             bridge.screen().map(|screen| (
                 screen.tab,
@@ -1864,7 +1870,9 @@ mod tests {
             faults.armed.store(true, Ordering::Release);
             send(Input::Command(Command::Newline), &mut app, &mut bridge);
             let submission = bridge.sequence();
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             app.update(wait_for(&bridge, &|screen| screen.search.busy), false);
             if minimize {
                 send(

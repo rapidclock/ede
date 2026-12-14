@@ -762,7 +762,6 @@ mod tests {
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
         sync::mpsc,
-        time::Duration,
     };
 
     fn editing() -> Revision {
@@ -1093,11 +1092,11 @@ mod tests {
                 let write = scope.spawn(|| {
                     save(&root, &base, editing(), move || {
                         ready.send(()).unwrap();
-                        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                        wait.recv_timeout(crate::test_support::timeout()).unwrap();
                         true
                     })
                 });
-                staged.recv_timeout(Duration::from_secs(3)).unwrap();
+                staged.recv_timeout(crate::test_support::timeout()).unwrap();
                 let before = match change {
                     "bytes" => {
                         fs::write(&path, "# new bytes\n").unwrap();

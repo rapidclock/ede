@@ -27,6 +27,8 @@ pub mod status;
 mod stream;
 mod syntax;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod text;
 mod ui;
 

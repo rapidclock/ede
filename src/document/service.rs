@@ -1329,7 +1329,7 @@ mod tests {
         release.send(()).unwrap();
         let (outcome, finished_at_return) = early.unwrap_or_else(|| {
             result_receiver
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::test_support::timeout())
                 .unwrap()
         });
         waiter.join().unwrap();

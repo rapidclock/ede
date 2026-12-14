@@ -912,7 +912,7 @@ pub(super) mod tests {
             })
             .collect();
         let (mut worker, _events) = coordinator_with_paths(root.path(), None, None, paths);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while worker.opening.is_some() {
             worker.receive().unwrap();
             assert!(Instant::now() < deadline);
@@ -1103,7 +1103,7 @@ pub(super) mod tests {
     }
 
     fn poll_until(worker: &mut Coordinator, condition: impl Fn(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !condition(worker) {
             worker.poll_retention().unwrap();
             assert!(Instant::now() < deadline, "checkpoint did not settle");
@@ -1135,7 +1135,9 @@ pub(super) mod tests {
         let due = retention.due;
         assert!(retention.sweep);
         worker.poll_retention().unwrap();
-        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
 
         let mut updated = Values::default();
         updated.set(Scalar::Checkpoint, Some(12));
@@ -1184,7 +1186,9 @@ pub(super) mod tests {
         let first = worker.tab.info.as_ref().unwrap().revision;
         worker.retention.as_mut().unwrap().sweep = true;
         worker.poll_retention().unwrap();
-        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.action(Action::Insert("B".into())).unwrap();
         let second = worker.tab.info.as_ref().unwrap().revision;
         assert_ne!(first, second);
@@ -1223,7 +1227,9 @@ pub(super) mod tests {
             .unwrap();
         worker.begin_retained_quit(88);
         worker.poll_retention().unwrap();
-        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         assert!(
             !events
                 .try_iter()
@@ -1277,7 +1283,9 @@ pub(super) mod tests {
         );
         worker.retention.as_mut().unwrap().sweep = true;
         worker.poll_retention().unwrap();
-        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let cancel = worker
             .retention
             .as_ref()
@@ -1294,7 +1302,7 @@ pub(super) mod tests {
             completed.send(()).unwrap();
             worker
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while !cancel.is_cancelled() {
             assert!(
                 Instant::now() < deadline,
@@ -1302,7 +1310,7 @@ pub(super) mod tests {
             );
             thread::yield_now();
         }
-        let progressed = completion.recv_timeout(Duration::from_secs(2));
+        let progressed = completion.recv_timeout(crate::test_support::timeout());
         release.send(()).unwrap();
         let mut worker = editing.join().unwrap();
         assert!(
@@ -1347,7 +1355,7 @@ pub(super) mod tests {
         let tab = worker.tab.screen.tab.unwrap();
         worker.guard(After::Close(tab)).unwrap();
         assert!(
-            matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Guard(_, After::Close(id), true) if id == tab)
+            matches!(events.recv_timeout(crate::test_support::timeout()).unwrap(), Event::Guard(_, After::Close(id), true) if id == tab)
         );
         worker.discard(After::Close(tab), None);
         poll_until(&mut worker, |worker| {
@@ -1358,7 +1366,7 @@ pub(super) mod tests {
                 .is_some_and(|scratch| scratch.retiring)
         });
         assert!(
-            matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Proceed(_, After::Close(id)) if id == tab)
+            matches!(events.recv_timeout(crate::test_support::timeout()).unwrap(), Event::Proceed(_, After::Close(id)) if id == tab)
         );
         worker.action(Action::RemoveTab(tab)).unwrap();
         shutdown(worker);
@@ -1391,7 +1399,7 @@ pub(super) mod tests {
             worker.tab.scratch.as_ref().unwrap().retiring
         });
         assert!(
-            matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Proceed(_, After::Close(id)) if id == tab)
+            matches!(events.recv_timeout(crate::test_support::timeout()).unwrap(), Event::Proceed(_, After::Close(id)) if id == tab)
         );
         worker
             .action(Action::Clipboard {
@@ -1459,7 +1467,7 @@ pub(super) mod tests {
                 .is_some_and(|scratch| scratch.id != original)
         });
         assert!(
-            matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PersistenceFailed(id, After::Close(target), _) if id == tab && target == tab)
+            matches!(events.recv_timeout(crate::test_support::timeout()).unwrap(), Event::PersistenceFailed(id, After::Close(target), _) if id == tab && target == tab)
         );
         let replacement = worker.tab.scratch.as_ref().unwrap().id;
         faults.fail.store(false, Ordering::Release);
@@ -1507,7 +1515,7 @@ pub(super) mod tests {
         faults.fail.store(true, Ordering::Release);
         let path = root.path().join("export.txt");
         worker.action(Action::Save(Some(path.clone()))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while worker
             .tab
             .scratch
@@ -1576,7 +1584,9 @@ pub(super) mod tests {
             faults.armed.store(true, Ordering::Release);
             worker.discard(After::Close(tab), None);
             worker.poll_retention().unwrap();
-            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            observed
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             if cancel_before_reply {
                 worker.action(Action::CancelGuard).unwrap();
             }
@@ -1693,7 +1703,7 @@ pub(super) mod tests {
             .map(|i| root.path().join(format!("missing-{i}")))
             .collect();
         let (mut worker, _events) = coordinator_with_paths(root.path(), None, None, paths);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while worker.opening.is_some()
             || worker
                 .tabs
@@ -1751,12 +1761,14 @@ pub(super) mod tests {
         });
         let (mut worker, _events) = coordinator_with_paths(root.path(), None, Some(gate), paths);
         let tab = worker.tab.screen.tab.unwrap();
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.cancel_open(tab).unwrap();
         assert_eq!(worker.tab_slots_used(), crate::TAB_LIMIT);
         assert_eq!(worker.retention.as_ref().unwrap().startup.len(), 1);
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             worker.receive().unwrap();
             if worker
@@ -1784,7 +1796,7 @@ pub(super) mod tests {
 
     /// Drain actual asynchronous preparation, rather than bypassing owner acknowledgment.
     fn finish_opens(worker: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             worker.receive().unwrap();
             worker.poll_opens().unwrap();
@@ -1926,7 +1938,7 @@ pub(super) mod tests {
             .as_mut()
             .unwrap()
             .request_page(11, None, false);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             worker.poll_retention().unwrap();
             if let Some(page) = events.try_iter().find_map(|event| match event {

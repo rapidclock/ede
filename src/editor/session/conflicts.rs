@@ -219,7 +219,7 @@ mod tests {
 
     /// Poll `local` until `done` holds, failing after ten seconds.
     fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");
             local.poll_background();
@@ -235,7 +235,7 @@ mod tests {
         fs::write(&path, disk).unwrap();
         local.action(Action::Save(None)).unwrap();
         saved(local);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             while let Ok(event) = inbox.try_recv() {
                 if let Event::Saved(_, SaveResult::Conflict(conflict), _) = event {

@@ -1,5 +1,7 @@
 //! Public storage contracts: byte integrity, immutable leases, transactions and safe saves.
 
+mod support;
+
 use ede::document::*;
 use std::{
     fs,
@@ -839,7 +841,7 @@ fn leases_and_buffer_budgets_are_bounded() {
 }
 /// Poll one asynchronous completion with a deadline, avoiding an unbounded test hang.
 fn receive(service: &mut StorageService) -> Completion {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = support::deadline();
     loop {
         if let Some(completion) = service.try_recv().unwrap() {
             return completion;
@@ -950,10 +952,7 @@ impl FaultInjector for Gate {
             state.0 = true;
             self.wake.notify_all();
             while !state.1 {
-                let (next, timeout) = self
-                    .wake
-                    .wait_timeout(state, Duration::from_secs(10))
-                    .unwrap();
+                let (next, timeout) = self.wake.wait_timeout(state, support::timeout()).unwrap();
                 state = next;
                 if timeout.timed_out() {
                     return Err(io::Error::other("test gate timed out"));
@@ -983,7 +982,7 @@ fn ready_document_edits_while_open_is_blocked() {
     let opening = service.submit(2, Request::Open(path)).unwrap();
     let (state, _) = gate
         .wake
-        .wait_timeout_while(gate.state.lock().unwrap(), Duration::from_secs(5), |s| !s.0)
+        .wait_timeout_while(gate.state.lock().unwrap(), support::timeout(), |s| !s.0)
         .unwrap();
     assert!(state.0, "file preparation never entered the gate");
     drop(state);
@@ -999,7 +998,7 @@ fn ready_document_edits_while_open_is_blocked() {
             },
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = support::deadline();
     let edit = loop {
         if let Some(completion) = service.try_recv().unwrap() {
             break Some(completion);
@@ -1057,7 +1056,7 @@ fn queued_requests_follow_their_open() {
     let open = service.submit(2, Request::Open(path)).unwrap();
     let (state, _) = gate
         .wake
-        .wait_timeout_while(gate.state.lock().unwrap(), Duration::from_secs(5), |s| !s.0)
+        .wait_timeout_while(gate.state.lock().unwrap(), support::timeout(), |s| !s.0)
         .unwrap();
     assert!(state.0, "file preparation never entered the gate");
     drop(state);
@@ -1119,7 +1118,7 @@ fn cancelled_preparation_is_not_installed() {
                 self.release
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(support::timeout())
                     .map_err(io::Error::other)?;
             }
             Ok(())
@@ -1139,7 +1138,7 @@ fn cancelled_preparation_is_not_installed() {
     }));
     let mut service = StorageService::new(config).unwrap();
     let open = service.submit(1, Request::Open(path.clone())).unwrap();
-    wait_for_write.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_for_write.recv_timeout(support::timeout()).unwrap();
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     open.cancel();
     release.send(()).unwrap();
@@ -1199,7 +1198,7 @@ fn foreground_window_read_observes_in_flight_cancellation() {
     let state = gate.state.lock().unwrap();
     let (state, _) = gate
         .wake
-        .wait_timeout_while(state, Duration::from_secs(5), |s| !s.0)
+        .wait_timeout_while(state, support::timeout(), |s| !s.0)
         .unwrap();
     assert!(state.0);
     drop(state);
@@ -1249,7 +1248,7 @@ fn foreground_reads_progress_during_background_open() {
     let state = gate.state.lock().unwrap();
     let (state, _) = gate
         .wake
-        .wait_timeout_while(state, Duration::from_secs(5), |state| !state.0)
+        .wait_timeout_while(state, support::timeout(), |state| !state.0)
         .unwrap();
     assert!(state.0);
     drop(state);
@@ -1683,7 +1682,7 @@ fn retained_closed_snapshots_keep_aggregate_metadata_reservations() {
     drop(held);
     // Dropping the last leases schedules reclamation. Capacity is returned by
     // the reclaimer after it disposes of the retired generations.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = support::deadline();
     loop {
         let result = match service.submit(1000, Request::New) {
             Ok(_job) => receive(&mut service).result,
@@ -1838,11 +1837,7 @@ fn service_edit_commits_while_save_is_blocked() {
     {
         let mut state = gate.state.lock().unwrap();
         while !state.0 {
-            state = gate
-                .wake
-                .wait_timeout(state, Duration::from_secs(5))
-                .unwrap()
-                .0;
+            state = gate.wake.wait_timeout(state, support::timeout()).unwrap().0;
         }
     }
     service
@@ -1982,7 +1977,7 @@ fn storage_worker_panic_is_detected_without_a_completion() {
             },
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = support::deadline();
     loop {
         match service.try_recv() {
             Err(Error::Closed) => break,
@@ -2066,7 +2061,7 @@ fn owner_panic_does_not_detach_an_in_flight_save() {
             },
         )
         .unwrap();
-    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+    gate.recv_timeout(support::timeout()).unwrap();
     fault.panic_write.store(true, Ordering::Release);
     service
         .submit(
@@ -2079,7 +2074,7 @@ fn owner_panic_does_not_detach_an_in_flight_save() {
             },
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = support::deadline();
     while !fault.owner_failed.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
@@ -2092,7 +2087,7 @@ fn owner_panic_does_not_detach_an_in_flight_save() {
     *fault.released.lock().unwrap() = true;
     fault.wake.notify_all();
     let returned_early = early.is_some();
-    let outcome = early.unwrap_or_else(|| result.recv_timeout(Duration::from_secs(5)).unwrap());
+    let outcome = early.unwrap_or_else(|| result.recv_timeout(support::timeout()).unwrap());
     waiter.join().unwrap();
     assert!(
         !returned_early,

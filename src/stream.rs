@@ -473,7 +473,7 @@ mod tests {
         )
         .unwrap();
         writer.write_all(b"\xef\xbb\xbflead\r\n\0\xff").unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = crate::test_support::deadline();
         let mut retained = None;
         loop {
             let update = reader.latest();
@@ -531,7 +531,7 @@ mod tests {
         )
         .unwrap();
         writer.write_all(b"abcd").unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = crate::test_support::deadline();
         let snapshot = loop {
             if let Some(snapshot) = reader
                 .latest()
@@ -578,7 +578,7 @@ mod tests {
         let reader =
             Reader::spawn(Source::Stdin(File::from(r)), factory, &Arc::new(0.into())).unwrap();
         writer.write_all(b"abcd").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline();
         loop {
             if reader.latest().snapshot.is_some_and(|s| s.len() == 4) {
                 break;
@@ -651,14 +651,16 @@ mod cancellation_tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline();
         while reader.latest().snapshot.is_none() {
             assert!(Instant::now() < deadline, "capture never opened");
             thread::sleep(Duration::from_millis(2));
         }
         gate.arm.store(true, Ordering::Release);
         nix::unistd::write(&write_end, b"gate me").unwrap();
-        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        blocked
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         drop(reader);
 
         let deadline = Instant::now() + Duration::from_millis(600);
@@ -675,7 +677,7 @@ mod cancellation_tests {
             "cancelled work still occupies its slot"
         );
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline();
         while slots.load(Ordering::Acquire) != 0 {
             assert!(
                 Instant::now() < deadline,

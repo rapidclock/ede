@@ -484,7 +484,7 @@ fn legacy_executable_refuses_upgraded_profile() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     let (mut running, _terminal) = launch(&executable, &options.root);
-    let expiry = Instant::now() + Duration::from_secs(5);
+    let expiry = crate::test_support::deadline();
     while !options.root.join("catalog").exists() {
         assert!(
             running.0.try_wait().unwrap().is_none() && Instant::now() < expiry,
@@ -502,7 +502,7 @@ fn legacy_executable_refuses_upgraded_profile() {
     let path = options.root.join("catalog");
     let bytes = fs::read(&path).unwrap();
     let (mut rejected, _terminal) = launch(&executable, &options.root);
-    let expiry = Instant::now() + Duration::from_secs(5);
+    let expiry = crate::test_support::deadline();
     let status = loop {
         if let Some(status) = rejected.0.try_wait().unwrap() {
             break status;

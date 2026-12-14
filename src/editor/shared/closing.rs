@@ -951,7 +951,7 @@ mod tests {
         inbox: &Receiver<Event>,
         mut found: impl FnMut(Event) -> Option<T>,
     ) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             while let Ok(event) = inbox.try_recv() {
                 if let Event::Failure(message) = &event {
@@ -1011,7 +1011,7 @@ mod tests {
         assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
         assert_eq!(local.session_scope(), Some(default));
         assert_eq!(sessions(&local).len(), 1);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while peer.session_scope() != Some(default) {
             assert!(
                 Instant::now() < deadline,
@@ -1194,7 +1194,7 @@ mod tests {
             CloseChoice::MoveAll(default.id, default.membership),
         ));
         assert!(closed(&mut local, &inbox).is_ok());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while in_default(&peer).is_empty() {
             assert!(Instant::now() < deadline, "the moved row did not arrive");
             peer.poll_background();
@@ -1221,7 +1221,7 @@ mod tests {
         let target = local.session_scope().unwrap();
         local.action(Action::Open(path.clone())).unwrap();
         let tab = local.tab.screen.tab.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tab.screen.loading {
             assert!(Instant::now() < deadline);
             local.poll_background();
@@ -1273,7 +1273,7 @@ mod tests {
 
     /// Wait until the active tab's document is loaded.
     fn loaded(local: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tab.screen.loading || local.tab.screen.document.is_none() {
             assert!(Instant::now() < deadline, "document did not load");
             local.poll_background();
@@ -1449,7 +1449,7 @@ mod tests {
             .unwrap();
         let tab = local.tab.screen.tab.unwrap();
         writer.write_all(b"live").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .state(tab)
             .and_then(|state| state.info.as_ref())
@@ -1531,7 +1531,7 @@ mod tests {
         });
         // End of input promotes the stream to an editable scratch.
         drop(writer);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tabs.iter().any(|tab| {
             tab.id == live
                 && tab
@@ -1598,7 +1598,7 @@ mod tests {
         let _ = local.action(Action::Insert("typed while stranded".into()));
         assert_eq!(local.tabs.len(), tabs, "no unprotected tab was created");
         fault.0.store(false, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.session_scope() != Some(default) {
             assert!(Instant::now() < deadline, "default was never attached");
             local.poll_background();
@@ -1747,7 +1747,7 @@ mod tests {
         local.attach_session(None).unwrap();
         let (mut peer, _peer_inbox) = window(&options, false);
         peer.attach_session(Some(target)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while peer.tab.screen.loading || peer.tab.screen.document.is_none() {
             assert!(Instant::now() < deadline);
             peer.poll_background();
@@ -1767,7 +1767,7 @@ mod tests {
         peer.attach_session(None).unwrap();
         assert!(!survey(&mut local, &inbox, target).blockers.is_empty());
         let checkpoint = |peer: &mut Coordinator| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = crate::test_support::deadline();
             while peer
                 .tabs
                 .iter()
@@ -1799,7 +1799,7 @@ mod tests {
 
     /// Publish this window's dirty scratch checkpoints, as the idle timer would.
     fn own_checkpoint(local: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .tabs
             .iter()
@@ -1941,7 +1941,7 @@ mod tests {
 
     /// Poll `local` until `done` holds, failing after ten seconds.
     fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");
             local.poll_background();
@@ -2561,7 +2561,7 @@ mod tests {
             gate: Arc::default(),
         })
         .unwrap();
-        let observation = Instant::now() + Duration::from_secs(10);
+        let observation = crate::test_support::deadline();
         while local
             .tabs
             .iter()
@@ -2609,7 +2609,7 @@ mod tests {
         peer.action(Action::Insert("peer ".into())).unwrap();
         own_checkpoint(&mut peer);
         // Observe the checkpoint without letting the refresh finish.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .tabs
             .iter()

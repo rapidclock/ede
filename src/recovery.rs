@@ -1349,7 +1349,9 @@ mod tests {
             ..Options::default()
         };
         let claiming = thread::spawn(move || Store::open(options).unwrap());
-        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         // Model a child between fork and exec that still holds the close-on-exec descriptor.
         let inherited_owner_lock = a.owner_lock.try_clone().unwrap();
         drop(a);
@@ -1532,7 +1534,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut child = CrashChild(child);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = crate::test_support::deadline();
             while !root.path().join("blocked").try_exists().unwrap() {
                 assert!(
                     child.0.try_wait().unwrap().is_none(),

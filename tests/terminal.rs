@@ -2,6 +2,8 @@
 //!
 //! These exercise terminal protocols and job control, not a graphical terminal emulator.
 
+mod support;
+
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -22,9 +24,6 @@ use nix::{
     },
     unistd::{Pid, setsid},
 };
-
-/// Bounded timeouts turn a broken terminal loop into a useful test failure, not a hanging CI job.
-const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
@@ -70,7 +69,7 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.expect("[+]  [×]┐");
         process.send(b"\x1b[1;5F");
         process.expect_status("Ln 9, Col 10");
-        process.expect_body("last line", TIMEOUT);
+        process.expect_body("last line", support::timeout());
         assert!(process.parser.screen().cursor_position().0 < 6);
         process.click_label("[+]", 1);
         process.expect(">Find: apple");
@@ -119,7 +118,7 @@ fn search_minimized_marks_changed_revision_and_current_tab_stale() {
         Some(root.path()),
         None,
     );
-    process.expect_body("apple left", TIMEOUT);
+    process.expect_body("apple left", support::timeout());
     process.expect_status("Ready");
     process.expect_status("Ln 1, Col 1");
     process.send(b"\x06apple\r");
@@ -127,7 +126,7 @@ fn search_minimized_marks_changed_revision_and_current_tab_stale() {
     process.click_label("[−]", 1);
     process.expect_status("1 match");
     process.send(b"x");
-    process.expect_body("xapple left", TIMEOUT);
+    process.expect_body("xapple left", support::timeout());
     process.expect_status("Stale results");
     process.send(b"\x1a\x06");
     process.expect(">Find: apple");
@@ -137,7 +136,7 @@ fn search_minimized_marks_changed_revision_and_current_tab_stale() {
     process.click_label("[−]", 1);
     process.expect_status("1 match");
     process.send(b"\x1b[19~");
-    process.expect_body("apple right", TIMEOUT);
+    process.expect_body("apple right", support::timeout());
     process.expect_status("Stale results");
     process.send(b"\x06");
     process.expect(">Find: apple");
@@ -422,7 +421,7 @@ fn search_window_pages_and_replaces_a_deep_match() {
     process.send(b"\x1b");
     process.expect_absent("Options");
     process.send(b"\x1a");
-    process.expect_body("apple", TIMEOUT);
+    process.expect_body("apple", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -444,33 +443,33 @@ fn search_window_jumps_to_another_unsaved_tab() {
         Some(root.path()),
         None,
     );
-    process.expect_body("apple left", TIMEOUT);
+    process.expect_body("apple left", support::timeout());
     process.send(b"\x1b[19~");
-    process.expect_body("prefix", TIMEOUT);
+    process.expect_body("prefix", support::timeout());
     process.expect_status("Ready");
     process.expect_status("Ln 1, Col 1");
     process.send(b"\x1b[B");
     process.expect_status("Ln 2, Col 1");
     process.send(b"\x1b[200~apple \x1b[201~");
-    process.expect_body("apple right", TIMEOUT);
+    process.expect_body("apple right", support::timeout());
     process.send(b"\x06");
     process.click_label("Options", 1);
     process.click_label("[Current tab]", 1);
     process.click_label("Find:", 1);
     process.send(b"apple\r");
     process.expect("1 of 3 matches");
-    process.expect_body("apple left", TIMEOUT);
+    process.expect_body("apple left", support::timeout());
     process.click_label("1:1 third.txt", 1);
     process.expect_status("2 lines · 13 B │ CRLF │ Plain Text");
     process.click_label("2:1 right.txt", 1);
-    process.expect_body("apple right", TIMEOUT);
+    process.expect_body("apple right", support::timeout());
     process.expect_status("Ln 2, Col 1");
     process.expect("2 of 3 matches");
     process.send(b"\x1b");
     process.expect_absent("Options");
     process.send(b"\x1a");
     process.expect_absent("apple");
-    process.expect_body("right", TIMEOUT);
+    process.expect_body("right", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -576,7 +575,7 @@ fn search_jump_reveals_match_above_anchored_window() {
     process.send("\x06poirée\r".as_bytes());
     process.expect("1 of 1 match");
     process.expect_status("Ln 41, Col 69");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     loop {
         process.drain();
         let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
@@ -648,9 +647,9 @@ fn tabs_details_preserves_active_document() {
         Some(root.path()),
         None,
     );
-    process.expect_body("fn example()", TIMEOUT);
+    process.expect_body("fn example()", support::timeout());
     process.send(b"\x1b[19~");
-    process.expect_body("active document text", TIMEOUT);
+    process.expect_body("active document text", support::timeout());
     run_action(&mut process, "Tabs", 0);
     process.expect("Tabs — Enter to switch");
     process.send(b"\x1b[A");
@@ -669,7 +668,7 @@ fn tabs_details_preserves_active_document() {
     process.expect(">Details<");
     process.send(b"\x1b[<0;80;1M\x1b[<0;80;1m");
     process.expect_absent("Tabs — Enter to switch");
-    process.expect_body("active document text", TIMEOUT);
+    process.expect_body("active document text", support::timeout());
 
     let config = root.path().join("ede");
     std::fs::create_dir_all(&config).unwrap();
@@ -690,7 +689,7 @@ fn tabs_details_preserves_active_document() {
     process.expect(">Details<");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
-    process.expect_body("active document text", TIMEOUT);
+    process.expect_body("active document text", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -709,7 +708,7 @@ fn tab_details_tracks_parked_stream_without_switching() {
     process.send(b"\x0e");
     process.expect_status("Ready");
     process.send(b"active scratch");
-    process.expect_body("active scratch", TIMEOUT);
+    process.expect_body("active scratch", support::timeout());
     process.click_label("[Tabs]", 1);
     process.send(b"\x1b[A");
     process.click_label("[Details]", 1);
@@ -723,7 +722,7 @@ fn tab_details_tracks_parked_stream_without_switching() {
     process.expect(">Details<");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
-    process.expect_body("active scratch", TIMEOUT);
+    process.expect_body("active scratch", support::timeout());
     process.send(b"\x11");
     process.expect("discard retained stream history");
     process.send(b"\x1b[Z\r");
@@ -1113,14 +1112,14 @@ fn tab_strip_closes_inactive_tab_by_id() {
         None,
     );
     process.expect("one.txt ×");
-    process.expect_body("first document", TIMEOUT);
+    process.expect_body("first document", support::timeout());
     process.expect_status("Ready");
     assert!(has_tab_divider(&process));
     process.expect_absent("Use defaults for this session");
     process.send(b"edited ");
-    process.expect_body("edited first document", TIMEOUT);
+    process.expect_body("edited first document", support::timeout());
     process.click_label("two.txt", 1);
-    process.expect_body("second document", TIMEOUT);
+    process.expect_body("second document", support::timeout());
     process.send(b"\x1b[C\x1b[C");
     process.expect_status("Col 3");
     let strip = process.parser.screen().rows(0, 80).next().unwrap();
@@ -1137,7 +1136,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect("one.txt");
     process.send(b"\r");
     process.expect_absent("Save your changes before continuing?");
-    process.expect_body("second document", TIMEOUT);
+    process.expect_body("second document", support::timeout());
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"first document");
     process.click_label("×", 1);
@@ -1145,7 +1144,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.send(b"\t\r");
     process.expect_absent("one.txt");
     assert!(!has_tab_divider(&process));
-    process.expect_body("second document", TIMEOUT);
+    process.expect_body("second document", support::timeout());
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"edited first document");
     process.send(b"\x11");
@@ -1170,9 +1169,9 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\x0e");
     process.expect_active_tab("~Untitled 1");
     process.send(b"parked content");
-    process.expect_body("parked content", TIMEOUT);
+    process.expect_body("parked content", support::timeout());
     process.send(b"\x1b[18~");
-    process.expect_body("active body", TIMEOUT);
+    process.expect_body("active body", support::timeout());
     process.send(b"\x1b[C");
     process.expect_status("Col 2");
     // The first × belongs to the active file. The second belongs to the parked scratch.
@@ -1188,7 +1187,7 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(destination.as_os_str().as_encoded_bytes());
     process.send(b"\r");
     process.expect_absent("Save As (new path)");
-    process.expect_body("active body", TIMEOUT);
+    process.expect_body("active body", support::timeout());
     process.expect_status("Col 2");
     assert_eq!(std::fs::read(destination).unwrap(), b"parked content");
     assert_eq!(std::fs::read(other).unwrap(), b"active body");
@@ -1472,20 +1471,20 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     check_footer(&mut process, 40, "Ln 2, Col 6");
     run_action(&mut process, "Tabs", 2);
     process.expect("Tab Details");
-    process.expect_body("Ln 2, Col 6", TIMEOUT);
+    process.expect_body("Ln 2, Col 6", support::timeout());
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
 
     process.send(b"\x1b[19~");
-    process.expect_body("second document", TIMEOUT);
+    process.expect_body("second document", support::timeout());
     check_footer(&mut process, 40, "Ln 1, Col 1");
     process.click_label("[Tabs]", 1);
     process.send(b"\x1b[A");
     process.click_label("[Details]", 1);
-    process.expect_body("Ln 2, Col 6", TIMEOUT);
+    process.expect_body("Ln 2, Col 6", support::timeout());
     check_footer(&mut process, 40, "Ln 1, Col 1");
     std::fs::write(&path, "one\nz\n").unwrap();
-    process.expect_body("Ln 2, Col 2", TIMEOUT);
+    process.expect_body("Ln 2, Col 2", support::timeout());
     process.send(b"\x1b");
     process.expect(">Details<");
     process.click_label("[Switch]", 1);
@@ -1528,7 +1527,7 @@ fn workspace_dividers_reserve_their_rows() {
     process.expect_status("Ln 1, Col 2");
     process.send(b"\x1b[1;5F");
     process.expect_status("Ln 7, Col 18");
-    process.expect_body("last document row", TIMEOUT);
+    process.expect_body("last document row", support::timeout());
     process.expect_visible_cursor((5, 17));
     check_dividers(&process, 40, 8);
 
@@ -1561,15 +1560,15 @@ fn workspace_drag_autoscrolls_past_both_dividers() {
     process.click_label("line 04", 1);
     process.expect_status("Ln 4, Col 1");
     process.send(b"\x1b[<0;1;6M\x1b[<32;4;7M");
-    process.expect_body("line 05", TIMEOUT);
+    process.expect_body("line 05", support::timeout());
     process.reset_output();
     process.send(b"\x1b[<0;4;7m\x03");
     process.expect_raw("\x1b]52;c;");
 
     process.send(b"\x1b[1;5F");
-    process.expect_body("line 13", TIMEOUT);
+    process.expect_body("line 13", support::timeout());
     process.send(b"\x1b[<0;1;3M\x1b[<32;4;2M");
-    process.expect_body("line 12", TIMEOUT);
+    process.expect_body("line 12", support::timeout());
     process.reset_output();
     process.send(b"\x1b[<0;4;2m\x03");
     process.expect_raw("\x1b]52;c;");
@@ -1607,8 +1606,8 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.send(b"\r");
     process.expect_status("Ln 2, Col 1 │ 4 lines · 1.0 KiB │ CRLF │ Rust");
     run_action(&mut process, "Tabs", 2);
-    process.expect_body("4 lines · 1.0 KiB", TIMEOUT);
-    process.expect_body("Line ending: CRLF", TIMEOUT);
+    process.expect_body("4 lines · 1.0 KiB", support::timeout());
+    process.expect_body("Line ending: CRLF", support::timeout());
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\x13");
@@ -1623,9 +1622,9 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.send(b"\x1a");
     process.expect_status("3 lines · 1,023 B │ CRLF │ Rust");
     run_action(&mut process, "Tabs", 2);
-    process.expect_body("3 lines · 1,023 B", TIMEOUT);
-    process.expect_body("Line ending: CRLF", TIMEOUT);
-    process.expect_body("Language: Rust (Auto)", TIMEOUT);
+    process.expect_body("3 lines · 1,023 B", support::timeout());
+    process.expect_body("Line ending: CRLF", support::timeout());
+    process.expect_body("Language: Rust (Auto)", support::timeout());
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
 
@@ -1644,10 +1643,10 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.click_label("[Tabs]", 1);
     process.send(b"\x1b[A");
     process.click_label("[Details]", 1);
-    process.expect_body("Ln 1, Col 1", TIMEOUT);
-    process.expect_body("3 lines · 1,023 B", TIMEOUT);
-    process.expect_body("Line ending: CRLF", TIMEOUT);
-    process.expect_body("Language: Rust (Auto)", TIMEOUT);
+    process.expect_body("Ln 1, Col 1", support::timeout());
+    process.expect_body("3 lines · 1,023 B", support::timeout());
+    process.expect_body("Line ending: CRLF", support::timeout());
+    process.expect_body("Language: Rust (Auto)", support::timeout());
     process.expect_status("1 line · 0 B │ LF │ Plain Text");
 
     process.resize(40, 8);
@@ -1690,7 +1689,7 @@ fn tab_details_tracks_parked_file_line_ending() {
     process.expect("Untitled 1");
     process.expect_status("Ready");
     process.send(b"active scratch");
-    process.expect_body("active scratch", TIMEOUT);
+    process.expect_body("active scratch", support::timeout());
     run_action(&mut process, "Tabs", 2);
     process.expect("Line ending: LF");
     process.send(b"\x1b");
@@ -1706,7 +1705,7 @@ fn tab_details_tracks_parked_file_line_ending() {
     process.expect(">Details<");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
-    process.expect_body("active scratch", TIMEOUT);
+    process.expect_body("active scratch", support::timeout());
     process.send(b"\x01\x7f\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -1744,7 +1743,7 @@ fn literal_replace_all_confirmation_and_undo() {
     terminal.expect(">Cancel<");
     terminal.send(b"\x1b");
     terminal.expect_absent("confirm scope");
-    terminal.expect_body("one two one", TIMEOUT);
+    terminal.expect_body("one two one", support::timeout());
     terminal.send(b"\r");
     terminal.expect("Replace all — confirm scope");
     terminal.send(b"\x1b[D\r");
@@ -1851,7 +1850,7 @@ impl PtyChild {
 
     /// Create the scratch needed by a fixture through the regular New command.
     fn new_scratch(&mut self) {
-        self.expect_body("New Scratch", TIMEOUT);
+        self.expect_body("New Scratch", support::timeout());
         self.send(b"\x0e");
         self.expect_status("Ready");
     }
@@ -1913,13 +1912,13 @@ impl PtyChild {
     /// Wait for actual displayed text; cursor positioning can split words in the raw stream.
     #[track_caller]
     fn expect(&mut self, text: &str) {
-        self.expect_with_timeout(text, TIMEOUT);
+        self.expect_with_timeout(text, support::timeout());
     }
 
     /// Wait for the named tab's confirmation, even if its name is already in the strip.
     #[track_caller]
     fn expect_quit_confirmation(&mut self, filename: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             let screen = self.parser.screen().contents();
@@ -1956,7 +1955,7 @@ impl PtyChild {
     /// Wait until an overlay is actually dismissed before sending a dependent key.
     #[track_caller]
     fn expect_absent(&mut self, text: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             let screen = self.parser.screen().contents();
@@ -2004,7 +2003,7 @@ impl PtyChild {
     /// puts the expected row at the top.
     #[track_caller]
     fn expect_top_row(&mut self, text: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             let top = self.parser.screen().rows(0, 80).nth(2).unwrap_or_default();
@@ -2021,7 +2020,7 @@ impl PtyChild {
     }
     /// Wait for plain shell output or a synchronization marker produced after application exit.
     fn expect_raw(&mut self, text: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             if self
@@ -2043,7 +2042,7 @@ impl PtyChild {
     /// Assert feedback appears in the status row rather than matching the empty document label.
     #[track_caller]
     fn expect_status(&mut self, text: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             if self
@@ -2073,7 +2072,7 @@ impl PtyChild {
     /// the next frame, so a single press can be overwritten before it is read.
     #[track_caller]
     fn press_until_status(&mut self, keys: &[u8], text: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.send(keys);
             let retry = Instant::now() + Duration::from_millis(500);
@@ -2102,7 +2101,7 @@ impl PtyChild {
     /// A resize can draw the new chrome before its document view becomes ready.
     #[track_caller]
     fn expect_visible_cursor(&mut self, position: (u16, u16)) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             let screen = self.parser.screen();
@@ -2122,7 +2121,7 @@ impl PtyChild {
     /// Wait for the bracketed tab and its active terminal attributes.
     #[track_caller]
     fn expect_active_tab(&mut self, label: &str) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             let screen = self.parser.screen();
@@ -2175,7 +2174,7 @@ impl PtyChild {
     fn open_sessions(&mut self) {
         // The button appears only once a session is attached, so wait for its
         // closing bracket (or focus marker) next to Tabs rather than for Tabs.
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         let column = loop {
             self.drain();
             let header = self.parser.screen().rows(0, 80).next().unwrap();
@@ -2292,7 +2291,7 @@ impl PtyChild {
             self.send(b"\n");
             self.keep_alive = false;
         }
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             self.drain();
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -2429,11 +2428,11 @@ exit "$result"
 fn safe_config_stdin_becomes_recoverable_scratch() {
     let (mut process, mut producer) = piped_editor_with_options(&["--safe-config", "--"], None);
     producer.write_all(b"safe stdin input").unwrap();
-    process.expect_body("safe stdin input", TIMEOUT);
+    process.expect_body("safe stdin input", support::timeout());
     drop(producer);
     process.expect_status("Editable scratch");
     process.send(b"!");
-    process.expect_body("safe stdin input!", TIMEOUT);
+    process.expect_body("safe stdin input!", support::timeout());
     let state = process._state_root.as_ref().unwrap().path().join("state");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -2442,7 +2441,7 @@ fn safe_config_stdin_becomes_recoverable_scratch() {
     let mut reopened =
         PtyChild::editor_with_state(Some("xterm-256color"), ["--safe-config"], Some(&state));
     reopened.choose_session("Session 1");
-    reopened.expect_body("safe stdin input!", TIMEOUT);
+    reopened.expect_body("safe stdin input!", support::timeout());
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
@@ -2464,7 +2463,7 @@ fn settings_checkpoint_interval_reaches_promoted_stdin() {
     configure(30);
     let (mut process, mut producer) = piped_editor_with_options(&[], Some(root.path()));
     producer.write_all(b"cadence applies to stdin").unwrap();
-    process.expect_body("cadence applies to stdin", TIMEOUT);
+    process.expect_body("cadence applies to stdin", support::timeout());
     process.expect_status("User config");
     configure(1);
     run_action(&mut process, "Settings", 1);
@@ -2472,7 +2471,7 @@ fn settings_checkpoint_interval_reaches_promoted_stdin() {
     drop(producer);
     process.expect_status("Editable scratch");
     process.send(b"!");
-    process.expect_body("cadence applies to stdin!", TIMEOUT);
+    process.expect_body("cadence applies to stdin!", support::timeout());
     process.expect_status("Scratch checkpoint retained");
     assert!(started.elapsed() < Duration::from_secs(4));
     process.send(b"\x11");
@@ -2548,7 +2547,7 @@ fn sustained_piped_capture_benchmark() {
     let launch = Instant::now();
     let (mut process, mut writer) = piped_editor();
     writer.write_all(b"first stream marker").unwrap();
-    process.expect_body("first stream marker", TIMEOUT);
+    process.expect_body("first stream marker", support::timeout());
     let pid = process.editor_pid();
     let first_text = launch.elapsed();
     let (allow, proceed) = mpsc::sync_channel(0);
@@ -2580,7 +2579,7 @@ fn sustained_piped_capture_benchmark() {
         process.send(&[*letter]);
         process.expect_body(
             std::str::from_utf8(&b"companion"[..=index]).unwrap(),
-            TIMEOUT,
+            support::timeout(),
         );
         max_input = max_input.max(began.elapsed());
     }
@@ -2653,7 +2652,7 @@ fn idle_pipe_close_confirms_and_releases_producer() {
     process.expect("discard retained stream history");
     process.send(b"\x1b[Z\r");
     process.expect("No open tabs");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     loop {
         match writer.write(b"x") {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
@@ -2710,7 +2709,7 @@ fn safe_config_follow_uses_ordinary_stream_guards() {
             source.as_os_str(),
         ],
     );
-    process.expect_body("retained history", TIMEOUT);
+    process.expect_body("retained history", support::timeout());
     process.send(b"X");
     process.expect_status("Document is read-only");
     process.send(b"\x11");
@@ -2738,7 +2737,7 @@ fn safe_config_opens_literal_dash_prefixed_path() {
             source.path().file_name().unwrap(),
         ],
     );
-    process.expect_body("dash path contents", TIMEOUT);
+    process.expect_body("dash path contents", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -2769,18 +2768,18 @@ fn general_config_changes_save_quit_and_search_focus_routes() {
     );
     process.expect_status("User config");
     process.expect_status("Ready");
-    process.expect_body("original", TIMEOUT);
+    process.expect_body("original", support::timeout());
     process.send(b"\x06oriX\x04g");
     process.expect(">Find: orig");
     process.send(b"\x1b[23~");
     process.send(b"X");
-    process.expect_body("Xoriginal", TIMEOUT);
+    process.expect_body("Xoriginal", support::timeout());
     process.send(b"\x1b[21~");
     process.expect(">Find: orig");
     process.send(b"\x1b");
     process.expect_absent("Find: orig");
     process.send(b"\x1b[1;3C\x1b[24~R");
-    process.expect_body("XoRiginal", TIMEOUT);
+    process.expect_body("XoRiginal", support::timeout());
     process.send(b"\x13");
     assert_eq!(std::fs::read(&source).unwrap(), b"original");
     process.send(b"\x1b[20~");
@@ -2830,7 +2829,7 @@ fn invalid_general_config_preserves_previous_revision_and_default_quit() {
     fallback.expect_status("Ready");
     run_action(&mut fallback, "Settings", 2); // Pause mouse capture.
     fallback.send(b"X");
-    fallback.expect_body("Xoriginal", TIMEOUT);
+    fallback.expect_body("Xoriginal", support::timeout());
     fallback.send(b"\x11");
     fallback.expect("Save your changes before continuing?");
     fallback.send(b"\x1b[Z\r");
@@ -3193,7 +3192,7 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.expect_status("Ready");
     process.resize(40, 8);
     process.send(b"edited ");
-    process.expect_body("edited original", TIMEOUT);
+    process.expect_body("edited original", support::timeout());
     process.click_label("[Tabs]", 1);
     process.click_label("[Details]", 1);
     process.expect("Tab Details");
@@ -3209,7 +3208,7 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.send(b"\r");
     process.expect("Tabs — Enter to switch");
     process.click_label("[Switch]", 1);
-    process.expect_body("edited original", TIMEOUT);
+    process.expect_body("edited original", support::timeout());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
     process.send(b"\x13");
     process.expect_status("Saved");
@@ -3369,7 +3368,7 @@ fn scratch_quit_and_relaunch_retains_text_without_save_prompts() {
     );
     first.new_scratch();
     first.send("retained scratch 界e\u{301}".as_bytes());
-    first.expect_body("retained scratch", TIMEOUT);
+    first.expect_body("retained scratch", support::timeout());
     first.send(b"\x11");
     assert!(first.wait().success());
     first.assert_restored();
@@ -3378,9 +3377,9 @@ fn scratch_quit_and_relaunch_retains_text_without_save_prompts() {
         std::iter::empty::<&str>(),
         Some(&profile),
     );
-    second.expect_body("retained scratch 界e\u{301}", TIMEOUT);
+    second.expect_body("retained scratch 界e\u{301}", support::timeout());
     second.send(b"\x1a");
-    second.expect_body("retained scratch 界e\u{301}", TIMEOUT);
+    second.expect_body("retained scratch 界e\u{301}", support::timeout());
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();
@@ -3412,7 +3411,7 @@ fn replaced_scratch_is_restored_after_normal_quit() {
         std::iter::empty::<&str>(),
         Some(&profile),
     );
-    second.expect_body("1 two 1", TIMEOUT);
+    second.expect_body("1 two 1", support::timeout());
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();
@@ -3425,10 +3424,10 @@ fn clean_named_file_refreshes_without_user_input() {
     let path = directory.path().join("refresh.txt");
     std::fs::write(&path, "original disk contents").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
-    process.expect_body("original disk contents", TIMEOUT);
+    process.expect_body("original disk contents", support::timeout());
     process.expect("Ready");
     std::fs::write(&path, "updated by another process").unwrap();
-    process.expect_body("updated by another process", TIMEOUT);
+    process.expect_body("updated by another process", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -3496,7 +3495,7 @@ fn sessions_pane_creates_renames_and_restores_parked_tabs() {
     peer.expect("Planning");
     editor.new_scratch();
     editor.send(b"park me");
-    editor.expect_body("park me", TIMEOUT);
+    editor.expect_body("park me", support::timeout());
     editor.choose_session("default");
     editor.expect_status("No open tabs");
     editor.open_sessions();
@@ -3511,7 +3510,7 @@ fn sessions_pane_creates_renames_and_restores_parked_tabs() {
     editor.open_sessions();
     editor.expect("┌ Sessions");
     editor.click_label("Session 1", 2);
-    editor.expect_body("park me", TIMEOUT);
+    editor.expect_body("park me", support::timeout());
     editor.send(b"\x11");
     assert!(editor.wait().success());
     editor.assert_restored();
@@ -3537,33 +3536,33 @@ fn shared_scratch_checkpoints_preserve_winner_and_private_copy() {
     let mut seed = launch();
     seed.new_scratch();
     seed.send(b"base");
-    seed.expect_body("base", TIMEOUT);
+    seed.expect_body("base", support::timeout());
     seed.send(b"\x11");
     assert!(seed.wait().success());
     let mut winner = launch();
     let mut peer = launch();
     for editor in [&mut winner, &mut peer] {
-        editor.expect_body("base", TIMEOUT);
+        editor.expect_body("base", support::timeout());
         editor.expect_status("Ready");
     }
     winner.send(b"-winner");
-    winner.expect_body("base-winner", TIMEOUT);
+    winner.expect_body("base-winner", support::timeout());
     peer.send(b"-private");
-    peer.expect_body("base-private", TIMEOUT);
+    peer.expect_body("base-private", support::timeout());
     winner.send(b"\x11");
     assert!(winner.wait().success());
     peer.send(b"\x11");
     peer.expect("Keep as Separate Scratch");
     peer.click_label("[Keep as Separate Scratch]", 1);
-    peer.expect_body("base-private", TIMEOUT);
+    peer.expect_body("base-private", support::timeout());
     peer.expect_status("Scratch checkpoint retained");
     peer.send(b"\x11");
     assert!(peer.wait().success());
 
     let mut reopened = launch();
-    reopened.expect_body("base-private", TIMEOUT);
+    reopened.expect_body("base-private", support::timeout());
     reopened.send(b"\x1b[18~");
-    reopened.expect_body("base-winner", TIMEOUT);
+    reopened.expect_body("base-winner", support::timeout());
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
 }
@@ -3579,20 +3578,20 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     let mut first = launch();
     let mut second = launch();
     for editor in [&mut first, &mut second] {
-        editor.expect_body("base", TIMEOUT);
+        editor.expect_body("base", support::timeout());
         editor.expect_status("Ready");
     }
 
     first.send(b"shared ");
-    first.expect_body("shared base", TIMEOUT);
+    first.expect_body("shared base", support::timeout());
     first.send(b"\x13");
     first.expect_status("Saved");
-    second.expect_body("shared base", TIMEOUT);
+    second.expect_body("shared base", support::timeout());
 
     first.send(b"first ");
-    first.expect_body("shared first base", TIMEOUT);
+    first.expect_body("shared first base", support::timeout());
     second.send(b"\x1b[200~second \x1b[201~");
-    second.expect_body("second shared base", TIMEOUT);
+    second.expect_body("second shared base", support::timeout());
     first.send(b"\x13");
     first.expect_status("Saved");
     second.send(b"\x13");
@@ -3601,18 +3600,18 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.expect("report.txt changed on disk");
     assert_eq!(std::fs::read(&path).unwrap(), b"shared first base");
     second.click_label("[Open Saved Version]", 1);
-    second.expect_body("shared first base", TIMEOUT);
+    second.expect_body("shared first base", support::timeout());
     second.expect_status("Ready");
     // F4, Save As. Its notice is local and the peer may publish right after it.
     second.press_until_status(b"\x1bOS", "Document is read-only");
     second.send(b"\x1b[18~");
-    second.expect_body("second shared base", TIMEOUT);
+    second.expect_body("second shared base", support::timeout());
     second.send(b"\x13");
     second.expect("Keep Editing");
     second.send(b"\x1b");
-    second.expect_body("second shared base", TIMEOUT);
+    second.expect_body("second shared base", support::timeout());
     second.send(b"\x1a");
-    second.expect_body("shared first base", TIMEOUT);
+    second.expect_body("shared first base", support::timeout());
 
     for editor in [&mut first, &mut second] {
         editor.send(b"\x11");
@@ -3631,20 +3630,20 @@ fn named_conflict_save_as_keeps_original_and_attaches_copy() {
     let mut editor = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
     editor.expect_status("Ready");
     editor.send(b"private ");
-    editor.expect_body("private old", TIMEOUT);
+    editor.expect_body("private old", support::timeout());
     std::fs::write(&original, b"peer bytes").unwrap();
     editor.send(b"\x13");
     editor.click_label("[Save As]", 1);
     editor.expect("Save As (new path)");
     editor.send(copy.as_os_str().as_encoded_bytes());
     editor.send(b"\r");
-    editor.expect_body("peer bytes", TIMEOUT);
+    editor.expect_body("peer bytes", support::timeout());
     editor.expect_status("Copy saved; original reloaded");
     editor.expect("private-copy.txt");
     assert_eq!(std::fs::read(&original).unwrap(), b"peer bytes");
     assert_eq!(std::fs::read(&copy).unwrap(), b"private old");
     editor.send(b"\x1b[19~");
-    editor.expect_body("private old", TIMEOUT);
+    editor.expect_body("private old", support::timeout());
     editor.expect_status("Ready");
     editor.send(b"\x11");
     assert!(editor.wait().success());
@@ -3679,28 +3678,28 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
     let path = directory.path().join("watched");
     std::fs::write(&path, "last good text").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
-    process.expect_body("last good text", TIMEOUT);
+    process.expect_body("last good text", support::timeout());
     process.expect_status("Ready");
     std::fs::remove_file(&path).unwrap();
     process.expect("File refresh unavailable");
-    process.expect_body("last good text", TIMEOUT);
+    process.expect_body("last good text", support::timeout());
     std::fs::write(&path, b"\xffinvalid").unwrap();
     process.expect("File refresh failed");
-    process.expect_body("last good text", TIMEOUT);
+    process.expect_body("last good text", support::timeout());
     let target = directory.path().join("target");
     std::fs::write(&target, "valid symlink target").unwrap();
     std::fs::remove_file(&path).unwrap();
     symlink(&target, &path).unwrap();
-    process.expect_body("valid symlink target", TIMEOUT);
+    process.expect_body("valid symlink target", support::timeout());
     let replacement = directory.path().join("replacement");
     std::fs::write(&replacement, "rename saved").unwrap();
     std::fs::rename(&replacement, &target).unwrap();
-    process.expect_body("rename saved", TIMEOUT);
+    process.expect_body("rename saved", support::timeout());
     process.send(b"local ");
-    process.expect_body("local rename saved", TIMEOUT);
+    process.expect_body("local rename saved", support::timeout());
     std::fs::write(&target, "external while dirty").unwrap();
     process.expect("local edits preserved");
-    process.expect_body("local rename saved", TIMEOUT);
+    process.expect_body("local rename saved", support::timeout());
     process.send(b"\x13");
     process.expect("work retained");
     assert_eq!(
@@ -3767,20 +3766,20 @@ fn startup_tabs_keep_independent_contents_and_history() {
     std::fs::write(&a, "alpha body").unwrap();
     std::fs::write(&b, "beta body").unwrap();
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), [&a, &b, &a]);
-    process.expect_body("alpha body", TIMEOUT);
+    process.expect_body("alpha body", support::timeout());
     process.expect_status("Ready");
     process.send("界\x1b[19~".as_bytes()); // Next tab (F8).
-    process.expect_body("beta body", TIMEOUT);
+    process.expect_body("beta body", support::timeout());
     process.send(b"B\x1b[18~"); // Previous tab (F7).
-    process.expect_body("界alpha body", TIMEOUT);
+    process.expect_body("界alpha body", support::timeout());
     process.send(b"\x1a\x1b[19~");
-    process.expect_body("Bbeta body", TIMEOUT);
+    process.expect_body("Bbeta body", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha body");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "Bbeta body");
     process.send(b"\x17");
-    process.expect_body("alpha body", TIMEOUT);
+    process.expect_body("alpha body", support::timeout());
     process.send(b"\x17");
     process.expect("No open tabs");
     process.send(b"\x11");
@@ -3799,20 +3798,20 @@ fn cancel_quit_preserves_tabs_after_earlier_discard_choice() {
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), [&first, &second]);
     process.expect_status("Ready");
     process.send(b"first-unsaved");
-    process.expect_body("first-unsaved", TIMEOUT);
+    process.expect_body("first-unsaved", support::timeout());
     process.send(b"\x1b[19~");
     process.expect_active_tab("second.txt");
     process.send(b"second-unsaved");
-    process.expect_body("second-unsaved", TIMEOUT);
+    process.expect_body("second-unsaved", support::timeout());
     process.send(b"\x11");
     process.expect_quit_confirmation("first.txt");
     process.send(b"\t\t\r");
     process.expect_quit_confirmation("second.txt");
     process.send(b"\r"); // Default Cancel.
     process.expect_absent("Unsaved changes");
-    process.expect_body("second-unsaved", TIMEOUT);
+    process.expect_body("second-unsaved", support::timeout());
     process.send(b"\x1b[18~");
-    process.expect_body("first-unsaved", TIMEOUT);
+    process.expect_body("first-unsaved", support::timeout());
     process.send(b"\x11");
     process.expect_quit_confirmation("first.txt");
     process.send(b"\t\t\r");
@@ -3839,9 +3838,9 @@ fn picker_browses_directories_and_opens_literal_pasted_path() {
     process.send(b"\r");
     process.expect(".file with spaces");
     process.send(b"\t\x1b[200~.file with spaces\x1b[201~\r");
-    process.expect_body("picked body", TIMEOUT);
+    process.expect_body("picked body", support::timeout());
     process.send(b"\x1b[18~");
-    process.expect_body("original body", TIMEOUT);
+    process.expect_body("original body", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -3866,7 +3865,7 @@ fn picker_completes_a_path_and_previews_without_opening() {
     process.expect("nested files/report.txt");
     process.expect_absent("selected payload");
     process.send(b"\r");
-    process.expect_body("selected payload", TIMEOUT);
+    process.expect_body("selected payload", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -3922,7 +3921,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     process.expect("> live file.log");
     process.expect_absent("live history");
     process.send(b"\r");
-    process.expect_body("live history", TIMEOUT);
+    process.expect_body("live history", support::timeout());
     process.send(b"\x11");
     process.expect("discard retained stream history");
     process.send(b"\x1b[Z\r");
@@ -3965,7 +3964,7 @@ fn export_picker_cancels_and_publishes_only_to_a_new_path() {
     let (mut process, mut writer) = piped_editor();
     let bytes = b"retained stream payload\n";
     writer.write_all(bytes).unwrap();
-    process.expect_body("retained stream payload", TIMEOUT);
+    process.expect_body("retained stream payload", support::timeout());
     writer.write_all(b"\xff").unwrap();
     process.expect_status("Incomplete capture");
     run_action(&mut process, "Streams", 3);
@@ -4025,7 +4024,7 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.expect("> entry-139");
     process.click_label("[Cancel]", 1);
     process.expect_absent("Open file");
-    process.expect_body("original document", TIMEOUT);
+    process.expect_body("original document", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4049,7 +4048,7 @@ fn picker_primary_button_follows_the_last_explicit_target() {
     process.send(b"\x1b[Z\r");
     process.expect("> picked.txt");
     process.click_label("[Open]", 1);
-    process.expect_body("selected document", TIMEOUT);
+    process.expect_body("selected document", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4070,7 +4069,7 @@ fn picker_double_click_enters_folder_and_opens_file() {
     process.expect("Open file");
     process.click_label("nested/", 2);
     process.click_label("picked.txt", 2);
-    process.expect_body("selected file payload", TIMEOUT);
+    process.expect_body("selected file payload", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4084,18 +4083,18 @@ fn fresh_launch_waits_for_explicit_new_scratch() {
     let launch =
         || PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&profile));
     let mut process = launch();
-    process.expect_body("Open File (Ctrl+O)", TIMEOUT);
-    process.expect_body("New Scratch (Ctrl+N)", TIMEOUT);
+    process.expect_body("Open File (Ctrl+O)", support::timeout());
+    process.expect_body("New Scratch (Ctrl+N)", support::timeout());
     process.expect_absent("Untitled");
     process.send(b"\x11");
     assert!(process.wait().success());
     let mut process = launch();
-    process.expect_body("New Scratch (Ctrl+N)", TIMEOUT);
+    process.expect_body("New Scratch (Ctrl+N)", support::timeout());
     process.click_label("New Scratch (Ctrl+N)", 1);
     process.expect_status("Ready");
     process.expect("Untitled 1");
     process.send(b"retained welcome scratch");
-    process.expect_body("retained welcome scratch", TIMEOUT);
+    process.expect_body("retained welcome scratch", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4106,7 +4105,7 @@ fn fresh_launch_waits_for_explicit_new_scratch() {
     process.expect("Open missing-startup:");
     process.send(b"\r");
     process.choose_session("default");
-    process.expect_body("retained welcome scratch", TIMEOUT);
+    process.expect_body("retained welcome scratch", support::timeout());
     process.expect_active_tab("~Untitled 1");
     process.expect_absent("Untitled 2");
     process.send(b"\x11");
@@ -4172,7 +4171,7 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
     process.reset_output();
     process.send(b"\x18");
     let mut prefix = Vec::new();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     while !prefix.ends_with(b"\x1b]52;") {
         let mut byte = [0];
         match process.master.read(&mut byte) {
@@ -4227,7 +4226,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         process.expect_status("Col 8193");
         process.reset_output();
         process.send(b"\x03");
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         let mut prefix = Vec::new();
         while !prefix.ends_with(b"\x1b]52;") {
             let mut byte = [0];
@@ -4243,7 +4242,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         }
         kill(pid, signal).unwrap();
         // Keep the tty open without draining it until the editor leaves the writer.
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         while kill(pid, None).is_ok() {
             assert!(Instant::now() < deadline, "signal did not stop the editor");
             thread::sleep(Duration::from_millis(5));
@@ -4334,7 +4333,7 @@ fn system_clipboard_uses_the_separate_tty_during_a_pipe() {
     .unwrap();
     let (mut process, mut producer) = piped_editor_with_options(&[], Some(directory.path()));
     producer.write_all(b"abc\n").unwrap();
-    process.expect_body("abc", TIMEOUT);
+    process.expect_body("abc", support::timeout());
     process.expect_status("User config");
     process.send(b"\x01\x03");
     process.expect_raw("\x1b]52;c;YWJjCg==\x1b\\");
@@ -4397,14 +4396,14 @@ fn clipboard_opt_out_survives_save_and_restore_defaults_removes_it() {
         process.send(b"\x01\x18");
         process.expect_status("Cut internally");
         process.send(b"\x1a\x1b[19~");
-        process.expect_body("outside", TIMEOUT);
+        process.expect_body("outside", support::timeout());
         process.send(b"\x01\x16");
-        process.expect_body("abc", TIMEOUT);
+        process.expect_body("abc", support::timeout());
         process.send(b"\x1a");
-        process.expect_body("outside", TIMEOUT);
+        process.expect_body("outside", support::timeout());
         assert!(!process.output.windows(5).any(|bytes| bytes == b"\x1b]52;"));
         process.send(b"\x1b[18~");
-        process.expect_body("abc", TIMEOUT);
+        process.expect_body("abc", support::timeout());
     };
     check_private(&mut process);
 
@@ -4447,7 +4446,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     process.send(b"\t\r");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    process.expect_body("local edits", TIMEOUT);
+    process.expect_body("local edits", support::timeout());
     process.expect_absent("Save As (new path)");
     process.send(b"\x17");
     process.expect("Close — Untitled 1");
@@ -4457,7 +4456,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     process.send(b"\r");
     process.expect("Destination exists");
     process.send(b"\x1b");
-    process.expect_body("local edits", TIMEOUT);
+    process.expect_body("local edits", support::timeout());
     process.expect_absent("Save As (new path)");
     process.expect_absent("Details");
     process.send(b"\x17");
@@ -4466,7 +4465,7 @@ fn close_unnamed_save_as_cancel_collision_and_success() {
     process.expect("Save As (new path)");
     process.send(saved.as_os_str().as_encoded_bytes());
     process.send(b"\r");
-    process.expect_body("untouched", TIMEOUT);
+    process.expect_body("untouched", support::timeout());
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "local edits");
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "untouched");
     process.send(b"\x11");
@@ -4497,7 +4496,7 @@ fn startup_reports_each_failure_and_falls_back() {
     process.expect("Details");
     process.send(b"\r");
     process.expect_absent("Details");
-    process.expect_body("dash body", TIMEOUT);
+    process.expect_body("dash body", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4530,10 +4529,10 @@ fn mouse_tabs_overflow_and_stale_release() {
         std::fs::write(path, format!("body-{n}")).unwrap();
     }
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &names);
-    process.expect_body("body-0", TIMEOUT);
+    process.expect_body("body-0", support::timeout());
     process.expect_status("Ready");
     process.send(b"\x1b[<0;14;1M\x1b[19~"); // Press the next tab, then switch via F8.
-    process.expect_body("body-1", TIMEOUT);
+    process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
     process.click_label("[Tabs]", 1);
     process.expect("Tabs — Enter to switch");
@@ -4543,9 +4542,9 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect_absent("↓");
     process.click_label("tab-5", 1);
     process.click_label("[Switch]", 1);
-    process.expect_body("body-5", TIMEOUT);
+    process.expect_body("body-5", support::timeout());
     process.send(b"\x1b[18~\x1b[18~\x1b[18~\x1b[18~");
-    process.expect_body("body-1", TIMEOUT);
+    process.expect_body("body-1", support::timeout());
     process.click_label("[Tabs]", 1);
     process.expect("Tabs — Enter to switch");
     process.click_label("tab-6", 1);
@@ -4571,7 +4570,7 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect("Tabs");
     process.expect_status("Ready");
     process.send(b"\x1b[18~\x1b[18~");
-    process.expect_body("body-5", TIMEOUT);
+    process.expect_body("body-5", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4594,7 +4593,7 @@ fn tab_strip_overflow_arrows_and_wheel() {
         std::fs::write(path, format!("body-{n}")).unwrap();
     }
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &names);
-    process.expect_body("body-0", TIMEOUT);
+    process.expect_body("body-0", support::timeout());
     process.expect_status("Ready");
     process.expect_absent("↓");
     process.expect("5›│ [Session 1]");
@@ -4607,7 +4606,7 @@ fn tab_strip_overflow_arrows_and_wheel() {
     process.send(b"\x1b[<67;10;1M");
     process.expect("‹2 │");
     process.expect("3›│");
-    process.expect_body("body-0", TIMEOUT);
+    process.expect_body("body-0", support::timeout());
     // Wheel up and the left arrow each show one earlier tab.
     process.send(b"\x1b[<64;10;1M");
     process.expect("‹1 │");
@@ -4621,12 +4620,12 @@ fn tab_strip_overflow_arrows_and_wheel() {
     let (_, column) = process.label_position("‹1 │");
     let heading = column + 4;
     process.send(format!("\x1b[<0;{heading};1M\x1b[<0;{heading};1m").as_bytes());
-    process.expect_body("body-1", TIMEOUT);
+    process.expect_body("body-1", support::timeout());
     process.expect_status("Ready");
     process.expect("‹1 │");
     // A keyboard switch returns the strip to show the new active tab.
     process.send(b"\x1b[18~\x1b[18~");
-    process.expect_body("body-6", TIMEOUT);
+    process.expect_body("body-6", support::timeout());
     process.expect("‹5 │");
     process.expect_absent("4›");
     process.send(b"\x11");
@@ -4660,7 +4659,7 @@ fn suspend_and_resume_under_job_control() {
         .as_bytes(),
     );
     process.expect_status("User config");
-    process.expect_body("New Scratch", TIMEOUT);
+    process.expect_body("New Scratch", support::timeout());
     let foreground = process.editor_pid();
     process.reset_output();
     process.send(b"\x1bOP");
@@ -4699,7 +4698,7 @@ fn open_edit_save_and_dirty_quit_round_trip() {
     std::fs::write(&path, b"start\r\nsecond").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect_status("Ready");
-    process.expect_body("start", TIMEOUT);
+    process.expect_body("start", support::timeout());
     process.send("\x1b[F界e\u{301}".as_bytes());
     process.expect("start界e\u{301}");
     process.send(b"\x13");
@@ -4715,9 +4714,9 @@ fn open_edit_save_and_dirty_quit_round_trip() {
     // Reopening exercises the metadata left by the first save as a source baseline.
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect_status("Ready");
-    process.expect_body("start界e\u{301}", TIMEOUT);
+    process.expect_body("start界e\u{301}", support::timeout());
     process.send(b"+");
-    process.expect_body("+start界e\u{301}", TIMEOUT);
+    process.expect_body("+start界e\u{301}", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     assert_eq!(
@@ -4725,13 +4724,13 @@ fn open_edit_save_and_dirty_quit_round_trip() {
         "+start界e\u{301}\r\nsecond".as_bytes()
     );
     process.send(b"!");
-    process.expect_body("+!start界e\u{301}", TIMEOUT);
+    process.expect_body("+!start界e\u{301}", support::timeout());
     process.send(b"\x11");
     process.expect("Unsaved changes");
     process.send(b"\r");
     process.expect_absent("Unsaved changes");
     process.send(b"\x1a");
-    process.expect_body("+start界e\u{301}", TIMEOUT);
+    process.expect_body("+start界e\u{301}", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -4757,7 +4756,7 @@ fn terminal_paste_restores_line_breaks() {
         let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
         process.expect_status("Ready");
         process.send(b"\x1b[200~one\rtwo\r\rthree\r\nfour\nfive\r\x1b[201~");
-        process.expect_body("five", TIMEOUT);
+        process.expect_body("five", support::timeout());
         process.send(b"!\x13");
         process.expect_status("Saved");
         assert_eq!(std::fs::read(&path).unwrap(), expected);
@@ -4818,7 +4817,7 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\r\x1b[200~first\nsecond\x1b[201~");
-    process.expect_body("secondseed", TIMEOUT);
+    process.expect_body("secondseed", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     assert_eq!(std::fs::read(&path).unwrap(), b"\r\nfirst\r\nsecondseed");
@@ -4842,7 +4841,7 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\r\x1b[200~third\nfourth\x1b[201~");
-    process.expect_body("fourthseed", TIMEOUT);
+    process.expect_body("fourthseed", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     assert_eq!(
@@ -4856,7 +4855,7 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\x1b[200~clean\r\nend\x1b[201~");
-    process.expect_body("clean", TIMEOUT);
+    process.expect_body("clean", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     assert_eq!(std::fs::read(&path).unwrap(), b"clean\nend");
@@ -4912,7 +4911,7 @@ fn dirty_quit_at_tiny_size_requires_visible_confirmation() {
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("Ready");
     process.send(b"work");
-    process.expect_body("work", TIMEOUT);
+    process.expect_body("work", support::timeout());
     process.resize(20, 4);
     process.expect("Resize");
     process.send(b"\x11");
@@ -5023,14 +5022,14 @@ fn large_recovery_and_refresh_benchmark() {
     process.expect_body("SCRATCH_END", Duration::from_secs(120));
     let paste_ready = paste_started.elapsed();
     process.send(b"\x1b[18~");
-    process.expect_body("Companion", TIMEOUT);
+    process.expect_body("Companion", support::timeout());
     std::fs::rename(&replacement, &path).unwrap();
     let refresh_started = Instant::now();
     let mut latency = Vec::new();
     for count in 1..=50 {
         let event = Instant::now();
         process.send(b"Z");
-        process.expect_body(&"Z".repeat(count), TIMEOUT);
+        process.expect_body(&"Z".repeat(count), support::timeout());
         latency.push(event.elapsed().as_secs_f64() * 1000.0);
         peak_rss = peak_rss.max(rss());
         thread::sleep(Duration::from_millis(100));
@@ -5136,10 +5135,10 @@ fn large_file_interactive_benchmark() {
     let ready = started.elapsed();
     process.send(b"\x1b[19~");
     process.expect_active_tab("companion.txt");
-    process.expect_body("Companion tab", TIMEOUT);
+    process.expect_body("Companion tab", support::timeout());
     process.send(b"\x1b[18~");
     process.expect_active_tab("allocated.txt");
-    process.expect_body(first, TIMEOUT);
+    process.expect_body(first, support::timeout());
     let pid = process.editor_pid();
     let rss = || {
         let output = Command::new("ps")
@@ -5157,7 +5156,7 @@ fn large_file_interactive_benchmark() {
     for count in 1..=40 {
         let event = Instant::now();
         process.send(b"Z");
-        process.expect_body(&"Z".repeat(count), TIMEOUT);
+        process.expect_body(&"Z".repeat(count), support::timeout());
         latency.push(event.elapsed().as_secs_f64() * 1000.0);
         sampled_rss = sampled_rss.max(rss());
     }
@@ -5340,7 +5339,7 @@ fn large_search_and_replace_benchmark() {
     for count in 1..=40 {
         let event = Instant::now();
         process.send(b"Z");
-        process.expect_body(&"Z".repeat(count), TIMEOUT);
+        process.expect_body(&"Z".repeat(count), support::timeout());
         latency.push(event.elapsed().as_secs_f64() * 1000.0);
         peak_rss = peak_rss.max(rss());
     }
@@ -5389,7 +5388,7 @@ fn large_search_and_replace_benchmark() {
     process.expect_with_timeout("Saved", save_timeout);
     let saved = save_started.elapsed();
     process.send(b"\x1a");
-    process.expect_body("SEEK_TOKEN", TIMEOUT);
+    process.expect_body("SEEK_TOKEN", support::timeout());
     process.send(b"\x11");
     process.expect("Unsaved changes");
     process.send(b"\t\t\r");
@@ -5461,7 +5460,7 @@ fn text_mouse_drag_copy_paste_round_trip() {
     process.expect("Ready");
     process.send(b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03\x1b[1;5F\r\x16\x13");
     let expected = format!("{original}\nc界def\n0123");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     while std::fs::read(&path).unwrap() != expected.as_bytes() {
         process.drain();
         assert!(
@@ -5532,7 +5531,7 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     std::fs::write(&other, "cider delta").unwrap();
     let mut process = mouse_copy_editor(&directory, &[&first, &other]);
     process.expect_active_tab("first.txt");
-    process.expect_body("alpha bravo", TIMEOUT);
+    process.expect_body("alpha bravo", support::timeout());
     process.expect("other.txt ×");
     process.expect_absent("… other.txt");
     process.expect_absent("↓ other.txt");
@@ -5552,7 +5551,7 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     process.click_label("alpha", 1);
     process.click_label("other.txt", 1);
     process.expect_active_tab("other.txt");
-    process.expect_body("cider delta", TIMEOUT);
+    process.expect_body("cider delta", support::timeout());
     process.expect_status("Ready");
     process.click_label("cider", 1);
     expect_mouse_copy(&mut process, "");
@@ -5871,9 +5870,9 @@ fn tmux_mouse_copy_reaches_attached_client() {
             client.reset_output();
             client.send(b"\x18");
             client.expect_raw(&format!(";{payload}\x07"));
-            client.expect_body("ab456789", TIMEOUT);
+            client.expect_body("ab456789", support::timeout());
             client.send(b"\x16");
-            client.expect_body("abc界def", TIMEOUT);
+            client.expect_body("abc界def", support::timeout());
         }
     }
 
@@ -5943,7 +5942,7 @@ fn tmux_clipboard_opt_in_targets_only_eligible_clients() {
         assert_has_osc52(&mut read_only, false);
     }
     first.send(b"\x1a");
-    first.expect_body("abc界def", TIMEOUT);
+    first.expect_body("abc界def", support::timeout());
 }
 
 /// An opt-out selected after the probe must still prevent the server clipboard write.
@@ -5964,7 +5963,7 @@ fi"#,
     client.expect_status("Ready");
     client.reset_output();
     client.send(TMUX_MOUSE_COPY);
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     let status = loop {
         client.drain();
         let status = client.parser.screen().rows(0, 80).last().unwrap();
@@ -6125,7 +6124,7 @@ fn tmux_clipboard_respects_private_editor_modes() {
         client.send(TMUX_MOUSE_COPY);
         client.expect_status("Copied internally");
         client.send(b"\x1b[1;5F\rlocal:\x16");
-        client.expect_body("local:c界def", TIMEOUT);
+        client.expect_body("local:c界def", support::timeout());
         assert_has_osc52(&mut client, false);
         client.send(b"\x02d");
         assert!(client.wait().success());
@@ -6158,7 +6157,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     }
     /// Wait for the interactive shell to finish restoring its own line-editing mode.
     fn restored(pane: &File, original: &Termios) {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             let actual = cooked(pane);
             if actual == *original {
@@ -6234,7 +6233,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     process.send(b"\x1b[<0;1;3M\x1b[<32;2;3M\x1b[<0;3;3m\x03\x1b[1;5F\r\x16\x13");
     process.expect("Saved");
     let expected = b"Xfirst\nsecond\nXfirst\nsecondI-external\n\x11TAIL\nXf";
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     while std::fs::read(&path).unwrap() != expected {
         process.drain();
         assert!(
@@ -6249,7 +6248,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     select_action(&mut process, "Settings", 2);
     process.expect("Mouse capture: paused");
     process.send(b"\x1b");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     while process
         .parser
         .screen()
@@ -6261,7 +6260,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
         thread::sleep(Duration::from_millis(5));
     }
     process.send(b"\x16");
-    process.expect_body("XfXf", TIMEOUT);
+    process.expect_body("XfXf", support::timeout());
     process.send(b"\x1a\x13");
     process.expect("Saved");
     process.send(b"\x1bOP");
@@ -6274,7 +6273,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     process.send(b"fg; editor_status=$?; PS1='EDE_TEST_''EXIT> '\n");
     process.expect("Cmd aliases require");
     process.send(b"\x1b");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     while process
         .parser
         .screen()
@@ -6329,10 +6328,10 @@ fn identical_replacement_moves_caret_without_history_entry() {
     process.expect_status("Saved");
     assert_eq!(std::fs::read(&path).unwrap(), b"ab");
     process.send(b"\x1a\x1a");
-    process.expect_body("a", TIMEOUT);
+    process.expect_body("a", support::timeout());
     process.expect_status("Ln 1, Col 2");
     process.send(b"\x19");
-    process.expect_body("ab", TIMEOUT);
+    process.expect_body("ab", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -6373,7 +6372,7 @@ fn enhanced_shift_tab_moves_dialog_focus() {
     process.send(b"\x1b[14~");
     process.expect("Save As (new path)");
     process.send(b"\x1b[9;2u\x1b[9;2u\rx");
-    process.expect_body("xoriginal", TIMEOUT);
+    process.expect_body("xoriginal", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
     process.send(b"\x11");
@@ -6413,7 +6412,7 @@ fn run_action(process: &mut PtyChild, category: &str, row: usize) {
 
 /// Wait for one cell's background color as asynchronous work settles.
 fn background_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Color) {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     loop {
         process.drain();
         if process
@@ -6437,7 +6436,7 @@ fn background_color(process: &mut PtyChild, line: u16, column: u16, color: vt100
 
 /// Assert terminal-visible attributes, including repaint as asynchronous work settles.
 fn syntax_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Color) {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = support::deadline();
     loop {
         process.drain();
         if process
@@ -6501,7 +6500,7 @@ fn new_syntax_formats_are_detected_and_selectable() {
         );
         process.expect_body(
             source.lines().next().unwrap().split('\t').next().unwrap(),
-            TIMEOUT,
+            support::timeout(),
         );
         run_action(&mut process, "Tabs", 2);
         let auto = format!("Language: {language} (Auto)");
@@ -6548,7 +6547,7 @@ fn header_association_selects_cpp() {
         Some(directory.path()),
         None,
     );
-    process.expect_body("class Widget {};", TIMEOUT);
+    process.expect_body("class Widget {};", support::timeout());
     run_action(&mut process, "Tabs", 2);
     process.expect("Language: C++ (Auto)");
     process.send(b"\x1b");
@@ -6590,7 +6589,7 @@ fn safe_config_uses_bundled_theme_and_queries() {
         Some(&root),
         None,
     );
-    process.expect_body("fn example()", TIMEOUT);
+    process.expect_body("fn example()", support::timeout());
     process.expect_status("Safe config");
     syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     syntax_color(&mut process, 2, 22, vt100::Color::Idx(11));
@@ -6608,7 +6607,7 @@ fn safe_config_uses_bundled_theme_and_queries() {
     syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     syntax_color(&mut process, 2, 22, vt100::Color::Idx(11));
     process.send(b"X");
-    process.expect_body("Xfn example()", TIMEOUT);
+    process.expect_body("Xfn example()", support::timeout());
     process.send(b"\x11");
     process.expect("Save your changes before continuing?");
     process.send(b"\x1b[Z\r"); // Discard only via the visible confirmation.
@@ -6770,8 +6769,8 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
     let mut process =
         PtyChild::editor_with_options(Some("xterm-256color"), &paths, None, None, Some(256));
     for index in 0..64 {
-        process.expect_body(&format!("# Heading {index:02}"), TIMEOUT);
-        let deadline = Instant::now() + TIMEOUT;
+        process.expect_body(&format!("# Heading {index:02}"), support::timeout());
+        let deadline = support::deadline();
         loop {
             process.drain();
             if process.parser.screen().cell(2, 2).unwrap().fgcolor() == vt100::Color::Idx(13) {
@@ -6925,7 +6924,10 @@ fn large_highlighting_and_search_overlap() {
     for count in 1..=8 {
         let event = Instant::now();
         process.send(b" ");
-        process.expect_body(&format!("{}fn LEADING_TOKEN", " ".repeat(count)), TIMEOUT);
+        process.expect_body(
+            &format!("{}fn LEADING_TOKEN", " ".repeat(count)),
+            support::timeout(),
+        );
         max_input = max_input.max(event.elapsed());
     }
     process.click_label("[×]", 1);
@@ -6990,7 +6992,7 @@ fn picker_double_click_keeps_scrolled_rows_stationary() {
     process.send(b"\x1b[B".repeat(20).as_slice());
     process.expect("entry-20.txt");
     process.click_label("entry-10.txt", 2);
-    process.expect_body("unique document bytes 10", TIMEOUT);
+    process.expect_body("unique document bytes 10", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -7071,7 +7073,7 @@ fn move_tabs_compact_cancel_and_undo() {
     editor.expect_absent("New session");
     editor.new_scratch();
     editor.send(b"carry");
-    editor.expect_body("carry", TIMEOUT);
+    editor.expect_body("carry", support::timeout());
     editor.click_label("[Tabs]", 1);
     editor.expect("[Select All]");
     editor.send(b" ");
@@ -7090,7 +7092,7 @@ fn move_tabs_compact_cancel_and_undo() {
     editor.click_label("default", 2);
     editor.expect_status("No open tabs");
     editor.choose_session("default");
-    editor.expect_body("carry", TIMEOUT);
+    editor.expect_body("carry", support::timeout());
     editor.send(b"\x1a");
     editor.expect_absent("carry");
     editor.send(b"\x11");
@@ -7115,12 +7117,12 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     };
     let mut editor =
         PtyChild::editor_with_state(Some("xterm-256color"), [&file, &other], Some(&profile));
-    editor.expect_body("base", TIMEOUT);
+    editor.expect_body("base", support::timeout());
     editor.expect_status("Ready");
     let mut peer = launch();
     peer.expect_status("No open tabs");
     peer.choose_session("Session 1");
-    peer.expect_body("base", TIMEOUT);
+    peer.expect_body("base", support::timeout());
     peer.expect_status("Ready");
     peer.expect_absent("…");
     peer.expect_absent("↓");
@@ -7131,12 +7133,12 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     peer.choose_session("default");
     peer.expect_status("No open tabs");
     editor.send(b"\x1b[200~local \x1b[201~");
-    editor.expect_body("local base", TIMEOUT);
+    editor.expect_body("local base", support::timeout());
     editor.send(b"\x0e");
     editor.expect_active_tab("Untitled 1");
     editor.expect_status("Ready");
     editor.send(b"scratch contents");
-    editor.expect_body("scratch contents", TIMEOUT);
+    editor.expect_body("scratch contents", support::timeout());
     editor.click_label("[Tabs]", 1);
     editor.click_label("[Select All]", 1);
     editor.expect(" 3 of ");
@@ -7144,23 +7146,23 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     editor.expect(" 2 of ");
     editor.click_label("[Move to another Session]", 1);
     editor.click_label("[Move Here]", 1);
-    editor.expect_body("stays here", TIMEOUT);
+    editor.expect_body("stays here", support::timeout());
     editor.expect_absent("notes.txt");
     peer.expect("notes.txt");
     // An empty peer shows the first arriving row without a tab switch.
-    peer.expect_body("base", TIMEOUT);
+    peer.expect_body("base", support::timeout());
     peer.expect_status("Col 2");
     peer.expect_absent("local base");
     peer.send(b"\x1b[19~");
-    peer.expect_body("scratch contents", TIMEOUT);
+    peer.expect_body("scratch contents", support::timeout());
     editor.choose_session("default");
-    editor.expect_body("local base", TIMEOUT);
+    editor.expect_body("local base", support::timeout());
     assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfbase\r\n");
     editor.send(b"\x1a");
-    editor.expect_body("base", TIMEOUT);
+    editor.expect_body("base", support::timeout());
     editor.expect_absent("local base");
     editor.send(b"saved ");
-    editor.expect_body("saved base", TIMEOUT);
+    editor.expect_body("saved base", support::timeout());
     editor.send(b"\x13");
     editor.expect_status("Saved");
     assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbfsaved base\r\n");
@@ -7174,11 +7176,11 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     reopened.expect_absent("…");
     reopened.expect_absent("↓");
     reopened.click_label("notes.txt", 1);
-    reopened.expect_body("saved base", TIMEOUT);
+    reopened.expect_body("saved base", support::timeout());
     reopened.send(b"\x1b[19~");
-    reopened.expect_body("scratch contents", TIMEOUT);
+    reopened.expect_body("scratch contents", support::timeout());
     reopened.choose_session("Session 1");
-    reopened.expect_body("stays here", TIMEOUT);
+    reopened.expect_body("stays here", support::timeout());
     reopened.expect_absent("notes.txt");
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
@@ -7193,14 +7195,14 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     std::fs::write(&file, b"original").unwrap();
     let launch = || PtyChild::editor_with_state(Some("xterm-256color"), [&file], Some(&profile));
     let mut first = launch();
-    first.expect_body("original", TIMEOUT);
+    first.expect_body("original", support::timeout());
     let mut editor = launch();
-    editor.expect_body("original", TIMEOUT);
+    editor.expect_body("original", support::timeout());
     editor.expect_status("Ready");
     editor.send(&[0x0e; 4]);
     editor.expect_active_tab("Untitled 4");
     editor.send(b"keep this");
-    editor.expect_body("keep this", TIMEOUT);
+    editor.expect_body("keep this", support::timeout());
     editor.resize(40, 8);
     editor.click_label("[Tabs]", 1);
     editor.expect(" 0 of ");
@@ -7242,7 +7244,7 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.click_label("[Back]", 1);
     editor.expect(" 5 of ");
     editor.send(b"\x1b");
-    editor.expect_body("keep this", TIMEOUT);
+    editor.expect_body("keep this", support::timeout());
     for window in [&mut editor, &mut first] {
         window.send(b"\x11");
         assert!(window.wait().success());
@@ -7265,12 +7267,12 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &files);
     editor.expect_status("Ready");
     editor.send(b"\x1b[19~"); // F8: next tab.
-    editor.expect_body("two.txt", TIMEOUT);
+    editor.expect_body("two.txt", support::timeout());
     // Startup loads continue after "Ready", and a loading tab shows a
     // read-only preview that ignores typing. The caret appears once it loads.
     editor.expect_visible_cursor((2, 0));
     editor.send(b"edited ");
-    editor.expect_body("edited two.txt", TIMEOUT);
+    editor.expect_body("edited two.txt", support::timeout());
     editor.click_label("[Tabs]", 1);
     editor.click_label("[Select All]", 1);
     editor.expect(" 3 of 3 marked");
@@ -7308,7 +7310,7 @@ fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
         })
         .collect();
     let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &files);
-    editor.expect_body("one.txt body", TIMEOUT);
+    editor.expect_body("one.txt body", support::timeout());
     editor.expect_status("Ready");
     // The other startup loads can still change the header after "Ready".
     editor.expect_absent("↓");
@@ -7323,7 +7325,7 @@ fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
     editor.expect_absent("Tabs — Enter to switch");
     editor.expect_absent("three.txt");
     // No further input: the active document must be drawn with its caret.
-    editor.expect_body("one.txt body", TIMEOUT);
+    editor.expect_body("one.txt body", support::timeout());
     editor.expect_status("Ln 1, Col 1");
     editor.send(b"\x11");
     assert!(editor.wait().success());
@@ -7336,10 +7338,10 @@ fn move_tabs_quit_guards_only_parked_file() {
     let file = directory.path().join("parked.txt");
     std::fs::write(&file, b"original").unwrap();
     let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), [&file]);
-    editor.expect_body("original", TIMEOUT);
+    editor.expect_body("original", support::timeout());
     editor.expect_status("Ready");
     editor.send(b"unsaved ");
-    editor.expect_body("unsaved original", TIMEOUT);
+    editor.expect_body("unsaved original", support::timeout());
     editor.click_label("[Tabs]", 1);
     editor.click_label("[Move to another Session]", 1);
     editor.expect("[Move Here]");
@@ -7405,7 +7407,7 @@ fn move_tabs_stale_double_click_cannot_transfer() {
 fn move_tabs_requires_completed_stdin() {
     let (mut editor, mut producer) = piped_editor_with_options(&["--safe-config", "--"], None);
     producer.write_all(b"stdin body").unwrap();
-    editor.expect_body("stdin body", TIMEOUT);
+    editor.expect_body("stdin body", support::timeout());
     editor.click_label("[Tabs]", 1);
     editor.click_label("[Move to another Session]", 1);
     editor.click_label("[Move Here]", 1);
@@ -7421,7 +7423,7 @@ fn move_tabs_requires_completed_stdin() {
     editor.click_label("[Move Here]", 1);
     editor.expect_status("No open tabs");
     editor.choose_session("default");
-    editor.expect_body("stdin body", TIMEOUT);
+    editor.expect_body("stdin body", support::timeout());
     editor.send(b"\x11");
     assert!(editor.wait().success());
 }
@@ -7435,11 +7437,11 @@ fn move_tabs_private_comparison_rejected() {
     let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), [&file]);
     editor.expect_status("Ready");
     editor.send(b"private ");
-    editor.expect_body("private base", TIMEOUT);
+    editor.expect_body("private base", support::timeout());
     std::fs::write(&file, b"published").unwrap();
     editor.send(b"\x13");
     editor.click_label("[Open Saved Version]", 1);
-    editor.expect_body("published", TIMEOUT);
+    editor.expect_body("published", support::timeout());
     editor.expect_status("Ready");
     editor.click_label("[Tabs]", 1);
     editor.click_label("[Move to another Session]", 1);
@@ -7450,7 +7452,7 @@ fn move_tabs_private_comparison_rejected() {
     editor.send(b"\x1b");
     editor.expect_absent(" marked ");
     editor.send(b"\x1b[18~");
-    editor.expect_body("private base", TIMEOUT);
+    editor.expect_body("private base", support::timeout());
     editor.send(b"\x11");
     editor.expect_quit_confirmation("test.txt");
     editor.click_label("[Discard]", 1);
@@ -7480,7 +7482,7 @@ fn close_session_compact_save_individually_moves_peer() {
     editor.expect_absent("New session");
     editor.new_scratch();
     editor.send(b"draft");
-    editor.expect_body("draft", TIMEOUT);
+    editor.expect_body("draft", support::timeout());
     let mut peer = launch();
     peer.expect_status("No open tabs");
     peer.choose_session("Work");

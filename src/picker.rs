@@ -667,11 +667,11 @@ mod tests {
         let picker = Picker::with_reader(move |request, cancel| {
             started.send(request.generation).unwrap();
             if request.generation == 1 {
-                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                gate.recv_timeout(crate::test_support::timeout()).unwrap();
                 assert!(cancel.is_cancelled());
             }
             if request.generation == 3 {
-                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                gate.recv_timeout(crate::test_support::timeout()).unwrap();
             }
             let Operation::Activate(path, _) = &request.operation else {
                 unreachable!()
@@ -684,15 +684,25 @@ mod tests {
             operation: Operation::Activate(format!("request-{generation}").into(), Mode::Open),
         };
         picker.request(request(1));
-        assert_eq!(reached.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap(),
+            1
+        );
         picker.request(request(2));
         picker.cancel();
         picker.request(request(3));
         release.send(()).unwrap();
-        assert_eq!(reached.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
+        assert_eq!(
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap(),
+            3
+        );
         assert!(picker.poll().is_none(), "revoked request published a reply");
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             if let Some(reply) = picker.poll() {
                 assert_eq!(reply.generation, 3);

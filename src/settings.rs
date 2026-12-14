@@ -91,7 +91,7 @@ mod tests {
     /// Applied settings retire work dispatched before disable, even after re-enable.
     #[test]
     fn clipboard_opt_in_is_revocable_across_applied_revisions() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::AppState::new();
@@ -107,7 +107,7 @@ mod tests {
             .unwrap();
             let generation = app.settings_generation;
             app.settings.reload();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             while app.settings_generation == generation {
                 app.poll_settings(None);
                 assert!(
