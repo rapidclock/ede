@@ -13,10 +13,6 @@ bundled languages described in
 [Stage 07](../features/001_initial_mvp/07_syntax_highlighting.md). Keep the
 existing worker limits, failure handling, and theme behavior.
 
-Viewing binary files is a separate proposal recorded under
-[Binary viewing](#binary-viewing-proposal). It is not in scope until the user
-approves a direction.
-
 ## Acceptance criteria
 
 - A1. Auto detects these extensions regardless of ASCII case. Users can choose
@@ -90,51 +86,6 @@ for Java and Go. They are accepted for this release.
 - Go: interface method elements color as properties. Explicitly instantiated
   generic calls such as `Map[int, string](nil)` color the function as a type.
 
-## Binary viewing (proposal)
-
-Status: open for discussion. Nothing below is approved.
-
-Today, opening a file containing NUL bytes fails with "Cannot open binary
-file", and invalid UTF-8 reports an unsupported encoding.
-
-Recommended direction:
-
-- Offer **Open as Hex** and **Open as Strings** when an open fails as binary
-  or non-UTF-8, and from the file picker for any file.
-- Generate both views natively in Rust instead of running `xxd` or `strings`.
-  `xxd` ships with Vim and `strings` with binutils, and neither is guaranteed on
-  macOS without developer tools or on minimal Linux images.
-- Hex uses the `xxd` layout: an eight-digit hex offset, sixteen bytes per row
-  in two-byte groups, and an ASCII gutter with `.` for non-printable bytes.
-- Strings follows `strings -t x -n 4`: printable ASCII runs of at least four
-  bytes, each prefixed with its hex offset.
-- Both views are read-only derived documents. Saving writes the derived text
-  only through **Save As** to a new path; it never writes back to the source.
-- Both views are generated through the existing streaming ingestion path,
-  inheriting its cancellation and preview behavior. A hex dump is about 4.25
-  times the source size (68 bytes per 16). Ordinary opens have no derived-text
-  cap today, so this design needs one. Reusing the 2 GiB per-source cap for
-  live captures would allow roughly a 480 MiB binary.
-- A bundled `hexdump` pseudo-language can color offsets, byte groups, and the
-  ASCII gutter.
-- Tab Details and the status bar name the view mode. Sessions restore the mode
-  with the tab.
-
-Open questions:
-
-1. Release: this adds menus, a picker option, a new document kind, and session
-   state. That exceeds a patch. Ship it as a separate improvement at `0.3.0`,
-   or keep it in `0.2.1`?
-2. Trigger: offer a prompt on failure, add explicit picker options, add a
-   command-line flag such as `ede --hex FILE`, or some combination?
-3. Strings: ASCII only, or also UTF-8 and UTF-16LE runs, like `strings -e l`?
-   What is the default minimum length?
-4. Size: is a 2 GiB derived-text cap acceptable, or should hex view
-   render rows on demand from the file? On-demand rendering has no size limit
-   but needs separate Find support.
-5. Editing: is a read-only view sufficient, or is byte editing in hex view a
-   later goal?
-
 ## Validation record
 
 Environment: Linux x86_64 container, Rust 1.100.0, debug builds. macOS and
@@ -170,16 +121,14 @@ release builds were not run for this change.
   the earlier `cpp.scm` failed the new three-scope and destructor assertions.
 - Independent review read `REVIEW.md` and found no high-severity issues. It
   reported README overstatement for Java, shallow C++ qualified names and
-  destructors, a weak `NULL` assertion, doc-comment wording, and an inaccurate
-  cap claim in the proposal. All are fixed above. Its re-review found only
-  that destructors stopped at two scopes; a three-scope pattern and test now
-  cover them. It recorded the upstream gaps
-  listed under Known limitations.
+  destructors, a weak `NULL` assertion, and doc-comment wording. All are
+  fixed above. Its re-review found only that destructors stopped at two
+  scopes; a three-scope pattern and test now cover them. It recorded the
+  upstream gaps listed under Known limitations.
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test --workspace -- --test-threads=4` passed. Ignored stress and
   desktop-clipboard tests stayed disabled, as in the normal suite.
 - Version: `0.2.1-dev.1` in the manifest and lockfile. Finalizing to `0.2.1`
   awaits explicit approval.
 
-Status: highlighting is complete pending human review. The binary-viewing
-proposal needs a direction from the user before any work begins.
+Status: complete pending human review and version finalization.
