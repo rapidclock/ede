@@ -4,7 +4,7 @@
 branch, standing in for `enhance/c-cpp-java-go-highlighting`), based on `main`
 at `66f2158`.
 **Release** — The user requested patch release `0.2.1` from `0.2.0`.
-Development builds use `0.2.1-dev.N` until final approval.
+Development builds used `0.2.1-dev.1`; finalized at `0.2.1` after approval.
 
 ## Current behavior and scope
 
@@ -224,7 +224,7 @@ runs Linux and macOS, including release-mode highlighting tests on Linux.
   `clipboard_settings_validate_save_and_reload` did not reproduce in 25
   isolated Linux runs. The owner reproduced it on the unchanged `main` base.
   It involves no syntax highlighting and is tracked separately.
-- Version: `0.2.1-dev.1` in the manifest and lockfile. Finalizing to `0.2.1`
-  awaits explicit approval.
+- Version: the user approved finalizing. `main` was still at `0.2.0`
+  (`66f2158`). The manifest and lockfile both report `0.2.1`.
 
-Status: complete pending human review and version finalization.
+Status: complete. Version finalized at `0.2.1`; awaiting merge.
