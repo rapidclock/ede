@@ -53,6 +53,24 @@ pub(super) struct LiveTab {
 }
 
 impl LiveTab {
+    /// A source that has published nothing yet.
+    pub(super) fn new(
+        reader: stream::Reader,
+        poll: Option<Box<super::polling::RemotePoll>>,
+    ) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            reader,
+            snapshot: None,
+            adoption: None,
+            draw_after: now,
+            protected_path: None,
+            syntax_due: now,
+            parked_checkpoints: Checkpoints::default(),
+            poll,
+        }
+    }
+
     /// Map a parked caret against the latest committed stream extent.
     pub(super) fn parked_cursor(&mut self, caret: u64) -> Option<(u64, u64)> {
         Text::new(self.snapshot.as_ref()?, &Cancellation::default())
@@ -181,7 +199,7 @@ impl Coordinator {
         let path = match &source {
             Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
-            Source::Check(_) => return Err(Error::InvalidRange),
+            Source::Check(_) | Source::Cached(_) => return Err(Error::InvalidRange),
         };
         let remote = match &source {
             Source::Remote(request) => Some((request.url.clone(), request.env_proxy)),
@@ -193,10 +211,7 @@ impl Coordinator {
         };
         let id = self.admit_tab(path.clone())?;
         let kind = if let Some((url, _)) = &remote {
-            super::shared::NewMembership::Stream(
-                crate::recovery::catalog::StreamSource::Remote,
-                url.label(),
-            )
+            super::shared::NewMembership::Remote(url.label(), url.to_string())
         } else if let Some(path) = path.as_ref() {
             super::shared::NewMembership::Stream(
                 crate::recovery::catalog::StreamSource::Follow,
@@ -252,16 +267,7 @@ impl Coordinator {
         });
         state.screen.message = "Opening read-only stream".into();
         state.describe_stream();
-        state.live = Some(LiveTab {
-            reader,
-            snapshot: None,
-            adoption: None,
-            draw_after: std::time::Instant::now(),
-            protected_path: None,
-            syntax_due: std::time::Instant::now(),
-            parked_checkpoints: Checkpoints::default(),
-            poll,
-        });
+        state.live = Some(LiveTab::new(reader, poll));
         self.publish_poll(id);
         if focus {
             self.switch_tab(id)?;
@@ -355,9 +361,11 @@ impl Coordinator {
             }
             let mut adoption = false;
             let mut first_download_ended = false;
+            let mut downloaded = false;
             if let Some(phase) = update.phase {
                 let state = self.state_mut(id).expect("source is still open");
                 first_download_ended = matches!(phase, Phase::Downloaded | Phase::Failed(_));
+                downloaded = matches!(phase, Phase::Downloaded);
                 let status = state.screen.stream.as_mut().unwrap();
                 status.detail = None;
                 match phase {
@@ -408,7 +416,13 @@ impl Coordinator {
                     .and_then(|state| state.live.as_mut())
                     .and_then(|live| live.poll.as_mut())
             {
+                // A restored tab's copy is already cached; only a complete
+                // download replaces it.
+                let save = downloaded && !poll.is_restored();
                 poll.first_download_ended(update.digest);
+                if save {
+                    self.save_remote_cache(id);
+                }
                 self.publish_poll(id);
             }
             if adoption {

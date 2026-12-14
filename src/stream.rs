@@ -37,6 +37,10 @@ pub(crate) enum Source {
     /// partial download never replaces the text shown; a failure reports
     /// [`Phase::CheckFailed`] and never removes the tab.
     Check(Box<crate::remote::Request>),
+    /// A restored remote tab's cached body in the recovery store. Read once,
+    /// published whole like a check, and ending in [`Phase::Downloaded`]. It
+    /// takes no live slot: it is a local file read that finishes on its own.
+    Cached(PathBuf),
 }
 
 #[derive(Default)]
@@ -111,12 +115,16 @@ impl Reader {
         captures: CaptureFactory,
         slots: &Arc<AtomicUsize>,
     ) -> Result<Self, Error> {
-        slots
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used < 4).then_some(used + 1)
-            })
-            .map_err(|_| Error::ResourceLimit("four live input sources"))?;
-        let slot = Slot(slots.clone());
+        let slot = if matches!(source, Source::Cached(_)) {
+            None
+        } else {
+            slots
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    (used < 4).then_some(used + 1)
+                })
+                .map_err(|_| Error::ResourceLimit("four live input sources"))?;
+            Some(Slot(slots.clone()))
+        };
         let check = matches!(source, Source::Check(_));
         let cancel = Cancellation::default();
         let source_cancel = cancel.clone();
@@ -294,8 +302,11 @@ fn capture(
     cancel: &Cancellation,
     latest: &Mutex<Update>,
 ) -> Result<Option<Capture>, Error> {
+    // Checks and cached bodies publish their text only once it is complete.
+    let whole = matches!(source, Source::Check(_) | Source::Cached(_));
     let check = matches!(source, Source::Check(_));
     let mut source = match source {
+        Source::Cached(path) => Input::Remote(Box::new(File::open(path)?)),
         Source::Stdin(stdin) => Input::Pipe(Pipe::start(stdin, cancel)?),
         Source::Follow(path) => Input::Follower(Box::new(follow::Follower::open(path)?)),
         Source::Remote(request) | Source::Check(request) => {
@@ -319,7 +330,7 @@ fn capture(
     };
     let mut data = factory.open()?;
     // A check publishes nothing until its body is complete.
-    if !check {
+    if !whole {
         update(latest, |out| {
             out.phase = Some(Phase::Reading(None));
             if let Input::Follower(follower) = &source {
@@ -426,7 +437,7 @@ fn capture(
                         last = Some(bytes[retained - 1]);
                     }
                     digest.write(&bytes[..retained]);
-                    if !check {
+                    if !whole {
                         let snapshot = data.snapshot()?;
                         update(latest, |out| out.snapshot = Some(snapshot));
                     }
@@ -460,7 +471,7 @@ fn capture(
     })();
     match result {
         Ok(()) if matches!(source, Input::Remote(_)) => {
-            let snapshot = if check { Some(data.snapshot()?) } else { None };
+            let snapshot = if whole { Some(data.snapshot()?) } else { None };
             update(latest, |out| {
                 if snapshot.is_some() {
                     out.snapshot = snapshot;

@@ -1,7 +1,8 @@
 //! Bounded framing for the session catalog. All fields use little-endian encoding.
 
 use super::{
-    Binding, NamedVersion, Receipt, Record, SavedView, Session, StreamSource, Tab, TabKind,
+    Binding, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails, RemoteRow, SavedView,
+    Session, StreamSource, Tab, TabKind,
 };
 use crate::document::{Format, Newline};
 use crate::recovery::{Id, View, invalid, private_open};
@@ -129,8 +130,34 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
                 }
                 TabKind::Stream {
                     owner,
+                    label,
+                    remote: Some(remote),
+                    ..
+                } => {
+                    // Introduced in 0.2.5; 0.2.4 remote rows use kind 3.
+                    bytes.byte(4);
+                    bytes.id(owner);
+                    bytes.string(label)?;
+                    let RemoteRow { url, cache } = *remote;
+                    bytes.string(url)?;
+                    bytes.optional(cache, |bytes, cache| {
+                        bytes.id(cache.creator);
+                        bytes.id(cache.object);
+                        bytes.word(cache.len);
+                        let details = cache.details;
+                        bytes.word(details.saved);
+                        bytes.string(details.final_url)?;
+                        for text in [details.content_type, details.etag, details.last_modified] {
+                            bytes.optional(text, Encoder::string)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                TabKind::Stream {
+                    owner,
                     source,
                     label,
+                    remote: None,
                 } => {
                     bytes.byte(3);
                     bytes.id(owner);
@@ -203,6 +230,29 @@ fn decode(mut data: &[u8]) -> io::Result<Record> {
                         _ => return Err(invalid("Unknown session stream source")),
                     },
                     label: data.string()?,
+                    remote: None,
+                },
+                4 => TabKind::Stream {
+                    owner: data.id()?,
+                    source: StreamSource::Remote,
+                    label: data.string()?,
+                    remote: Some(Box::new(RemoteRow {
+                        url: data.string()?,
+                        cache: data.optional(|data| {
+                            Ok(RemoteCache {
+                                creator: data.id()?,
+                                object: data.id()?,
+                                len: data.word()?,
+                                details: RemoteDetails {
+                                    saved: data.word()?,
+                                    final_url: data.string()?,
+                                    content_type: data.optional(Decoder::string)?,
+                                    etag: data.optional(Decoder::string)?,
+                                    last_modified: data.optional(Decoder::string)?,
+                                },
+                            })
+                        })?,
+                    })),
                 },
                 _ => return Err(invalid("Unknown session tab kind")),
             };
@@ -416,5 +466,77 @@ impl Decoder for &[u8] {
             .ok_or_else(|| invalid("Truncated session metadata field"))?;
         *self = remaining;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(kind: TabKind) -> (Vec<u8>, TabKind) {
+        let tab = Tab {
+            id: Id(1),
+            session: Id(2),
+            order: 3,
+            membership: 4,
+            kind,
+            view: None,
+        };
+        let mut output = Vec::new();
+        write_record(&mut output, Record::Tab(tab)).unwrap();
+        let Record::Tab(decoded) = decode(&output[4..]).unwrap() else {
+            panic!("a tab record");
+        };
+        (output, decoded.kind)
+    }
+
+    /// Remote rows with a URL and cache use kind 4 and survive a round
+    /// trip; 0.2.4 remote rows keep kind 3 and decode without one.
+    #[test]
+    fn remote_rows_round_trip_and_0_2_4_rows_still_decode() {
+        let cached = TabKind::Stream {
+            owner: Id(9),
+            source: StreamSource::Remote,
+            label: "feed.txt".into(),
+            remote: Some(Box::new(RemoteRow {
+                url: "https://example.com/feed.txt".into(),
+                cache: Some(RemoteCache {
+                    creator: Id(9),
+                    object: Id(10),
+                    len: 19,
+                    details: RemoteDetails {
+                        saved: 1_765_000_000,
+                        final_url: "https://cdn.example.com/feed.txt".into(),
+                        content_type: Some("text/plain".into()),
+                        etag: Some("\"1\"".into()),
+                        last_modified: None,
+                    },
+                }),
+            })),
+        };
+        let (bytes, decoded) = round_trip(cached.clone());
+        assert_eq!(bytes[4 + 1 + 16 + 16 + 8 + 8], 4, "kind 4");
+        assert_eq!(decoded, cached);
+
+        let uncached = TabKind::Stream {
+            owner: Id(9),
+            source: StreamSource::Remote,
+            label: "feed.txt".into(),
+            remote: Some(Box::new(RemoteRow {
+                url: "https://example.com/feed.txt".into(),
+                cache: None,
+            })),
+        };
+        assert_eq!(round_trip(uncached.clone()).1, uncached);
+
+        let legacy = TabKind::Stream {
+            owner: Id(9),
+            source: StreamSource::Remote,
+            label: "feed.txt".into(),
+            remote: None,
+        };
+        let (bytes, decoded) = round_trip(legacy.clone());
+        assert_eq!(bytes[4 + 1 + 16 + 16 + 8 + 8], 3, "0.2.4 layout");
+        assert_eq!(decoded, legacy);
     }
 }

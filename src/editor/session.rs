@@ -1562,6 +1562,8 @@ impl Coordinator {
                         .state(tab.id)
                         .and_then(|state| state.screen.stream.as_ref())
                         .is_some_and(|status| !status.stopped || status.retained > 0)
+                    // Quit keeps a remote tab whose body is cached: it comes back.
+                    && !(after == After::Quit && self.remote_cache_saved(tab.id))
             })
             .collect();
         if !streams.is_empty() && !matches!(after, After::QuitTab(_)) {

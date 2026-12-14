@@ -108,13 +108,20 @@ pub(crate) fn transact_protected_tab(
     registry.published_tab(request)
 }
 
-/// Retire stale visible streams only after rechecking their lease under publication authority.
+/// Retire stale visible streams only after rechecking their lease under
+/// publication authority. A remote row with a cached body is adopted by this
+/// window instead, which then restores it from the cache.
 pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<()> {
     for _ in 0..crate::TAB_LIMIT {
-        let Some((tab, owner)) = registry.dead_stream(session)? else {
+        let Some(dead) = registry.dead_stream(session)? else {
             break;
         };
-        match transact(registry, Change::Tab(TabChange::Reap(tab, owner))) {
+        let change = if dead.restorable {
+            TabChange::Adopt(dead.at, dead.owner)
+        } else {
+            TabChange::Reap(dead.at, dead.owner)
+        };
+        match transact(registry, Change::Tab(change)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             result => {
                 result?;

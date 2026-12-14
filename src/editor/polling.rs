@@ -22,11 +22,18 @@
 //! setting is a master switch: turning it off turns Poll off in every tab,
 //! turning it on changes no open tab, and new tabs start with Poll on only
 //! while it is on.
+//!
+//! After every complete download and every changed check, the text shown is
+//! saved as the tab's cached body (see `shared::remote_cache`). A tab
+//! restored after a restart shows that copy with Poll off until Refresh or
+//! Poll is used.
 
+use super::shared::remote_cache::CacheSave;
 use super::*;
-use crate::remote::{Fetched, Policy, Validators};
+use crate::recovery::catalog::{RemoteDetails, RemoteRow};
+use crate::remote::{Fetched, Policy, Status, Url, Validators};
 use crate::stream::{self, Phase, Source};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Remote settings the coordinator applies to every remote tab.
 #[derive(Clone, Debug)]
@@ -88,6 +95,8 @@ pub(crate) struct PollStatus {
     /// `YYYY-MM-DD HH:MM` the cached copy shown was saved, for a tab
     /// restored after a restart that has not been refreshed yet.
     pub cached: Option<String>,
+    /// Why the last attempt to save the cached body failed, if it did.
+    pub cache_error: Option<String>,
 }
 
 impl PollStatus {
@@ -114,6 +123,12 @@ impl PollStatus {
         }
         if let Some(saved) = &self.cached {
             text.push_str(&format!("\nShowing the cached copy saved {saved}"));
+        }
+        if let Some(error) = &self.cache_error {
+            text.push_str(&format!(
+                "\nCached copy not saved: {}",
+                crate::text::safe(error)
+            ));
         }
         text
     }
@@ -144,6 +159,10 @@ pub(super) struct RemotePoll {
     env_proxy: bool,
     last: Option<(String, Outcome)>,
     cached: Option<String>,
+    /// The cached body being written, and whether newer text is waiting.
+    save: Option<CacheSave>,
+    save_again: bool,
+    cache_error: Option<String>,
 }
 
 impl RemotePoll {
@@ -160,18 +179,26 @@ impl RemotePoll {
             env_proxy,
             last: None,
             cached: None,
+            save: None,
+            save_again: false,
+            cache_error: None,
         }
     }
 
     /// State for a tab restored from its cached copy, ready for Refresh.
-    pub(super) fn restored(saved: String, validators: Validators, digest: Option<u64>) -> Self {
+    ///
+    /// Like a first download, the cache read must end before any check.
+    pub(super) fn restored(saved: String, validators: Validators) -> Self {
         Self {
-            finished: Some(Instant::now()),
             validators,
-            digest,
             cached: Some(saved),
             ..Self::new(false, true)
         }
+    }
+
+    /// Whether the tab shows a cached copy from before a restart.
+    pub(super) fn is_restored(&self) -> bool {
+        self.cached.is_some()
     }
 
     /// Whether a check is running or waiting for a slot.
@@ -210,6 +237,7 @@ impl RemotePoll {
             next,
             delay: settings.delay.as_secs(),
             cached: self.cached.clone(),
+            cache_error: self.cache_error.clone(),
         }
     }
 }
@@ -301,8 +329,132 @@ impl Coordinator {
                 changed |= self.receive_check(id)?;
             }
             changed |= self.start_due_check(id, now);
+            changed |= self.receive_cache_save(id);
         }
         Ok(changed)
+    }
+
+    /// Save the text shown as tab `id`'s cached body, now or once the write
+    /// in progress ends.
+    pub(super) fn save_remote_cache(&mut self, id: TabId) {
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return;
+        };
+        if poll.save.is_some() {
+            poll.save_again = true;
+            return;
+        }
+        poll.save_again = false;
+        let Some(details) = self.cache_details(id) else {
+            return;
+        };
+        let Some(snapshot) = self
+            .state(id)
+            .and_then(|state| state.live.as_ref())
+            .and_then(|live| live.snapshot.as_ref())
+        else {
+            return;
+        };
+        let result = self.start_cache_save(id, snapshot, details);
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(save) => poll.save = save,
+            Err(error) => poll.cache_error = Some(error.to_string()),
+        }
+    }
+
+    /// Response details of the text shown, stored with its cached body.
+    fn cache_details(&self, id: TabId) -> Option<RemoteDetails> {
+        let state = self.state(id)?;
+        let remote = state.screen.stream.as_ref()?.remote.as_ref()?;
+        let fetched = remote.fetched.as_ref()?;
+        let poll = state.live.as_ref()?.poll.as_deref()?;
+        let saved = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // Long headers are not worth keeping; the next check simply sends none.
+        let short = |text: &Option<String>| text.clone().filter(|text| text.len() <= 1024);
+        Some(RemoteDetails {
+            saved,
+            final_url: fetched.final_url.to_string(),
+            content_type: short(&fetched.content_type),
+            etag: short(&poll.validators.etag),
+            last_modified: short(&poll.validators.last_modified),
+        })
+    }
+
+    /// Publish a finished cache write, then start the next one if newer
+    /// text arrived meanwhile. Returns whether anything changed.
+    fn receive_cache_save(&mut self, id: TabId) -> bool {
+        let Some(poll) = self.remote_poll_mut(id) else {
+            return false;
+        };
+        if !poll.save.as_ref().is_some_and(CacheSave::is_finished) {
+            return false;
+        }
+        let save = poll.save.take().expect("finished save");
+        let again = poll.save_again;
+        let error = self.finish_cache_save(id, save);
+        if let Some(poll) = self.remote_poll_mut(id) {
+            poll.cache_error = error;
+        }
+        if again {
+            self.save_remote_cache(id);
+        }
+        self.publish_poll(id);
+        true
+    }
+
+    /// Show remote tab `id`, adopted from a window that exited, from its
+    /// cached body: Poll is off and nothing is fetched until Refresh.
+    pub(super) fn restore_remote(&mut self, id: TabId, remote: &RemoteRow) -> Result<(), Error> {
+        let cache = remote.cache.as_ref().ok_or(Error::CorruptStorage)?;
+        let path = self.remote_cache_path(remote).ok_or(Error::Closed)?;
+        let requested = Url::parse(&remote.url).map_err(|_| Error::CorruptStorage)?;
+        let details = &cache.details;
+        let final_url = Url::parse(&details.final_url).unwrap_or_else(|_| requested.clone());
+        let validators = Validators {
+            etag: details.etag.clone(),
+            last_modified: details.last_modified.clone(),
+        };
+        let saved = crate::clock::date_minute(UNIX_EPOCH + Duration::from_secs(details.saved));
+        let reader = stream::Reader::spawn(
+            Source::Cached(path),
+            self.service.captures(),
+            &self.reader_slots,
+        )?;
+        self.view_cancel.streamed.store(true, Ordering::Release);
+        self.label_tab(id, Arc::from(requested.label()));
+        let config = self.syntax.config();
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
+        state.capability = crate::search::Capability::ReadOnly;
+        state.input.read_only.store(true, Ordering::Release);
+        state.screen.can_replace = false;
+        state.screen.loading = true;
+        state.screen.stream = Some(StreamStatus {
+            following: false,
+            phase: "Opening cached copy",
+            remote: Some(Arc::new(Status {
+                requested,
+                fetched: Some(Fetched {
+                    final_url,
+                    hops: Vec::new(),
+                    status: 200,
+                    content_type: details.content_type.clone(),
+                    validators: validators.clone(),
+                }),
+            })),
+            ..StreamStatus::default()
+        });
+        state.live = Some(super::streams::LiveTab::new(
+            reader,
+            Some(Box::new(RemotePoll::restored(saved, validators))),
+        ));
+        state.resolve_syntax(&config);
+        self.publish_poll(id);
+        Ok(())
     }
 
     /// Start the tab's check if one is due and a live slot is free.
@@ -428,6 +580,7 @@ impl Coordinator {
                     Outcome::Unchanged
                 } else {
                     self.replace_extent(id, snapshot)?;
+                    self.save_remote_cache(id);
                     Outcome::Updated
                 }
             }
@@ -889,5 +1042,151 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(server.requests().len(), 1);
+    }
+    /// A window on the shared profile at `options`, polling hourly.
+    fn shared_window(options: &crate::recovery::Options) -> Coordinator {
+        let mut local = super::super::tests::coordinator(OpenOptions::default());
+        local.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false).unwrap();
+        local.apply_remote_settings(RemoteSettings {
+            policy: policy(),
+            poll: true,
+            delay: Duration::from_secs(3600),
+        });
+        local
+    }
+
+    /// Finalized objects in the recovery store, ignoring staged writes.
+    fn objects(options: &crate::recovery::Options) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(options.root.join("objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("session-object-stage")
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// A remote tab comes back after its window exits: the cached text with
+    /// Poll off, its validators for the next check, and a cache that follows
+    /// updates and is deleted when the tab closes.
+    #[test]
+    fn remote_tabs_restore_from_their_cache_after_a_restart() {
+        let (server, version) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut first = shared_window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        first
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = first.tab.screen.tab.unwrap();
+        wait(&mut first, "the cache to be saved", |first| {
+            first.remote_cache_saved(tab)
+        });
+        assert_eq!(objects(&options).len(), 1);
+        assert!(first.tab.screen.message.contains("19 bytes"));
+        let (events, inbox) = std::sync::mpsc::sync_channel(16);
+        first.events = events;
+        first.guard(After::Quit).unwrap();
+        assert!(
+            !inbox
+                .try_iter()
+                .any(|event| matches!(event, Event::StreamGuard(..))),
+            "Quit does not warn about a remote tab that will come back"
+        );
+        drop(first);
+
+        let mut second = shared_window(&options);
+        let tab = second.tab.screen.tab.expect("the remote tab is back");
+        wait(&mut second, "the cached text", |second| {
+            status(second, tab).is_some_and(|status| status.stopped)
+        });
+        assert_eq!(text(&second, tab), "line one\nversion 1\n");
+        let poll = poll_status(&second, tab);
+        assert!(!poll.enabled, "a restored tab does not poll");
+        assert!(poll.cached.is_some());
+        assert!(
+            second
+                .tab
+                .screen
+                .message
+                .starts_with("Remote | Cached copy · saved "),
+            "{}",
+            second.tab.screen.message
+        );
+        let entry = second.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        assert_eq!(&*entry.label, "feed.txt");
+        assert_eq!(server.requests().len(), 1, "nothing is fetched on restore");
+
+        second.refresh_remote(tab);
+        wait(&mut second, "a 304", |second| {
+            last_outcome(second, tab) == Some(Outcome::Unchanged)
+        });
+        assert_eq!(
+            server.requests()[1].header("if-none-match"),
+            Some("\"1\""),
+            "the cached validators are sent"
+        );
+
+        let cached = objects(&options);
+        version.store(2, Ordering::Release);
+        second.refresh_remote(tab);
+        wait(&mut second, "an update", |second| {
+            last_outcome(second, tab) == Some(Outcome::Updated)
+        });
+        assert_eq!(text(&second, tab), "line one\nversion 2\n");
+        wait(&mut second, "the new cache to replace the old", |_| {
+            let now = objects(&options);
+            now.len() == 1 && now != cached
+        });
+
+        second.retire_shared_tab(tab).unwrap();
+        second.remove_tab(tab).unwrap();
+        assert!(objects(&options).is_empty(), "closing deletes the cache");
+    }
+
+    /// Without a cached body, a remote row is reaped like a 0.2.4 stream.
+    #[test]
+    fn remote_rows_without_a_cache_are_not_restored() {
+        let server = Server::http(vec![Route::status("/gone.txt", 404)]);
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut first = shared_window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/gone.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        // The failed open removes the tab; a crash could leave the row.
+        first
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        drop(first);
+        let second = shared_window(&options);
+        assert!(
+            second
+                .catalog_rows()
+                .iter()
+                .all(|row| !matches!(row.kind, crate::recovery::catalog::TabKind::Stream { .. })),
+            "the remote row was reaped"
+        );
+        assert!(objects(&options).is_empty());
     }
 }
