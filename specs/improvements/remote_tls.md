@@ -180,8 +180,14 @@ domains = ["dev.example.com"]
   section change does: a valid value is kept, an invalid one stays open
   with its error.
 
-## Decisions made while drafting (open to change)
+## Decisions approved as built (2026-12-14)
 
+The user approved these, and every point under [As built](#as-built),
+after implementation:
+
+- **Sidebar.** Protocols and HTTP are listed under Remote only while Remote
+  is selected, like shortcut groups; short or narrow panes use the
+  `‹ page ›` selector.
 - **Page contents.** The request lists the tree without its leaf settings.
   Protocols › HTTP holds the HTTP and HTTPS toggles; HTTP › General holds
   Open remote files. Allowed Domains and SSL keep their list pages as a
@@ -190,6 +196,9 @@ domains = ["dev.example.com"]
 - **Restored tabs.** The catalog row format does not change. A tab restored
   from its cached copy shows `Certificate: Cached copy (not checked since
   restart)` and no warning until its next open or check.
+- **Additions.** An HTTPS proxy's own connection is always verified; Tab
+  Details names every unverified host; the empty-list hint; the warning
+  wording; a `304` keeps an earlier warning; ureq pinned to `=3.6.0`.
 
 ## Acceptance criteria
 
