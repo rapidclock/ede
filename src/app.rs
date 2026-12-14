@@ -1792,7 +1792,9 @@ impl AppState {
             self.settings_save_state = save_state;
             self.dirty = true;
         }
-        if self.settings_generation != 0 && !self.startup_urls.is_empty() {
+        // Once the initial read has applied, failed, been bypassed, or was never
+        // started (safe mode), `applied` holds the settings startup URLs obey.
+        if !self.settings.starting && !self.startup_urls.is_empty() {
             self.open_startup_urls(editor);
         }
         let new_clipboard = self.settings.applied.values;
@@ -3716,6 +3718,31 @@ mod tests {
             app.input(Input::Command(Command::ToggleFollow), &layout)
                 .is_none(),
             "remote tabs have no follow toggle"
+        );
+    }
+
+    /// Startup URLs wait for the initial settings read and report refusals like
+    /// failed paths, including in safe mode where no read happens.
+    #[test]
+    fn startup_urls_wait_for_settings_and_report_refusals() {
+        let mut app = AppState::new();
+        app.startup_urls = vec!["https://example.com/a".into(), "nope://x".into()];
+        app.settings.starting = true;
+        app.poll_settings(None);
+        assert_eq!(app.startup_urls.len(), 2, "held until settings load");
+        app.settings.starting = false;
+        app.poll_settings(None);
+        assert!(app.startup_urls.is_empty());
+        let Some(Modal::Details(first)) = &app.modal else {
+            panic!("expected an open error");
+        };
+        assert!(first.contains(crate::remote::Policy::DISABLED), "{first}");
+        assert!(
+            app.open_errors
+                .front()
+                .is_some_and(|error| error.contains("unsupported scheme")),
+            "{:?}",
+            app.open_errors
         );
     }
 

@@ -274,7 +274,7 @@ fn capture(
         Source::Stdin(stdin) => Input::Pipe(Pipe::start(stdin, cancel)?),
         Source::Follow(path) => Input::Follower(Box::new(follow::Follower::open(path)?)),
         Source::Remote(request) => {
-            let (fetched, body) = crate::remote::open(&request)
+            let (fetched, body) = crate::remote::open(&request, &|| cancel.is_cancelled())
                 .map_err(|reason| Error::Io(io::Error::other(reason)))?;
             cancel.check()?;
             update(latest, |out| out.remote = Some(fetched));

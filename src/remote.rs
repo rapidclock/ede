@@ -278,12 +278,18 @@ pub(crate) fn parse_domains(field: &str) -> Result<Vec<String>, String> {
 
 /// Whether `host` equals `domain` or is a subdomain of it on a dot boundary.
 ///
-/// IP literals only ever match exactly, so `2.3.4` never allows `1.2.3.4`.
+/// Hosts that may be read as IP addresses only ever match exactly, so `2.3.4`
+/// never allows `1.2.3.4` or `01.2.3.4`. Like browsers, a host whose last
+/// label is numeric is treated as an address.
 pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
     if host == domain {
         return true;
     }
-    if host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok() {
+    let numeric_tail = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    if host.starts_with('[') || numeric_tail || host.parse::<Ipv4Addr>().is_ok() {
         return false;
     }
     host.strip_suffix(domain)
@@ -449,9 +455,13 @@ fn describe(error: ureq::Error) -> String {
 
 /// Fetch `request`, checking every redirect hop, and return the body reader.
 ///
-/// Blocks for at most the connect and response timeouts per hop. Only a
-/// `200 OK` response opens; any other final status is an error.
-pub(crate) fn open(request: &Request) -> Result<(Fetched, Body), String> {
+/// Blocks for at most the connect and response timeouts per hop, and stops
+/// between hops once `cancelled` returns true. Only a `200 OK` response
+/// opens; any other final status is an error.
+pub(crate) fn open(
+    request: &Request,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Fetched, Body), String> {
     let policy = &request.policy;
     policy.check_start(&request.url)?;
     let agent = agent(request.env_proxy);
@@ -459,6 +469,9 @@ pub(crate) fn open(request: &Request) -> Result<(Fetched, Body), String> {
     let mut hops: Vec<Hop> = Vec::new();
     let mut seen = vec![url.to_string()];
     loop {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         let response = agent
             .get(url.to_string())
             .call()

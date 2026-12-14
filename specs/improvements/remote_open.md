@@ -1,6 +1,6 @@
 # Improvement Spec — Open remote files (HTTP and HTTPS)
 
-**Status** — In progress.
+**Status** — Implemented; self-reviewed; awaiting CI.
 **Release** — Development version `0.2.4-dev.1`; final `0.2.4` once both CI
 jobs pass, as agreed with the user.
 **Branch** — `enhance/remote_open`, based on `main` at `6397938` (0.2.3).
@@ -25,7 +25,9 @@ out. At most four live sources read at once. There is no way to open a URL;
 1. **Off by default.** A new Settings section **Remote Files** (compact label
    **Remote**), between Recovery and Keyboard Shortcuts, controls the feature.
    With it off, opening a URL reports `Remote file opening is disabled
-   (Settings > Remote Files)` and does nothing else.
+   (Settings > Remote Files)` and does nothing else. Command-line URLs that
+   are refused, and fetches that fail, are reported in the same Details
+   dialog as a local path that fails to open.
 2. **Open URL…** in the File menu, after Follow File…, opens a one-line field
    (like Go To). Enter opens the URL; Esc cancels. The command is bindable as
    `open_url` and has no default shortcut.
@@ -41,9 +43,9 @@ out. At most four live sources read at once. There is no way to open a URL;
 5. **Status.** The status bar shows `Remote | Connecting`, `Remote | N bytes ·
    read-only` while downloading, then `Remote | Downloaded · N bytes ·
    read-only`, or `Remote | Incomplete download · … | reason` on failure.
-6. **Tab Details** adds the URL as entered, the final URL, each redirect hop
-   with its status, the final HTTP status, the Content-Type, and the
-   certificate state (`Verified by the system trust store` for HTTPS,
+6. **Tab Details** adds the URL as entered, each redirect hop with its status
+   and target (the last target is the final URL), the final HTTP status, the
+   Content-Type, and the certificate state (`Verified by the system trust store` for HTTPS,
    `Not encrypted (HTTP)` for HTTP).
 7. **Trust.** HTTPS certificates are verified only against the operating
    system's trust store (rustls with `rustls-platform-verifier`, `aws-lc-rs`
@@ -51,8 +53,9 @@ out. At most four live sources read at once. There is no way to open a URL;
 8. **Allowed domains.** A host may be fetched only if it equals an allowed
    domain or ends with `.` plus an allowed domain (`example.com` allows
    `api.example.com`, not `badexample.com`). An empty list allows nothing.
-   IP literals must be listed exactly. Hosts must be ASCII; internationalised
-   names must be entered in their `xn--` form.
+   IP literals, and any host whose last label is numeric, must be listed
+   exactly. Hosts must be ASCII; internationalised names must be entered in
+   their `xn--` form.
 9. **Protocols.** HTTP and HTTPS can each be turned off. Both default on.
 10. **Redirects** (curl `-L` style). Follow redirects defaults on, Max
     redirects defaults to 5 (range 1–20). Ede follows `Location` itself so
@@ -93,6 +96,10 @@ redirects_https_to_http = false
 allowed_domains = ["example.com"]
 ```
 
+The sidebar needs one row per section, so with six sections it needs a pane
+of at least 64×9; shorter or narrower panes use the one-row header, whose
+labels drop their gaps when the pane is too narrow for them (40 columns).
+
 Rows, in order: Open remote files, HTTP, HTTPS, Follow redirects, Max
 redirects, Redirects may leave allowed domains, Allow HTTPS-to-HTTP redirects,
 Allowed domains. Toggles flip on Enter or click like Copy to all tmux clients.
@@ -125,6 +132,19 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
 - Allowed domains is an inline comma-separated field, not a list page.
 - Internationalised host names are not converted to punycode; they are
   rejected with a message asking for the `xn--` form.
+- The compact label for Remote Files is **Web** so the header fits at 40
+  columns; the 64×8 pane now uses the compact header.
+
+## Limitations
+
+- A download blocked in a body read notices a closed tab only when that read
+  returns (at most 30 s). Between redirect hops, cancellation is checked
+  before each request.
+- A session catalog written by 0.2.4 while a remote tab is open uses stream
+  source code 3, which 0.2.3 and earlier reject if they read that catalog
+  before the tab closes.
+- Closing a remote tab asks to discard retained stream history, as for other
+  live tabs.
 
 ## Acceptance criteria
 
@@ -147,3 +167,20 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
 | Check | Result |
 | --- | --- |
 | Spec drafted | 2026-12-14 |
+| URL parsing, resolution, allowlist, policy (`remote::tests`, 14 tests) | Pass |
+| Fetch through redirects, loops, limits, unlisted hosts, non-200, cancellation, untrusted self-signed HTTPS (local servers) | Pass |
+| Allowlist guard mutation (drop dot boundary; skip hop domain check) | 3 tests fail as intended |
+| Remote tab read-only, `Downloaded` status, slot released, export, URL/Content-Type language detection (`editor::streams::tests`) | Pass |
+| Failed open removes the tab | Pass |
+| `[remote]` parse/validate/round-trip with comments (`settings::file::tests`) | Pass |
+| Settings rows, toggles, domains field (`settings_ui::tests`) | Pass |
+| Section geometry at 40×8, 64×8, 80×8, 64×9, 80×24 (`ui::tests`) | Pass |
+| Open URL… field, Tab Details, no follow toggle (`app::tests`) | Pass |
+| Startup URLs wait for settings and report refusals | Pass |
+| CLI URL detection and `./` escape (`lib` tests) | Pass |
+| PTY: URL argument disabled then opened as `@ main.rs`, read-only (`remote_url_argument_opens_read_only_tab`) | Pass |
+| `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass |
+| `cargo test --workspace --locked` (Linux container, `ulimit -Sn 256`) | Pass: lib 395, terminal 128 (+13 ignored), other suites green |
+| Ignored tmux tests (Linux, tmux 3.4, `--skip tmux_mouse_copy_reaches_attached_client`) | Pass |
+| Review | Self-review per REVIEW.md (a separate review agent could not be started in this session). Fixed: startup URLs never opened in safe mode; numeric-tail hosts could suffix-match; no cancellation between redirect hops. |
+| CI (ubuntu-latest, macos-latest) | Pending |

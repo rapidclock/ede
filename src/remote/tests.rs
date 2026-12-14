@@ -22,7 +22,7 @@ fn fetch(url: &str, policy: Policy) -> Result<(Fetched, String), String> {
         policy: Arc::new(policy),
         env_proxy: false,
     };
-    let (fetched, mut body) = open(&request)?;
+    let (fetched, mut body) = open(&request, &|| false)?;
     let mut text = String::new();
     body.read_to_string(&mut text).map_err(|e| e.to_string())?;
     Ok((fetched, text))
@@ -102,6 +102,11 @@ fn domains_match_themselves_and_subdomains_on_a_dot_boundary() {
     assert!(!host_matches("badexample.com", "example.com"));
     assert!(!host_matches("example.com.evil.org", "example.com"));
     assert!(!host_matches("1.2.3.4", "2.3.4"));
+    assert!(
+        !host_matches("01.2.3.4", "2.3.4"),
+        "numeric tails are addresses"
+    );
+    assert!(!host_matches("x.10", "10"));
     assert!(host_matches("127.0.0.1", "127.0.0.1"));
     assert!(host_matches("[::1]", "[::1]"));
 }
@@ -269,6 +274,17 @@ fn redirect_to_an_unlisted_host_is_refused_by_default() {
     let (fetched, body) = fetch(&server2.url("127.0.0.1", "/a"), rules).unwrap();
     assert_eq!(body, "elsewhere");
     assert_eq!(fetched.hops[0].note, Some("left Allowed domains"));
+}
+
+#[test]
+fn cancellation_stops_before_the_next_hop() {
+    let server = Server::http(vec![Route::ok("/x", None, b"body")]);
+    let request = Request {
+        url: Url::parse(&server.url("127.0.0.1", "/x")).unwrap(),
+        policy: Arc::new(policy(&["127.0.0.1"])),
+        env_proxy: false,
+    };
+    assert_eq!(open(&request, &|| true).err().as_deref(), Some("cancelled"));
 }
 
 #[test]
