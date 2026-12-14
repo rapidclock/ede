@@ -7,7 +7,10 @@ use crate::document::{ByteOffset, Cancellation, Error, Revision, Snapshot};
 use std::{
     collections::VecDeque,
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -108,29 +111,65 @@ pub(crate) struct View {
     pub column: u64,
 }
 
-/// At most two live layout allocations (3 MiB each), including in-flight construction.
-/// Shared Arcs do not consume extra slots; dropping the final View releases one.
+/// Admission limit for one window's live layouts.
+///
+/// A window may hold at most [`LayoutBudget::SLOTS`] live layout allocations
+/// (3 MiB each) at once: the displayed view plus one under construction.
+/// Each editor worker owns one budget and passes it to [`Text::view`], so the
+/// limit bounds that window's memory without coupling separate windows. Ede
+/// runs one window per process, so in production this is also the process
+/// limit; tests that run several editors at once no longer compete for, or
+/// deadlock on, each other's slots.
+#[derive(Debug, Default)]
+pub(crate) struct LayoutBudget {
+    live: AtomicUsize,
+    /// Bytes currently charged by this window's admitted layouts.
+    bytes: AtomicUsize,
+    /// Highest value `bytes` has reached, for resource tests.
+    peak: AtomicUsize,
+}
+impl LayoutBudget {
+    /// Live layouts one window may hold, including in-flight construction.
+    pub(crate) const SLOTS: usize = 2;
+
+    /// A fresh budget for one window.
+    pub(crate) fn shared() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Measured admission high water of this window, including displayed and
+    /// in-flight layouts.
+    #[cfg(test)]
+    pub(crate) fn high_water(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+}
+
+/// One admitted layout. Shared Arcs of a View do not consume extra slots;
+/// dropping the final View releases its slot to the owning budget.
 #[derive(Debug)]
 struct LayoutLease {
     charged: usize,
+    budget: Arc<LayoutBudget>,
 }
-static LIVE_LAYOUTS: AtomicUsize = AtomicUsize::new(0);
-static LAYOUT_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_LAYOUT_BYTES: AtomicUsize = AtomicUsize::new(0);
 impl LayoutLease {
     /// Wait only on a background worker, observing cancellation while the UI swaps old frames.
-    fn acquire(cancel: &Cancellation) -> Result<Self, Error> {
+    fn acquire(cancel: &Cancellation, budget: &Arc<LayoutBudget>) -> Result<Self, Error> {
         loop {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if LIVE_LAYOUTS
+            if budget
+                .live
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < 2).then_some(n + 1)
+                    (n < LayoutBudget::SLOTS).then_some(n + 1)
                 })
                 .is_ok()
             {
-                return Ok(Self { charged: 0 });
+                return Ok(Self {
+                    charged: 0,
+                    budget: Arc::clone(budget),
+                });
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -139,14 +178,14 @@ impl LayoutLease {
     fn charge(&mut self, bytes: usize) {
         if bytes != 0 {
             self.charged += bytes;
-            let total = LAYOUT_BYTES.fetch_add(bytes, Ordering::AcqRel) + bytes;
-            PEAK_LAYOUT_BYTES.fetch_max(total, Ordering::AcqRel);
+            let total = self.budget.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            self.budget.peak.fetch_max(total, Ordering::AcqRel);
         }
     }
     /// Return capacity released when a completed row is packed to its exact span count.
     fn release(&mut self, bytes: usize) {
         self.charged -= bytes;
-        LAYOUT_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+        self.budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 }
 /// Admit actual descriptor capacity before growing; even the first Vec allocation is charged.
@@ -172,8 +211,8 @@ fn reserve_slot<T>(
 impl Drop for LayoutLease {
     /// Retained screen results keep their admission reservation until the final Arc is dropped.
     fn drop(&mut self) {
-        LAYOUT_BYTES.fetch_sub(self.charged, Ordering::AcqRel);
-        LIVE_LAYOUTS.fetch_sub(1, Ordering::AcqRel);
+        self.budget.bytes.fetch_sub(self.charged, Ordering::AcqRel);
+        self.budget.live.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -566,8 +605,13 @@ impl<'a> Text<'a> {
         Ok(left.min(furthest))
     }
     /// Build only visible rows and spans, charging retained strings and descriptors.
-    pub fn view(&mut self, request: ViewRequest, cache: &mut Checkpoints) -> Result<View, Error> {
-        self.view_revealing_match(request, cache, None)
+    pub fn view(
+        &mut self,
+        request: ViewRequest,
+        cache: &mut Checkpoints,
+        layouts: &Arc<LayoutBudget>,
+    ) -> Result<View, Error> {
+        self.view_revealing_match(request, cache, None, layouts)
     }
 
     /// Reveal a match above the window while preparing the full document viewport.
@@ -576,8 +620,9 @@ impl<'a> Text<'a> {
         request: ViewRequest,
         cache: &mut Checkpoints,
         search: Option<(u16, u64)>,
+        layouts: &Arc<LayoutBudget>,
     ) -> Result<View, Error> {
-        let mut lease = LayoutLease::acquire(self.cancel)?;
+        let mut lease = LayoutLease::acquire(self.cancel, layouts)?;
         let ViewRequest {
             position,
             mut top,
@@ -746,11 +791,6 @@ impl<'a> Text<'a> {
         })
     }
 }
-/// Measured aggregate admission high water, including displayed and in-flight layouts.
-#[cfg(test)]
-pub(crate) fn layout_high_water() -> usize {
-    PEAK_LAYOUT_BYTES.load(Ordering::Acquire)
-}
 /// One viewport request; revealing the caret is explicit so wheel scrolling stays put.
 pub(crate) struct ViewRequest {
     pub position: Position,
@@ -890,6 +930,7 @@ mod tests {
                     generation: 7,
                 },
                 &mut cache,
+                &LayoutBudget::shared(),
             )
             .unwrap();
         assert_eq!(view.rows.len(), 3);
@@ -976,6 +1017,7 @@ mod tests {
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
+                    &LayoutBudget::shared(),
                 )
                 .unwrap();
             assert_eq!(view.left, expected);
@@ -1004,6 +1046,7 @@ mod tests {
                     generation: 1,
                 },
                 &mut cache,
+                &LayoutBudget::shared(),
             )
             .unwrap();
         assert_eq!(view.rows.len(), 3);
@@ -1045,6 +1088,7 @@ mod tests {
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
+                &LayoutBudget::shared(),
             )
             .unwrap();
         assert_eq!(view.rows.len(), 80);
@@ -1077,6 +1121,7 @@ mod tests {
                         generation: 1,
                     },
                     &mut cache,
+                    &LayoutBudget::shared(),
                 )
                 .unwrap();
             assert!(view.rows.iter().all(|row| row.spans.len() == 1));
@@ -1091,6 +1136,7 @@ mod tests {
         let doc = document("لا");
         let snapshot = doc.snapshot().unwrap();
         let cancel = Cancellation::default();
+        let layouts = LayoutBudget::shared();
         let view = Text::new(&snapshot, &cancel)
             .view(
                 ViewRequest {
@@ -1103,6 +1149,7 @@ mod tests {
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
+                &layouts,
             )
             .unwrap();
         assert_eq!(
@@ -1110,8 +1157,55 @@ mod tests {
             2,
             "cross-grapheme ligature must not collapse cell widths"
         );
-        assert!(layout_high_water() <= 6 << 20);
+        assert!(layouts.high_water() <= 6 << 20);
     }
+    /// One window holds at most two live layouts; a third waits until one is
+    /// dropped. A separate window's budget is independent of the first.
+    #[test]
+    fn layout_budget_admits_two_live_views_per_window() {
+        use std::sync::mpsc;
+        let doc = document("one\ntwo\n");
+        let snapshot = doc.snapshot().unwrap();
+        let cancel = Cancellation::default();
+        let request = || ViewRequest {
+            position: Position::default(),
+            top: 0,
+            left: 0,
+            width: 10,
+            height: 2,
+            reveal: false,
+            generation: 1,
+        };
+        let view = |layouts: &Arc<LayoutBudget>| {
+            Text::new(&snapshot, &cancel)
+                .view(request(), &mut Checkpoints::default(), layouts)
+                .unwrap()
+        };
+        let window = LayoutBudget::shared();
+        let first = view(&window);
+        let second = view(&window);
+        // Another window is not blocked by the full one.
+        drop(view(&LayoutBudget::shared()));
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let third = view(&window);
+                done.send(()).unwrap();
+                drop(third);
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_millis(100)).is_err(),
+                "a third live layout was admitted"
+            );
+            drop(first);
+            finished
+                .recv_timeout(crate::test_support::timeout())
+                .expect("dropping a view must release its slot");
+        });
+        drop(second);
+        assert_eq!(window.live.load(Ordering::Acquire), 0);
+    }
+
     /// Count real retained capacities independently, including tiny per-row vectors and mixed strides.
     #[test]
     fn retained_layout_allocations_are_fully_charged() {
@@ -1134,6 +1228,7 @@ mod tests {
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
+                    &LayoutBudget::shared(),
                 )
                 .unwrap();
             assert_eq!(view.rows.len(), height as usize);
@@ -1178,6 +1273,7 @@ mod tests {
                     generation: 1,
                 },
                 &mut cache,
+                &LayoutBudget::shared(),
             )
             .unwrap();
         assert_eq!(view.rows[0].spans.len(), 1);

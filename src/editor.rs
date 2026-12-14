@@ -995,6 +995,8 @@ struct Coordinator {
     cut_clipboard: Option<Arc<Spool>>,
     last_native_write: Option<(u64, bool)>,
     cache: Checkpoints,
+    /// This window's live-layout admission limit; see [`LayoutBudget`].
+    layouts: Arc<crate::text::LayoutBudget>,
     width: u16,
     height: u16,
     search_cover: u16,
@@ -1067,6 +1069,7 @@ impl Coordinator {
             cut_clipboard: None,
             last_native_write: None,
             cache: Checkpoints::default(),
+            layouts: crate::text::LayoutBudget::shared(),
             width: 80,
             height: 22,
             search_cover: 0,
@@ -1429,10 +1432,13 @@ impl Coordinator {
         };
         let mut text = Text::new(&snapshot, &cancel);
         let result = match match_end {
-            Some(last) => {
-                text.view_revealing_match(request, &mut self.cache, Some((self.search_cover, last)))
-            }
-            None => text.view(request, &mut self.cache),
+            Some(last) => text.view_revealing_match(
+                request,
+                &mut self.cache,
+                Some((self.search_cover, last)),
+                &self.layouts,
+            ),
+            None => text.view(request, &mut self.cache, &self.layouts),
         };
         let view = match result {
             Ok(view) => view,
@@ -2255,18 +2261,6 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
-    /// Serialize tests that run two or more windows in one test process.
-    ///
-    /// Every window here shares the process-wide limit of two live layouts in
-    /// [`crate::text`], which production spends on its single window. Two tests
-    /// that each keep one window's layout while waiting for another window to
-    /// render would otherwise wait for each other forever. Hold the guard for
-    /// the whole test: `let _windows = windows();`.
-    pub(super) fn windows() -> std::sync::MutexGuard<'static, ()> {
-        static WINDOWS: Mutex<()> = Mutex::new(());
-        WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         crate::provide_descriptor_headroom();
@@ -3824,7 +3818,7 @@ mod tests {
             assert!(usage.cache_bytes <= (96 << 20));
             assert!(usage.cache_high_water_bytes <= (96 << 20));
             assert!(usage.buffer_high_water_bytes <= (32 << 20));
-            assert!(crate::text::layout_high_water() <= (6 << 20));
+            assert!(worker.layouts.high_water() <= (6 << 20));
             incorporation.sort_by(f64::total_cmp);
             routing.sort_by(f64::total_cmp);
             frames.sort_by(f64::total_cmp);
@@ -3833,7 +3827,7 @@ mod tests {
                 usage.cache_bytes,
                 usage.cache_high_water_bytes,
                 usage.buffer_high_water_bytes,
-                crate::text::layout_high_water(),
+                worker.layouts.high_water(),
                 usage.text_bytes,
                 usage.metadata_bytes,
                 blocks(&working),
@@ -4264,7 +4258,6 @@ mod search_tests {
     /// Use the real bridge and event loop so a blocked coordinator cannot falsely pass.
     #[test]
     fn retired_generation_cleanup_never_blocks_foreground_editing() {
-        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let options = OpenOptions {
@@ -4610,7 +4603,6 @@ mod search_tests {
     /// Cancelling automatic navigation retains the replacement already acknowledged.
     #[test]
     fn replace_next_followup_cancellation_retains_committed_counts() {
-        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let fault = Arc::new(SearchGate {

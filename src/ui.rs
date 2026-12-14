@@ -4408,6 +4408,7 @@ mod tests {
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
+                &crate::text::LayoutBudget::shared(),
             )
             .unwrap();
         assert_eq!(view.rows[0].spans.len(), 1);

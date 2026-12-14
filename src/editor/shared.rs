@@ -1317,7 +1317,7 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::tests::{coordinator, saved, windows};
+    use crate::editor::tests::{coordinator, saved};
     use std::{fs, thread};
 
     /// A window attached to `default` on the profile at `options`.
@@ -1342,7 +1342,6 @@ mod tests {
     /// and Quit prompts show follows it with the label.
     #[test]
     fn peer_save_as_updates_the_prompt_path() {
-        let _windows = windows();
         let root = tempfile::tempdir().unwrap();
         let options = Options {
             root: root.path().join("state"),

@@ -58,4 +58,8 @@ expected state appears, so a larger budget costs nothing on success.
   covers the variable parsing.
 - Criterion 4. Full `cargo test` took 33 s before and 36 s after on the same
   idle host (within run-to-run noise).
-- Criterion 5: pending loaded stress run.
+- Criterion 5. The 30 s budget exposed that five of the listed tests were not
+  slow but blocked on a process-wide layout limit shared between concurrent
+  test editors. That cause and its fix are in
+  [shared_layout_slots.md](shared_layout_slots.md), which records the loaded
+  stress result for both changes.
