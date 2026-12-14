@@ -28,6 +28,7 @@ cargo run --locked -- -- -filename.txt
 producer | cargo run --locked
 cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
+cargo run --locked -- https://example.com/notes.md
 cargo run --locked -- --safe-config path/to/file.txt
 ```
 
@@ -61,6 +62,34 @@ latest detected boundary. Up to four live sources share an 8 GiB payload cap,
 with a 2 GiB cap per source. A stopped capture keeps its committed prefix and
 offers **Export Retained Copy** to a new path. A failed EOF conversion also
 offers **Retry Finish**.
+
+### Remote files
+
+ede can open `http://` and `https://` URLs read-only. The feature is off until
+you turn on **Open remote files** and list **Allowed domains** under
+**Settings → Remote Files**. Then open a URL with **Menu → File → Open URL…** or
+pass it as an argument; arguments starting with `http://` or `https://` are
+URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
+local files once settings have loaded.
+
+A remote tab is marked `@` in the tab strip and the Tabs list. Its text is
+read-only, searchable, and highlighted from the URL's file name, or from the
+response Content-Type when the name is not recognized. The status bar shows
+`Remote | Downloaded · N bytes · read-only` when the download ends, and
+**Export Retained Copy** saves it. Tab Details lists the URL, each redirect,
+the HTTP status, the Content-Type, and the certificate state. A download holds
+a live-source slot only while it runs.
+
+HTTPS certificates are checked against the operating system's trust store
+only; ede bundles no certificates. A domain in **Allowed domains** also allows
+its subdomains (`example.com` allows `api.example.com`, not
+`badexample.com`); an empty list allows nothing. Redirects are followed up to
+**Max redirects** (default 5), and every hop must use an enabled protocol, stay
+within the allowed domains, and not drop from HTTPS to HTTP. **Redirects may
+leave allowed domains** and **Allow HTTPS-to-HTTP redirects** relax those two
+checks; both are off by default. Only `200 OK` responses open. Proxies follow
+`HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. URLs with a user name or password
+are rejected, and internationalised host names must use their `xn--` form.
 
 Opening validates a private UTF-8 snapshot in the background. Its initial preview
 is read-only; Escape cancels preparation. Once ready, files remain editable
@@ -358,6 +387,15 @@ max_document_bytes = 20971520
 max_line_bytes = 65536
 parse_timeout_ms = 250
 
+[remote]
+enabled = false
+protocols = ["http", "https"]
+follow_redirects = true
+max_redirects = 5
+redirects_leave_allowed_domains = false
+redirects_https_to_http = false
+allowed_domains = ["example.com"]
+
 [keybindings.global]
 save = ["Ctrl+S", "F9", "Cmd+S"]
 reload_settings = []
@@ -370,6 +408,8 @@ The checkpoint interval accepts 1–3,600 seconds. Highlighting accepts 1–20,9
 logical document bytes, 1–65,536 bytes per logical line, and 1–250 ms per
 analysis. The example shows the scalar defaults. BOM bytes are excluded from
 logical text, and a CRLF's CR does not count toward its line limit.
+`max_redirects` accepts 1–20. The `[remote]` example shows the defaults except
+`allowed_domains`, which is empty by default.
 
 Every binding list replaces that command's defaults in its context. Leave the
 entry out to inherit defaults or set it to `[]` to unbind it. Each entry accepts
@@ -393,9 +433,11 @@ Assigning F5 explicitly to another workspace command suppresses
 the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 
-Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, or **Keyboard
-Shortcuts** in the sidebar. Narrow terminals use **Editor**, **Syntax**, **Clip**,
-**Rec**, and **Keys** above the list. Use Tab or Shift+Tab to focus the section selectors or
+Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, **Remote
+Files**, or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
+**Editor**, **Syntax**, **Clip**, **Rec**, **Web**, and **Keys** above the list;
+the sidebar needs at least 64×9. In Remote Files, Enter or a click flips a
+toggle, and **Allowed domains** takes a comma-separated list. Use Tab or Shift+Tab to focus the section selectors or
 rows. Move between sections with Up/Down in the sidebar and Left/Right in the
 compact layout.
 
@@ -451,6 +493,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `new` | Ctrl+N / Cmd+N |
 | `global` | `next_tab` | F8 |
 | `global` | `open` | Ctrl+O / Cmd+O |
+| `global` | `open_url` | — |
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
 | `global` | `recovery` | — |

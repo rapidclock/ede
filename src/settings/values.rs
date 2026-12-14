@@ -13,10 +13,11 @@ pub(crate) enum Scalar {
     FindMatchRows,
     RemoteCopyLimit,
     TmuxTimeout,
+    MaxRedirects,
 }
 
 impl Scalar {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Checkpoint,
         Self::Document,
         Self::Line,
@@ -24,6 +25,7 @@ impl Scalar {
         Self::FindMatchRows,
         Self::RemoteCopyLimit,
         Self::TmuxTimeout,
+        Self::MaxRedirects,
     ];
 
     pub const fn table(self) -> &'static str {
@@ -31,6 +33,7 @@ impl Scalar {
             Self::Checkpoint => "recovery",
             Self::FindMatchRows => "editor",
             Self::RemoteCopyLimit | Self::TmuxTimeout => "clipboard",
+            Self::MaxRedirects => "remote",
             _ => "highlighting",
         }
     }
@@ -44,6 +47,7 @@ impl Scalar {
             Self::FindMatchRows => "find_match_rows",
             Self::RemoteCopyLimit => "remote_copy_limit",
             Self::TmuxTimeout => "tmux_timeout",
+            Self::MaxRedirects => "max_redirects",
         }
     }
 
@@ -56,6 +60,7 @@ impl Scalar {
             Self::FindMatchRows => "Find match rows",
             Self::RemoteCopyLimit => "Remote copy limit",
             Self::TmuxTimeout => "tmux clipboard timeout",
+            Self::MaxRedirects => "Max redirects",
         }
     }
 
@@ -68,6 +73,7 @@ impl Scalar {
             Self::FindMatchRows => 3,
             Self::RemoteCopyLimit => 10,
             Self::TmuxTimeout => 2,
+            Self::MaxRedirects => 5,
         }
     }
 
@@ -76,6 +82,7 @@ impl Scalar {
             Self::Checkpoint => 3600,
             Self::FindMatchRows => 10,
             Self::RemoteCopyLimit | Self::TmuxTimeout => i64::MAX as u64,
+            Self::MaxRedirects => crate::remote::MAX_REDIRECTS,
             _ => self.default(),
         }
     }
@@ -92,6 +99,59 @@ impl Scalar {
                     self.maximum()
                 )
             })
+    }
+}
+
+/// On/off settings of the Remote Files section, in display order.
+///
+/// HTTP and HTTPS are stored together as the `remote.protocols` array; every
+/// other flag is a boolean key of the `[remote]` table named by [`Flag::id`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Flag {
+    RemoteEnabled,
+    Http,
+    Https,
+    FollowRedirects,
+    LeaveDomains,
+    HttpsToHttp,
+}
+
+impl Flag {
+    pub const ALL: [Self; 6] = [
+        Self::RemoteEnabled,
+        Self::Http,
+        Self::Https,
+        Self::FollowRedirects,
+        Self::LeaveDomains,
+        Self::HttpsToHttp,
+    ];
+
+    /// The boolean key in `[remote]`, or `None` for the two protocol flags.
+    pub const fn id(self) -> Option<&'static str> {
+        match self {
+            Self::RemoteEnabled => Some("enabled"),
+            Self::FollowRedirects => Some("follow_redirects"),
+            Self::LeaveDomains => Some("redirects_leave_allowed_domains"),
+            Self::HttpsToHttp => Some("redirects_https_to_http"),
+            Self::Http | Self::Https => None,
+        }
+    }
+
+    /// Row label in Settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RemoteEnabled => "Open remote files",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+            Self::FollowRedirects => "Follow redirects",
+            Self::LeaveDomains => "Redirects may leave allowed domains",
+            Self::HttpsToHttp => "Allow HTTPS-to-HTTP redirects",
+        }
+    }
+
+    /// Effective value when the file does not set it. Secure by default.
+    pub const fn default(self) -> bool {
+        matches!(self, Self::Http | Self::Https | Self::FollowRedirects)
     }
 }
 
@@ -166,6 +226,7 @@ pub(crate) struct Values {
     pub(crate) tmux_copy_all: Option<bool>,
     /// Fallback for documents with no LF or CRLF yet.
     pub(crate) default_line_ending: Option<Newline>,
+    flags: [Option<bool>; Flag::ALL.len()],
 }
 
 impl Values {
@@ -180,6 +241,18 @@ impl Values {
     pub fn get(self, setting: Scalar) -> u64 {
         self.override_value(setting)
             .unwrap_or_else(|| setting.default())
+    }
+
+    pub fn set_flag(&mut self, flag: Flag, value: Option<bool>) {
+        self.flags[flag as usize] = value;
+    }
+
+    pub fn flag_override(self, flag: Flag) -> Option<bool> {
+        self.flags[flag as usize]
+    }
+
+    pub fn flag(self, flag: Flag) -> bool {
+        self.flag_override(flag).unwrap_or(flag.default())
     }
 
     pub fn checkpoint(self) -> Duration {

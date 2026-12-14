@@ -430,10 +430,10 @@ impl Coordinator {
                             (state.attention || state.uncertain.is_some())
                                 .then(|| Arc::from(state.screen.message.as_str()))
                         }),
-                    language: state
-                        .screen
-                        .syntax_language
-                        .effective(state.screen.path.as_deref(), &self.tab.screen.syntax_config),
+                    language: state.screen.syntax_language.effective(
+                        state.screen.detection_path(&self.tab.screen.syntax_config),
+                        &self.tab.screen.syntax_config,
+                    ),
                     language_auto: state.screen.syntax_language == syntax::Choice::Auto,
                     line_ending: state.line_ending_status(self.default_line_ending),
                     counts: state.info.as_ref().map(|info| DocumentCounts {
@@ -1814,7 +1814,7 @@ impl TabState {
         let language = self
             .screen
             .syntax_language
-            .effective(self.screen.path.as_deref(), config);
+            .effective(self.screen.detection_path(config), config);
         if self.syntax_effective != language {
             self.syntax_effective = language;
             self.syntax_attempt = self.syntax_attempt.wrapping_add(1);

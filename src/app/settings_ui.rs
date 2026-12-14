@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::document::Newline;
-use crate::settings::{Base, Chord, ClipboardUnit, Revision, SaveState, Scalar, Update};
+use crate::settings::{Base, Chord, ClipboardUnit, Flag, Revision, SaveState, Scalar, Update};
 use unicode_width::UnicodeWidthStr;
 
 mod shortcuts;
@@ -28,11 +28,19 @@ enum General {
     TmuxTimeout,
     TmuxCopyAll,
     CheckpointInterval,
+    RemoteEnabled,
+    RemoteHttp,
+    RemoteHttps,
+    FollowRedirects,
+    MaxRedirects,
+    RedirectsLeaveDomains,
+    RedirectsHttpsToHttp,
+    AllowedDomains,
 }
 
 impl General {
     /// Every general row in display order; index `i` holds the variant with discriminant `i`.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 17] = [
         Self::DefaultLineEnding,
         Self::FindMatchRows,
         Self::DocumentLimit,
@@ -42,6 +50,14 @@ impl General {
         Self::TmuxTimeout,
         Self::TmuxCopyAll,
         Self::CheckpointInterval,
+        Self::RemoteEnabled,
+        Self::RemoteHttp,
+        Self::RemoteHttps,
+        Self::FollowRedirects,
+        Self::MaxRedirects,
+        Self::RedirectsLeaveDomains,
+        Self::RedirectsHttpsToHttp,
+        Self::AllowedDomains,
     ];
 
     /// The row at a list index, or `None` for shortcut rows.
@@ -61,6 +77,27 @@ impl General {
             Self::DocumentLimit | Self::LineLimit | Self::ParseTimeout => Section::Highlighting,
             Self::RemoteCopyLimit | Self::TmuxTimeout | Self::TmuxCopyAll => Section::Clipboard,
             Self::CheckpointInterval => Section::Recovery,
+            Self::RemoteEnabled
+            | Self::RemoteHttp
+            | Self::RemoteHttps
+            | Self::FollowRedirects
+            | Self::MaxRedirects
+            | Self::RedirectsLeaveDomains
+            | Self::RedirectsHttpsToHttp
+            | Self::AllowedDomains => Section::Remote,
+        }
+    }
+
+    /// The on/off setting this row toggles, if it is a toggle.
+    const fn flag(self) -> Option<Flag> {
+        match self {
+            Self::RemoteEnabled => Some(Flag::RemoteEnabled),
+            Self::RemoteHttp => Some(Flag::Http),
+            Self::RemoteHttps => Some(Flag::Https),
+            Self::FollowRedirects => Some(Flag::FollowRedirects),
+            Self::RedirectsLeaveDomains => Some(Flag::LeaveDomains),
+            Self::RedirectsHttpsToHttp => Some(Flag::HttpsToHttp),
+            _ => None,
         }
     }
 
@@ -74,7 +111,16 @@ impl General {
             Self::RemoteCopyLimit => Some(Scalar::RemoteCopyLimit),
             Self::TmuxTimeout => Some(Scalar::TmuxTimeout),
             Self::CheckpointInterval => Some(Scalar::Checkpoint),
-            Self::DefaultLineEnding | Self::TmuxCopyAll => None,
+            Self::MaxRedirects => Some(Scalar::MaxRedirects),
+            Self::DefaultLineEnding
+            | Self::TmuxCopyAll
+            | Self::RemoteEnabled
+            | Self::RemoteHttp
+            | Self::RemoteHttps
+            | Self::FollowRedirects
+            | Self::RedirectsLeaveDomains
+            | Self::RedirectsHttpsToHttp
+            | Self::AllowedDomains => None,
         }
     }
 }
@@ -94,11 +140,32 @@ fn row_scalar(row: usize) -> Option<Scalar> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Operation {
+pub(crate) enum Operation {
     Scalar(Scalar),
+    /// The comma-separated Allowed domains field.
+    Domains,
     Add,
     Replace,
 }
+
+impl Operation {
+    /// Whether this edit happens in a field on its own list row.
+    const fn inline(self) -> bool {
+        matches!(self, Self::Scalar(_) | Self::Domains)
+    }
+
+    /// Label shown before an inline field.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Scalar(scalar) => scalar.label(),
+            Self::Domains => DOMAINS_LABEL,
+            Self::Add | Self::Replace => "",
+        }
+    }
+}
+
+/// Row label of the Allowed domains field.
+const DOMAINS_LABEL: &str = "Allowed domains";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Confirmation {
@@ -128,15 +195,17 @@ pub(crate) enum Section {
     Highlighting,
     Clipboard,
     Recovery,
+    Remote,
     Keyboard,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Editor,
         Self::Highlighting,
         Self::Clipboard,
         Self::Recovery,
+        Self::Remote,
         Self::Keyboard,
     ];
 
@@ -150,6 +219,8 @@ impl Section {
             (Self::Recovery, false) => "Recovery",
             (Self::Clipboard, true) => "Clip",
             (Self::Clipboard, false) => "Clipboard",
+            (Self::Remote, true) => "Web",
+            (Self::Remote, false) => "Remote Files",
             (Self::Keyboard, true) => "Keys",
             (Self::Keyboard, false) => "Keyboard Shortcuts",
         }
@@ -305,6 +376,7 @@ impl Draft {
                 Page::Edit(Operation::Scalar(scalar)) => {
                     self.field != self.revision.values.get(scalar).to_string()
                 }
+                Page::Edit(Operation::Domains) => self.field != self.revision.domains.join(", "),
                 Page::Edit(Operation::Add) | Page::Capture(Operation::Add) => {
                     !self.field.is_empty()
                 }
@@ -335,6 +407,28 @@ impl Draft {
                 return format!(
                     "Default line ending · {}",
                     self.revision.values.default_line_ending().label()
+                );
+            }
+            General::AllowedDomains => {
+                let domains = &self.revision.domains;
+                return format!(
+                    "{DOMAINS_LABEL} · {}",
+                    if domains.is_empty() {
+                        "none".into()
+                    } else {
+                        domains.join(", ")
+                    }
+                );
+            }
+            row if let Some(flag) = row.flag() => {
+                return format!(
+                    "{} · {}",
+                    flag.label(),
+                    if self.revision.values.flag(flag) {
+                        "On"
+                    } else {
+                        "Off"
+                    }
                 );
             }
             General::TmuxCopyAll => {
@@ -420,6 +514,20 @@ impl Draft {
         let enabled = !self.revision.values.tmux_copy_all.unwrap_or_default();
         self.revision.values.tmux_copy_all = Some(enabled);
         self.feedback = enabled.then(|| "Shares copied text with other attached computers".into());
+    }
+
+    /// Flip a Remote Files toggle; returning to the applied value restores its override state.
+    fn toggle_flag(&mut self, flag: Flag) {
+        let enabled = !self.revision.values.flag(flag);
+        let value = if enabled == self.original.values.flag(flag) {
+            self.original.values.flag_override(flag)
+        } else {
+            Some(enabled)
+        };
+        self.revision.values.set_flag(flag, value);
+        self.feedback =
+            (flag == Flag::RemoteEnabled && enabled && self.revision.domains.is_empty())
+                .then(|| "Add Allowed domains before opening URLs".into());
     }
 
     /// Current draft height for the Find match list in either mode.
@@ -535,7 +643,7 @@ impl Draft {
     }
 
     pub(crate) fn show_sections(&self) -> bool {
-        matches!(self.page, Page::List | Page::UnitPicker(_)) || self.inline_scalar().is_some()
+        matches!(self.page, Page::List | Page::UnitPicker(_)) || self.inline_field().is_some()
     }
 
     pub(crate) fn show_utilities(&self) -> bool {
@@ -579,9 +687,9 @@ impl Draft {
     }
 
     /// A scalar's input occupies the value column of its actual list row.
-    pub(crate) fn inline_scalar(&self) -> Option<(usize, Scalar)> {
+    pub(crate) fn inline_field(&self) -> Option<(usize, Operation)> {
         match self.page {
-            Page::Edit(Operation::Scalar(scalar)) => Some((self.selected, scalar)),
+            Page::Edit(operation) if operation.inline() => Some((self.selected, operation)),
             _ => None,
         }
     }
@@ -672,7 +780,7 @@ impl Draft {
                 result.extend([(2, keys), (3, edits)]);
             }
             Page::Binding => result.push((3, vec![B::PreviousKey, B::NextKey, B::Back])),
-            Page::Edit(Operation::Scalar(_)) => {}
+            Page::Edit(operation) if operation.inline() => {}
             Page::Edit(_) => result.push((3, vec![B::Capture, B::Accept, B::Back])),
             Page::Capture(_) => result.push((3, vec![B::Back])),
             Page::Preview(..) => result.push((3, vec![B::DiscardCapture, B::Accept])),
@@ -705,6 +813,9 @@ impl Draft {
                     (1, format!("{value} ({source})")),
                 ]
             }
+            Page::Edit(Operation::Domains) => {
+                vec![(0, "Comma-separated; each includes its subdomains".into())]
+            }
             Page::Edit(Operation::Scalar(scalar)) => vec![(
                 0,
                 format!(
@@ -721,7 +832,7 @@ impl Draft {
                 (
                     1,
                     match op {
-                        Operation::Scalar(_) => unreachable!(),
+                        Operation::Scalar(_) | Operation::Domains => unreachable!(),
                         Operation::Add => "Type a shortcut to add".into(),
                         Operation::Replace => "Type the replacement shortcut".into(),
                     },
@@ -807,7 +918,7 @@ impl Draft {
             Some((Operation::Replace, chord)) => {
                 *keys.get_mut(self.chord).ok_or("Select a shortcut first")? = chord;
             }
-            Some((Operation::Scalar(_), _)) => unreachable!(),
+            Some((Operation::Scalar(_) | Operation::Domains, _)) => unreachable!(),
             None if self.chord < keys.len() => {
                 keys.remove(self.chord);
                 self.chord = self.chord.min(keys.len().saturating_sub(1));
@@ -836,6 +947,10 @@ impl Draft {
                     values.validate_clipboard()?;
                     self.revision.values = values;
                 }
+                Ok(Page::List)
+            }
+            Page::Edit(Operation::Domains) => {
+                self.revision.domains = crate::remote::parse_domains(&self.field)?;
                 Ok(Page::List)
             }
             Page::Edit(operation) => {
@@ -1036,7 +1151,7 @@ impl AppState {
                 return None;
             }
             Command::Move(movement, _) => {
-                let compact = area.width < crate::ui::SETTINGS_SPLIT_WIDTH;
+                let compact = crate::ui::settings_compact(area);
                 let unit = Control::SettingsUnitButton(draft.selected);
                 let row = Control::SettingsRow(draft.selected);
                 if draft.page == Page::List && layout.contains(unit) {
@@ -1258,11 +1373,11 @@ impl AppState {
         };
         if self.config_location.user_directory().is_none()
             || !layout.contains(Control::SettingsUnitButton(row))
-            || !matches!(draft.page, Page::List | Page::Edit(Operation::Scalar(_)))
+            || !(draft.page == Page::List || draft.inline_field().is_some())
         {
             return;
         }
-        if draft.inline_scalar().is_some() {
+        if draft.inline_field().is_some() {
             self.focus = Some(Control::SettingsField);
             self.dirty = true;
             if self.field_paste.is_some() {
@@ -1347,7 +1462,7 @@ impl AppState {
         if !layout.contains(Control::SettingsSection(section)) || !draft.show_sections() {
             return;
         }
-        if draft.inline_scalar().is_some() {
+        if draft.inline_field().is_some() {
             if self.field_paste.is_some() {
                 self.focus = Some(Control::SettingsField);
                 self.dirty = true;
@@ -1377,7 +1492,7 @@ impl AppState {
         if let Some(draft) = self.settings_ui.as_deref_mut()
             && layout.contains(Control::SettingsRow(row))
         {
-            if let Some((selected, _)) = draft.inline_scalar() {
+            if let Some((selected, _)) = draft.inline_field() {
                 if selected == row || self.field_paste.is_some() {
                     self.focus = Some(Control::SettingsField);
                     return;
@@ -1437,9 +1552,8 @@ impl AppState {
         match draft.page {
             Page::List if !draft.dirty() => self.close_settings(),
             Page::List => self.settings_button(Button::Exit, layout),
-            Page::Binding | Page::UnitPicker(_) | Page::Edit(Operation::Scalar(_)) => {
-                self.switch_settings(Page::List)
-            }
+            Page::Binding | Page::UnitPicker(_) => self.switch_settings(Page::List),
+            Page::Edit(operation) if operation.inline() => self.switch_settings(Page::List),
             Page::Edit(_) => self.switch_settings(Page::Binding),
             Page::Capture(operation) | Page::Preview(operation, _) => {
                 self.switch_settings(Page::Edit(operation))
@@ -1470,7 +1584,7 @@ impl AppState {
         let return_page = draft.return_page;
         let direct = match button {
             B::Edit => page == Page::List,
-            B::Accept => draft.inline_scalar().is_some(),
+            B::Accept => draft.inline_field().is_some(),
             B::Reload | B::Restore => matches!(page, Page::List | Page::Binding),
             _ => false,
         };
@@ -1511,6 +1625,21 @@ impl AppState {
                         draft.toggle_tmux_sharing();
                     }
                     self.switch_settings(Page::List);
+                } else if let Some(flag) = general.and_then(General::flag) {
+                    if writable {
+                        draft.toggle_flag(flag);
+                    }
+                    self.switch_settings(Page::List);
+                } else if general == Some(General::AllowedDomains) {
+                    if writable {
+                        draft.field = draft.revision.domains.join(", ");
+                        draft.feedback = None;
+                        self.switch_settings(Page::Edit(Operation::Domains));
+                    } else {
+                        draft.generation = draft.generation.wrapping_add(1);
+                        self.focus = Some(draft.focus());
+                        self.dirty = true;
+                    }
                 } else if let Some(scalar) = row_scalar(draft.selected) {
                     if writable {
                         draft.field = draft.revision.values.get(scalar).to_string();
@@ -1672,6 +1801,7 @@ mod tests {
                 Section::Highlighting,
                 Section::Clipboard,
                 Section::Recovery,
+                Section::Remote,
                 Section::Keyboard,
             ]
         );
@@ -1686,6 +1816,7 @@ mod tests {
                 ("Highlighting", "Syntax"),
                 ("Clipboard", "Clip"),
                 ("Recovery", "Rec"),
+                ("Remote Files", "Web"),
                 ("Keyboard Shortcuts", "Keys"),
             ]
         );
@@ -1710,6 +1841,14 @@ mod tests {
             (Section::Clipboard, "tmux clipboard timeout"),
             (Section::Clipboard, "Copy to all tmux clients"),
             (Section::Recovery, "Checkpoint interval"),
+            (Section::Remote, "Open remote files · Off"),
+            (Section::Remote, "HTTP · On"),
+            (Section::Remote, "HTTPS · On"),
+            (Section::Remote, "Follow redirects · On"),
+            (Section::Remote, "Max redirects 5"),
+            (Section::Remote, "Redirects may leave allowed domains · Off"),
+            (Section::Remote, "Allow HTTPS-to-HTTP redirects · Off"),
+            (Section::Remote, "Allowed domains · none"),
         ];
         assert_eq!(GENERAL_ROWS, expected.len());
         for (row, (section, label)) in expected.into_iter().enumerate() {
@@ -1724,6 +1863,42 @@ mod tests {
         }
         draft.selected = GENERAL_ROWS;
         assert_eq!(draft.section(), Section::Keyboard);
+    }
+
+    /// Remote toggles and the domain field edit the draft, and toggling back
+    /// restores the applied override state.
+    #[test]
+    fn remote_rows_toggle_flags_and_validate_domains() {
+        let mut draft = Draft::new(&settings::Service::default());
+        draft.toggle_flag(Flag::RemoteEnabled);
+        assert!(draft.revision.values.flag(Flag::RemoteEnabled));
+        assert_eq!(
+            draft.feedback.as_deref(),
+            Some("Add Allowed domains before opening URLs")
+        );
+        draft.toggle_flag(Flag::RemoteEnabled);
+        assert_eq!(
+            draft.revision.values.flag_override(Flag::RemoteEnabled),
+            None
+        );
+        draft.toggle_flag(Flag::Http);
+        assert_eq!(draft.revision.values.flag_override(Flag::Http), Some(false));
+        assert!(draft.changed());
+
+        draft.selected = General::AllowedDomains.index();
+        draft.page = Page::Edit(Operation::Domains);
+        draft.field = "Example.com, http://bad".into();
+        assert!(draft.accept_field().is_err());
+        assert!(draft.revision.domains.is_empty());
+        draft.field = "Example.com, *.test.org".into();
+        assert_eq!(draft.accept_field(), Ok(Page::List));
+        assert_eq!(draft.revision.domains, ["example.com", "test.org"]);
+        assert_eq!(
+            draft.row_label(General::AllowedDomains.index()),
+            "Allowed domains · example.com, test.org"
+        );
+        let policy = draft.revision.remote_policy();
+        assert!(!policy.http && policy.https);
     }
 
     /// The general-row table keeps the invariants its index arithmetic relies on.

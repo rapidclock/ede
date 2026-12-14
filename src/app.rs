@@ -144,6 +144,8 @@ pub(crate) enum Modal {
         row: usize,
     },
     GoTo(String),
+    /// The Open URL… field.
+    OpenUrl(String),
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
     Sessions(Box<sessions::Dialog>),
@@ -293,6 +295,8 @@ pub(crate) struct AppState {
     pub focus: Option<Control>,
     pub status: StatusMessage,
     export_feedback: Option<StatusMessage>,
+    /// Command-line URLs waiting for the first applied settings.
+    pub(crate) startup_urls: Vec<String>,
     pub dirty: bool,
     pub screen: Screen,
     pub(crate) syntax_epoch: u64,
@@ -371,6 +375,7 @@ impl AppState {
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
             export_feedback: None,
+            startup_urls: Vec::new(),
             dirty: true,
             screen: Screen::default(),
             syntax_epoch: 0,
@@ -501,7 +506,10 @@ impl AppState {
         debug_assert!(active, "parked tabs have summaries");
         let choice = self.screen.syntax_language;
         (
-            choice.effective(self.screen.path.as_deref(), &self.screen.syntax_config),
+            choice.effective(
+                self.screen.detection_path(&self.screen.syntax_config),
+                &self.screen.syntax_config,
+            ),
             choice == Choice::Auto,
         )
     }
@@ -557,7 +565,18 @@ impl AppState {
         } else {
             summary.and_then(|tab| tab.stream.as_ref())
         };
-        if let Some(stream) = stream {
+        if let Some(remote) = stream.and_then(|stream| stream.remote.as_deref()) {
+            let stream = stream.expect("remote status belongs to a stream");
+            label.push_str(&format!(
+                "\nRemote file (read-only) — {} bytes; {}\n{}",
+                stream.retained,
+                stream.phase,
+                remote.details()
+            ));
+            if let Some(detail) = &stream.detail {
+                label.push_str(&format!("\n{}", crate::text::safe(detail)));
+            }
+        } else if let Some(stream) = stream {
             let following = if stream.following {
                 "following"
             } else {
@@ -626,7 +645,7 @@ impl AppState {
     fn field_open(&self) -> bool {
         matches!(
             self.modal,
-            Some(Modal::GoTo(_) | Modal::Open(_) | Modal::SessionName { .. })
+            Some(Modal::GoTo(_) | Modal::OpenUrl(_) | Modal::Open(_) | Modal::SessionName { .. })
         ) || self.search_field_focused()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
@@ -1387,6 +1406,50 @@ impl AppState {
         self.dirty = true;
     }
 
+    fn open_url_field(&mut self) {
+        if self.modal.is_none() {
+            self.opener = self.focus;
+        }
+        self.reset_path_field();
+        self.modal = Some(Modal::OpenUrl(String::new()));
+        self.focus = Some(Control::PathField);
+    }
+
+    /// Open command-line URLs once settings are applied, in argument order.
+    ///
+    /// A URL the editor queue cannot take yet stays pending for the next poll.
+    /// A URL refused by the settings is reported like a path that failed to open.
+    fn open_startup_urls(&mut self, mut editor: Option<&mut crate::editor::Editor>) {
+        while let Some(text) = self.startup_urls.first() {
+            match self.remote_request(text) {
+                Ok(request) => {
+                    if editor
+                        .as_deref_mut()
+                        .is_some_and(|bridge| !bridge.submit(Action::OpenUrl(Box::new(request))))
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let message = format!("{}: {error}", crate::text::safe(text));
+                    if self.open_errors.len() < crate::TAB_LIMIT {
+                        self.open_errors.push_back(message);
+                    }
+                }
+            }
+            self.startup_urls.remove(0);
+        }
+        self.show_open_error();
+    }
+
+    /// Check a typed or command-line URL against the applied Remote Files settings.
+    pub(crate) fn remote_request(&self, text: &str) -> Result<crate::remote::Request, String> {
+        let url = crate::remote::Url::parse(text)?;
+        let policy = self.settings.applied.remote_policy();
+        policy.check_start(&url)?;
+        Ok(crate::remote::Request::new(url, Arc::new(policy)))
+    }
+
     fn open_go_to(&mut self) {
         if self.modal.is_none() {
             self.opener = self.focus;
@@ -1704,7 +1767,7 @@ impl AppState {
     }
 
     /// Reconcile the completed file operation, then enqueue its editor values before later input.
-    pub(crate) fn poll_settings(&mut self, editor: Option<&mut crate::editor::Editor>) {
+    pub(crate) fn poll_settings(&mut self, mut editor: Option<&mut crate::editor::Editor>) {
         let clipboard_mode = self.clipboard_mode();
         let old_clipboard = self.settings.applied.values;
         if let Some(update) = self.settings.poll(&self.config_location) {
@@ -1713,7 +1776,9 @@ impl AppState {
         }
         let generation = self.settings_generation.wrapping_add(1);
         if let Some(values) = self.settings.ready_values()
-            && editor.is_none_or(|bridge| bridge.submit(Action::ApplySettings(values, generation)))
+            && editor
+                .as_deref_mut()
+                .is_none_or(|bridge| bridge.submit(Action::ApplySettings(values, generation)))
             && let Some(update) = self.settings.apply_ready()
         {
             self.settings_generation = generation;
@@ -1726,6 +1791,11 @@ impl AppState {
         if self.settings_save_state != save_state {
             self.settings_save_state = save_state;
             self.dirty = true;
+        }
+        // Once the initial read has applied, failed, been bypassed, or was never
+        // started (safe mode), `applied` holds the settings startup URLs obey.
+        if !self.settings.starting && !self.startup_urls.is_empty() {
+            self.open_startup_urls(editor);
         }
         let new_clipboard = self.settings.applied.values;
         if clipboard_mode != self.clipboard_mode()
@@ -2043,8 +2113,42 @@ impl AppState {
             self.dirty = true;
             return None;
         }
-        if matches!(self.modal, Some(Modal::GoTo(_))) && command == Command::Backspace {
+        if matches!(self.modal, Some(Modal::GoTo(_) | Modal::OpenUrl(_)))
+            && command == Command::Backspace
+        {
             self.edit_field(FieldEdit::Backspace);
+            return None;
+        }
+        if let Some(Modal::OpenUrl(field)) = &self.modal {
+            match command {
+                Command::Newline | Command::Activate if layout.overlay.is_some() => {
+                    if self.focus == Some(Control::PathCancel) {
+                        return self.command(Command::Cancel, layout);
+                    }
+                    if let Some(pending) = &mut self.field_paste {
+                        pending.submit = true;
+                        return None;
+                    }
+                    if field.trim().is_empty() {
+                        self.field_message("Enter an http:// or https:// URL");
+                        return None;
+                    }
+                    match self.remote_request(field) {
+                        Ok(request) => {
+                            self.modal = None;
+                            self.focus = Some(Control::Content);
+                            self.dirty = true;
+                            return Some(Intent::Editor(Action::OpenUrl(Box::new(request))));
+                        }
+                        Err(error) => self.field_message(&error),
+                    }
+                }
+                Command::Tab | Command::FocusNext | Command::FocusPrevious => {
+                    self.focus = layout.next(self.focus, command == Command::FocusPrevious);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
             return None;
         }
         if let Some(Modal::GoTo(field)) = &self.modal {
@@ -2348,6 +2452,7 @@ impl AppState {
                     | Command::Tabs
                     | Command::Sessions
                     | Command::Open
+                    | Command::OpenUrl
                     | Command::FollowFile
                     | Command::Recovery
                     | Command::GoTo
@@ -2475,6 +2580,7 @@ impl AppState {
                 .screen
                 .stream
                 .as_ref()
+                .filter(|status| status.remote.is_none())
                 .and(self.screen.tab)
                 .map(|tab| Intent::Editor(Action::ToggleFollow(tab))),
             Command::RetryFinish => self
@@ -2512,6 +2618,10 @@ impl AppState {
                 self.open_go_to();
                 None
             }
+            Command::OpenUrl if self.switching.is_none() => {
+                self.open_url_field();
+                None
+            }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
                 if !self.screen.can_replace {
                     self.message("Document is read-only");
@@ -2519,7 +2629,7 @@ impl AppState {
                 }
                 self.open_picker(picker::Mode::Save, self.screen.tab, None)
             }
-            Command::Save | Command::GoTo | Command::SaveAs => None,
+            Command::Save | Command::GoTo | Command::SaveAs | Command::OpenUrl => None,
             Command::Suspend => Some(Intent::Suspend),
             Command::MouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
@@ -3101,6 +3211,7 @@ impl AppState {
                 | Modal::Open(_)
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
+                | Modal::OpenUrl(_)
                 | Modal::Details(_)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
@@ -3353,7 +3464,11 @@ impl AppState {
             }
         } else {
             match &mut self.modal {
-                Some(Modal::GoTo(field) | Modal::SessionName { text: field, .. }) => field,
+                Some(
+                    Modal::GoTo(field)
+                    | Modal::OpenUrl(field)
+                    | Modal::SessionName { text: field, .. },
+                ) => field,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
                     _ => return false,
@@ -3533,6 +3648,102 @@ mod tests {
             );
             app.input(Input::Command(Command::Cancel), &layout);
         }
+    }
+
+    /// Open URL… validates against Remote Files settings before reaching the editor,
+    /// and Tab Details describes a remote tab.
+    #[test]
+    fn open_url_checks_settings_and_details_describe_remote_tabs() {
+        let mut app = AppState::new();
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.screen.tab = Some(TabId(1));
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.input(Input::Command(Command::OpenUrl), &layout);
+        assert!(matches!(app.modal, Some(Modal::OpenUrl(_))));
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.input(Input::Text("https://example.com/a.rs".into()), &layout);
+        assert!(
+            app.input(Input::Command(Command::Newline), &layout)
+                .is_none()
+        );
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some(crate::remote::Policy::DISABLED)
+        );
+        app.settings
+            .applied
+            .values
+            .set_flag(crate::settings::Flag::RemoteEnabled, Some(true));
+        assert!(
+            app.input(Input::Command(Command::Newline), &layout)
+                .is_none()
+        );
+        assert!(
+            app.field_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not in Allowed domains"))
+        );
+        app.settings.applied.domains = vec!["example.com".into()];
+        let intent = app.input(Input::Command(Command::Newline), &layout);
+        let Some(Intent::Editor(Action::OpenUrl(request))) = intent else {
+            panic!("expected an OpenUrl request");
+        };
+        assert_eq!(request.url.to_string(), "https://example.com/a.rs");
+        assert!(request.policy.enabled);
+        assert!(app.modal.is_none());
+
+        app.screen.stream = Some(crate::editor::StreamStatus {
+            phase: "Downloaded",
+            retained: 12,
+            stopped: true,
+            remote: Some(Arc::new(crate::remote::Status {
+                requested: request.url.clone(),
+                fetched: None,
+            })),
+            ..Default::default()
+        });
+        app.input(Input::Command(Command::TabDetails), &layout);
+        let details = app.tab_details();
+        assert!(
+            details.contains("Remote file (read-only) — 12 bytes; Downloaded"),
+            "{details}"
+        );
+        assert!(
+            details.contains("URL: https://example.com/a.rs"),
+            "{details}"
+        );
+        assert!(details.contains("Language: Rust (Auto)"), "{details}");
+        assert!(
+            app.input(Input::Command(Command::ToggleFollow), &layout)
+                .is_none(),
+            "remote tabs have no follow toggle"
+        );
+    }
+
+    /// Startup URLs wait for the initial settings read and report refusals like
+    /// failed paths, including in safe mode where no read happens.
+    #[test]
+    fn startup_urls_wait_for_settings_and_report_refusals() {
+        let mut app = AppState::new();
+        app.startup_urls = vec!["https://example.com/a".into(), "nope://x".into()];
+        app.settings.starting = true;
+        app.poll_settings(None);
+        assert_eq!(app.startup_urls.len(), 2, "held until settings load");
+        app.settings.starting = false;
+        app.poll_settings(None);
+        assert!(app.startup_urls.is_empty());
+        let Some(Modal::Details(first)) = &app.modal else {
+            panic!("expected an open error");
+        };
+        assert!(first.contains(crate::remote::Policy::DISABLED), "{first}");
+        assert!(
+            app.open_errors
+                .front()
+                .is_some_and(|error| error.contains("unsupported scheme")),
+            "{:?}",
+            app.open_errors
+        );
     }
 
     /// A tab that disappears while Details is open cannot redirect refresh to the active tab.

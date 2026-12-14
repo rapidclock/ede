@@ -14,13 +14,32 @@ mod values;
 pub(crate) use file::Base;
 pub(crate) use keys::{Chord, Context};
 pub(crate) use service::{SaveState, Service, Update};
-pub(crate) use values::{ClipboardMode, ClipboardUnit, Scalar, SyntaxLimits, Values};
+pub(crate) use values::{ClipboardMode, ClipboardUnit, Flag, Scalar, SyntaxLimits, Values};
 
 /// An indivisible set of effective settings plus the explicit overrides used by the UI.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Revision {
     pub map: keys::Keymap,
     pub values: Values,
+    /// Normalized, sorted `remote.allowed_domains`; empty when unset.
+    pub domains: Vec<String>,
+}
+
+impl Revision {
+    /// Snapshot the Remote Files settings that govern one open.
+    pub(crate) fn remote_policy(&self) -> crate::remote::Policy {
+        let values = self.values;
+        crate::remote::Policy {
+            enabled: values.flag(Flag::RemoteEnabled),
+            http: values.flag(Flag::Http),
+            https: values.flag(Flag::Https),
+            follow_redirects: values.flag(Flag::FollowRedirects),
+            max_redirects: values.get(Scalar::MaxRedirects),
+            leave_domains: values.flag(Flag::LeaveDomains),
+            https_to_http: values.flag(Flag::HttpsToHttp),
+            domains: self.domains.clone(),
+        }
+    }
 }
 
 /// Keep the expected location available to the UI even when user I/O is disabled.

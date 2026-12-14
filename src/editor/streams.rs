@@ -15,6 +15,8 @@ pub(crate) struct StreamStatus {
     pub detail: Option<String>,
     pub stopped: bool,
     pub retry: bool,
+    /// URL and response details of a remote tab; `None` for Stdin and Follow.
+    pub remote: Option<Arc<crate::remote::Status>>,
 }
 
 impl Default for StreamStatus {
@@ -29,6 +31,7 @@ impl Default for StreamStatus {
             detail: None,
             stopped: false,
             retry: false,
+            remote: None,
         }
     }
 }
@@ -171,15 +174,24 @@ impl Coordinator {
     /// Source admission uses the same tab budget, with a separate limit on actual readers.
     pub(super) fn add_stream(&mut self, source: Source, focus: bool) -> Result<(), Error> {
         let path = match &source {
-            Source::Stdin(_) => None,
+            Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
+        };
+        let remote = match &source {
+            Source::Remote(request) => Some(request.url.clone()),
+            _ => None,
         };
         let source = match path.as_ref() {
             Some(path) => Source::Follow(path.clone()),
             None => source,
         };
         let id = self.admit_tab(path.clone())?;
-        let kind = if let Some(path) = path.as_ref() {
+        let kind = if let Some(url) = &remote {
+            super::shared::NewMembership::Stream(
+                crate::recovery::catalog::StreamSource::Remote,
+                url.label(),
+            )
+        } else if let Some(path) = path.as_ref() {
             super::shared::NewMembership::Stream(
                 crate::recovery::catalog::StreamSource::Follow,
                 super::session::path_label(path).to_string(),
@@ -204,15 +216,29 @@ impl Coordinator {
                     return Err(error);
                 }
             };
-        if path.is_none() {
+        if let Some(url) = &remote {
+            self.label_tab(id, Arc::from(url.label()));
+        } else if path.is_none() {
             self.label_tab(id, Arc::from("Stdin"));
         }
         let state = self.state_mut(id).expect("new source tab");
         state.capability = crate::search::Capability::ReadOnly;
         state.input.read_only.store(true, Ordering::Release);
         state.screen.can_replace = false;
-        state.screen.stream = Some(StreamStatus::default());
+        state.screen.stream = Some(match remote {
+            Some(requested) => StreamStatus {
+                following: false,
+                phase: "Connecting",
+                remote: Some(Arc::new(crate::remote::Status {
+                    requested,
+                    fetched: None,
+                })),
+                ..StreamStatus::default()
+            },
+            None => StreamStatus::default(),
+        });
         state.screen.message = "Opening read-only stream".into();
+        state.describe_stream();
         state.live = Some(LiveTab {
             reader,
             snapshot: None,
@@ -251,6 +277,7 @@ impl Coordinator {
                 && update.phase.is_none()
                 && update.boundary.is_none()
                 && update.protected_path.is_none()
+                && update.remote.is_none()
             {
                 continue;
             }
@@ -263,13 +290,19 @@ impl Coordinator {
                 && let Phase::OpenFailed(reason) = phase
             {
                 let startup = self.startup_tab(id);
-                let label = self
-                    .state(id)
-                    .and_then(|state| state.screen.path.as_deref())
-                    .map_or_else(
-                        || "Stdin".into(),
-                        |path| crate::text::safe(&path.to_string_lossy()),
-                    );
+                let label = self.state(id).map_or_else(
+                    || "Stdin".into(),
+                    |state| match (&state.screen.path, &state.screen.stream) {
+                        (Some(path), _) => crate::text::safe(&path.to_string_lossy()),
+                        (
+                            None,
+                            Some(StreamStatus {
+                                remote: Some(_), ..
+                            }),
+                        ) => "Remote file".into(),
+                        _ => "Stdin".into(),
+                    },
+                );
                 self.retire_shared_tab(id)?;
                 self.remove_tab(id)?;
                 self.event(Event::OpenFailed(format!("{label}: {reason}")));
@@ -281,6 +314,17 @@ impl Coordinator {
             let active = self.tab.screen.tab == Some(id);
             if let Some(snapshot) = update.snapshot {
                 self.publish_extent(id, snapshot)?;
+            }
+            if let Some(fetched) = update.remote {
+                let status = self.state_mut(id).unwrap().screen.stream.as_mut().unwrap();
+                if let Some(remote) = &mut status.remote {
+                    Arc::make_mut(remote).fetched = Some(fetched);
+                }
+                status.phase = "Downloading";
+                let config = self.syntax.config();
+                if let Some(state) = self.state_mut(id) {
+                    state.resolve_syntax(&config);
+                }
             }
             if let Some((generations, reason)) = update.boundary {
                 let status = self.state_mut(id).unwrap().screen.stream.as_mut().unwrap();
@@ -294,7 +338,11 @@ impl Coordinator {
                 status.detail = None;
                 match phase {
                     Phase::Reading(warning) => {
-                        status.phase = "Receiving";
+                        status.phase = if status.remote.is_some() {
+                            "Downloading"
+                        } else {
+                            "Receiving"
+                        };
                         status.detail = warning;
                     }
                     Phase::Waiting(warning) => {
@@ -302,8 +350,16 @@ impl Coordinator {
                         status.detail = warning;
                     }
                     Phase::Finishing => status.phase = "Finishing stdin",
+                    Phase::Downloaded => {
+                        status.phase = "Downloaded";
+                        status.stopped = true;
+                    }
                     Phase::Failed(reason) => {
-                        status.phase = "Incomplete capture";
+                        status.phase = if status.remote.is_some() {
+                            "Incomplete download"
+                        } else {
+                            "Incomplete capture"
+                        };
                         status.stopped = true;
                         status.detail = Some(reason);
                     }
@@ -515,7 +571,18 @@ impl TabState {
     }
 
     pub(super) fn describe_stream(&mut self) {
-        if let Some(status) = &self.screen.stream {
+        if let Some(status) = &self.screen.stream
+            && status.remote.is_some()
+        {
+            self.screen.message = match status.phase {
+                "Connecting" => "Remote | Connecting".into(),
+                "Downloading" => format!("Remote | {} bytes · read-only", status.retained),
+                phase => format!("Remote | {phase} · {} bytes · read-only", status.retained),
+            };
+            if let Some(detail) = &status.detail {
+                self.screen.message.push_str(&format!(" | {detail}"));
+            }
+        } else if let Some(status) = &self.screen.stream {
             let view = if status.following {
                 "Following"
             } else if status.unseen {
@@ -542,6 +609,137 @@ impl TabState {
 mod tests {
     use super::*;
     use std::{fs::File, io::Write, time::Instant};
+
+    /// A remote tab downloads read-only, releases its slot, highlights from its
+    /// URL, reports its details, and exports its retained text.
+    #[test]
+    fn remote_tab_downloads_read_only_and_exports() {
+        use crate::remote::{
+            Policy, Request, Url,
+            test_server::{Route, Server},
+        };
+        let server = Server::http(vec![
+            Route::redirect("/latest", 302, "/files/config.json"),
+            Route::ok(
+                "/files/config.json",
+                Some("application/octet-stream"),
+                b"{\"a\": 1}\n",
+            ),
+            Route::ok("/api/data", Some("application/json"), b"[1, 2]"),
+        ]);
+        let policy = Arc::new(Policy {
+            enabled: true,
+            http: true,
+            https: true,
+            follow_redirects: true,
+            max_redirects: 5,
+            domains: vec!["127.0.0.1".into()],
+            ..Policy::default()
+        });
+        let request = |target| Request {
+            url: Url::parse(&server.url("127.0.0.1", target)).unwrap(),
+            policy: policy.clone(),
+            env_proxy: false,
+        };
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let wait = |owner: &mut Coordinator, tab| {
+            let end = crate::test_support::deadline();
+            while owner
+                .state(tab)
+                .and_then(|state| state.screen.stream.as_ref())
+                .is_none_or(|status| !status.stopped)
+            {
+                owner.poll_streams().unwrap();
+                assert!(Instant::now() < end, "download did not finish");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request("/latest"))), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        assert_eq!(owner.tab.screen.message, "Remote | Connecting");
+        wait(&mut owner, tab);
+        let state = owner.state(tab).unwrap();
+        let status = state.screen.stream.clone().unwrap();
+        assert_eq!(status.phase, "Downloaded");
+        assert_eq!(status.retained, 9);
+        assert!(state.input.read_only.load(Ordering::Acquire));
+        assert_eq!(state.capability, crate::search::Capability::ReadOnly);
+        assert_eq!(
+            state.screen.message,
+            "Remote | Downloaded · 9 bytes · read-only"
+        );
+        let remote = status.remote.clone().unwrap();
+        assert!(remote.details().contains("Redirect 1: 302 →"));
+        assert_eq!(
+            state
+                .screen
+                .detection_path(&crate::syntax::Config::default())
+                .unwrap(),
+            Path::new("config.json"),
+            "URL file name wins when it is recognized"
+        );
+        assert_eq!(
+            owner.reader_slots.load(Ordering::Acquire),
+            0,
+            "a finished download holds no live-source slot"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("copy.json");
+        owner.export_retained(tab, target.clone()).unwrap();
+        let end = crate::test_support::deadline();
+        while !owner.poll_export().unwrap() {
+            assert!(Instant::now() < end, "export did not finish");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"a\": 1}\n");
+
+        owner
+            .add_stream(Source::Remote(Box::new(request("/api/data"))), true)
+            .unwrap();
+        let api = owner.tab.screen.tab.unwrap();
+        wait(&mut owner, api);
+        assert_eq!(
+            owner
+                .state(api)
+                .unwrap()
+                .screen
+                .detection_path(&crate::syntax::Config::default())
+                .unwrap(),
+            Path::new("remote.json"),
+            "Content-Type names an unrecognized path"
+        );
+    }
+
+    /// A refused or failed fetch removes the tab and reports why.
+    #[test]
+    fn failed_remote_open_removes_the_tab() {
+        use crate::remote::{Policy, Request, Url, test_server::Server};
+        let server = Server::http(Vec::new());
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let before = owner.tabs.len();
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/missing")).unwrap(),
+            policy: Arc::new(Policy {
+                enabled: true,
+                http: true,
+                domains: vec!["127.0.0.1".into()],
+                ..Policy::default()
+            }),
+            env_proxy: false,
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let end = crate::test_support::deadline();
+        while owner.tabs.len() != before {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "failed open kept its tab");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn parked_stream_cursor_tracks_resume_and_appends() {

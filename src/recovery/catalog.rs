@@ -68,6 +68,8 @@ pub(crate) enum TabKind {
 pub(crate) enum StreamSource {
     Stdin,
     Follow,
+    /// A read-only HTTP(S) download; like other streams it is owner-scoped.
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

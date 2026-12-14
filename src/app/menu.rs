@@ -9,6 +9,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         &[
             Command::New,
             Command::Open,
+            Command::OpenUrl,
             Command::Save,
             Command::SaveAs,
             Command::Recovery,

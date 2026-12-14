@@ -19,6 +19,7 @@ mod ingress;
 mod input;
 mod picker;
 mod recovery;
+mod remote;
 mod runtime;
 pub mod search;
 mod settings;
@@ -177,11 +178,39 @@ pub fn run_launch_with_config(
     let (_sender, inbox) = status::mailbox();
     run_validated(
         inbox,
-        stream::Startup { paths, source },
+        split_startup(paths, source),
         executable,
         terminal,
         safe,
     )
+}
+
+/// Whether a command-line argument names a remote URL rather than a local path.
+///
+/// Arguments starting with `http://` or `https://` (ASCII case-insensitive)
+/// are URLs; anything else, including `./http://…`, is a local path.
+fn is_url_argument(argument: &std::ffi::OsStr) -> bool {
+    let bytes = argument.as_encoded_bytes();
+    [b"http://".as_slice(), b"https://".as_slice()]
+        .iter()
+        .any(|prefix| {
+            bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+        })
+}
+
+/// Separate URL arguments from local paths, preserving each group's order.
+fn split_startup(arguments: Vec<PathBuf>, source: Option<stream::Source>) -> stream::Startup {
+    let (urls, paths): (Vec<_>, Vec<_>) = arguments
+        .into_iter()
+        .partition(|path| is_url_argument(path.as_os_str()));
+    stream::Startup {
+        paths,
+        urls: urls
+            .into_iter()
+            .map(|url| url.to_string_lossy().into_owned())
+            .collect(),
+        source,
+    }
 }
 
 /// Raise the process's soft limit, when permitted, before opening document stores.
@@ -216,6 +245,7 @@ fn run_session(
     run_validated(
         inbox,
         stream::Startup {
+            urls: Vec::new(),
             paths,
             source: None,
         },
@@ -306,6 +336,28 @@ fn guarded<D: TerminalDriver>(
 mod tests {
     use super::*;
     use crate::terminal::Mode;
+
+    /// URL arguments are detected by scheme; `./` keeps a URL-like name local.
+    #[test]
+    fn startup_separates_url_arguments_from_paths() {
+        let startup = split_startup(
+            [
+                "a.txt",
+                "HTTPS://example.com/x.rs",
+                "./http://not-a-url",
+                "http://h/",
+                "ftp://f",
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+            None,
+        );
+        assert_eq!(
+            startup.paths,
+            ["a.txt", "./http://not-a-url", "ftp://f"].map(PathBuf::from)
+        );
+        assert_eq!(startup.urls, ["HTTPS://example.com/x.rs", "http://h/"]);
+    }
 
     /// Force restoration failures to verify diagnostics preserve the primary cause and exit code.
     struct FailingCleanup;

@@ -485,6 +485,7 @@ impl LayoutSnapshot {
             Some(Modal::Language { row, .. }) => (12, *row as u64),
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
             Some(Modal::GoTo(_)) => (2, 0),
+            Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             Some(Modal::Details(_)) => (4, u64::from(app.details_refresh_target().is_some())),
             Some(Modal::SearchDetails(_)) => (18, 0),
@@ -621,7 +622,13 @@ impl LayoutSnapshot {
                 } else {
                     result.add(Control::Content, result.content());
                 }
-                if app.screen.stream.is_some() && area.width >= 64 {
+                if app
+                    .screen
+                    .stream
+                    .as_ref()
+                    .is_some_and(|stream| stream.remote.is_none())
+                    && area.width >= 64
+                {
                     result.add(
                         Control::ToggleFollow,
                         Rect::new(area.right() - 16, area.bottom() - 1, 16, 1),
@@ -670,10 +677,11 @@ impl LayoutSnapshot {
         match &app.modal {
             Some(Modal::Settings) => {
                 if let Some(draft) = &app.settings_ui {
-                    let compact = overlay.width < SETTINGS_SPLIT_WIDTH;
+                    let compact = settings_compact(overlay);
+                    let gap = settings_header_gap(overlay);
                     let writable = app.config_location.user_directory().is_some();
                     let body = settings_body(overlay, draft);
-                    let inline = draft.inline_scalar();
+                    let inline = draft.inline_field();
                     if draft.show_sections() {
                         let mut x = overlay.x + 1;
                         for (row, section) in settings_ui::Section::ALL.into_iter().enumerate() {
@@ -682,7 +690,7 @@ impl LayoutSnapshot {
                             result
                                 .add(Control::SettingsSection(section), Rect::new(x, y, width, 1));
                             if compact {
-                                x += width + 1;
+                                x += width + gap;
                             }
                         }
                         if let Some(group) = draft.shortcut_group() {
@@ -724,10 +732,10 @@ impl LayoutSnapshot {
                                     Control::SettingsUnitButton(row),
                                     Rect::new(number_x + number_width + 1, y, 7, 1),
                                 );
-                            } else if let Some((index, scalar)) = inline
+                            } else if let Some((index, operation)) = inline
                                 && row == index
                             {
-                                let gutter = scalar.label().width() as u16 + 2;
+                                let gutter = operation.label().width() as u16 + 2;
                                 result.add(
                                     Control::SettingsField,
                                     Rect::new(body.x + gutter, y, body.width - gutter, 1),
@@ -849,7 +857,7 @@ impl LayoutSnapshot {
                 }
                 result.add(Control::PathCancel, Rect::new(overlay.x + 1, y, 10, 1));
             }
-            Some(Modal::GoTo(_)) => {
+            Some(Modal::GoTo(_) | Modal::OpenUrl(_)) => {
                 result.add(
                     Control::PathField,
                     Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
@@ -1536,6 +1544,24 @@ impl LayoutSnapshot {
 /// Use a sidebar when there is room for the full section labels and values.
 pub(crate) const SETTINGS_SPLIT_WIDTH: u16 = 64;
 
+/// Whether Settings uses the one-row section header instead of the sidebar.
+///
+/// The sidebar needs the split width and one row per section inside the border.
+pub(crate) fn settings_compact(overlay: Rect) -> bool {
+    overlay.width < SETTINGS_SPLIT_WIDTH
+        || overlay.height < settings_ui::Section::ALL.len() as u16 + 2
+}
+
+/// Cells between compact header labels: one when every label fits that way, else none.
+fn settings_header_gap(overlay: Rect) -> u16 {
+    let labels: u16 = settings_ui::Section::ALL
+        .iter()
+        .map(|section| section.label(true).width() as u16 + 2)
+        .sum();
+    let gaps = settings_ui::Section::ALL.len() as u16 - 1;
+    u16::from(labels + gaps <= overlay.width.saturating_sub(2))
+}
+
 /// A group in the sidebar needs space below the sections and above the footer.
 pub(crate) fn settings_groups_inline(overlay: Rect) -> bool {
     overlay.width < SETTINGS_SPLIT_WIDTH
@@ -1545,7 +1571,7 @@ pub(crate) fn settings_groups_inline(overlay: Rect) -> bool {
 /// Content geometry shared by settings fields, hit targets, and informational text.
 fn settings_body(overlay: Rect, draft: &settings_ui::Draft) -> Rect {
     let (sidebar, header) = if draft.show_sections() {
-        if overlay.width < SETTINGS_SPLIT_WIDTH {
+        if settings_compact(overlay) {
             (0, 1)
         } else {
             (22, 0)
@@ -1564,7 +1590,7 @@ fn settings_body(overlay: Rect, draft: &settings_ui::Draft) -> Rect {
 /// Leave room for one shortcut below the group selector and headings at 40×8.
 fn settings_utilities(overlay: Rect, draft: &settings_ui::Draft) -> bool {
     draft.show_utilities()
-        && if overlay.width >= SETTINGS_SPLIT_WIDTH {
+        && if !settings_compact(overlay) {
             // At minimum height the last section shares the action row.
             overlay.height > settings_ui::Section::ALL.len() as u16 + 2
         } else {
@@ -1579,11 +1605,11 @@ fn settings_entries_area(
     draft: &settings_ui::Draft,
     writable: bool,
 ) -> Rect {
-    let compact = overlay.width < SETTINGS_SPLIT_WIDTH;
+    let compact = settings_compact(overlay);
     let before = if draft.shortcut_group().is_some() {
         1 + u16::from(settings_groups_inline(overlay))
     } else {
-        u16::from(draft.inline_scalar().is_some())
+        u16::from(draft.inline_field().is_some())
     };
     let after = u16::from(compact && writable && settings_utilities(overlay, draft));
     Rect::new(
@@ -1728,8 +1754,17 @@ fn list_start(highlight: usize, rows: u16) -> usize {
 
 fn tab_text(tab: &TabSummary, active: bool) -> String {
     format!(
-        "{}{}{}{} {}{}",
+        "{}{}{}{}{} {}{}",
         if active { ">" } else { " " },
+        if tab
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.remote.is_some())
+        {
+            "@"
+        } else {
+            ""
+        },
         if tab.modified { "*" } else { "" },
         if tab.attention { "!" } else { "" },
         if tab.waiting {
@@ -2128,6 +2163,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
             Some(Modal::GoTo(_)) => " Go to line[:cell] (from 1) ",
+            Some(Modal::OpenUrl(_)) => " Open URL ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
                 " Discard stream history "
@@ -2198,6 +2234,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::SyntaxTheme { .. }
                 | Modal::SearchDetails(_)
                 | Modal::GoTo(_)
+                | Modal::OpenUrl(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
                 | Modal::Tabs(_),
@@ -2436,9 +2473,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     Rect::new(inner.x, inner.y + 2, inner.width, 1),
                 );
             }
-        } else if let Some(Modal::GoTo(field)) = &app.modal {
+        } else if let Some(Modal::GoTo(field) | Modal::OpenUrl(field)) = &app.modal {
             frame.render_widget(
-                Paragraph::new("Line[:cell], starting at 1:"),
+                Paragraph::new(if matches!(app.modal, Some(Modal::OpenUrl(_))) {
+                    "Read-only http:// or https:// URL:"
+                } else {
+                    "Line[:cell], starting at 1:"
+                }),
                 Rect::new(inner.x, inner.y, inner.width, 1),
             );
             render_field(
@@ -3000,7 +3041,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     let Some(draft) = &app.settings_ui else {
         return;
     };
-    let compact = overlay.width < SETTINGS_SPLIT_WIDTH;
+    let compact = settings_compact(overlay);
     frame.render_widget(Clear, overlay);
     frame.render_widget(
         Block::default()
@@ -3150,7 +3191,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 {
                     let gutter = scalar.label().width() as u16 + 2;
                     let width = button.x - target.area.x - gutter - 3;
-                    let editing = draft.inline_scalar().is_some_and(|(row, _)| row == index);
+                    let editing = draft.inline_field().is_some_and(|(row, _)| row == index);
                     let number = if editing {
                         String::new()
                     } else {
@@ -3163,8 +3204,10 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                         width = usize::from(width),
                     )
                 } else {
-                    match draft.inline_scalar() {
-                        Some((row, scalar)) if row == index => format!(">{} ", scalar.label()),
+                    match draft.inline_field() {
+                        Some((row, operation)) if row == index => {
+                            format!(">{} ", operation.label())
+                        }
                         _ => format!(
                             "{}{}",
                             if focus { '>' } else { ' ' },
@@ -4470,6 +4513,23 @@ mod tests {
         }
     }
 
+    /// Remote tabs carry the `@` marker and no other styling.
+    #[test]
+    fn remote_tabs_are_marked_with_at() {
+        let mut tab = TabSummary::sample(TabId(1), "data.json");
+        assert_eq!(tab_text(&tab, false), "  data.json");
+        tab.stream = Some(crate::editor::StreamStatus {
+            remote: Some(std::sync::Arc::new(crate::remote::Status {
+                requested: crate::remote::Url::parse("https://example.com/data.json").unwrap(),
+                fetched: None,
+            })),
+            ..Default::default()
+        });
+        assert_eq!(tab_text(&tab, true), ">@ data.json");
+        tab.stream.as_mut().unwrap().remote = None;
+        assert_eq!(tab_text(&tab, false), "  data.json");
+    }
+
     /// Section selectors and action colors remain legible at both supported layouts.
     #[test]
     fn settings_section_geometry_and_footer_colors() {
@@ -4479,8 +4539,8 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         let mut app = AppState::new();
         app.config_location = crate::settings::Location::isolated(config.path().to_owned());
-        for width in [40, 64, 80] {
-            let area = Rect::new(0, 0, width, 8);
+        for (width, height) in [(40, 8), (64, 8), (80, 8), (64, 9), (80, 24)] {
+            let area = Rect::new(0, 0, width, height);
             if app.modal.is_none() {
                 let workspace = LayoutSnapshot::for_app(area, &app, 1);
                 app.input(Input::Command(Command::Settings), &workspace);
@@ -4499,18 +4559,30 @@ mod tests {
             let editor = area_of(Control::SettingsSection(Section::Editor));
             let limits = area_of(Control::SettingsSection(Section::Highlighting));
             let recovery = area_of(Control::SettingsSection(Section::Recovery));
+            let remote = area_of(Control::SettingsSection(Section::Remote));
+            let keys = area_of(Control::SettingsSection(Section::Keyboard));
             let value = area_of(Control::SettingsRow(0));
-            if width < SETTINGS_SPLIT_WIDTH {
+            // The sidebar needs one row per section; shorter panes use the header.
+            assert_eq!(
+                settings_compact(overlay),
+                width < SETTINGS_SPLIT_WIDTH || height < 9,
+                "{width}x{height}"
+            );
+            if settings_compact(overlay) {
                 assert!(editor.x < limits.x && limits.x < recovery.x && value.y > limits.y);
+                assert!(recovery.x < remote.x && remote.x < keys.x);
+                assert!(keys.right() < overlay.right(), "header fits at {width}");
             } else {
                 assert!(editor.y < limits.y && limits.y < recovery.y && value.x > limits.right());
+                assert!(recovery.y < remote.y && remote.y < keys.y);
+                assert!(keys.bottom() < overlay.bottom(), "sidebar fits at {height}");
             }
             let save = area_of(Control::SettingsButton(Button::Save));
             let discard = area_of(Control::SettingsButton(Button::Discard));
             let exit = area_of(Control::SettingsButton(Button::Exit));
             assert_eq!(exit.right() + 1, overlay.right());
             assert_eq!(save.y, overlay.bottom() - 2);
-            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| render(frame, &app, &layout)).unwrap();
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(save.x, save.y)].fg, Color::Green);
