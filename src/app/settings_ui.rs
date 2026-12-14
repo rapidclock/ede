@@ -1676,6 +1676,65 @@ mod tests {
         assert!(!draft.changed());
     }
 
+    /// Shortcut edits on one command: add up to eight chords, replace the
+    /// selected one, remove it, and step between chords within bounds.
+    #[test]
+    fn shortcut_edits_respect_limits_and_selection() {
+        let mut app = AppState::new();
+        app.open_settings();
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = GENERAL_ROWS;
+        draft.page = Page::Binding;
+        let chord = |text: &str| -> Chord { text.parse().unwrap() };
+        let keys = |draft: &Draft| draft.revision.map.rows[draft.index()].keys().to_vec();
+        let start = keys(draft).len();
+        assert!(start < 8);
+
+        for n in 0..(8 - start) {
+            draft
+                .update_keys(Some((Operation::Add, chord(&format!("Ctrl+F{}", n + 1)))))
+                .unwrap();
+            assert_eq!(draft.chord, start + n, "a new chord becomes selected");
+        }
+        assert_eq!(keys(draft).len(), 8);
+        assert_eq!(
+            draft.update_keys(Some((Operation::Add, chord("Ctrl+F12")))),
+            Err("At most eight shortcuts per command".into())
+        );
+        assert_eq!(keys(draft).len(), 8);
+        assert!(draft.changed());
+
+        draft.chord = 7;
+        draft.adjacent(1);
+        assert_eq!(draft.chord, 7, "stepping past the last chord clamps");
+        draft.adjacent(-3);
+        assert_eq!(draft.chord, 4);
+        draft
+            .update_keys(Some((Operation::Replace, chord("Alt+F9"))))
+            .unwrap();
+        assert_eq!(keys(draft)[4], chord("Alt+F9"));
+
+        draft.chord = 7;
+        draft.update_keys(None).unwrap();
+        assert_eq!(keys(draft).len(), 7);
+        assert_eq!(
+            draft.chord, 6,
+            "removing the last chord selects the new last one"
+        );
+
+        draft.chord = 99;
+        assert_eq!(
+            draft.update_keys(Some((Operation::Replace, chord("Alt+F8")))),
+            Err("Select a shortcut first".into())
+        );
+        draft.update_keys(None).unwrap();
+        assert_eq!(
+            keys(draft).len(),
+            7,
+            "removing with no selection is a no-op"
+        );
+    }
+
     #[test]
     fn reload_does_not_discard_in_progress_field() {
         let mut app = AppState::new();
