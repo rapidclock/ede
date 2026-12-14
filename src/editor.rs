@@ -995,6 +995,8 @@ struct Coordinator {
     cut_clipboard: Option<Arc<Spool>>,
     last_native_write: Option<(u64, bool)>,
     cache: Checkpoints,
+    /// This window's live-layout admission limit; see [`LayoutBudget`].
+    layouts: Arc<crate::text::LayoutBudget>,
     width: u16,
     height: u16,
     search_cover: u16,
@@ -1067,6 +1069,7 @@ impl Coordinator {
             cut_clipboard: None,
             last_native_write: None,
             cache: Checkpoints::default(),
+            layouts: crate::text::LayoutBudget::shared(),
             width: 80,
             height: 22,
             search_cover: 0,
@@ -1429,10 +1432,13 @@ impl Coordinator {
         };
         let mut text = Text::new(&snapshot, &cancel);
         let result = match match_end {
-            Some(last) => {
-                text.view_revealing_match(request, &mut self.cache, Some((self.search_cover, last)))
-            }
-            None => text.view(request, &mut self.cache),
+            Some(last) => text.view_revealing_match(
+                request,
+                &mut self.cache,
+                Some((self.search_cover, last)),
+                &self.layouts,
+            ),
+            None => text.view(request, &mut self.cache, &self.layouts),
         };
         let view = match result {
             Ok(view) => view,
@@ -2255,18 +2261,6 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
-    /// Serialize tests that run two or more windows in one test process.
-    ///
-    /// Every window here shares the process-wide limit of two live layouts in
-    /// [`crate::text`], which production spends on its single window. Two tests
-    /// that each keep one window's layout while waiting for another window to
-    /// render would otherwise wait for each other forever. Hold the guard for
-    /// the whole test: `let _windows = windows();`.
-    pub(super) fn windows() -> std::sync::MutexGuard<'static, ()> {
-        static WINDOWS: Mutex<()> = Mutex::new(());
-        WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         crate::provide_descriptor_headroom();
@@ -2316,11 +2310,13 @@ mod tests {
         let writer = thread::spawn(move || {
             transfer.admit(|| {
                 entered.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                held.recv_timeout(crate::test_support::timeout()).unwrap();
                 Ok(11)
             })
         });
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let protected = matches!(
             authority.try_lock(),
             Err(std::sync::TryLockError::WouldBlock)
@@ -2335,7 +2331,7 @@ mod tests {
     }
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
     pub(super) fn saved(worker: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while worker.saving.is_some() || worker.completed_save.is_some() {
             worker.receive().unwrap();
             assert!(Instant::now() < deadline);
@@ -2786,7 +2782,7 @@ mod tests {
         ) -> JoinHandle<()> {
             let gate = self.clone();
             thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = crate::test_support::deadline();
                 while !cancellation.is_cancelled() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -2809,7 +2805,7 @@ mod tests {
             self.wake.notify_all();
             let (_state, wait) = self
                 .wake
-                .wait_timeout_while(state, Duration::from_secs(10), |state| {
+                .wait_timeout_while(state, crate::test_support::timeout(), |state| {
                     state.0 == self.block_on && !state.1
                 })
                 .unwrap();
@@ -2901,7 +2897,7 @@ mod tests {
         local.shared = Some(shared::Shared::new(options).unwrap());
         local.attach_startup(false).unwrap();
         let wait = |local: &mut Coordinator, until: fn(&Coordinator) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = crate::test_support::deadline();
             while !until(local) {
                 local.poll_shared().unwrap();
                 local.poll_opens().unwrap();
@@ -3018,7 +3014,7 @@ mod tests {
         .unwrap();
 
         // Reconciliation may finish while the original confirmation is still on screen.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while local.tab.screen.message != "Refreshed from session" {
             local.poll_shared().unwrap();
             local.poll_opens().unwrap();
@@ -3170,7 +3166,7 @@ mod tests {
         let mut first = launch(Some(gate.clone()));
         let mut second = launch(Some(competing.clone()));
         let wait_for = |editor: &Editor, predicate: fn(&Screen) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             while !editor.screen().is_some_and(|screen| predicate(&screen)) {
                 assert!(
                     Instant::now() < deadline,
@@ -3203,7 +3199,10 @@ mod tests {
         gate.release();
 
         let outcome = |editor: &Editor| loop {
-            let event = editor.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            let event = editor
+                .events
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             if let Event::Saved(_, result, _) = event {
                 break result;
             }
@@ -3390,7 +3389,7 @@ mod tests {
             .is_cancelled();
         gate.release();
         assert!(cancelled_before_release);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         let completion = loop {
             if let Some(completion) = worker.service.try_recv().unwrap() {
                 break completion;
@@ -3819,7 +3818,7 @@ mod tests {
             assert!(usage.cache_bytes <= (96 << 20));
             assert!(usage.cache_high_water_bytes <= (96 << 20));
             assert!(usage.buffer_high_water_bytes <= (32 << 20));
-            assert!(crate::text::layout_high_water() <= (6 << 20));
+            assert!(worker.layouts.high_water() <= (6 << 20));
             incorporation.sort_by(f64::total_cmp);
             routing.sort_by(f64::total_cmp);
             frames.sort_by(f64::total_cmp);
@@ -3828,7 +3827,7 @@ mod tests {
                 usage.cache_bytes,
                 usage.cache_high_water_bytes,
                 usage.buffer_high_water_bytes,
-                crate::text::layout_high_water(),
+                worker.layouts.high_water(),
                 usage.text_bytes,
                 usage.metadata_bytes,
                 blocks(&working),
@@ -4222,7 +4221,7 @@ mod search_tests {
 
     /// Pump only live background handles until the bounded search finishes.
     fn settle(worker: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while worker.search.busy() {
             assert!(Instant::now() < deadline, "search did not settle");
             assert!(worker.poll_background());
@@ -4259,7 +4258,6 @@ mod search_tests {
     /// Use the real bridge and event loop so a blocked coordinator cannot falsely pass.
     #[test]
     fn retired_generation_cleanup_never_blocks_foreground_editing() {
-        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let options = OpenOptions {
@@ -4290,17 +4288,19 @@ mod search_tests {
         editor.worker = Some(thread::spawn(move || {
             worker.run(PathBuf::new(), crate::stream::Startup::default())
         }));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while editor.screen().is_none_or(|screen| screen.loading) {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
         assert!(editor.submit(Action::Insert("one".into())));
         assert!(editor.submit(Action::Search(request(search::Operation::ReplaceAll))));
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         assert!(editor.submit(Action::Insert("!".into())));
         let sequence = editor.sequence();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         let responsive = loop {
             if let Some(screen) = editor.screen()
                 && screen.acknowledged >= sequence
@@ -4411,7 +4411,9 @@ mod search_tests {
                 .unwrap();
             worker.poll_background();
             worker.poll_background();
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             worker.action(Action::Insert("x".into())).unwrap();
             worker.poll_background();
             assert_eq!(worker.search.status.rows.live, 0);
@@ -4455,7 +4457,9 @@ mod search_tests {
         worker.active_sequence = 1;
         worker.action(Action::Search(find.clone())).unwrap();
         worker.poll_background();
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         app.input(
             Input::Command(Command::Move(Movement::Down, false)),
             &layout(&app),
@@ -4488,7 +4492,7 @@ mod search_tests {
             panic!("compact form did not request the first live selection");
         };
         worker.action(page).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while worker.search.status.rows.current.is_none() {
             worker.poll_background();
             assert!(Instant::now() < deadline, "result page did not settle");
@@ -4533,7 +4537,9 @@ mod search_tests {
             }))
             .unwrap();
         worker.poll_background();
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker
             .view_cancel
             .search_navigation
@@ -4569,7 +4575,7 @@ mod search_tests {
                 navigation: None,
             }))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while worker.search.status.rows.page.is_empty() {
             assert!(Instant::now() < deadline, "replacement page did not arrive");
             worker.poll_background();
@@ -4597,7 +4603,6 @@ mod search_tests {
     /// Cancelling automatic navigation retains the replacement already acknowledged.
     #[test]
     fn replace_next_followup_cancellation_retains_committed_counts() {
-        let _windows = crate::editor::tests::windows();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let fault = Arc::new(SearchGate {
@@ -4620,7 +4625,7 @@ mod search_tests {
         worker
             .action(Action::Search(request(search::Operation::ReplaceNext)))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             worker.poll_background();
             if reached.try_recv().is_ok() {
@@ -4676,7 +4681,7 @@ mod search_tests {
         editor.worker = Some(thread::spawn(move || {
             worker.run(PathBuf::new(), crate::stream::Startup::default())
         }));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while editor.screen().is_none_or(|s| s.loading) {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -4713,7 +4718,9 @@ mod search_tests {
         });
         assert!(editor.submit(Action::Insert("one".into())));
         assert!(editor.submit(Action::Search(request(search::Operation::ReplaceAll))));
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         assert!(editor.submit(Action::CancelSearch));
         assert!(editor.submit(Action::Command(Command::Move(Movement::End, false))));
         assert!(editor.submit(Action::Insert("!".into())));
@@ -4721,7 +4728,7 @@ mod search_tests {
         assert!(editor.submit(Action::Guard(After::Close(tab))));
         let sequence = editor.sequence();
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         let screen = loop {
             if let Some(screen) = editor.screen()
                 && screen.acknowledged >= sequence
@@ -4734,12 +4741,12 @@ mod search_tests {
         assert_eq!(screen.search.processed, 1);
         assert_eq!(screen.search.changed, 1);
         assert!(
-            matches!(editor.events.recv_timeout(Duration::from_secs(5)), Ok(Event::Guard(_, After::Close(id), true)) if id == tab)
+            matches!(editor.events.recv_timeout(crate::test_support::timeout()), Ok(Event::Guard(_, After::Close(id), true)) if id == tab)
         );
         assert!(editor.submit(Action::CancelGuard));
         assert!(editor.submit(Action::Command(Command::Move(Movement::End, false))));
         let sequence = editor.sequence();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             if let Some(screen) = editor.screen()
                 && screen.acknowledged >= sequence
@@ -4809,7 +4816,9 @@ mod search_tests {
         worker.tab.info.as_mut().unwrap().compaction_pending = true;
         worker.search.queue_maintenance(tab);
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.action(Action::Insert("!".into())).unwrap();
         worker
             .action(Action::Search(request(search::Operation::Next)))
@@ -4837,7 +4846,9 @@ mod search_tests {
             let document = worker.document().unwrap();
             worker.action(Action::Search(request(operation))).unwrap();
             worker.poll_background();
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             std::fs::write(&path, "external").unwrap();
             let Response::RefreshTask(task) =
                 worker.call(Request::PrepareRefresh(document)).unwrap()
@@ -4915,7 +4926,9 @@ mod search_tests {
             .action(Action::Search(request(search::Operation::ReplaceAll)))
             .unwrap();
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker
             .action(Action::Command(Command::Move(Movement::Start, false)))
             .unwrap();
@@ -4941,7 +4954,9 @@ mod search_tests {
             .action(Action::Search(request(search::Operation::ReplaceAll)))
             .unwrap();
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker
             .action(Action::Command(Command::Move(Movement::Finish, false)))
             .unwrap();
@@ -4969,7 +4984,7 @@ mod search_tests {
         let mut search = request(search::Operation::Next);
         search.all = true;
         worker.action(Action::Search(search)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         loop {
             if entered.try_recv().is_ok() {
                 break;
@@ -5098,7 +5113,9 @@ mod search_tests {
             .action(Action::Search(request(search::Operation::Next)))
             .unwrap();
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let mut newer = request(search::Operation::Next);
         newer.query.literal = "two".into();
         worker.action(Action::Search(newer)).unwrap();
@@ -5196,7 +5213,9 @@ mod search_tests {
             .action(Action::Search(request(search::Operation::ReplaceAll)))
             .unwrap();
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.active_sequence = 42;
         worker.action(Action::FinishQuit).unwrap();
         assert!(
@@ -5206,7 +5225,7 @@ mod search_tests {
         release.send(()).unwrap();
         settle(&mut worker);
         assert!(matches!(
-            inbox.recv_timeout(Duration::from_secs(5)).unwrap(),
+            inbox.recv_timeout(crate::test_support::timeout()).unwrap(),
             Event::QuitReady(42)
         ));
         assert_eq!(super::tests::contents(&mut worker), "one");
@@ -5330,7 +5349,9 @@ mod search_tests {
         search.all = true;
         worker.action(Action::Search(search.clone())).unwrap();
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let (sender, _inbox) = mpsc::sync_channel(256);
         let (_, events) = mpsc::sync_channel(16);
         let mut editor = Editor {
@@ -5403,7 +5424,9 @@ mod search_tests {
         worker.tab.info.as_mut().unwrap().compaction_pending = true;
         worker.search.queue_maintenance(tab);
         worker.poll_background();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let (events, inbox) = mpsc::sync_channel(16);
         worker.events = events;
         worker.active_sequence = 42;

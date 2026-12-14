@@ -555,7 +555,7 @@ mod tests {
         let stream = owner.tab.screen.tab.unwrap();
         let mut append = |owner: &mut Coordinator, bytes, len| {
             writer.write_all(bytes).unwrap();
-            let end = Instant::now() + Duration::from_secs(3);
+            let end = crate::test_support::deadline();
             while owner
                 .state(stream)
                 .unwrap()
@@ -594,7 +594,7 @@ mod tests {
             .add_stream(Source::Stdin(File::from(read)), true)
             .unwrap();
         writer.write_all(b"one").unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = crate::test_support::deadline();
         while owner.tab.info.as_ref().is_none_or(|info| info.len != 3) {
             owner.poll_streams().unwrap();
             assert!(Instant::now() < end);
@@ -660,7 +660,7 @@ mod tests {
             .add_stream(Source::Stdin(File::from(read)), true)
             .unwrap();
         writer.write_all(b"old").unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = crate::test_support::deadline();
         while owner.tab.info.as_ref().is_none_or(|info| info.len != 3) {
             owner.poll_streams().unwrap();
             assert!(Instant::now() < end);

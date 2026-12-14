@@ -1317,7 +1317,7 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::tests::{coordinator, saved, windows};
+    use crate::editor::tests::{coordinator, saved};
     use std::{fs, thread};
 
     /// A window attached to `default` on the profile at `options`.
@@ -1330,7 +1330,7 @@ mod tests {
 
     /// Poll `local` until `done` holds, failing after ten seconds.
     fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");
             local.poll_background();
@@ -1342,7 +1342,6 @@ mod tests {
     /// and Quit prompts show follows it with the label.
     #[test]
     fn peer_save_as_updates_the_prompt_path() {
-        let _windows = windows();
         let root = tempfile::tempdir().unwrap();
         let options = Options {
             root: root.path().join("state"),

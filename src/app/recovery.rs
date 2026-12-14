@@ -250,6 +250,156 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::DiscardRecovery(..))));
     }
 
+    /// Open the recovery list at 80x24 with `rows` retained scratches.
+    fn listed(
+        rows: usize,
+        page: impl FnOnce(&mut RecoveryPage),
+    ) -> (AppState, Vec<crate::recovery::Id>) {
+        let mut app = AppState::new();
+        app.open_recovery();
+        let ids: Vec<_> = (0..rows)
+            .map(|_| crate::recovery::Id::fresh().unwrap())
+            .collect();
+        let mut listed = RecoveryPage {
+            rows: ids
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| RecoveryRow {
+                    id,
+                    label: format!("Scratch {}", index + 1),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            ..RecoveryPage::default()
+        };
+        page(&mut listed);
+        app.event(Event::RecoveryPage(app.picker_generation, Arc::new(listed)));
+        (app, ids)
+    }
+
+    fn wide(app: &AppState, generation: u64) -> LayoutSnapshot {
+        LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, generation)
+    }
+
+    fn highlight(app: &AppState) -> usize {
+        match &app.modal {
+            Some(Modal::Recovery(dialog)) => dialog.highlight,
+            _ => panic!("recovery list is not open"),
+        }
+    }
+
+    /// Arrow and page keys move the highlight within the listed rows only,
+    /// and nothing moves or opens while a page is loading.
+    #[test]
+    fn keyboard_moves_highlight_within_page_and_waits_while_loading() {
+        let (mut app, ids) = listed(3, |_| {});
+        let layout = wide(&app, 1);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        assert_eq!(highlight(&app), 1);
+        app.command(Command::Move(Movement::PageDown, false), &layout);
+        assert_eq!(highlight(&app), 2, "clamped to the last row");
+        app.command(Command::Move(Movement::Up, false), &layout);
+        app.command(Command::Move(Movement::PageUp, false), &layout);
+        assert_eq!(highlight(&app), 0, "clamped to the first row");
+        assert!(
+            app.command(Command::Move(Movement::End, false), &layout)
+                .is_none()
+        );
+        assert_eq!(highlight(&app), 0);
+
+        app.command(Command::Move(Movement::Down, false), &layout);
+        let Some(Intent::Editor(Action::OpenRetained {
+            generation,
+            scratch,
+        })) = app.command(Command::RecoveryOpen, &layout)
+        else {
+            panic!("Open must restore the highlighted scratch");
+        };
+        assert_eq!((generation, scratch), (app.picker_generation, ids[1]));
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::Content));
+
+        let mut app = AppState::new();
+        app.open_recovery();
+        let layout = wide(&app, 1);
+        assert!(
+            app.command(Command::Move(Movement::Down, false), &layout)
+                .is_none()
+        );
+        assert!(app.command(Command::RecoveryOpen, &layout).is_none());
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+    }
+
+    /// Next and Previous request the adjacent page from the page's cursors with
+    /// a fresh generation, and do nothing when there is no such page.
+    #[test]
+    fn paging_requests_adjacent_pages_only_when_available() {
+        let (mut app, ids) = listed(2, |_| {});
+        let layout = wide(&app, 1);
+        let generation = app.picker_generation;
+        assert!(app.command(Command::RecoveryNext, &layout).is_none());
+        assert!(app.command(Command::RecoveryPrevious, &layout).is_none());
+        assert_eq!(app.picker_generation, generation);
+
+        let before = (1, ids[0]);
+        let after = (2, ids[1]);
+        let (mut app, _) = listed(2, |page| {
+            page.before = Some(before);
+            page.after = Some(after);
+            page.previous = true;
+            page.next = true;
+        });
+        let layout = wide(&app, 1);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        let Some(Intent::Editor(Action::RecoveryPage {
+            generation,
+            cursor,
+            previous,
+        })) = app.command(Command::RecoveryNext, &layout)
+        else {
+            panic!("Next must request a page");
+        };
+        assert_eq!((cursor, previous), (Some(after), false));
+        assert_eq!(generation, app.picker_generation);
+        assert!(matches!(&app.modal, Some(Modal::Recovery(dialog))
+            if dialog.loading && dialog.highlight == 0 && dialog.generation == generation));
+        // While the next page loads, paging again is ignored.
+        assert!(app.command(Command::RecoveryPrevious, &layout).is_none());
+    }
+
+    /// Discard asks first; confirming sends the discard for the highlighted
+    /// scratch and returns to the list, and cancelling sends nothing.
+    #[test]
+    fn discard_confirmation_targets_the_highlighted_scratch() {
+        let (mut app, ids) = listed(2, |_| {});
+        let layout = wide(&app, 1);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        app.focus = Some(Control::RecoveryDiscard);
+        assert!(app.command(Command::Activate, &layout).is_none());
+        assert!(matches!(app.modal, Some(Modal::DiscardRecovery(_, id)) if id == ids[1]));
+        let confirm = wide(&app, 2);
+        app.command(Command::FocusNext, &confirm);
+        assert_ne!(app.focus, Some(Control::ConfirmCancel));
+        app.focus = Some(Control::ConfirmCancel);
+        assert!(app.command(Command::Activate, &confirm).is_none());
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        assert_eq!(app.focus, Some(Control::RecoveryList));
+
+        app.focus = Some(Control::RecoveryDiscard);
+        let layout = wide(&app, 3);
+        app.command(Command::Activate, &layout);
+        app.focus = Some(Control::ConfirmDiscard);
+        let confirm = wide(&app, 4);
+        let generation = app.picker_generation;
+        assert!(matches!(
+            app.command(Command::Activate, &confirm),
+            Some(Intent::Editor(Action::DiscardRetained { generation: g, scratch }))
+                if g == generation && scratch == ids[1]
+        ));
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        assert_eq!(app.focus, Some(Control::RecoveryList));
+    }
+
     /// Retrying a failed Close must not turn it into a session Quit.
     #[test]
     fn failed_close_retry_preserves_requested_operation() {

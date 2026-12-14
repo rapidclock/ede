@@ -921,7 +921,7 @@ impl Coordinator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{contents, coordinator};
     use std::{
@@ -929,7 +929,11 @@ mod tests {
         sync::mpsc::{Receiver, sync_channel},
     };
 
-    fn window(options: &Options, explicit: bool) -> (Coordinator, Receiver<Event>) {
+    /// A coordinator attached to the shared profile at `options`, with its own event inbox.
+    pub(in crate::editor) fn window(
+        options: &Options,
+        explicit: bool,
+    ) -> (Coordinator, Receiver<Event>) {
         let mut local = coordinator(OpenOptions::default());
         let (events, inbox) = sync_channel(256);
         local.events = events;
@@ -938,7 +942,8 @@ mod tests {
         (local, inbox)
     }
 
-    fn profile(root: &tempfile::TempDir) -> Options {
+    /// Shared recovery profile options rooted in a test directory.
+    pub(in crate::editor) fn profile(root: &tempfile::TempDir) -> Options {
         Options {
             root: root.path().join("state"),
             ..Default::default()
@@ -951,7 +956,7 @@ mod tests {
         inbox: &Receiver<Event>,
         mut found: impl FnMut(Event) -> Option<T>,
     ) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             while let Ok(event) = inbox.try_recv() {
                 if let Event::Failure(message) = &event {
@@ -991,7 +996,6 @@ mod tests {
     /// Q1. A viewing peer keeps its view until the close commits, then lands in default.
     #[test]
     fn close_warns_viewers_and_switches_them_only_after_commit() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1011,7 +1015,7 @@ mod tests {
         assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
         assert_eq!(local.session_scope(), Some(default));
         assert_eq!(sessions(&local).len(), 1);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while peer.session_scope() != Some(default) {
             assert!(
                 Instant::now() < deadline,
@@ -1034,7 +1038,6 @@ mod tests {
     /// Q1, Q3. A viewer that joins after the warning requires a fresh review.
     #[test]
     fn close_rejects_an_unwarned_viewer_and_keeps_the_session() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1123,7 +1126,6 @@ mod tests {
     /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
     #[test]
     fn move_all_carries_unsaved_scratch_text_and_history() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1170,7 +1172,6 @@ mod tests {
     /// A peer showing no tab selects the first row that Move All brings in.
     #[test]
     fn an_empty_peer_selects_a_tab_that_arrives() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1194,7 +1195,7 @@ mod tests {
             CloseChoice::MoveAll(default.id, default.membership),
         ));
         assert!(closed(&mut local, &inbox).is_ok());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while in_default(&peer).is_empty() {
             assert!(Instant::now() < deadline, "the moved row did not arrive");
             peer.poll_background();
@@ -1221,7 +1222,7 @@ mod tests {
         let target = local.session_scope().unwrap();
         local.action(Action::Open(path.clone())).unwrap();
         let tab = local.tab.screen.tab.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tab.screen.loading {
             assert!(Instant::now() < deadline);
             local.poll_background();
@@ -1273,7 +1274,7 @@ mod tests {
 
     /// Wait until the active tab's document is loaded.
     fn loaded(local: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tab.screen.loading || local.tab.screen.document.is_none() {
             assert!(Instant::now() < deadline, "document did not load");
             local.poll_background();
@@ -1449,7 +1450,7 @@ mod tests {
             .unwrap();
         let tab = local.tab.screen.tab.unwrap();
         writer.write_all(b"live").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .state(tab)
             .and_then(|state| state.info.as_ref())
@@ -1531,7 +1532,7 @@ mod tests {
         });
         // End of input promotes the stream to an editable scratch.
         drop(writer);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.tabs.iter().any(|tab| {
             tab.id == live
                 && tab
@@ -1598,7 +1599,7 @@ mod tests {
         let _ = local.action(Action::Insert("typed while stranded".into()));
         assert_eq!(local.tabs.len(), tabs, "no unprotected tab was created");
         fault.0.store(false, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local.session_scope() != Some(default) {
             assert!(Instant::now() < deadline, "default was never attached");
             local.poll_background();
@@ -1614,7 +1615,6 @@ mod tests {
     /// then switches exactly once after the sync succeeds.
     #[test]
     fn peer_keeps_its_view_until_a_failing_close_sync_is_confirmed() {
-        let _windows = crate::editor::tests::windows();
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         /// Fail every directory sync after the armed catalog rename until released.
@@ -1737,7 +1737,6 @@ mod tests {
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.
     #[test]
     fn peer_work_and_late_checkpoints_refuse_discard() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -1747,7 +1746,7 @@ mod tests {
         local.attach_session(None).unwrap();
         let (mut peer, _peer_inbox) = window(&options, false);
         peer.attach_session(Some(target)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while peer.tab.screen.loading || peer.tab.screen.document.is_none() {
             assert!(Instant::now() < deadline);
             peer.poll_background();
@@ -1767,7 +1766,7 @@ mod tests {
         peer.attach_session(None).unwrap();
         assert!(!survey(&mut local, &inbox, target).blockers.is_empty());
         let checkpoint = |peer: &mut Coordinator| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = crate::test_support::deadline();
             while peer
                 .tabs
                 .iter()
@@ -1799,7 +1798,7 @@ mod tests {
 
     /// Publish this window's dirty scratch checkpoints, as the idle timer would.
     fn own_checkpoint(local: &mut Coordinator) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .tabs
             .iter()
@@ -1852,7 +1851,6 @@ mod tests {
     /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
     #[test]
     fn save_individually_restores_retained_and_reports_unloadable() {
-        let _windows = crate::editor::tests::windows();
         use crate::recovery::catalog::registry::Registry;
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
@@ -1941,7 +1939,7 @@ mod tests {
 
     /// Poll `local` until `done` holds, failing after ten seconds.
     fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");
             local.poll_background();
@@ -1974,7 +1972,6 @@ mod tests {
     /// window's last observation, so no refresh could release it first.
     #[test]
     fn quit_skips_a_parked_session_closed_after_the_last_observation() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -2001,7 +1998,6 @@ mod tests {
     /// window closed, and then quits normally.
     #[test]
     fn a_parked_session_closed_elsewhere_releases_its_tabs() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let path = root.path().join("file.txt");
@@ -2038,7 +2034,6 @@ mod tests {
     /// visited keeps its local tab, bound to the destination.
     #[test]
     fn a_parked_scratch_moved_elsewhere_follows_its_row() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -2124,7 +2119,6 @@ mod tests {
     /// loaded it keeps the peer's text, and the moved tab shows that text.
     #[test]
     fn move_all_keeps_a_peer_checkpoint_newer_than_the_parked_buffer() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -2174,7 +2168,6 @@ mod tests {
     /// peer has since replaced, so the peer's checkpoint survives.
     #[test]
     fn move_all_refuses_local_edits_on_a_replaced_scratch() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -2255,7 +2248,6 @@ mod tests {
     /// window reloads it in the destination, so it shows the moved text.
     #[test]
     fn move_all_reloads_a_scratch_whose_load_was_in_flight() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, _inbox) = window(&options, true);
@@ -2356,7 +2348,6 @@ mod tests {
     /// another window moved out of the closing session while it was open.
     #[test]
     fn save_individually_refuses_a_scratch_moved_while_the_picker_is_open() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox, mut peer, _peer_inbox, _plan, target, tab) =
@@ -2401,7 +2392,6 @@ mod tests {
     /// arrived from another window after the picker opened.
     #[test]
     fn save_individually_refuses_a_scratch_changed_while_the_picker_is_open() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox, mut peer, _peer_inbox, _plan, target, tab) =
@@ -2500,7 +2490,6 @@ mod tests {
     fn save_individually_rechecks_a_queued_save_at_admission() {
         use crate::editor::tests::{SaveGate, saved};
 
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let gate = SaveGate::pause_publication();
@@ -2561,7 +2550,7 @@ mod tests {
             gate: Arc::default(),
         })
         .unwrap();
-        let observation = Instant::now() + Duration::from_secs(10);
+        let observation = crate::test_support::deadline();
         while local
             .tabs
             .iter()
@@ -2591,7 +2580,6 @@ mod tests {
     /// that text is saved.
     #[test]
     fn save_individually_offers_a_refreshing_scratch_after_it_loads() {
-        let _windows = crate::editor::tests::windows();
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (mut local, inbox) = window(&options, true);
@@ -2609,7 +2597,7 @@ mod tests {
         peer.action(Action::Insert("peer ".into())).unwrap();
         own_checkpoint(&mut peer);
         // Observe the checkpoint without letting the refresh finish.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while local
             .tabs
             .iter()

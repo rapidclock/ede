@@ -29,7 +29,10 @@ pub(crate) struct Ingress {
 }
 impl Ingress {
     /// Spawn after raw mode acquisition; no second terminal reader may run concurrently.
-    pub fn new(tty: Option<File>) -> io::Result<Self> {
+    ///
+    /// `baseline` is the terminal size the caller laid out with; the reader
+    /// reports any difference from it as a resize.
+    pub fn new(tty: Option<File>, baseline: (u16, u16)) -> io::Result<Self> {
         let (sender, inbox) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -37,8 +40,8 @@ impl Ingress {
             .name("ede-input".into())
             .spawn(move || {
                 let result = match tty {
-                    Some(tty) => read_terminal(tty, true, &sender, &stopping),
-                    None => read_terminal(io::stdin().lock(), false, &sender, &stopping),
+                    Some(tty) => read_terminal(tty, true, baseline, &sender, &stopping),
+                    None => read_terminal(io::stdin().lock(), false, baseline, &sender, &stopping),
                 };
                 if let Err(error) = result {
                     send(&sender, Err(error), &stopping);
@@ -96,9 +99,14 @@ fn send(
     }
 }
 /// Poll stdin and terminal geometry without consuming capability replies elsewhere.
+///
+/// `baseline` is the size the runtime used for its first layout. Any later
+/// difference, including one that happened before this reader started, is
+/// reported as [`Input::Resize`].
 fn read_terminal(
     mut input: impl Read + AsFd + AsRawFd,
     explicit_tty: bool,
+    baseline: (u16, u16),
     sender: &SyncSender<io::Result<Input>>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
@@ -111,7 +119,9 @@ fn read_terminal(
             crossterm::terminal::size()
         }
     };
-    let mut size = geometry(&input)?;
+    // Compare against the size the runtime laid out with, not a fresh read:
+    // a resize between that read and this thread starting must still be sent.
+    let mut size = baseline;
     let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
         parser.reclaim();
@@ -590,6 +600,50 @@ fn decode(bytes: &[u8]) -> Decoded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run the reader on a PTY of `actual` size with the runtime's `baseline`
+    /// and return what it reports first, if anything within `wait`.
+    fn first_report(
+        actual: (u16, u16),
+        baseline: (u16, u16),
+        wait: Duration,
+    ) -> Option<io::Result<Input>> {
+        use nix::pty::{Winsize, openpty};
+        let pty = openpty(
+            Some(&Winsize {
+                ws_row: actual.1,
+                ws_col: actual.0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .unwrap();
+        let tty = File::from(pty.slave);
+        let (sender, inbox) = mpsc::sync_channel(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let reader = thread::spawn(move || read_terminal(tty, true, baseline, &sender, &stopping));
+        let report = inbox.recv_timeout(wait).ok();
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap().unwrap();
+        drop(pty.master);
+        report
+    }
+
+    /// A resize between the runtime's size read and the reader's start is
+    /// reported; an unchanged size is not (startup resize race).
+    #[test]
+    fn reader_reports_a_resize_that_happened_before_it_started() {
+        assert!(matches!(
+            first_report((40, 8), (80, 24), crate::test_support::timeout()),
+            Some(Ok(Input::Resize(40, 8)))
+        ));
+        assert!(
+            first_report((80, 24), (80, 24), Duration::from_millis(100)).is_none(),
+            "an unchanged size must not produce a startup resize"
+        );
+    }
     /// Completed paste files cannot fill the input queue; rejected payload controls remain data.
     #[test]
     fn one_outstanding_paste_and_reader_owned_cleanup() {

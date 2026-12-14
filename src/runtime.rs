@@ -166,7 +166,7 @@ pub(crate) fn run(
         },
     )?;
     let picker = crate::picker::Picker::new()?;
-    let ingress = Ingress::new(session.driver().input()?)?;
+    let ingress = Ingress::new(session.driver().input()?, (width, height))?;
     let mut host = TerminalHost {
         terminal,
         session,
@@ -501,6 +501,7 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
         }
         app.preserve_search_press(layout, &next);
         app.preserve_save_press(layout, &next);
+        app.preserve_unchanged_press(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -913,14 +914,14 @@ mod tests {
                     self.release
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(crate::test_support::timeout())
                         .map_err(io::Error::other)?;
                 }
                 Ok(())
             }
         }
         let acknowledged = |editor: &Editor| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             let mut last = None;
             loop {
                 if let Some(screen) = editor.screen() {
@@ -979,7 +980,7 @@ mod tests {
                 .unwrap();
                 let previous = app.settings_generation;
                 app.settings.reload();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = crate::test_support::deadline();
                 while app.settings_generation == previous {
                     app.poll_settings(Some(editor));
                     assert!(Instant::now() < deadline, "settings did not apply");
@@ -999,9 +1000,11 @@ mod tests {
             };
             gate.armed.store(true, Ordering::Release);
             assert!(editor.submit(copy));
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
-            // The test retains status, not a rendered frame. Multiple editor fixtures
-            // share the process-wide two-layout budget while tests run in parallel.
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
+            // The test retains status, not a rendered frame, so release the view's
+            // slot in this editor's two-layout budget.
             app.screen.view = None;
             let mut host = Fake::new(Vec::new());
             if suspending {
@@ -1034,7 +1037,7 @@ mod tests {
             acknowledged(&editor);
             let destination = root.path().join("round-trip.txt");
             assert!(editor.submit(Action::Save(Some(destination.clone()))));
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             while !std::fs::read_to_string(&destination).is_ok_and(|text| text == "held copy text")
             {
                 assert!(
@@ -1070,7 +1073,7 @@ mod tests {
         )
         .unwrap();
         let ack = |editor: &Editor| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             let mut last = None;
             loop {
                 if let Some(screen) = editor.screen() {
@@ -1385,6 +1388,76 @@ mod tests {
         }
     }
 
+    /// Startup finishing during a Settings click keeps the press only while nothing
+    /// that gives the click its meaning changes (issue #37).
+    #[test]
+    fn settings_click_survives_only_background_startup_completion() {
+        use crate::{app::settings_ui::Section, editor::TabId, ui::Control};
+        use crossterm::event::MouseButton::Left;
+        let area = Rect::new(0, 0, 80, 24);
+        let target = Control::SettingsSection(Section::Clipboard);
+        for (timing, selects) in [
+            ("before", true),
+            ("between", true),
+            ("after", true),
+            ("resize", false),
+            ("tab", false),
+            ("outside", false),
+        ] {
+            let mut app = AppState::new();
+            app.screen.loading = timing != "before";
+            app.settings.starting = false;
+            let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(Input::Command(Command::Settings), &layout);
+            reconcile_layout(area, &mut app, &mut layout);
+            let (column, row) = (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| layout.hit(x, y) == Some(target))
+                .unwrap();
+            let mouse = |kind, column| {
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let finish = |app: &mut AppState, layout: &mut LayoutSnapshot, area| {
+                let mut screen = app.screen.clone();
+                screen.loading = false;
+                if timing == "tab" {
+                    screen.tab = Some(TabId(1));
+                }
+                app.update(screen, false);
+                reconcile_layout(area, app, layout);
+            };
+            app.input(mouse(MouseEventKind::Down(Left), column), &layout);
+            let pressed = layout.generation;
+            if !matches!(timing, "before" | "after") {
+                let updated = if timing == "resize" {
+                    Rect::new(0, 0, 81, 24)
+                } else {
+                    area
+                };
+                finish(&mut app, &mut layout, updated);
+                assert_ne!(layout.generation, pressed, "{timing}: layout changed");
+                if timing != "outside" {
+                    assert_eq!(layout.hit(column, row), Some(target), "{timing}");
+                }
+            }
+            let release = if timing == "outside" { 0 } else { column };
+            app.input(mouse(MouseEventKind::Up(Left), release), &layout);
+            if timing == "after" {
+                finish(&mut app, &mut layout, area);
+            }
+            let selected = app.settings_ui.as_ref().unwrap().section();
+            assert_eq!(selected == Section::Clipboard, selects, "{timing}");
+            if selects {
+                assert_eq!(app.focus, Some(target), "{timing}");
+            }
+        }
+    }
+
     /// A listing refresh during a Save click keeps the press; input or a moved target does not.
     #[test]
     fn save_click_survives_only_a_listing_refresh() {
@@ -1680,7 +1753,7 @@ mod tests {
         let mut host = Fake::new(vec![]);
         let area = Rect::new(0, 0, 80, 24);
         let wait_for = |bridge: &Editor, accept: &dyn Fn(&crate::editor::Screen) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = crate::test_support::deadline();
             loop {
                 if let Some(screen) = bridge.screen()
                     && accept(&screen)
@@ -1728,7 +1801,9 @@ mod tests {
         send(Input::Text("apple".into()), &mut app, &mut bridge);
         send(Input::Command(Command::Newline), &mut app, &mut bridge);
         let submission = bridge.sequence();
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         app.update(wait_for(&bridge, &|screen| screen.search.busy), false);
         for restore in [true, false] {
             send(
@@ -1763,7 +1838,9 @@ mod tests {
         send(Input::Command(Command::Newline), &mut app, &mut bridge);
         let submission = bridge.sequence();
         assert!(
-            reveal_reached.recv_timeout(Duration::from_secs(5)).is_ok(),
+            reveal_reached
+                .recv_timeout(crate::test_support::timeout())
+                .is_ok(),
             "search never reached its reveal read; screen {:?}, events {:?}",
             bridge.screen().map(|screen| (
                 screen.tab,
@@ -1793,7 +1870,9 @@ mod tests {
             faults.armed.store(true, Ordering::Release);
             send(Input::Command(Command::Newline), &mut app, &mut bridge);
             let submission = bridge.sequence();
-            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            reached
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap();
             app.update(wait_for(&bridge, &|screen| screen.search.busy), false);
             if minimize {
                 send(

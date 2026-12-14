@@ -1054,6 +1054,7 @@ impl Coordinator {
             &mut cache,
             (self.search_cover != 0)
                 .then_some((self.search_cover, found.range.end.saturating_sub(1))),
+            &self.layouts,
         );
         let default = self.default_line_ending;
         if result.is_ok()

@@ -225,7 +225,7 @@ impl Coordinator {
         self.begin();
         self.add_named(path, false)?;
         self.poll_opens()?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while self.opening.is_some() {
             self.receive()?;
             assert!(std::time::Instant::now() < deadline);
@@ -1852,7 +1852,7 @@ mod tests {
             if let Some(release) = release {
                 self.entered.send(()).unwrap();
                 release
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(crate::test_support::timeout())
                     .map_err(io::Error::other)?;
             }
             Ok(())
@@ -1886,7 +1886,7 @@ mod tests {
     }
 
     fn until(worker: &mut Coordinator, ready: impl Fn(&Coordinator) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::test_support::deadline();
         while !ready(worker) {
             assert!(worker.poll_background());
             assert!(Instant::now() < deadline);
@@ -1910,7 +1910,9 @@ mod tests {
         worker.add_named(&queued, true).unwrap();
         let third = worker.tab.screen.tab.unwrap();
         worker.poll_opens().unwrap();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.switch_tab(first).unwrap();
         worker.action(Action::Insert("independent".into())).unwrap();
         worker.cancel_open(doomed).unwrap();
@@ -1953,7 +1955,9 @@ mod tests {
         worker.switch_tab(a).unwrap();
         worker.action(Action::Insert("first ".into())).unwrap();
         worker.queue_save(a, None).unwrap();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         worker.switch_tab(b).unwrap();
         worker.action(Action::Insert("early ".into())).unwrap();
         worker.queue_save(b, None).unwrap();

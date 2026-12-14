@@ -102,3 +102,130 @@ impl Coordinator {
         self.list_shared_recovery(generation, None, false)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor::shared::closing::tests::{profile, window},
+        recovery::catalog::registry::Registry,
+    };
+    use std::sync::mpsc::Receiver;
+
+    /// Add a scratch to `session` in the shared catalog and retain it as overflow.
+    fn retained_scratch(options: &crate::recovery::Options, session: Id, diagnostic: &str) -> Id {
+        let mut registry = Registry::open(options.clone()).unwrap();
+        let object = registry
+            .writer()
+            .prepare(None, &Cancellation::default())
+            .unwrap();
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Scratch(object, SavedView::default()),
+            },
+        )
+        .unwrap();
+        drop(registry);
+        crate::recovery::catalog::retain_for_test(options, row.id, diagnostic);
+        row.id
+    }
+
+    /// The last recovery page published for `generation`.
+    fn page(inbox: &Receiver<Event>, generation: u64) -> Arc<RecoveryPage> {
+        inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::RecoveryPage(seen, page) if seen == generation => Some(page),
+                _ => None,
+            })
+            .last()
+            .expect("a recovery page")
+    }
+
+    /// Listing labels overflow scratches by order and diagnostic and shows no
+    /// paging controls for a single short page.
+    #[test]
+    fn listing_labels_retained_scratches_with_their_diagnostic() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let plain = retained_scratch(&options, session, "");
+        let broken = retained_scratch(&options, session, "Scratch object is missing");
+
+        local.list_shared_recovery(7, None, false).unwrap();
+        let listed = page(&inbox, 7);
+        let rows: Vec<_> = listed
+            .rows
+            .iter()
+            .map(|row| (row.id, row.label.as_str()))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|&(id, label)| id == plain
+            && label.starts_with("Scratch ")
+            && !label.contains(" — ")));
+        assert!(rows.iter().any(|&(id, label)| id == broken
+            && label.ends_with(" — Scratch object is missing")));
+        assert!(!listed.previous && !listed.next);
+        assert!(listed.before.is_some() && listed.after.is_some());
+    }
+
+    /// Opening a listed scratch restores it as the active tab and removes it
+    /// from the overflow list; a stale page generation or unknown ID is refused.
+    #[test]
+    fn opening_requires_the_current_page_and_restores_the_scratch() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let scratch = retained_scratch(&options, session, "");
+
+        assert!(matches!(
+            local.open_shared_retained(3, scratch),
+            Err(Error::StaleRevision)
+        ));
+        local.list_shared_recovery(3, None, false).unwrap();
+        page(&inbox, 3);
+        assert!(matches!(
+            local.open_shared_retained(4, scratch),
+            Err(Error::StaleRevision)
+        ));
+        assert!(matches!(
+            local.open_shared_retained(3, Id::fresh().unwrap()),
+            Err(Error::StaleRevision)
+        ));
+
+        let tabs = local.tabs.len();
+        local.open_shared_retained(3, scratch).unwrap();
+        assert_eq!(local.tabs.len(), tabs + 1);
+        assert_eq!(local.tab.screen.tab, local.tabs.last().map(|tab| tab.id));
+        local.list_shared_recovery(5, None, false).unwrap();
+        assert!(page(&inbox, 5).rows.is_empty());
+    }
+
+    /// Discarding a listed scratch removes it from the catalog and republishes
+    /// the page for the same generation.
+    #[test]
+    fn discarding_removes_the_scratch_and_relists() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let kept = retained_scratch(&options, session, "");
+        let dropped = retained_scratch(&options, session, "");
+
+        local.list_shared_recovery(9, None, false).unwrap();
+        assert_eq!(page(&inbox, 9).rows.len(), 2);
+        assert!(matches!(
+            local.discard_shared_retained(8, dropped),
+            Err(Error::StaleRevision)
+        ));
+        local.discard_shared_retained(9, dropped).unwrap();
+        let relisted = page(&inbox, 9);
+        let ids: Vec<_> = relisted.rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids, [kept]);
+    }
+}

@@ -283,7 +283,7 @@ mod tests {
             self.release
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::test_support::timeout())
                 .unwrap();
         }
     }
@@ -373,7 +373,9 @@ mod tests {
         let cancel = access.cancel.clone();
         thread::scope(|scope| {
             scope.spawn(move || {
-                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                entered
+                    .recv_timeout(crate::test_support::timeout())
+                    .unwrap();
                 cancel.cancel();
                 release.send(()).unwrap();
             });
@@ -404,7 +406,9 @@ mod tests {
         let cancel = access.cancel.clone();
         thread::scope(|scope| {
             scope.spawn(move || {
-                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                entered
+                    .recv_timeout(crate::test_support::timeout())
+                    .unwrap();
                 cancel.cancel();
                 release.send(()).unwrap();
             });
@@ -460,7 +464,9 @@ mod tests {
             faults.active.store(true, Ordering::Release);
             thread::scope(|scope| {
                 scope.spawn(move || {
-                    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                    entered
+                        .recv_timeout(crate::test_support::timeout())
+                        .unwrap();
                     if !fail {
                         cancel.cancel();
                     }
@@ -551,7 +557,9 @@ mod tests {
         let cancel = access.cancel.clone();
         thread::scope(|scope| {
             scope.spawn(move || {
-                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                entered
+                    .recv_timeout(crate::test_support::timeout())
+                    .unwrap();
                 cancel.cancel();
                 release.send(()).unwrap();
             });

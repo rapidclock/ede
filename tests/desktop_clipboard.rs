@@ -2,6 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
@@ -11,13 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-
 struct Process(Child);
 
 impl Process {
     fn finish(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = support::deadline();
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
@@ -65,7 +65,7 @@ impl Display {
             BufReader::new(pipe).read_line(&mut line).unwrap();
             send.send(line.trim().parse::<u32>().unwrap()).unwrap();
         });
-        let name = format!(":{}", receive.recv_timeout(TIMEOUT).unwrap());
+        let name = format!(":{}", receive.recv_timeout(support::timeout()).unwrap());
         Self { server, name }
     }
 
@@ -102,7 +102,7 @@ impl Display {
             send.send(valid).unwrap();
         });
         assert!(
-            receive.recv_timeout(TIMEOUT).unwrap(),
+            receive.recv_timeout(support::timeout()).unwrap(),
             "no ownership acknowledgement"
         );
         owner

@@ -580,7 +580,7 @@ mod tests {
         );
         let (release, wait) = mpsc::sync_channel(0);
         let job = thread::spawn(move || {
-            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            wait.recv_timeout(crate::test_support::timeout()).unwrap();
             Err(Fallback::Output)
         });
         let mut state = State {
@@ -602,7 +602,7 @@ mod tests {
             })
             .unwrap();
         release.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = crate::test_support::deadline();
         while !state.running.as_ref().unwrap().task.is_finished() {
             assert!(Instant::now() < until);
             thread::yield_now();
@@ -644,7 +644,7 @@ mod tests {
         );
         let (release, held) = mpsc::sync_channel(0);
         let task = thread::spawn(move || {
-            held.recv_timeout(Duration::from_secs(3)).unwrap();
+            held.recv_timeout(crate::test_support::timeout()).unwrap();
             Err(Fallback::Timeout)
         });
         let mut state = State {
@@ -664,7 +664,7 @@ mod tests {
         assert!(state.set_limits(limits));
         assert!(state.running.as_ref().unwrap().cancel.is_cancelled());
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = crate::test_support::deadline();
         while !state.running.as_ref().unwrap().task.is_finished() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -688,7 +688,7 @@ mod tests {
         let stale = Arc::new(Config::default());
         let (release, wait) = mpsc::sync_channel(0);
         let task = thread::spawn(move || {
-            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            wait.recv_timeout(crate::test_support::timeout()).unwrap();
             Ok(stale)
         });
         state.reload();
@@ -701,7 +701,7 @@ mod tests {
         state.reload();
         state.started = state.requested;
         release.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = crate::test_support::deadline();
         while !state.loader.as_ref().unwrap().task.is_finished() {
             assert!(Instant::now() < until);
             thread::yield_now();
