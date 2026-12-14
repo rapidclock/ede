@@ -1164,8 +1164,10 @@ mod tests {
         assert_eq!(parse(&restored).unwrap(), Revision::default());
 
         // A new file gets only the table that changed.
-        let mut fresh = Revision::default();
-        fresh.skip_domains = vec!["a.test".into()];
+        let fresh = Revision {
+            skip_domains: vec!["a.test".into()],
+            ..Revision::default()
+        };
         let saved = serialize(&Base::Missing, &fresh).unwrap();
         assert_eq!(saved.trim(), "[remote.http.ssl]\ndomains = [\"a.test\"]");
 
