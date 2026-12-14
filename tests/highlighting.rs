@@ -289,6 +289,7 @@ fn c_highlights_declarations_calls_fields_and_literals() {
         "    char letter = 'z';\n",
         "    bool ok = true;\n",
         "    void *none = NULL;\n",
+        "    void *other = nullptr;\n",
         "    p.xs = add(p.xs, MAX_LEN);\n",
         "    ops.run(local);\n",
         "    return 0x1F;\n",
@@ -320,6 +321,8 @@ fn c_highlights_declarations_calls_fields_and_literals() {
             ("'z'", Some(STRING)),
             ("true", Some(CONSTANT)),
             ("NULL", Some(CONSTANT)),
+            // Not upper case, so only the null literal pattern colors it.
+            ("nullptr", Some(CONSTANT)),
             ("xs = add", Some(PROPERTY)),
             ("ops", None),
             ("run", Some(FUNCTION)),
@@ -347,11 +350,13 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
         "    std::vector<int> items;\n",
         "    items.push_back(42);\n",
         "    App::Widget *pointer = nullptr;\n",
+        "    auto now = std::chrono::steady_clock::now();\n",
         "    auto raw = R\"(text)\";\n",
         "    std::sort(items.begin(), items.end());\n",
         "    bool ok = false && MAX_SIZE;\n",
         "    // done\n",
         "}\n",
+        "App::Widget::~Widget() {}\n",
     );
     assert_tokens(
         CPP,
@@ -376,11 +381,13 @@ fn cpp_highlights_classes_methods_and_qualified_names() {
             ("42", Some(NUMBER)),
             ("nullptr", Some(CONSTANT)),
             ("R\"(text)\"", Some(STRING)),
+            ("now()", Some(FUNCTION)),
             ("sort", Some(FUNCTION)),
             ("begin", Some(FUNCTION)),
             ("false", Some(CONSTANT)),
             ("MAX_SIZE", Some(CONSTANT)),
             ("// done", Some(0)),
+            ("Widget() {}", Some(FUNCTION)),
         ],
     );
 }

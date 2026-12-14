@@ -12,8 +12,22 @@
     name: (qualified_identifier
       name: (identifier) @function)))
 (function_declarator
+  declarator: (qualified_identifier
+    name: (qualified_identifier
+      name: (qualified_identifier
+        name: (identifier) @function))))
+(function_declarator
   declarator: (destructor_name
     (identifier) @function))
+(function_declarator
+  declarator: (qualified_identifier
+    name: (destructor_name
+      (identifier) @function)))
+(function_declarator
+  declarator: (qualified_identifier
+    name: (qualified_identifier
+      name: (destructor_name
+        (identifier) @function))))
 (call_expression
   function: (qualified_identifier
     name: (identifier) @function))
@@ -21,6 +35,11 @@
   function: (qualified_identifier
     name: (qualified_identifier
       name: (identifier) @function)))
+(call_expression
+  function: (qualified_identifier
+    name: (qualified_identifier
+      name: (qualified_identifier
+        name: (identifier) @function))))
 (template_function
   name: (identifier) @function)
 (template_method

@@ -6504,6 +6504,38 @@ fn new_syntax_formats_are_detected_and_selectable() {
     }
 }
 
+/// A1: an extension association moves `.h` headers from C to C++.
+#[test]
+fn header_association_selects_cpp() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("highlighting.toml"),
+        "[files.extensions]\nh = 'cpp'\n",
+    )
+    .unwrap();
+    let path = directory.path().join("widget.h");
+    std::fs::write(&path, "class Widget {};\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&path],
+        None,
+        Some(directory.path()),
+        None,
+    );
+    process.expect_body("class Widget {};", TIMEOUT);
+    run_action(&mut process, "Tabs", 2);
+    process.expect("Language: C++ (Auto)");
+    process.send(b"\x1b");
+    process.expect_absent("Language: C++ (Auto)");
+    // `class` is only a keyword in C++. Row 2 is the first body row.
+    syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// K06: Safe startup keeps bundled syntax, reports the config path and rejects reload.
 #[test]
 fn safe_config_uses_bundled_theme_and_queries() {

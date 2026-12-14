@@ -680,7 +680,9 @@ fn query_order_decides(grammar: &str) -> bool {
 const C_FAMILY: &str = include_str!("queries/c-family.scm");
 
 /// Bundled generated grammars and the ordered parts of their default highlighting
-/// queries. Parts are joined with newlines; earlier parts win ties on one node.
+/// queries. Parts are joined with newlines, so their patterns keep this order.
+/// Smaller nodes win first; among captures on one node, earlier patterns win,
+/// except that properties win for grammars where `query_order_decides` is false.
 fn grammar(id: &str) -> (Grammar, &'static [&'static str]) {
     match id {
         "markdown" => (

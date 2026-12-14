@@ -681,9 +681,9 @@ Separators inside quoted fields use the quoted field's color.
 C (`.c`, `.h`), C++ (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`,
 `.h++`), Java (`.java`), and Go (`.go`) highlight comments, strings,
 characters, numbers, keywords, types, functions and methods at declarations
-and calls, fields, constants, and operators. C and C++ also color preprocessor
-directives, and Java colors annotations. Macro bodies after `#define` keep their
-terminal color. Headers ending in `.h` open as C; add `h = "cpp"` under
+and calls, and constants. C, C++, and Go also color fields and operators. C
+and C++ color preprocessor directives, and Java colors annotations. Macro
+bodies after `#define` keep their terminal color. Headers ending in `.h` open as C; add `h = "cpp"` under
 `[files.extensions]` to treat them as C++.
 
 Custom themes can set each category directly. An explicit `markup` override
