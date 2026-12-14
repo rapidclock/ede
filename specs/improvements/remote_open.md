@@ -1,8 +1,8 @@
 # Improvement Spec — Open remote files (HTTP and HTTPS)
 
-**Status** — Implemented; self-reviewed; awaiting CI.
-**Release** — Development version `0.2.4-dev.1`; final `0.2.4` once both CI
-jobs pass, as agreed with the user.
+**Status** — Complete; CI green on Linux and macOS. Version finalized as `0.2.4`.
+**Release** — Final package version `0.2.4`, a patch from `0.2.3` on `main`,
+finalized after both CI jobs passed on `0.2.4-dev.1`, as agreed with the user.
 **Branch** — `enhance/remote_open`, based on `main` at `6397938` (0.2.3).
 
 This is the second of four patches that add read-only remote files
@@ -183,4 +183,4 @@ bracketed IPv6 literal). Domains are stored as a TOML array.
 | `cargo test --workspace --locked` (Linux container, `ulimit -Sn 256`) | Pass: lib 395, terminal 128 (+13 ignored), other suites green |
 | Ignored tmux tests (Linux, tmux 3.4, `--skip tmux_mouse_copy_reaches_attached_client`) | Pass |
 | Review | Self-review per REVIEW.md (a separate review agent could not be started in this session). Fixed: startup URLs never opened in safe mode; numeric-tail hosts could suffix-match; no cancellation between redirect hops. |
-| CI (ubuntu-latest, macos-latest) | Pending |
+| CI (ubuntu-latest, macos-latest) on `0.2.4-dev.1` (`8a8063e`) | Pass |
