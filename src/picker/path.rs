@@ -542,6 +542,22 @@ mod tests {
                     if error.component.start == missing
             ));
         }
+        // The same holds inside `~/`, whose root ends after byte 2.
+        let name = "ede-no-such-component-zz";
+        if let Some(home) = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && !path.join(name).exists())
+        {
+            assert!(home.is_dir());
+            let draft = format!("~/{name}/x");
+            for caret in [0, 1] {
+                assert!(matches!(
+                    checked(base, &draft, Mode::Open, Inspect::Complete(caret)),
+                    Outcome::Draft { completion: None, diagnostic: Some(error), .. }
+                        if error.component == (2..2 + name.len())
+                ));
+            }
+        }
     }
 
     /// A clicked component resolves like the draft itself: against the base,
