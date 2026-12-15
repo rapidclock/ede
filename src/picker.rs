@@ -16,6 +16,7 @@ use std::{
 };
 
 pub(crate) use field::{Field, FieldEdit};
+pub(crate) use path::paint;
 
 const PAGE_SIZE: usize = 128;
 
@@ -142,6 +143,25 @@ pub(crate) struct Diagnostic {
     pub component: Range<usize>,
 }
 
+/// What one Path field component names, which decides its color.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Tint {
+    /// An existing, readable directory. Clicking it browses that directory.
+    Directory,
+    /// An existing regular file named as the final component in Open or Follow.
+    File,
+    /// The first component that cannot be used, and every component after it.
+    Invalid,
+}
+
+/// A colored byte range of the Path field. Text outside every segment,
+/// including partial or new final names, is drawn without a component color.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Segment {
+    pub range: Range<usize>,
+    pub tint: Tint,
+}
+
 /// Ready-to-display listing, advisory draft result, or checked file target.
 #[derive(Clone, Debug)]
 pub(crate) enum Outcome {
@@ -154,6 +174,8 @@ pub(crate) enum Outcome {
         completion: Option<(Range<usize>, String)>,
         diagnostic: Option<Diagnostic>,
         message: Option<&'static str>,
+        /// How a valid final component is colored; `None` leaves it plain.
+        last: Option<Tint>,
     },
     File(PathBuf),
 }
@@ -425,7 +447,8 @@ pub(crate) struct Dialog {
     pub field: Field,
     pub loading: bool,
     pub generation: u64,
-    pub offending: Option<Range<usize>>,
+    /// Component colors for the current field text, possibly partial while a check is pending.
+    pub paint: Vec<Segment>,
     pub field_target: bool,
     pub deferred: Option<Result<Outcome, String>>,
     pub revision: u64,
@@ -443,7 +466,7 @@ struct Click {
 
 impl Dialog {
     pub fn new(directory: PathBuf, mode: Mode) -> Self {
-        Self {
+        let mut dialog = Self {
             mode,
             base: directory.clone(),
             field: Field::from_path(&directory, true),
@@ -453,12 +476,81 @@ impl Dialog {
             top: 0,
             loading: false,
             generation: 0,
-            offending: None,
+            paint: Vec::new(),
             field_target: mode.destination(),
             deferred: None,
             revision: 0,
             click: None,
+        };
+        dialog.paint_supplied(Tint::Directory);
+        dialog
+    }
+
+    /// Color a path the picker supplied from a listing: every component before
+    /// the last names a directory that was just read.
+    fn paint_supplied(&mut self, last: Tint) {
+        self.paint = if self.field.native_only {
+            Vec::new()
+        } else {
+            paint(&self.field.text, None, Some(last))
+        };
+    }
+
+    /// Color the field from a finished check of its current text.
+    pub fn paint_checked(&mut self, invalid: Option<&Range<usize>>, last: Option<Tint>) {
+        self.paint = if self.field.native_only {
+            Vec::new()
+        } else {
+            paint(&self.field.text, invalid, last)
+        };
+    }
+
+    /// Apply one field edit. Colors of components wholly before the change
+    /// stay valid; the rest wait for the next check.
+    pub fn edit(&mut self, edit: FieldEdit) -> Result<bool, &'static str> {
+        let before = self.field.text.clone();
+        let changed = self.field.edit(edit)?;
+        if changed {
+            self.retain_paint(&before);
         }
+        Ok(changed)
+    }
+
+    /// Keep segments whose text and meaning cannot have changed from `before`.
+    fn retain_paint(&mut self, before: &str) {
+        if self.field.native_only {
+            self.paint.clear();
+            return;
+        }
+        let after = self.field.text.as_str();
+        let common = before
+            .char_indices()
+            .zip(after.chars())
+            .find(|((_, old), new)| old != new)
+            .map_or(before.len().min(after.len()), |((at, _), _)| at);
+        self.paint.retain(|segment| {
+            segment.range.end < common
+                || (segment.range.end == common
+                    && segment.tint == Tint::Directory
+                    && after.as_bytes().get(common) == Some(&b'/'))
+        });
+    }
+
+    /// The directory a click at byte `offset` of the field browses to, if it
+    /// lands on a directory component or on the root `/` of an absolute path.
+    pub fn segment_target(&self, offset: usize) -> Option<PathBuf> {
+        if self.field.native_only {
+            return None;
+        }
+        let text = &self.field.text;
+        if offset == 0 && text.starts_with('/') {
+            return Some(PathBuf::from("/"));
+        }
+        let segment = self
+            .paint
+            .iter()
+            .find(|segment| segment.tint == Tint::Directory && segment.range.contains(&offset))?;
+        path::resolve(&self.base, text, segment.range.end)
     }
 
     pub fn row(&self, index: usize) -> Option<&Entry> {
@@ -530,10 +622,15 @@ impl Dialog {
     /// Keep native identity even when the selected row cannot be edited as UTF-8.
     pub fn mirror_row(&mut self) {
         if let Some(row) = self.row(self.highlight) {
-            self.field = Field::from_path(&self.directory.join(&row.name), !row.file);
+            let file = row.file;
+            self.field = Field::from_path(&self.directory.join(&row.name), !file);
+            self.paint_supplied(match (file, self.mode.destination()) {
+                (false, _) => Tint::Directory,
+                (true, false) => Tint::File,
+                (true, true) => Tint::Invalid,
+            });
         }
         self.field_target = false;
-        self.offending = None;
     }
 
     pub fn parent(&self) -> Option<PathBuf> {
@@ -556,6 +653,7 @@ impl Dialog {
         if enter {
             self.base.clone_from(&page.directory);
             self.field = Field::from_path(&page.directory, true);
+            self.paint_supplied(Tint::Directory);
         }
         self.directory.clone_from(&page.directory);
         self.highlight = 0;
@@ -592,6 +690,99 @@ mod tests {
         );
         dialog.reset_click();
         assert!(!dialog.click(0, 3, late), "stale input armed another click");
+    }
+
+    /// Supplied paths are colored from the listing at once; an edit keeps only
+    /// the colors of components it cannot have changed.
+    #[test]
+    fn supplied_paths_are_painted_and_edits_keep_earlier_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("file.txt"), "").unwrap();
+        let root = dir.path().to_str().unwrap().to_owned();
+        let tints = |dialog: &Dialog| {
+            dialog
+                .paint
+                .iter()
+                .map(|segment| {
+                    (
+                        dialog.field.text[segment.range.clone()].to_owned(),
+                        segment.tint,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = || list(dir.path(), &Browse::First, None, &Cancellation::default()).unwrap();
+        for (mode, file) in [(Mode::Open, Tint::File), (Mode::Save, Tint::Invalid)] {
+            let mut dialog = Dialog::new(dir.path().to_path_buf(), mode);
+            assert!(
+                tints(&dialog)
+                    .iter()
+                    .all(|(_, tint)| *tint == Tint::Directory)
+            );
+            assert_eq!(
+                tints(&dialog).len(),
+                root.split('/').filter(|part| !part.is_empty()).count()
+            );
+            dialog.accept(page(), true);
+            dialog.mirror_row();
+            assert_eq!(
+                tints(&dialog).last().unwrap(),
+                &("sub".into(), Tint::Directory)
+            );
+            dialog.highlight = 1;
+            dialog.mirror_row();
+            assert_eq!(tints(&dialog).last().unwrap(), &("file.txt".into(), file));
+        }
+        let mut dialog = Dialog::new(dir.path().to_path_buf(), Mode::Open);
+        let before = tints(&dialog).len();
+        dialog.edit(FieldEdit::Text("su".into())).unwrap();
+        assert_eq!(tints(&dialog).len(), before, "appending kept the parents");
+        dialog.paint_checked(None, None);
+        dialog.edit(FieldEdit::Text("b".into())).unwrap();
+        dialog.paint_checked(None, Some(Tint::Directory));
+        assert_eq!(
+            tints(&dialog).last().unwrap(),
+            &("sub".into(), Tint::Directory)
+        );
+        dialog.edit(FieldEdit::Text("/".into())).unwrap();
+        assert_eq!(
+            tints(&dialog).last().unwrap(),
+            &("sub".into(), Tint::Directory)
+        );
+        dialog.edit(FieldEdit::Backspace).unwrap();
+        dialog.edit(FieldEdit::Backspace).unwrap();
+        assert_eq!(
+            tints(&dialog).len(),
+            before,
+            "the edited component lost its color"
+        );
+        dialog.edit(FieldEdit::Home).unwrap();
+        dialog.edit(FieldEdit::Text("x".into())).unwrap();
+        assert!(
+            dialog.paint.is_empty(),
+            "an edit at the start drops every color"
+        );
+    }
+
+    /// Clicking a directory component browses it; other text does not.
+    #[test]
+    fn segment_target_browses_only_directory_components() {
+        let base = PathBuf::from("/base");
+        let mut dialog = Dialog::new(base.clone(), Mode::Open);
+        dialog.field = Field::from_path(Path::new("/base/one/report.txt"), false);
+        dialog.paint_checked(None, Some(Tint::File));
+        assert_eq!(dialog.segment_target(0), Some(PathBuf::from("/")));
+        assert_eq!(dialog.segment_target(1), Some(PathBuf::from("/base")));
+        assert_eq!(dialog.segment_target(4), Some(PathBuf::from("/base")));
+        assert_eq!(dialog.segment_target(5), None, "separator");
+        assert_eq!(dialog.segment_target(7), Some(PathBuf::from("/base/one")));
+        assert_eq!(dialog.segment_target(12), None, "file");
+        dialog.field = Field::from_path(Path::new("one/bogus/x"), false);
+        dialog.paint_checked(Some(&(4..9)), None);
+        assert_eq!(dialog.segment_target(1), Some(base.join("one")));
+        assert_eq!(dialog.segment_target(5), None, "invalid");
+        assert_eq!(dialog.segment_target(0), Some(base.join("one")));
     }
     use std::{
         os::unix::fs::symlink,

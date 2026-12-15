@@ -24,6 +24,15 @@ mod search;
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;
+/// File picker errors: light-yellow text on a red bar across the message row.
+const PICKER_ERROR_STYLE: Style = Style::new().fg(Color::LightYellow).bg(Color::Red);
+/// Smallest file picker box that keeps one list row above its separator rule.
+const PICKER_RULED_HEIGHT: u16 = 7;
+/// Label in front of the file picker's path field.
+const PICKER_PATH_LABEL: &str = "Path ";
+/// Paging links drawn on the file picker's separator rule.
+const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
+const PICKER_NEXT_LINK: &str = " Next ›";
 /// The session button shows at most this many cells of the session name.
 const SESSION_LABEL_MAX: u16 = 20;
 /// Display and focus order for the right-hand header cluster.
@@ -383,6 +392,9 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) search_details_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
+    /// The file picker's separator row between its list and Path field, when
+    /// the picker is tall enough to draw one.
+    picker_rule: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
 }
@@ -497,6 +509,7 @@ impl LayoutSnapshot {
             search_list: None,
             search_details_scroll_limit: 0,
             dialog_button_rows: 1,
+            picker_rule: None,
             tab_scroll: None,
         };
         if area.width < 40 || area.height < 8 {
@@ -1163,40 +1176,61 @@ impl LayoutSnapshot {
                 result.dialog_button_rows = button_rows;
             }
             Some(Modal::Open(dialog)) => {
-                let rows = overlay.height.saturating_sub(5);
+                // Rows: border, message, list, [rule], Path, buttons, border.
+                // A box too short for one list row beside the rule drops it.
+                let ruled = overlay.height >= PICKER_RULED_HEIGHT;
+                let rows = overlay.height.saturating_sub(5 + u16::from(ruled));
                 result.list_rows = rows;
+                let x = overlay.x + 1;
+                let width = overlay.width - 2;
                 result.add(
                     Control::PickerList,
-                    Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, rows),
+                    Rect::new(x, overlay.y + 2, width, rows),
                 );
                 let start = dialog.list_start(rows);
                 for (offset, row) in (start..dialog.count().min(start + rows as usize)).enumerate()
                 {
                     result.add(
                         Control::PickerRow(row),
-                        Rect::new(
-                            overlay.x + 1,
-                            overlay.y + 2 + offset as u16,
-                            overlay.width - 2,
-                            1,
-                        ),
+                        Rect::new(x, overlay.y + 2 + offset as u16, width, 1),
                     );
                 }
+                let previous = dialog.page_request(true).is_some();
+                let next = dialog.page_request(false).is_some();
+                if ruled {
+                    let rule = y - 2;
+                    result.picker_rule = Some(rule);
+                    let link = PICKER_PREVIOUS_LINK.width() as u16;
+                    if previous {
+                        result.add(Control::PickerPrevious, Rect::new(x, rule, link, 1));
+                    }
+                    if next {
+                        let link = PICKER_NEXT_LINK.width() as u16;
+                        result.add(
+                            Control::PickerNext,
+                            Rect::new(x + width - link, rule, link, 1),
+                        );
+                    }
+                }
+                let label = PICKER_PATH_LABEL.width() as u16;
                 result.add(
                     Control::PathField,
-                    Rect::new(overlay.x + 12, y - 1, overlay.width - 13, 1),
+                    Rect::new(x + label, y - 1, width - label, 1),
                 );
-                if dialog.parent().is_some() {
-                    result.add(Control::PickerUp, Rect::new(overlay.x + 1, y, 5, 1));
+                let mut group = Vec::new();
+                if !ruled && previous {
+                    group.push((Control::PickerPrevious, 3));
                 }
-                if dialog.page_request(true).is_some() {
-                    result.add(Control::PickerPrevious, Rect::new(overlay.x + 6, y, 6, 1));
+                if !ruled && next {
+                    group.push((Control::PickerNext, 3));
                 }
-                if dialog.page_request(false).is_some() {
-                    result.add(Control::PickerNext, Rect::new(overlay.x + 12, y, 6, 1));
+                group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
+                group.push(button(Control::PathCancel));
+                let up = dialog.parent().map(|_| button(Control::PickerUp));
+                let (buttons, _) = dialog_buttons(Rect::new(x, overlay.y, width, 1), y, up, &group);
+                for (control, area) in buttons {
+                    result.add(control, area);
                 }
-                result.add(Control::PickerOpen, Rect::new(overlay.x + 18, y, 8, 1));
-                result.add(Control::PathCancel, Rect::new(overlay.x + 26, y, 8, 1));
             }
             Some(Modal::Confirm(..)) => {
                 if app.stream_confirmation.is_none() {
@@ -2677,66 +2711,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
         };
         if let Some(Modal::Open(dialog)) = &app.modal {
-            let width = inner.width;
-            let status = if let Some(error) = &app.field_error {
-                (safe(error), Style::default().fg(Color::Red))
-            } else if dialog.field.native_only {
-                (
-                    "Native path. Select row or type to replace.".into(),
-                    Style::default(),
-                )
-            } else if dialog.mode == Mode::Export {
-                let prefix_only = app
-                    .screen
-                    .stream
-                    .as_ref()
-                    .is_some_and(|stream| !stream.retry);
-                let text = match (prefix_only, width >= 60) {
-                    (true, true) => "Only the committed prefix will be copied. Enter a new path.",
-                    (false, true) => "Export the complete retained extent to a new path.",
-                    (true, false) => "Only the committed prefix is copied",
-                    (false, false) => "Export the complete retained extent",
-                };
-                (text.into(), Style::default())
-            } else if dialog.mode == Mode::Save
-                && let Some(label) = app.guarded_save_label()
-            {
-                let prefix = app.close_progress.as_ref().map_or_else(
-                    || "Save ".to_owned(),
-                    |progress| format!("{progress}: Save "),
-                );
-                (
-                    format!(
-                        "{prefix}{}",
-                        tail_cells(label, width.saturating_sub(prefix.width() as u16))
-                    ),
-                    Style::default(),
-                )
-            } else {
-                let prefix = if dialog.loading { "Loading " } else { "Dir " };
-                let directory = safe(&dialog.directory.to_string_lossy());
-                (
-                    format!(
-                        "{prefix}{}",
-                        tail_cells(&directory, width.saturating_sub(prefix.len() as u16))
-                    ),
-                    Style::default(),
-                )
-            };
-            frame.render_widget(
-                Paragraph::new(status.0).style(status.1),
-                Rect::new(inner.x, inner.y, width, 1),
-            );
-            let y = overlay.bottom() - 3;
-            let label = if app.settings.applied.map.picker_tab_completes() {
-                "Path [Tab]"
-            } else {
-                "Path"
-            };
-            frame.render_widget(Paragraph::new(label), Rect::new(inner.x, y, 10, 1));
-            if let Some(area) = layout.target_area(Control::PathField) {
-                render_picker_field(frame, dialog, app.focus == Some(Control::PathField), area);
-            }
+            render_picker_body(frame, app, layout, dialog, inner);
         } else if let Some(Modal::SessionName { text, .. }) = &app.modal {
             frame.render_widget(
                 Paragraph::new("Name (optional)"),
@@ -3018,6 +2993,36 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Control::SessionList
                 | Control::RecoveryList
         ) {
+            continue;
+        }
+        if matches!(
+            target.control,
+            Control::PickerPrevious | Control::PickerNext
+        ) {
+            let focused = app.focus == Some(target.control);
+            let previous = target.control == Control::PickerPrevious;
+            let (text, style) = if layout.picker_rule.is_some() {
+                let link = if previous {
+                    PICKER_PREVIOUS_LINK
+                } else {
+                    PICKER_NEXT_LINK
+                };
+                let style = if focused {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                (link.to_owned(), style)
+            } else {
+                let arrow = if previous { '‹' } else { '›' };
+                let text = if focused {
+                    format!(">{arrow}<")
+                } else {
+                    format!("[{arrow}]")
+                };
+                (text, button_style(focused.then_some(Color::Cyan), focused))
+            };
+            frame.render_widget(Paragraph::new(text).style(style), target.area);
             continue;
         }
         if let Control::Search(index @ (15 | 16)) = target.control {
@@ -3624,6 +3629,82 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
 }
 
 /// Render escaped path text with the byte range and caret from the same draft.
+/// Draw the file picker around its list: the message row at the top, the
+/// separator rule, and the `Path` label and field. Buttons, paging links, and
+/// list rows are drawn with the other hit targets.
+fn render_picker_body(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    dialog: &picker::Dialog,
+    inner: Rect,
+) {
+    let width = inner.width;
+    let message = Rect::new(inner.x, inner.y, width, 1);
+    if let Some(error) = &app.field_error {
+        frame.render_widget(
+            Paragraph::new(fit_cells(&safe(error), width)).style(PICKER_ERROR_STYLE),
+            message,
+        );
+    } else if let Some(note) = picker_note(app, dialog, width) {
+        frame.render_widget(
+            Paragraph::new(note).style(Style::default().add_modifier(Modifier::DIM)),
+            message,
+        );
+    }
+    if let Some(rule) = layout.picker_rule {
+        frame.render_widget(
+            Paragraph::new("─".repeat(usize::from(width))),
+            Rect::new(inner.x, rule, width, 1),
+        );
+    }
+    if let Some(area) = layout.target_area(Control::PathField) {
+        frame.render_widget(
+            Paragraph::new(PICKER_PATH_LABEL.trim_end()),
+            Rect::new(inner.x, area.y, area.x - inner.x, 1),
+        );
+        render_picker_field(frame, dialog, app.focus == Some(Control::PathField), area);
+    }
+}
+
+/// The picker's non-error note, highest priority first: the native-path
+/// note, the Export extent, the guarded Save target, then `Loading…`.
+fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<String> {
+    if dialog.field.native_only {
+        return Some(fit_cells(
+            "Native path. Select row or type to replace.",
+            width,
+        ));
+    }
+    if dialog.mode == Mode::Export {
+        let prefix_only = app
+            .screen
+            .stream
+            .as_ref()
+            .is_some_and(|stream| !stream.retry);
+        let text = match (prefix_only, width >= 60) {
+            (true, true) => "Only the committed prefix will be copied. Enter a new path.",
+            (false, true) => "Export the complete retained extent to a new path.",
+            (true, false) => "Only the committed prefix is copied",
+            (false, false) => "Export the complete retained extent",
+        };
+        return Some(fit_cells(text, width));
+    }
+    if dialog.mode == Mode::Save
+        && let Some(label) = app.guarded_save_label()
+    {
+        let prefix = app.close_progress.as_ref().map_or_else(
+            || "Save ".to_owned(),
+            |progress| format!("{progress}: Save "),
+        );
+        return Some(format!(
+            "{prefix}{}",
+            tail_cells(label, width.saturating_sub(prefix.width() as u16))
+        ));
+    }
+    dialog.loading.then(|| "Loading…".to_owned())
+}
+
 fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: bool, area: Rect) {
     let field = &dialog.field;
     let (start, caret) = field.window(usize::from(area.width));
@@ -3637,12 +3718,18 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
         }
         let at = start + offset;
         let mut style = Style::default();
-        if dialog
-            .offending
-            .as_ref()
-            .is_some_and(|range| range.start < at + part.len() && at < range.end)
+        if part == "/" {
+            style = style.fg(Color::Yellow);
+        } else if let Some(segment) = dialog
+            .paint
+            .iter()
+            .find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
         {
-            style = style.fg(Color::Red);
+            style = style.fg(match segment.tint {
+                picker::Tint::Directory => Color::Cyan,
+                picker::Tint::File => Color::Green,
+                picker::Tint::Invalid => Color::Red,
+            });
         }
         if focused && field.selected {
             style = style.add_modifier(Modifier::REVERSED);
@@ -5066,6 +5153,246 @@ mod tests {
         assert!(!layout.contains(Control::ToggleFollow));
         let (layout, _) = draw(&mut app, Rect::new(0, 0, 40, 24));
         assert!(layout.contains(Control::ToggleFollow));
+    }
+
+    /// A picker over `/tmp/project` listing two files, with list focus.
+    fn picker_app(mode: Mode, previous: bool, next: bool) -> AppState {
+        let mut app = AppState::new();
+        let mut dialog = crate::picker::Dialog::new("/tmp/project".into(), mode);
+        let mut page = crate::picker::Page::files("/tmp/project".into(), &["a.txt", "b.txt"]);
+        page.previous = previous;
+        page.next = next;
+        dialog.accept(page, true);
+        app.modal = Some(Modal::Open(Box::new(dialog)));
+        app.focus = Some(Control::PickerList);
+        app
+    }
+
+    /// The text between the overlay's side borders on row `y`.
+    fn overlay_row(buffer: &ratatui::buffer::Buffer, overlay: Rect, y: u16) -> String {
+        (overlay.x + 1..overlay.right() - 1)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    /// The column where `needle` starts in row `y` of the overlay.
+    fn overlay_column(
+        buffer: &ratatui::buffer::Buffer,
+        overlay: Rect,
+        y: u16,
+        needle: &str,
+    ) -> u16 {
+        let row = overlay_row(buffer, overlay, y);
+        let at = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} in {row:?}"));
+        overlay.x + 1 + row[..at].width() as u16
+    }
+
+    /// A1. The picker keeps a blank message row, separates the list from a
+    /// `Path` row without a Tab hint, and right-aligns Open and Cancel with Up
+    /// alone at the left.
+    #[test]
+    fn picker_layout_has_message_row_rule_and_right_aligned_buttons() {
+        let mut app = picker_app(Mode::Open, false, false);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let message = overlay_row(&buffer, overlay, overlay.y + 1);
+        assert!(message.trim().is_empty(), "{message:?}");
+        assert!(
+            !(0..overlay.height)
+                .any(|y| overlay_row(&buffer, overlay, overlay.y + y).contains("Dir "))
+        );
+        let rule = overlay_row(&buffer, overlay, overlay.bottom() - 4);
+        assert!(rule.chars().all(|c| c == '─'), "{rule:?}");
+        let path = overlay_row(&buffer, overlay, overlay.bottom() - 3);
+        assert!(path.starts_with("Path /tmp/project/"), "{path:?}");
+        assert!(!path.contains("[Tab]"), "{path:?}");
+        let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
+        assert!(buttons.starts_with("[Up] "), "{buttons:?}");
+        assert!(buttons.ends_with(" [Open] [Cancel]"), "{buttons:?}");
+        assert_eq!(
+            layout.target_area(Control::PathCancel).unwrap().right(),
+            overlay.right() - 1
+        );
+        assert_eq!(layout.list_rows(), overlay.height - 6);
+        assert_eq!(
+            layout.target_area(Control::PickerList).unwrap().y,
+            overlay.y + 2
+        );
+        assert!(layout.target_area(Control::PickerPrevious).is_none());
+        assert!(layout.target_area(Control::PickerNext).is_none());
+    }
+
+    /// A2. Errors fill the message row in red with light-yellow text; notes
+    /// are plain dim text.
+    #[test]
+    fn picker_messages_style_errors_and_notes() {
+        let mut app = picker_app(Mode::Open, false, false);
+        app.field_error = Some("Entry does not exist".into());
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let y = overlay.y + 1;
+        assert!(overlay_row(&buffer, overlay, y).starts_with("Entry does not exist"));
+        for x in [overlay.x + 1, overlay.right() - 2] {
+            let cell = &buffer[(x, y)];
+            assert_eq!(cell.bg, Color::Red, "{x}");
+            assert_eq!(cell.fg, Color::LightYellow, "{x}");
+        }
+
+        let mut app = picker_app(Mode::Export, false, false);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let y = overlay.y + 1;
+        assert!(overlay_row(&buffer, overlay, y).starts_with("Export the complete"));
+        let cell = &buffer[(overlay.x + 1, y)];
+        assert!(cell.modifier.contains(Modifier::DIM));
+        assert_ne!(cell.bg, Color::Red);
+    }
+
+    /// A3. Separators are yellow, directories cyan, an Open file green, and an
+    /// occupied Save As destination red.
+    #[test]
+    fn picker_path_colors_components() {
+        for (mode, file) in [(Mode::Open, Color::Green), (Mode::Save, Color::Red)] {
+            let mut app = picker_app(mode, false, false);
+            let (layout, buffer) = draw(&mut app, WIDE);
+            let overlay = layout.overlay.unwrap();
+            let y = overlay.bottom() - 3;
+            let x = overlay_column(&buffer, overlay, y, "/tmp");
+            assert_eq!(buffer[(x, y)].fg, Color::Yellow);
+            assert_eq!(buffer[(x + 1, y)].fg, Color::Cyan);
+            assert_eq!(buffer[(x + 4, y)].fg, Color::Yellow);
+            assert_eq!(buffer[(x + 5, y)].fg, Color::Cyan);
+            let Some(Modal::Open(dialog)) = &mut app.modal else {
+                unreachable!()
+            };
+            dialog.mirror_row();
+            let (_, buffer) = draw(&mut app, WIDE);
+            let x = overlay_column(&buffer, overlay, y, "a.txt");
+            assert_eq!(buffer[(x, y)].fg, file, "{mode:?}");
+            assert_eq!(buffer[(x - 1, y)].fg, Color::Yellow);
+        }
+    }
+
+    /// A5. Clicking a directory segment browses it; clicking the file name
+    /// only moves the caret.
+    #[test]
+    fn picker_segment_click_browses_that_directory() {
+        let mut app = picker_app(Mode::Open, false, false);
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            unreachable!()
+        };
+        dialog.mirror_row();
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let y = overlay.bottom() - 3;
+        let press = |app: &mut AppState, x: u16| {
+            let mut intent = None;
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                intent = app.input(
+                    crate::input::Input::Pointer(crossterm::event::MouseEvent {
+                        kind,
+                        column: x,
+                        row: y,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    }),
+                    &layout,
+                );
+            }
+            intent
+        };
+        let file = overlay_column(&buffer, overlay, y, "a.txt");
+        assert!(!matches!(
+            press(&mut app, file + 1),
+            Some(Intent::Picker(crate::picker::Request {
+                operation: crate::picker::Operation::Browse { .. },
+                ..
+            }))
+        ));
+        assert!(matches!(&app.modal, Some(Modal::Open(dialog))
+            if dialog.field.text == "/tmp/project/a.txt"
+                && dialog.field.caret == "/tmp/project/a".len()));
+        assert_eq!(app.focus, Some(Control::PathField));
+        let tmp = overlay_column(&buffer, overlay, y, "tmp");
+        let Some(Intent::Picker(request)) = press(&mut app, tmp + 1) else {
+            panic!("segment click did not browse");
+        };
+        assert!(matches!(
+            request.operation,
+            crate::picker::Operation::Browse { directory, enter: true, .. }
+                if directory == std::path::Path::new("/tmp")
+        ));
+        assert_eq!(app.focus, Some(Control::PathField));
+    }
+
+    /// A6. Paging links sit on the rule and take focus before the Path field.
+    #[test]
+    fn picker_paging_sits_on_the_rule() {
+        let mut app = picker_app(Mode::Open, true, true);
+        let (layout, buffer) = draw(&mut app, WIDE);
+        let overlay = layout.overlay.unwrap();
+        let y = overlay.bottom() - 4;
+        let rule = overlay_row(&buffer, overlay, y);
+        assert!(rule.starts_with("‹ Prev ─"), "{rule:?}");
+        assert!(rule.ends_with("─ Next ›"), "{rule:?}");
+        assert_eq!(layout.target_area(Control::PickerPrevious).unwrap().y, y);
+        assert_eq!(
+            layout.target_area(Control::PickerNext).unwrap().right(),
+            overlay.right() - 1
+        );
+        let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
+        assert!(!buttons.contains("Prev") && !buttons.contains("Next"));
+        assert_eq!(
+            layout.next(Some(Control::PickerList), false),
+            Some(Control::PickerPrevious)
+        );
+        assert_eq!(
+            layout.next(Some(Control::PickerNext), false),
+            Some(Control::PathField)
+        );
+        app.focus = Some(Control::PickerNext);
+        let (_, buffer) = draw(&mut app, WIDE);
+        let x = layout.target_area(Control::PickerNext).unwrap().x;
+        assert!(buffer[(x, y)].modifier.contains(Modifier::REVERSED));
+    }
+
+    /// A7. At 40×8 the rule is dropped to keep one list row, and paging moves
+    /// to compact buttons beside Open and Cancel.
+    #[test]
+    fn picker_minimum_size_keeps_a_list_row_and_compact_paging() {
+        for (mode, label) in [(Mode::Open, "[Open]"), (Mode::Follow, "[Follow]")] {
+            let mut app = picker_app(mode, true, true);
+            let (layout, buffer) = draw(&mut app, COMPACT);
+            let overlay = layout.overlay.unwrap();
+            assert_eq!(layout.list_rows(), 1);
+            assert!(!overlay_row(&buffer, overlay, overlay.bottom() - 4).contains('─'));
+            assert!(overlay_row(&buffer, overlay, overlay.bottom() - 3).starts_with("Path "));
+            let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
+            assert!(buttons.starts_with("[Up] "), "{buttons:?}");
+            assert!(
+                buttons.ends_with(&format!("[‹] [›] {label} [Cancel]")),
+                "{buttons:?}"
+            );
+            for control in [
+                Control::PickerList,
+                Control::PathField,
+                Control::PickerUp,
+                Control::PickerPrevious,
+                Control::PickerNext,
+                Control::PickerOpen,
+                Control::PathCancel,
+            ] {
+                assert!(layout.contains(control), "{control:?}");
+            }
+            assert_eq!(
+                layout.next(Some(Control::PickerUp), false),
+                Some(Control::PickerPrevious)
+            );
+        }
     }
 
     /// Saving a remote tab titles the file browser Save As, or Save partial

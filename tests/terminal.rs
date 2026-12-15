@@ -4132,7 +4132,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
         .rows(0, 80)
         .enumerate()
         .find_map(|(row, line)| {
-            line.contains("Path [Tab]").then(|| {
+            line.contains("Path a/bogus").then(|| {
                 let start = line.find("bogus").unwrap();
                 (
                     row as u16,
@@ -4241,13 +4241,13 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.expect_status("Ready");
     process.resize(40, 8);
     process.send(b"\x0f");
-    process.expect("Path [Tab]");
+    process.expect("[›]");
     process.expect("> entry-000");
     process.send(b"\x1b[B");
     process.expect("/entry-001");
     process.send(b"\x1b[17~\x1b[17~");
     process.expect(">Up<");
-    process.click_label("[Next]", 1);
+    process.click_label("[›]", 1);
     process.expect("> entry-128");
     process.expect("/entry-128");
     process.click_label("entry-128", 1);
@@ -4284,7 +4284,7 @@ fn picker_primary_button_follows_the_last_explicit_target() {
     process.send(b"\x0f");
     process.expect("Open file");
     process.send(b"\t\x01nes");
-    process.expect("Path [Tab] nes");
+    process.expect("Path nes");
     process.send(b"\x1b[Z\r");
     process.expect("> picked.txt");
     process.click_label("[Open]", 1);
@@ -4310,6 +4310,39 @@ fn picker_double_click_enters_folder_and_opens_file() {
     process.click_label("nested/", 2);
     process.click_label("picked.txt", 2);
     process.expect_body("selected file payload", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The Path field colors directories and separators, and a click on a
+/// directory segment browses that directory in a real terminal.
+#[test]
+fn picker_path_segment_click_browses_that_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let inner = directory.path().join("outer-dir/inner-dir");
+    std::fs::create_dir_all(&inner).unwrap();
+    let original = inner.join("original.txt");
+    std::fs::write(&original, "original").unwrap();
+    std::fs::write(
+        directory.path().join("outer-dir/sibling.txt"),
+        "sibling payload",
+    )
+    .unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&original));
+    process.expect_status("Ready");
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.expect("> original.txt");
+    let (row, column) = process.label_position("outer-dir");
+    let (row, column) = (row as u16 - 1, column as u16 - 1);
+    syntax_color(&mut process, row, column, vt100::Color::Idx(6));
+    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(3));
+    process.click_label("outer-dir", 1);
+    process.expect("> inner-dir/");
+    process.expect("sibling.txt");
+    process.click_label("sibling.txt", 2);
+    process.expect_body("sibling payload", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();

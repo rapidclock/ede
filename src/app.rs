@@ -3228,6 +3228,14 @@ impl AppState {
                                 usize::from(mouse.column.saturating_sub(area.x)),
                                 usize::from(area.width),
                             );
+                            // A directory segment browses there; anywhere else
+                            // places the caret. A pending paste still owns the
+                            // text, so it only moves the caret.
+                            if self.field_paste.is_none()
+                                && let Some(directory) = dialog.segment_target(offset)
+                            {
+                                return self.picker_browse_segment(directory);
+                            }
                             return self.picker_edit(picker::FieldEdit::Click(offset));
                         }
                         if let Control::TabListRow(id) = capture.control {
@@ -3584,12 +3592,9 @@ impl AppState {
                 FieldEdit::Backspace => picker::FieldEdit::Backspace,
                 FieldEdit::Picker(edit) => edit,
             };
-            match dialog.field.edit(edit) {
-                Ok(changed) => {
+            match dialog.edit(edit) {
+                Ok(_) => {
                     dialog.field_target = true;
-                    if changed {
-                        dialog.offending = None;
-                    }
                     self.field_error = None;
                     self.dirty = true;
                     return true;
