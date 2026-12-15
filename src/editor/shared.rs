@@ -75,6 +75,12 @@ impl AttachedTab {
         }
     }
 
+    /// The catalog row as this window last saw it.
+    #[cfg(test)]
+    pub(super) fn row(&self) -> &CatalogTab {
+        &self.row
+    }
+
     pub(super) fn is_scratch(&self) -> bool {
         matches!(self.row.kind, TabKind::Scratch { .. })
     }
@@ -89,6 +95,13 @@ impl AttachedTab {
     fn authority(&self) -> LoadAuthority {
         LoadAuthority(TabAuthority::from(&self.row), self.content())
     }
+}
+
+/// A remote copy's catalog claim on its destination path, held from before
+/// the file is written until the tab has converted or the copy failed.
+pub(super) struct CopyReservation {
+    at: TabAuthority,
+    request: Id,
 }
 
 /// Local intent to publish a stable membership before exposing a newly opened tab.
@@ -457,6 +470,76 @@ impl Coordinator {
             tab.shared = Some(AttachedTab::new(row, needs_open));
         }
         shared.refresh_after_publication();
+        Ok(())
+    }
+
+    /// Reserve `path` in the catalog for a remote copy of tab `tab`, as Save
+    /// As does: refused when another tab of the session has the path or a
+    /// peer window reserved it, and peers cannot take it until released.
+    /// Returns `None` for a tab without a row (no session).
+    pub(super) fn reserve_shared_copy(
+        &mut self,
+        tab: TabId,
+        path: &Path,
+    ) -> Result<Option<CopyReservation>, Error> {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
+        else {
+            return Ok(None);
+        };
+        let request = Id::fresh()?;
+        let destination = path.to_owned();
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        shared
+            .profile
+            .call(move |registry| registry.reserve_save_as(at, None, request, destination))?;
+        Ok(Some(CopyReservation { at, request }))
+    }
+
+    /// Release a reservation from [`Self::reserve_shared_copy`], whether or
+    /// not the row has since been converted.
+    pub(super) fn release_shared_copy(&self, reservation: CopyReservation) -> Result<(), Error> {
+        let CopyReservation { at, request } = reservation;
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        shared
+            .profile
+            .call(move |registry| registry.release(at, Work::Transition(request)))?;
+        Ok(())
+    }
+
+    /// Point tab `tab`'s catalog row at the file `path`, keeping its place in
+    /// the session, and mark the file for loading. Used when Save As turns a
+    /// remote tab into its local copy; the old row's cached body is reclaimed
+    /// by the catalog. A tab without a row (no session) has nothing to do.
+    pub(super) fn convert_shared_to_named(&mut self, tab: TabId, path: &Path) -> Result<(), Error> {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
+        else {
+            return Ok(());
+        };
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let destination = path.to_owned();
+        let row = shared.profile.call(move |registry| {
+            transact_tab(
+                registry,
+                TabChange::Convert {
+                    at,
+                    kind: NewTab::Named(destination),
+                },
+            )
+        })?;
+        shared.refresh_after_publication();
+        if let Some(entry) = self.tabs.iter_mut().find(|entry| entry.id == tab) {
+            entry.shared = Some(AttachedTab::new(row, true));
+        }
         Ok(())
     }
 

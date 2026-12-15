@@ -29,12 +29,13 @@ mod clipboard;
 pub(crate) mod polling;
 mod recovery;
 mod refresh;
+pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod session;
 pub(crate) mod shared;
 mod streams;
-pub(crate) use streams::StreamStatus;
+pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
 pub(crate) use recovery::RecoveryPage;
@@ -268,6 +269,9 @@ pub(crate) enum Action {
     RefreshRemote(TabId),
     RetryFinish(TabId),
     ExportRetained(TabId, PathBuf),
+    /// Save or Save As on a remote tab: write its text to a new file, then
+    /// turn the tab into that file.
+    SaveRemoteCopy(TabId, PathBuf),
     New,
     Switch(TabId),
     CycleTab(bool),
@@ -1981,6 +1985,7 @@ impl Coordinator {
             Action::TogglePoll(tab) => self.toggle_poll(tab),
             Action::RefreshRemote(tab) => self.refresh_remote(tab),
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
+            Action::SaveRemoteCopy(tab, path) => self.save_remote_copy(tab, path)?,
             Action::ToggleFollow(tab) => {
                 let active = self.tab.screen.tab == Some(tab);
                 if let Some(state) = self.state_mut(tab)

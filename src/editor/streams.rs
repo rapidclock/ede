@@ -3,6 +3,9 @@
 use super::*;
 use crate::stream::{self, Phase, Source};
 
+/// Phase of a remote tab whose download failed part-way.
+pub(crate) const INCOMPLETE_DOWNLOAD: &str = "Incomplete download";
+
 /// Small display state independent of storage ownership or the file descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StreamStatus {
@@ -86,9 +89,23 @@ pub(super) struct Export {
     worker: Option<JoinHandle<document::SaveReport>>,
     cancel: Cancellation,
     deferred: Option<(Action, u64)>,
+    /// For Save or Save As on a remote tab: the new file the tab becomes once
+    /// the copy is published, with its reservations. `None` for Export
+    /// Retained Copy.
+    replace: Option<super::remote_copy::RemoteCopy>,
 }
 
 impl Export {
+    /// The file a remote copy is writing, reserved until the copy settles.
+    pub(super) fn destination(&self) -> Option<&Arc<Path>> {
+        self.replace.as_ref().map(|copy| &copy.path)
+    }
+
+    /// Whether this is a remote copy of tab `tab`.
+    pub(super) fn copying(&self, tab: TabId) -> bool {
+        self.tab == tab && self.replace.is_some()
+    }
+
     pub(super) fn defer(&mut self, action: Action, sequence: u64) {
         self.cancel.cancel();
         self.deferred = Some((action, sequence));
@@ -107,9 +124,48 @@ impl Drop for Export {
 
 impl Coordinator {
     pub(super) fn export_retained(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
+        self.start_export(tab, path, None)
+    }
+
+    /// Copy a stopped source's retained bytes to a new `path` on a worker.
+    ///
+    /// With `replace`, [`Self::poll_export`] turns the tab into that file
+    /// once the copy is published (Save As of a remote tab).
+    pub(super) fn start_export(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+        replace: Option<super::remote_copy::RemoteCopy>,
+    ) -> Result<(), Error> {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
+        match self.spawn_export(tab, path) {
+            Ok((worker, cancel)) => {
+                self.export = Some(Export {
+                    tab,
+                    worker: Some(worker),
+                    cancel,
+                    deferred: None,
+                    replace,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(copy) = replace {
+                    self.abandon_remote_copy(copy);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Start the worker that publishes tab `tab`'s retained bytes at `path`.
+    fn spawn_export(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+    ) -> Result<(JoinHandle<document::SaveReport>, Cancellation), Error> {
         let state = self
             .state(tab)
             .filter(|state| {
@@ -148,13 +204,7 @@ impl Coordinator {
                     &token,
                 )
             })?;
-        self.export = Some(Export {
-            tab,
-            worker: Some(worker),
-            cancel,
-            deferred: None,
-        });
-        Ok(())
+        Ok((worker, cancel))
     }
 
     pub(super) fn poll_export(&mut self) -> Result<bool, Error> {
@@ -171,19 +221,23 @@ impl Coordinator {
             cancellation.take();
         }
         let result = export.worker.take().expect("finished export").join();
-        let text = match result {
-            Ok(report) => match report.outcome {
-                SaveOutcome::Saved => "Exported retained copy".into(),
-                SaveOutcome::NotCommitted => format!(
-                    "Export did not publish: {}",
-                    report.error.unwrap_or(Error::CorruptStorage)
-                ),
-                SaveOutcome::CommittedDurabilityUncertain => format!(
-                    "Export published; durability uncertain: {}",
-                    report.error.unwrap_or(Error::CorruptStorage)
-                ),
-            },
-            Err(_) => "Export worker stopped; publication may have occurred".into(),
+        let text = if let Some(copy) = export.replace.take() {
+            self.settle_remote_copy(export.tab, copy, result)
+        } else {
+            match result {
+                Ok(report) => match report.outcome {
+                    SaveOutcome::Saved => "Exported retained copy".into(),
+                    SaveOutcome::NotCommitted => format!(
+                        "Export did not publish: {}",
+                        report.error.unwrap_or(Error::CorruptStorage)
+                    ),
+                    SaveOutcome::CommittedDurabilityUncertain => format!(
+                        "Export published; durability uncertain: {}",
+                        report.error.unwrap_or(Error::CorruptStorage)
+                    ),
+                },
+                Err(_) => "Export worker stopped; publication may have occurred".into(),
+            }
         };
         self.event(Event::Exported(text));
         if let Some((action, sequence)) = deferred {
@@ -410,7 +464,7 @@ impl Coordinator {
                     }
                     Phase::Failed(reason) => {
                         status.phase = if status.remote.is_some() {
-                            "Incomplete download"
+                            INCOMPLETE_DOWNLOAD
                         } else {
                             "Incomplete capture"
                         };
@@ -795,11 +849,15 @@ mod tests {
             Path::new("config.json"),
             "URL file name wins when it is recognized"
         );
-        assert_eq!(
-            owner.reader_slots.load(Ordering::Acquire),
-            0,
-            "a finished download holds no live-source slot"
-        );
+        // The reader's thread frees its slot just after it shows the end.
+        let end = crate::test_support::deadline();
+        while owner.reader_slots.load(Ordering::Acquire) != 0 {
+            assert!(
+                Instant::now() < end,
+                "a finished download holds no live-source slot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
 
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("copy.json");

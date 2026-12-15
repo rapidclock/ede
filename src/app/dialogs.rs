@@ -391,6 +391,7 @@ impl AppState {
                 }
             }
             picker::Mode::Export => Action::ExportRetained(self.path_tab.take()?, path),
+            picker::Mode::SaveRemote => Action::SaveRemoteCopy(self.path_tab.take()?, path),
         };
         if mode.destination() {
             self.focus = Some(Control::Content);
