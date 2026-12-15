@@ -54,6 +54,15 @@ long hash.
 - Saving writes the retained bytes exactly as downloaded to a **new** path,
   like every Save As in ede: an existing name is refused with
   `Destination exists. Enter a new name`.
+- As with Save As, the destination is checked and reserved **before**
+  anything is written: a path open in another tab or held by another save is
+  refused (`Save As destination is busy in another tab or save`), the window
+  will not open it while the copy runs, and in a session the catalog
+  reserves it against other windows (`Save As refused: …`).
+- Poll and Refresh checks of the tab wait while the copy runs, so the file
+  holds the text the tab shows.
+- A restored tab whose cached copy could not be read has nothing to save:
+  `No downloaded text to save; Refresh first`.
 - The status then reads `Saved local copy as NAME`; a refused or failed
   write reads `Save did not publish: reason`.
 - On success the remote tab is **replaced in place** by an ordinary local
@@ -157,6 +166,21 @@ Current behavior 5). No change proposed unless the user asks for one.
   kept and the status says `Saved local copy to PATH; kept the remote tab:
   reason`.
 - `INCOMPLETE_DOWNLOAD` names the phase the title checks.
+- **Review round 1 fixes.** `Coordinator::save_remote_copy` now, before
+  starting the worker: refuses a destination that `reserved()` holds or a tab
+  has open; takes the path's memory charge; and in a session reserves the
+  path in the catalog (`reserve_shared_copy`, the Save As claim). The
+  destination, charge, and claim travel in `RemoteCopy` inside the export.
+  `reserved()` and the reserved-path list include it, so `add_named` refuses
+  it. Settling always releases the claim (also when the worker cannot start,
+  `abandon_remote_copy`). With the charge held, nothing can fail after the
+  catalog conversion. `start_due_check` skips a tab being copied. Refusals and
+  outcomes go out as `Event::Exported`, which the app shows. `reload_tab_as`
+  advances the input epoch, as a shared reload does.
+- **Esc during the reload** (review finding 4, accepted as is): right after
+  conversion the tab is loading its file like any opened path, and Esc
+  cancels that open and closes the tab, as for any open. The file is already
+  on disk and can be reopened.
 - A launch with file or URL arguments does not attach the default session,
   so the restore check opens the URL from the menu (existing behavior, for
   local files too).
@@ -170,11 +194,16 @@ Environment: Linux container, Rust stable, `cargo test`, 2026-12-15.
 | 1 | No stream toggles in the status bar | `ui::tests::live_tab_controls_sit_top_right_and_act_on_the_tab` (no `Poll` on row 23, no `Follow`), `footer_*` widths test (`follow` state: no `Follow`, no hit target) | Pass |
 | 2 | Rule between and after the buttons; slots fixed | same live-tab test: `──[Refresh]──────[Poll: On]`, `─[Refresh]─[Poll: Waiting]`, `──[Follow: On]`, Refresh area unchanged | Pass |
 | 3 | Save/Save As replace the tab with the local copy | `editor::remote_copy::tests::saving_a_remote_tab_replaces_it_with_the_local_copy` (bytes with CRLF, same index and id, label, editable, row `Named`, cache object reclaimed, no object left from an in-flight cache write, restored after restart); `tests/terminal.rs::saving_a_remote_tab_switches_it_to_the_local_copy` (Open Remote File, Ctrl+S, type, save, restart) | Pass |
-| 4 | Refused or failed write keeps the remote tab | same editor test (existing file refused, `Save did not publish`, tab still live); `a_copy_for_a_tab_that_is_not_remote_keeps_the_tab` | Pass |
+| 4 | Refused or failed write keeps the remote tab | same editor test (existing file refused, `Save did not publish`, tab still live); `a_copy_for_a_tab_that_is_not_remote_keeps_the_tab`; `a_peer_reservation_refuses_the_copy_before_writing` (nothing written, tab still remote) | Pass |
+| 4a | Destination reserved like Save As; checks wait | `a_remote_copy_reserves_its_destination_and_holds_checks` (no session: open tab refused, destination unopenable and listed reserved during the copy, Refresh held, second copy refused, one tab on the file, reservation released); shared test reserves again after settling (claim released) | Pass |
+| 4b | Nothing to save | `a_remote_tab_without_text_cannot_be_saved`; app test (stopped tab without a document) | Pass |
 | 5 | Wait while connecting, downloading, or checking; partial title | `app::tests::saving_a_remote_tab_asks_for_a_new_local_path` (Save and Save As; no document; downloading; checking; empty name; launch dir; `SaveRemoteCopy`; Stdin stays read-only); editor test (check running); `ui::tests::saving_a_remote_tab_titles_partial_downloads` | Pass |
 | 6 | Open Remote File label, layout, error | `ui::tests::open_remote_file_dialog_shows_url_row_and_notes` (80×24 and 40×8); terminal test sees the title and note | Pass |
 
-Mutation checks (single deliberate edit, reverted): removing the check-running
+Mutation checks (single deliberate edit, reverted), review round 1: removing
+the check hold in `start_due_check`, the open-tab check, the export
+destination in `reserved()`, the catalog release on settle, or the
+second-copy refusal each fails `remote_copy` tests. Earlier: removing the check-running
 condition in `AppState::save_remote_copy` fails the app test; removing it in
 `Coordinator::save_remote_copy` fails the editor test; restoring the old
 `ready()` guard fails the app test's connecting case. Before the app routing
@@ -182,4 +211,15 @@ existed, the app and UI tests did not compile (`Mode::SaveRemote` missing);
 the dialog test failed on the old ` Open URL ` title.
 
 `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
-(all targets) pass. Independent review and CI: pending.
+(all targets) pass.
+
+Independent review, round 1 (fresh agent, `REVIEW.md`): findings 1
+(destination not reserved), 2 (failure after catalog conversion), 3 (checks
+during the copy), 5 (nothing to save), 6 (refusal not shown), and 7 (input
+epoch) fixed as above; 4 accepted and documented. Re-review: pending.
+
+CI on `8d678b6`: the Linux job failed once in
+`enhanced_cmd_delivery_and_restoration`. The cause is a fixed 500 ms startup
+window for the terminal's keyboard reply (`src/runtime.rs`), which this
+change does not touch. The test passed 15/15 locally, and this was its only
+failure in the last 40 failed runs. The job was re-run once.

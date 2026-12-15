@@ -452,7 +452,13 @@ impl Coordinator {
             .saves
             .iter()
             .chain(self.saving.iter().map(|save| &save.intent))
-            .filter_map(|intent| intent.destination.as_ref().map(|(path, _)| path.clone()));
+            .filter_map(|intent| intent.destination.as_ref().map(|(path, _)| path.clone()))
+            .chain(
+                self.export
+                    .as_ref()
+                    .and_then(|export| export.destination())
+                    .cloned(),
+            );
         if self.tab.screen.reserved_paths.len() != reserved.clone().count()
             || reserved
                 .clone()
@@ -541,11 +547,16 @@ impl Coordinator {
     /// loads that file into the same tab, in the same place in the strip.
     ///
     /// The caller has already detached anything that owned the old state
-    /// (a live source, a catalog row); its document is closed here. The input
-    /// epoch is kept because the view canceller holds it, and is made
-    /// writable again.
-    pub(super) fn reload_tab_as(&mut self, id: TabId, path: PathBuf) -> Result<(), Error> {
-        let charge = self.reserve_path(&path)?;
+    /// (a live source, a catalog row) and reserved `charge` for the path
+    /// (see [`Self::reserve_path`]), so only a vanished tab can fail here. The
+    /// old document is closed. The input epoch is kept because the view
+    /// canceller holds it; it is made writable and advanced.
+    pub(super) fn reload_tab_as(
+        &mut self,
+        id: TabId,
+        path: PathBuf,
+        charge: document::Permit,
+    ) -> Result<(), Error> {
         let entry = self
             .tabs
             .iter_mut()
@@ -561,6 +572,8 @@ impl Coordinator {
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         let input = state.input.clone();
         input.read_only.store(false, Ordering::Release);
+        // Revoke view work started for the old document, as a reload does.
+        input.value.fetch_add(2, Ordering::AcqRel);
         *state = TabState {
             input,
             screen: Screen {
@@ -577,7 +590,7 @@ impl Coordinator {
         Ok(())
     }
 
-    fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
+    pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
         self.service
             .reserve_interaction(4096 + path.as_os_str().len().saturating_mul(8))
     }
@@ -1087,7 +1100,7 @@ impl Coordinator {
         Ok(changed)
     }
 
-    fn reserved(&self, path: &Path) -> bool {
+    pub(super) fn reserved(&self, path: &Path) -> bool {
         self.saves
             .iter()
             .chain(self.saving.iter().map(|save| &save.intent))
@@ -1097,6 +1110,11 @@ impl Coordinator {
                     .as_ref()
                     .is_some_and(|(reserved, _)| same_path(path, reserved))
             })
+            || self
+                .export
+                .as_ref()
+                .and_then(|export| export.destination())
+                .is_some_and(|reserved| same_path(path, reserved))
     }
 
     /// Retain at most one pending intent per tab and reserve Save As immediately.

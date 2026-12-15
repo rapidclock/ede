@@ -97,6 +97,13 @@ impl AttachedTab {
     }
 }
 
+/// A remote copy's catalog claim on its destination path, held from before
+/// the file is written until the tab has converted or the copy failed.
+pub(super) struct CopyReservation {
+    at: TabAuthority,
+    request: Id,
+}
+
 /// Local intent to publish a stable membership before exposing a newly opened tab.
 pub(super) enum NewMembership {
     Named(PathBuf),
@@ -463,6 +470,44 @@ impl Coordinator {
             tab.shared = Some(AttachedTab::new(row, needs_open));
         }
         shared.refresh_after_publication();
+        Ok(())
+    }
+
+    /// Reserve `path` in the catalog for a remote copy of tab `tab`, as Save
+    /// As does: refused when another tab of the session has the path or a
+    /// peer window reserved it, and peers cannot take it until released.
+    /// Returns `None` for a tab without a row (no session).
+    pub(super) fn reserve_shared_copy(
+        &mut self,
+        tab: TabId,
+        path: &Path,
+    ) -> Result<Option<CopyReservation>, Error> {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
+        else {
+            return Ok(None);
+        };
+        let request = Id::fresh()?;
+        let destination = path.to_owned();
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        shared
+            .profile
+            .call(move |registry| registry.reserve_save_as(at, None, request, destination))?;
+        Ok(Some(CopyReservation { at, request }))
+    }
+
+    /// Release a reservation from [`Self::reserve_shared_copy`], whether or
+    /// not the row has since been converted.
+    pub(super) fn release_shared_copy(&self, reservation: CopyReservation) -> Result<(), Error> {
+        let CopyReservation { at, request } = reservation;
+        let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+        shared
+            .profile
+            .call(move |registry| registry.release(at, Work::Transition(request)))?;
         Ok(())
     }
 

@@ -90,11 +90,22 @@ pub(super) struct Export {
     cancel: Cancellation,
     deferred: Option<(Action, u64)>,
     /// For Save or Save As on a remote tab: the new file the tab becomes once
-    /// the copy is published. `None` for Export Retained Copy.
-    replace: Option<PathBuf>,
+    /// the copy is published, with its reservations. `None` for Export
+    /// Retained Copy.
+    replace: Option<super::remote_copy::RemoteCopy>,
 }
 
 impl Export {
+    /// The file a remote copy is writing, reserved until the copy settles.
+    pub(super) fn destination(&self) -> Option<&Arc<Path>> {
+        self.replace.as_ref().map(|copy| &copy.path)
+    }
+
+    /// Whether this is a remote copy of tab `tab`.
+    pub(super) fn copying(&self, tab: TabId) -> bool {
+        self.tab == tab && self.replace.is_some()
+    }
+
     pub(super) fn defer(&mut self, action: Action, sequence: u64) {
         self.cancel.cancel();
         self.deferred = Some((action, sequence));
@@ -113,7 +124,7 @@ impl Drop for Export {
 
 impl Coordinator {
     pub(super) fn export_retained(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
-        self.start_export(tab, path, false)
+        self.start_export(tab, path, None)
     }
 
     /// Copy a stopped source's retained bytes to a new `path` on a worker.
@@ -124,11 +135,37 @@ impl Coordinator {
         &mut self,
         tab: TabId,
         path: PathBuf,
-        replace: bool,
+        replace: Option<super::remote_copy::RemoteCopy>,
     ) -> Result<(), Error> {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
+        match self.spawn_export(tab, path) {
+            Ok((worker, cancel)) => {
+                self.export = Some(Export {
+                    tab,
+                    worker: Some(worker),
+                    cancel,
+                    deferred: None,
+                    replace,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(copy) = replace {
+                    self.abandon_remote_copy(copy);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Start the worker that publishes tab `tab`'s retained bytes at `path`.
+    fn spawn_export(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+    ) -> Result<(JoinHandle<document::SaveReport>, Cancellation), Error> {
         let state = self
             .state(tab)
             .filter(|state| {
@@ -158,7 +195,6 @@ impl Coordinator {
             .lock()
             .map_err(|_| Error::CorruptStorage)? = Some(cancel.clone());
         let token = cancel.clone();
-        let target = replace.then(|| path.clone());
         let worker = thread::Builder::new()
             .name("ede-export".into())
             .spawn(move || {
@@ -168,14 +204,7 @@ impl Coordinator {
                     &token,
                 )
             })?;
-        self.export = Some(Export {
-            tab,
-            worker: Some(worker),
-            cancel,
-            deferred: None,
-            replace: target,
-        });
-        Ok(())
+        Ok((worker, cancel))
     }
 
     pub(super) fn poll_export(&mut self) -> Result<bool, Error> {
@@ -192,8 +221,8 @@ impl Coordinator {
             cancellation.take();
         }
         let result = export.worker.take().expect("finished export").join();
-        let text = if let Some(path) = export.replace.take() {
-            self.settle_remote_copy(export.tab, path, result)
+        let text = if let Some(copy) = export.replace.take() {
+            self.settle_remote_copy(export.tab, copy, result)
         } else {
             match result {
                 Ok(report) => match report.outcome {

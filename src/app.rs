@@ -478,6 +478,11 @@ impl AppState {
             self.message(crate::editor::remote_copy::WAIT_FOR_DOWNLOAD);
             return None;
         }
+        if self.screen.document.is_none() {
+            // A restored tab whose cached copy could not be read.
+            self.message(crate::editor::remote_copy::NOTHING_TO_SAVE);
+            return None;
+        }
         self.open_picker(picker::Mode::SaveRemote, self.screen.tab, None)
     }
 
@@ -3833,6 +3838,14 @@ mod tests {
             assert_eq!(
                 app.status.text(),
                 crate::editor::remote_copy::WAIT_FOR_DOWNLOAD
+            );
+            app.screen.stream = Some(remote(true, Activity::Idle));
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            assert!(app.input(Input::Command(command), &layout).is_none());
+            assert!(app.modal.is_none(), "{command:?}: nothing to save");
+            assert_eq!(
+                app.status.text(),
+                crate::editor::remote_copy::NOTHING_TO_SAVE
             );
             app.message("Ready");
             app.screen.document = Some(crate::document::DocumentId(1));

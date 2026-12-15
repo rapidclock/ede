@@ -79,9 +79,10 @@ local files once settings have loaded.
 A remote tab is marked `@` in the tab strip and the Tabs list. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
 response Content-Type when the name is not recognized. The status bar shows
-`Remote | Downloaded · N bytes · read-only` when the download ends. Tab Details lists the URL, each redirect,
-the HTTP status, the Content-Type, and the certificate state. A download holds
-a live-source slot only while it runs.
+`Remote | Downloaded · N bytes · read-only` when the download ends. Tab
+Details lists the URL, each redirect, the HTTP status, the Content-Type, and
+the certificate state. A download holds a live-source slot only while it
+runs.
 
 A remote tab shows **[Refresh] [Poll: On]** at the top right of the editor, on
 the line under the tabs; windows narrower than 40 columns hide them. Refresh

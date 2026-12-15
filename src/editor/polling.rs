@@ -499,6 +499,10 @@ impl Coordinator {
 
     /// Start the tab's check if one is due and a live slot is free.
     fn start_due_check(&mut self, id: TabId, now: Instant) -> bool {
+        // A local copy in progress must match the text shown; checks wait.
+        if self.copying_remote(id) {
+            return false;
+        }
         let settings = self.remote.clone();
         let url = self
             .state(id)
