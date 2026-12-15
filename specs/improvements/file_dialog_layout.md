@@ -1,7 +1,9 @@
 # Improvement Spec — File dialog layout and colored path
 
 **Status** — Approved design (decisions below confirmed by the user
-2026-12-15); implementation in progress on `enhance/file-dialog-layout`.
+2026-12-15); implemented and independently reviewed on
+`enhance/file-dialog-layout`, PR
+[#45](https://github.com/rapidclock/ede/pull/45). Not merged.
 **Release** — Target `0.2.8`, a patch from `0.2.7` on `main` (confirmed by the
 user). Development builds use `0.2.8-dev.N`; the final `0.2.8` is set after
 review and with both CI jobs green on the ready PR.
@@ -144,4 +146,48 @@ preview, completion, submission, and worker revocation are unchanged.
 
 ## Validation record
 
-- Pending — no checks run yet.
+- Test-first baseline — The new picker unit tests (`paints_components_by_what_they_name`,
+  `inspection_names_the_final_component`, `resolves_a_draft_prefix_to_its_directory`,
+  `supplied_paths_are_painted_and_edits_keep_earlier_segments`,
+  `segment_target_browses_only_directory_components`) failed against stubs, and the
+  six UI tests (`picker_layout_has_message_row_rule_and_right_aligned_buttons`,
+  `picker_messages_style_errors_and_notes`, `picker_path_colors_components`,
+  `picker_segment_click_browses_that_directory`, `picker_paging_sits_on_the_rule`,
+  `picker_minimum_size_keeps_a_list_row_and_compact_paging`) failed against the
+  0.2.7 layout, each on its own assertion.
+- A1 — `picker_layout_has_message_row_rule_and_right_aligned_buttons` (80×24).
+- A2 — `picker_messages_style_errors_and_notes`: error bar red/light-yellow at both
+  ends of the row; Export note dim.
+- A3 — `paints_components_by_what_they_name`, `inspection_names_the_final_component`,
+  `picker_path_colors_components`; PTY `picker_path_segment_click_browses_that_directory`
+  checks cyan and yellow cells in a real terminal; existing PTY
+  `follow_picker_corrects_a_component_and_submits_the_original_draft` still sees the
+  red component.
+- A4 — `supplied_paths_are_painted_and_edits_keep_earlier_segments`.
+- A5 — `segment_target_browses_only_directory_components`,
+  `resolves_a_draft_prefix_to_its_directory`, `picker_segment_click_browses_that_directory`
+  (UI), and the PTY test above, which browses by click and opens a file from the new
+  listing.
+- A6 — `picker_paging_sits_on_the_rule` (links, hit targets, focus order, reversed
+  focus); `picker_smallest_ruled_size_keeps_one_list_row` (40×9).
+- A7 — `picker_minimum_size_keeps_a_list_row_and_compact_paging` (Open and Follow);
+  PTY `picker_retains_draft_through_resize_and_supports_controls_at_minimum_size`
+  now pages with `[›]`.
+- A8 — All existing picker unit, app, and PTY tests pass; PTY expectations changed only
+  for the `Path` label and the compact paging button.
+- Independent review — A separate reviewer following REVIEW.md found: (1) the primary
+  button acted on list row 0 after a segment click from a list selection; (2) Tab with
+  the caret before the root marked unchecked components cyan; (3) misplaced doc
+  comments; (4) this record not updated; (5) the start directory colored before it was
+  read; (6) no 40×9 test. All fixed: the segment click sets the field as the target
+  (regression in `picker_segment_click_browses_that_directory`), completion before the
+  root runs a full preview check (regression in `inspection_names_the_final_component`),
+  `Dialog::new` starts uncolored (regression in
+  `supplied_paths_are_painted_and_edits_keep_earlier_segments`), docs moved and added,
+  and `picker_smallest_ruled_size_keeps_one_list_row` added. The three regressions
+  failed before their fixes.
+- Local macOS 27.2.1 ARM64 — `cargo fmt --all -- --check`, strict all-targets Clippy, and
+  `cargo test --workspace --locked` passed: lib 470 passed / 3 ignored, terminal 131
+  passed / 13 ignored, other binaries all passed.
+- CI — pending on the PR.
+- Limitations — Not run on the Ubuntu guest locally; Linux coverage comes from CI.

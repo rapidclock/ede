@@ -465,8 +465,9 @@ struct Click {
 }
 
 impl Dialog {
+    /// A dialog for `directory`, uncolored until its first listing arrives.
     pub fn new(directory: PathBuf, mode: Mode) -> Self {
-        let mut dialog = Self {
+        Self {
             mode,
             base: directory.clone(),
             field: Field::from_path(&directory, true),
@@ -481,9 +482,7 @@ impl Dialog {
             deferred: None,
             revision: 0,
             click: None,
-        };
-        dialog.paint_supplied(Tint::Directory);
-        dialog
+        }
     }
 
     /// Color a path the picker supplied from a listing: every component before
@@ -715,6 +714,8 @@ mod tests {
         let page = || list(dir.path(), &Browse::First, None, &Cancellation::default()).unwrap();
         for (mode, file) in [(Mode::Open, Tint::File), (Mode::Save, Tint::Invalid)] {
             let mut dialog = Dialog::new(dir.path().to_path_buf(), mode);
+            assert!(dialog.paint.is_empty(), "the start directory is unread");
+            dialog.accept(page(), true);
             assert!(
                 tints(&dialog)
                     .iter()
@@ -724,7 +725,6 @@ mod tests {
                 tints(&dialog).len(),
                 root.split('/').filter(|part| !part.is_empty()).count()
             );
-            dialog.accept(page(), true);
             dialog.mirror_row();
             assert_eq!(
                 tints(&dialog).last().unwrap(),
@@ -735,6 +735,7 @@ mod tests {
             assert_eq!(tints(&dialog).last().unwrap(), &("file.txt".into(), file));
         }
         let mut dialog = Dialog::new(dir.path().to_path_buf(), Mode::Open);
+        dialog.accept(page(), true);
         let before = tints(&dialog).len();
         dialog.edit(FieldEdit::Text("su".into())).unwrap();
         assert_eq!(tints(&dialog).len(), before, "appending kept the parents");

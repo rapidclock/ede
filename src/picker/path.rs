@@ -375,7 +375,9 @@ fn complete(
     cancel: &Cancellation,
 ) -> io::Result<Outcome> {
     if caret < root.start {
-        return Ok(advisory(None, None));
+        // Nothing to complete before the root, but the reply still colors the
+        // field, so check the draft as a preview would.
+        return inspect(base, draft, mode, Inspect::Preview, cancel);
     }
     let start = draft[..caret]
         .rfind('/')
@@ -529,6 +531,17 @@ mod tests {
                 ..
             }
         ));
+        // Completing before the root still checks the draft, so an invalid
+        // component is reported rather than passed as a directory.
+        let draft = format!("{}/no_such_zz/x", base.display());
+        let missing = draft.find("no_such_zz").unwrap();
+        for caret in [0, 1] {
+            assert!(matches!(
+                checked(base, &draft, Mode::Open, Inspect::Complete(caret)),
+                Outcome::Draft { completion: None, diagnostic: Some(error), .. }
+                    if error.component.start == missing
+            ));
+        }
     }
 
     /// A clicked component resolves like the draft itself: against the base,

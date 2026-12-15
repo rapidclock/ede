@@ -30,8 +30,9 @@ const PICKER_ERROR_STYLE: Style = Style::new().fg(Color::LightYellow).bg(Color::
 const PICKER_RULED_HEIGHT: u16 = 7;
 /// Label in front of the file picker's path field.
 const PICKER_PATH_LABEL: &str = "Path ";
-/// Paging links drawn on the file picker's separator rule.
+/// Link to the previous page, drawn at the left end of the picker's rule.
 const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
+/// Link to the next page, drawn at the right end of the picker's rule.
 const PICKER_NEXT_LINK: &str = " Next ›";
 /// The session button shows at most this many cells of the session name.
 const SESSION_LABEL_MAX: u16 = 20;
@@ -3628,7 +3629,6 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
 }
 
-/// Render escaped path text with the byte range and caret from the same draft.
 /// Draw the file picker around its list: the message row at the top, the
 /// separator rule, and the `Path` label and field. Buttons, paging links, and
 /// list rows are drawn with the other hit targets.
@@ -3705,6 +3705,8 @@ fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<St
     dialog.loading.then(|| "Loading…".to_owned())
 }
 
+/// Render escaped path text with its component colors, selection, and caret,
+/// all taken from the same draft and its horizontal scroll window.
 fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: bool, area: Rect) {
     let field = &dialog.field;
     let (start, caret) = field.window(usize::from(area.width));
@@ -5327,6 +5329,36 @@ mod tests {
                 if directory == std::path::Path::new("/tmp")
         ));
         assert_eq!(app.focus, Some(Control::PathField));
+
+        // After a list selection, a segment click still leaves the primary
+        // button acting on the Path field, as Enter in the field does.
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            unreachable!()
+        };
+        dialog.mirror_row();
+        assert!(!dialog.field_target);
+        let Some(Intent::Picker(_)) = press(&mut app, tmp + 1) else {
+            panic!("segment click did not browse");
+        };
+        assert!(matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field_target));
+    }
+
+    /// The smallest box that keeps the rule (a 40×9 terminal) still shows one
+    /// list row, the rule with its paging links, and every control.
+    #[test]
+    fn picker_smallest_ruled_size_keeps_one_list_row() {
+        let mut app = picker_app(Mode::Open, true, true);
+        let (layout, buffer) = draw(&mut app, Rect::new(0, 0, 40, 9));
+        let overlay = layout.overlay.unwrap();
+        assert_eq!(overlay.height, PICKER_RULED_HEIGHT);
+        assert_eq!(layout.list_rows(), 1);
+        let rule = overlay_row(&buffer, overlay, overlay.bottom() - 4);
+        assert!(
+            rule.starts_with("‹ Prev ─") && rule.ends_with("─ Next ›"),
+            "{rule:?}"
+        );
+        let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
+        assert!(buttons.starts_with("[Up] ") && buttons.ends_with(" [Open] [Cancel]"));
     }
 
     /// A6. Paging links sit on the rule and take focus before the Path field.

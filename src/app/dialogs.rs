@@ -448,6 +448,11 @@ impl AppState {
         &mut self,
         directory: std::path::PathBuf,
     ) -> Option<Intent> {
+        if let Some(Modal::Open(dialog)) = &mut self.modal {
+            // Like Enter in the field: the primary button keeps acting on the
+            // Path field, not on the first row of the new listing.
+            dialog.field_target = true;
+        }
         self.focus = Some(Control::PathField);
         self.revoke_picker_paste();
         self.request_picker(picker::Operation::Browse {
