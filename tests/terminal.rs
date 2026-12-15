@@ -811,6 +811,67 @@ fn remote_tab_returns_from_its_cache_after_a_restart() {
     assert!(restored.wait().success());
 }
 
+/// Open Remote File, then Ctrl+S on the remote tab: it asks for a new file,
+/// writes the download there, and turns the tab into that editable file,
+/// which the session then restores.
+#[test]
+fn saving_a_remote_tab_switches_it_to_the_local_copy() {
+    let port = serve_once_per_connection(b"fn main() {}\n", "text/plain");
+    let url = format!("http://127.0.0.1:{port}/src/main.rs");
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("ede")).unwrap();
+    std::fs::write(
+        root.path().join("ede/config.toml"),
+        "[remote]\nenabled = true\n\n[remote.http]\nallowed_domains = ['127.0.0.1']\n",
+    )
+    .unwrap();
+    let state = root.path().join("state");
+    let copy = root.path().join("copy.rs");
+    let launch = || {
+        PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&state),
+            Some(root.path()),
+            None,
+        )
+    };
+    let mut process = launch();
+    process.expect_status("No open tabs");
+    run_action(&mut process, "File", 2);
+    process.expect("Open Remote File");
+    process.expect("Must be http:// or https://.");
+    process.send(url.as_bytes());
+    process.send(b"\r");
+    process.expect("@ main.rs");
+    process.expect_status("Remote | Downloaded · 13 bytes · read-only");
+    process.send(b"\x13");
+    process.expect("Save As (new path)");
+    process.send(copy.as_os_str().as_encoded_bytes());
+    process.send(b"\r");
+    process.expect_absent("Save As (new path)");
+    process.expect_absent("@ main.rs");
+    process.expect("copy.rs");
+    process.expect_status("Saved local copy as copy.rs");
+    process.expect_absent("[Poll:");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"fn main() {}\n");
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"x");
+    process.expect_body("xfn main() {}", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    assert_eq!(std::fs::read(&copy).unwrap(), b"xfn main() {}\n");
+
+    let mut restored = launch();
+    restored.expect("copy.rs");
+    restored.expect_body("xfn main() {}", support::timeout());
+    restored.expect_absent("@ main.rs");
+    restored.send(b"\x11");
+    assert!(restored.wait().success());
+}
+
 /// Parked stream metadata stays live while an ordinary document owns the viewport.
 #[test]
 fn tab_details_tracks_parked_stream_without_switching() {

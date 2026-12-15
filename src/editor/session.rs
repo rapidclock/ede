@@ -537,6 +537,46 @@ impl Coordinator {
         Ok(id)
     }
 
+    /// Rename tab `id` after `path` and reset its state so the open queue
+    /// loads that file into the same tab, in the same place in the strip.
+    ///
+    /// The caller has already detached anything that owned the old state
+    /// (a live source, a catalog row); its document is closed here. The input
+    /// epoch is kept because the view canceller holds it, and is made
+    /// writable again.
+    pub(super) fn reload_tab_as(&mut self, id: TabId, path: PathBuf) -> Result<(), Error> {
+        let charge = self.reserve_path(&path)?;
+        let entry = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .ok_or(Error::Closed)?;
+        entry.label = path_label(&path);
+        entry.path_hint = Some(tab_path_hint(&path));
+        entry.path_charge = Some(charge);
+        if let Some(document) = self.state(id).and_then(|state| state.screen.document) {
+            self.service.close(document);
+        }
+        let active = self.tab.screen.tab == Some(id);
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
+        let input = state.input.clone();
+        input.read_only.store(false, Ordering::Release);
+        *state = TabState {
+            input,
+            screen: Screen {
+                tab: Some(id),
+                path: Some(path),
+                message: "Waiting to load".into(),
+                ..Screen::default()
+            },
+            ..TabState::default()
+        };
+        if active {
+            self.cache = Checkpoints::default();
+        }
+        Ok(())
+    }
+
     fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
         self.service
             .reserve_interaction(4096 + path.as_os_str().len().saturating_mul(8))

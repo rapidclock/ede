@@ -75,6 +75,12 @@ impl AttachedTab {
         }
     }
 
+    /// The catalog row as this window last saw it.
+    #[cfg(test)]
+    pub(super) fn row(&self) -> &CatalogTab {
+        &self.row
+    }
+
     pub(super) fn is_scratch(&self) -> bool {
         matches!(self.row.kind, TabKind::Scratch { .. })
     }
@@ -457,6 +463,38 @@ impl Coordinator {
             tab.shared = Some(AttachedTab::new(row, needs_open));
         }
         shared.refresh_after_publication();
+        Ok(())
+    }
+
+    /// Point tab `tab`'s catalog row at the file `path`, keeping its place in
+    /// the session, and mark the file for loading. Used when Save As turns a
+    /// remote tab into its local copy; the old row's cached body is reclaimed
+    /// by the catalog. A tab without a row (no session) has nothing to do.
+    pub(super) fn convert_shared_to_named(&mut self, tab: TabId, path: &Path) -> Result<(), Error> {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .map(|attached| TabAuthority::from(&attached.row))
+        else {
+            return Ok(());
+        };
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let destination = path.to_owned();
+        let row = shared.profile.call(move |registry| {
+            transact_tab(
+                registry,
+                TabChange::Convert {
+                    at,
+                    kind: NewTab::Named(destination),
+                },
+            )
+        })?;
+        shared.refresh_after_publication();
+        if let Some(entry) = self.tabs.iter_mut().find(|entry| entry.id == tab) {
+            entry.shared = Some(AttachedTab::new(row, true));
+        }
         Ok(())
     }
 

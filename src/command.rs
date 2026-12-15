@@ -318,7 +318,7 @@ impl Command {
             Self::Activate => "Activate",
             Self::New => "New",
             Self::Open => "Open",
-            Self::OpenUrl => "Open URL…",
+            Self::OpenUrl => "Open Remote File…",
             Self::FollowFile => "Follow File…",
             Self::ToggleFollow => "Follow Live Tab",
             Self::TogglePoll => "Poll Remote Tab",

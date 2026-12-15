@@ -3,6 +3,9 @@
 use super::*;
 use crate::stream::{self, Phase, Source};
 
+/// Phase of a remote tab whose download failed part-way.
+pub(crate) const INCOMPLETE_DOWNLOAD: &str = "Incomplete download";
+
 /// Small display state independent of storage ownership or the file descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StreamStatus {
@@ -86,6 +89,9 @@ pub(super) struct Export {
     worker: Option<JoinHandle<document::SaveReport>>,
     cancel: Cancellation,
     deferred: Option<(Action, u64)>,
+    /// For Save or Save As on a remote tab: the new file the tab becomes once
+    /// the copy is published. `None` for Export Retained Copy.
+    replace: Option<PathBuf>,
 }
 
 impl Export {
@@ -107,6 +113,19 @@ impl Drop for Export {
 
 impl Coordinator {
     pub(super) fn export_retained(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
+        self.start_export(tab, path, false)
+    }
+
+    /// Copy a stopped source's retained bytes to a new `path` on a worker.
+    ///
+    /// With `replace`, [`Self::poll_export`] turns the tab into that file
+    /// once the copy is published (Save As of a remote tab).
+    pub(super) fn start_export(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+        replace: bool,
+    ) -> Result<(), Error> {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
@@ -139,6 +158,7 @@ impl Coordinator {
             .lock()
             .map_err(|_| Error::CorruptStorage)? = Some(cancel.clone());
         let token = cancel.clone();
+        let target = replace.then(|| path.clone());
         let worker = thread::Builder::new()
             .name("ede-export".into())
             .spawn(move || {
@@ -153,6 +173,7 @@ impl Coordinator {
             worker: Some(worker),
             cancel,
             deferred: None,
+            replace: target,
         });
         Ok(())
     }
@@ -171,19 +192,23 @@ impl Coordinator {
             cancellation.take();
         }
         let result = export.worker.take().expect("finished export").join();
-        let text = match result {
-            Ok(report) => match report.outcome {
-                SaveOutcome::Saved => "Exported retained copy".into(),
-                SaveOutcome::NotCommitted => format!(
-                    "Export did not publish: {}",
-                    report.error.unwrap_or(Error::CorruptStorage)
-                ),
-                SaveOutcome::CommittedDurabilityUncertain => format!(
-                    "Export published; durability uncertain: {}",
-                    report.error.unwrap_or(Error::CorruptStorage)
-                ),
-            },
-            Err(_) => "Export worker stopped; publication may have occurred".into(),
+        let text = if let Some(path) = export.replace.take() {
+            self.settle_remote_copy(export.tab, path, result)
+        } else {
+            match result {
+                Ok(report) => match report.outcome {
+                    SaveOutcome::Saved => "Exported retained copy".into(),
+                    SaveOutcome::NotCommitted => format!(
+                        "Export did not publish: {}",
+                        report.error.unwrap_or(Error::CorruptStorage)
+                    ),
+                    SaveOutcome::CommittedDurabilityUncertain => format!(
+                        "Export published; durability uncertain: {}",
+                        report.error.unwrap_or(Error::CorruptStorage)
+                    ),
+                },
+                Err(_) => "Export worker stopped; publication may have occurred".into(),
+            }
         };
         self.event(Event::Exported(text));
         if let Some((action, sequence)) = deferred {
@@ -410,7 +435,7 @@ impl Coordinator {
                     }
                     Phase::Failed(reason) => {
                         status.phase = if status.remote.is_some() {
-                            "Incomplete download"
+                            INCOMPLETE_DOWNLOAD
                         } else {
                             "Incomplete capture"
                         };

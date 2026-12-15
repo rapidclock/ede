@@ -170,7 +170,7 @@ pub(super) struct RemotePoll {
     /// When the cached copy shown was saved, until the first check.
     cached: Option<String>,
     /// The cached body being written, and whether newer text is waiting.
-    save: Option<CacheSave>,
+    pub(super) save: Option<CacheSave>,
     save_again: bool,
     /// Why the last cache write failed, shown in Tab Details.
     cache_error: Option<String>,
@@ -272,7 +272,7 @@ impl Coordinator {
         }
     }
 
-    fn remote_poll_mut(&mut self, id: TabId) -> Option<&mut RemotePoll> {
+    pub(super) fn remote_poll_mut(&mut self, id: TabId) -> Option<&mut RemotePoll> {
         self.state_mut(id)?.live.as_mut()?.poll.as_deref_mut()
     }
 

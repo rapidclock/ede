@@ -57,7 +57,7 @@ scratch. `--follow FILE` requires terminal stdin and accepts exactly one path.
 Live tabs open at the tail. The **[Follow: On]** button at the top right of the
 editor, on the line under the tabs, switches to **Follow: Off** to keep the
 current viewport while ingestion continues; switch it back on to return to the
-tail. The same toggle is in the status bar, in Tab Details, and in
+tail. The same toggle is in Tab Details and in
 **Menu → Streams → Follow Live Tab**. Find searches the retained history, and
 moving away or selecting text turns Follow off. Followers
 track pathname replacement and common truncations. Tab Details reports the
@@ -70,7 +70,8 @@ offers **Retry Finish**.
 
 ede can open `http://` and `https://` URLs read-only. The feature is off until
 you turn on **Open remote files** and list **Allowed domains** under
-**Settings → Remote → HTTP**. Then open a URL with **Menu → File → Open URL…** or
+**Settings → Remote → HTTP**. Then open a URL with **Menu → File → Open Remote File…**
+(type an `http://` or `https://` URL in its **URL** field) or
 pass it as an argument; arguments starting with `http://` or `https://` are
 URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
 local files once settings have loaded.
@@ -78,8 +79,7 @@ local files once settings have loaded.
 A remote tab is marked `@` in the tab strip and the Tabs list. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
 response Content-Type when the name is not recognized. The status bar shows
-`Remote | Downloaded · N bytes · read-only` when the download ends, and
-**Export Retained Copy** saves it. Tab Details lists the URL, each redirect,
+`Remote | Downloaded · N bytes · read-only` when the download ends. Tab Details lists the URL, each redirect,
 the HTTP status, the Content-Type, and the certificate state. A download holds
 a live-source slot only while it runs.
 
@@ -93,8 +93,18 @@ under **Settings → Remote → HTTP**; it is off by default, and **Poll delay**
 Poll on and each tab can turn its own Poll off. Turning the setting off turns
 Poll off in every tab, and turning it back on leaves each tab off until you
 turn it on again. A new delay applies to every open tab. Poll and Refresh are
-also in the status bar, Tab Details, and the **Streams** menu (**Poll Remote
-Tab**, **Refresh Now**).
+also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
+Now**).
+
+To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
+(F4) on a remote tab opens the file browser in the launch directory with no
+file name filled in. Like every Save As, it only creates a new file. The copy
+holds the downloaded bytes unchanged, and the tab, in the same place, becomes
+that editable local file: polling stops and the session restores the file.
+Saving waits until the download and any check have finished; a download that
+failed part-way can be saved, under the title **Save partial download as**.
+**Export Retained Copy** writes the same bytes to a new file and keeps the
+remote tab.
 
 Each check sends the `ETag` and `Last-Modified` validators from the copy shown
 to the server that issued them.

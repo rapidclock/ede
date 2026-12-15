@@ -1,6 +1,6 @@
 # Improvement Spec — Remote tabs: Save As a local copy, Open Remote File, tidier controls
 
-**Status** — Draft. Open questions below need answers before implementation.
+**Status** — Approved by the user 2026-12-15; implementation in progress.
 **Release** — Target `0.2.7`, a patch from `0.2.6` on `main` (given by the
 user). Development builds use `0.2.7-dev.N`.
 **Branch** — `enhance/remote_save_as`, based on `main` at `7aaeda0` (0.2.6).
@@ -29,37 +29,48 @@ user). Development builds use `0.2.7-dev.N`.
 
 ## Requested outcome
 
-### 1. One Poll status
+### 1. No stream toggles in the status bar
 
-The status bar no longer shows the `Poll: …` segment. The top-right
-`[Refresh] [Poll: …]` buttons, Tab Details, and the Streams menu keep their
-controls. The space the segment reserved goes back to the status text.
+The status bar no longer shows the `Poll: …` segment of remote tabs or the
+`Follow: …` segment of Stdin and Follow tabs. The top-right buttons, Tab
+Details, and the Streams menu keep their controls. The 16 cells the segment
+reserved go back to the status text and document fields.
 
 ### 2. Rule between the buttons
 
 The rule under the tab strip continues between `[Refresh]` and `[Poll: …]`
 and between any button and the right edge, so each button reads as its own
-box on the line: `─[Refresh]──────[Poll: On]`. Buttons keep their fixed
+box on the line: `──[Refresh]──────[Poll: On]`. Buttons keep their fixed
 slots; a label change (`Off` → `Waiting`) still never moves its neighbour.
 
-### 3. Save As a local copy
+### 3. Save or Save As a local copy
 
-Save As on a remote tab opens the file browser in Save mode, as for any
-other tab. The name field starts with the tab's label (the URL file name).
+**Save** (Ctrl+S) and **Save As** (F4), from the keyboard or Menu › File,
+behave the same on a remote tab: they open the file browser in Save mode in
+the launch directory. The field holds only that directory (`/launch/dir/`),
+as for any Save As; ede never fills in the URL's file name, which can be a
+long hash.
 
-- Saving writes the retained bytes exactly as downloaded to the chosen path,
-  through the normal Save As path (overwrite confirmation, errors, and the
-  path reservation all apply).
+- Saving writes the retained bytes exactly as downloaded to a **new** path,
+  like every Save As in ede: an existing name is refused with
+  `Destination exists. Enter a new name`.
+- The status then reads `Saved local copy as NAME`; a refused or failed
+  write reads `Save did not publish: reason`.
 - On success the remote tab is **replaced in place** by an ordinary local
   file tab for that path: same position in the tab strip, editable, labelled
-  with the file name, caret and scroll kept. Polling and Refresh stop, the
+  with the file name, loaded from the new file. Polling and Refresh stop, the
   `@` mark, the remote status text, and the Remote and Certificate rows in Tab
   Details go away, and the tab's remote cache entry is dropped. A saved
   session restores it as the local file.
 - Cancel, or a failed save, leaves the remote tab exactly as it was.
-- While nothing has been downloaded yet (`Connecting`) or a download is
-  still running, Save As is refused with a status message saying to wait for
-  the download.
+- While the download or a Refresh/Poll check is still running, Save and
+  Save As are refused with `Wait for the download to finish, then save`.
+- An **Incomplete download** can be saved; the browser is titled
+  ` Save partial download as (new path) ` so the partial text is not
+  mistaken for the whole file.
+- If the file is written but the tab cannot be switched to it, the remote
+  tab stays and the status says where the copy was saved and why the tab was
+  kept.
 
 ### 4. Open Remote File
 
@@ -69,12 +80,14 @@ other tab. The name field starts with the tab's label (the URL file name).
 - The dialog is titled ` Open Remote File ` and laid out as:
 
   ```text
-  URI: [ https://example.com/data.json          ]
+  URL: [ https://example.com/data.json          ]
   Must be http:// or https://.
   Opens read-only.
   ```
 
   A validation error replaces the notes' area in red, as today.
+
+The field label is `URL:` for now (decision below).
 
 ### 5. Tab names
 
@@ -86,36 +99,87 @@ Current behavior 5). No change proposed unless the user asks for one.
 - No change to downloading, polling, TLS, Allowed domains, or the
   remote cache format beyond dropping a replaced tab's entry.
 - Save As writes bytes, not re-encoded text; a BOM and line endings are kept.
-- Stdin and Follow tabs keep their current Save As behavior (unless Open
-  question 1 extends the status-bar change to them).
+- Stdin and Follow tabs keep their current Save and Save As behavior.
 
-## Open questions
+## Approved decisions (2026-12-15)
 
-1. Should the status-bar `Follow: …` segment for Stdin and Follow tabs also
-   go, for the same reason as Poll? Proposed: yes, for consistency.
-2. An **Incomplete download** (failed part-way): allow Save As of the partial
-   text, refuse it, or allow it after a confirmation? Proposed: allow, with
-   the file browser's title saying `Save partial download as`.
-3. Label in the dialog: the user wrote **URI**; the rest of the app says
-   URL. Proposed: `URI:` as requested.
+1. The status-bar `Follow: …` segment goes too, to save screen space.
+2. An Incomplete download may be saved, titled `Save partial download as`.
+3. The dialog field is labelled `URL:` for now. The user may add other
+   protocols later and then rename it `URI:`.
+4. Save behaves like Save As on a remote tab.
+5. The file name field starts empty.
 
 ## Acceptance criteria
 
-1. A remote tab at 64+ columns shows no `Poll:` text in the status bar; the
-   top buttons still toggle and refresh.
+1. A remote tab at 64+ columns shows no `Poll:` text, and a Stdin tab no
+   `Follow:` text, in the status bar; the top buttons still work.
 2. The upper rule draws `─` between `[Refresh]` and `[Poll: …]` and right of
    `[Poll: …]`; slot positions are unchanged for every Poll label.
-3. Save As on a downloaded remote tab opens the file browser with the label
-   as the name; saving replaces the tab with an editable local tab whose file
-   bytes equal the download; polling stops; the session restores the local
-   file.
+3. Save and Save As on a downloaded remote tab open the file browser with an
+   empty name; saving replaces the tab, in the same position, with an
+   editable local tab whose file bytes equal the download; polling stops; the
+   session row becomes the local file.
 4. Cancel or a failed write leaves the remote tab unchanged.
-5. Save As during `Connecting` or `Downloading` shows a wait message and
-   opens nothing.
+5. Save and Save As during `Connecting`, `Downloading`, or a check show the
+   wait message and open nothing. An Incomplete download opens the browser
+   titled `Save partial download as`.
 6. The menu, shortcuts list, and dialog say **Open Remote File**; the dialog
-   shows `URI:`, `Must be http:// or https://.` and `Opens read-only.`; a
+   shows `URL:`, `Must be http:// or https://.` and `Opens read-only.`; a
    binding saved under `open_url` still opens it.
+
+## As built
+
+- **Status bar.** `Control::StatusPoll` and `Control::StatusFollow` and the
+  16-cell slot they reserved are gone (`src/ui.rs`). The upper rule is no
+  longer cleared under the live-tab buttons; they draw over it.
+- **Open Remote File.** `Command::OpenUrl` keeps its id `open_url`; only its
+  label changed. The dialog lays out `URL: ` and the field on the first row,
+  the two notes on the next two, and the error in red in place of the notes
+  (`render_open_url`). It fits 40×8.
+- **Save on a remote tab.** The app routes Save and Save As on a remote tab
+  to `AppState::save_remote_copy`, which waits (`WAIT_FOR_DOWNLOAD`) unless
+  the download has stopped and no check is running, and otherwise opens the
+  picker in the new `picker::Mode::SaveRemote`. This also answers the key
+  before the first bytes arrive (no document yet). Submitting sends
+  `Action::SaveRemoteCopy(tab, path)`.
+- The editor (`src/editor/remote_copy.rs`) repeats the wait check, then
+  reuses the Export Retained Copy worker (`start_export` with `replace`),
+  which publishes only a new path. When it reports the file published (or
+  published with uncertain durability, reported as such), it:
+  1. converts the catalog row with `TabChange::Convert` to a named row; the
+     catalog reclaims the cached body object;
+  2. drops the live tab (reader, checks, and any cache write in progress,
+     whose staged file deletes itself);
+  3. renames the tab and resets its state (`reload_tab_as`), keeping the
+     input epoch, so the open queue loads the new file into the same tab id.
+  If the tab is gone or no longer remote, or the catalog refuses, the tab is
+  kept and the status says `Saved local copy to PATH; kept the remote tab:
+  reason`.
+- `INCOMPLETE_DOWNLOAD` names the phase the title checks.
+- A launch with file or URL arguments does not attach the default session,
+  so the restore check opens the URL from the menu (existing behavior, for
+  local files too).
 
 ## Validation record
 
-Pending. No checks run yet.
+Environment: Linux container, Rust stable, `cargo test`, 2026-12-15.
+
+| # | Criterion | Check | Result |
+| --- | --- | --- | --- |
+| 1 | No stream toggles in the status bar | `ui::tests::live_tab_controls_sit_top_right_and_act_on_the_tab` (no `Poll` on row 23, no `Follow`), `footer_*` widths test (`follow` state: no `Follow`, no hit target) | Pass |
+| 2 | Rule between and after the buttons; slots fixed | same live-tab test: `──[Refresh]──────[Poll: On]`, `─[Refresh]─[Poll: Waiting]`, `──[Follow: On]`, Refresh area unchanged | Pass |
+| 3 | Save/Save As replace the tab with the local copy | `editor::remote_copy::tests::saving_a_remote_tab_replaces_it_with_the_local_copy` (bytes with CRLF, same index and id, label, editable, row `Named`, cache object reclaimed, no object left from an in-flight cache write, restored after restart); `tests/terminal.rs::saving_a_remote_tab_switches_it_to_the_local_copy` (Open Remote File, Ctrl+S, type, save, restart) | Pass |
+| 4 | Refused or failed write keeps the remote tab | same editor test (existing file refused, `Save did not publish`, tab still live); `a_copy_for_a_tab_that_is_not_remote_keeps_the_tab` | Pass |
+| 5 | Wait while connecting, downloading, or checking; partial title | `app::tests::saving_a_remote_tab_asks_for_a_new_local_path` (Save and Save As; no document; downloading; checking; empty name; launch dir; `SaveRemoteCopy`; Stdin stays read-only); editor test (check running); `ui::tests::saving_a_remote_tab_titles_partial_downloads` | Pass |
+| 6 | Open Remote File label, layout, error | `ui::tests::open_remote_file_dialog_shows_url_row_and_notes` (80×24 and 40×8); terminal test sees the title and note | Pass |
+
+Mutation checks (single deliberate edit, reverted): removing the check-running
+condition in `AppState::save_remote_copy` fails the app test; removing it in
+`Coordinator::save_remote_copy` fails the editor test; restoring the old
+`ready()` guard fails the app test's connecting case. Before the app routing
+existed, the app and UI tests did not compile (`Mode::SaveRemote` missing);
+the dialog test failed on the old ` Open URL ` title.
+
+`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`
+(all targets) pass. Independent review and CI: pending.

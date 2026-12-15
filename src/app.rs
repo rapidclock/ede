@@ -144,7 +144,7 @@ pub(crate) enum Modal {
         row: usize,
     },
     GoTo(String),
-    /// The Open URL… field.
+    /// The Open Remote File… field.
     OpenUrl(String),
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
@@ -447,6 +447,38 @@ impl AppState {
 
     fn editor_focused(&self) -> bool {
         !self.help && self.modal.is_none() && self.focus == Some(Control::Content)
+    }
+
+    /// Whether the active tab shows a remote file.
+    fn remote_tab(&self) -> bool {
+        self.screen
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.remote.is_some())
+    }
+
+    /// Whether the active remote tab's download failed part-way, so saving
+    /// it keeps only the text that arrived.
+    pub(crate) fn partial_download(&self) -> bool {
+        self.screen.stream.as_ref().is_some_and(|stream| {
+            stream.remote.is_some() && stream.phase == crate::editor::INCOMPLETE_DOWNLOAD
+        })
+    }
+
+    /// Save or Save As on a remote tab: ask for a new file to keep a local
+    /// copy in, once the download and any check have ended.
+    fn save_remote_copy(&mut self) -> Option<Intent> {
+        use crate::editor::polling::Activity;
+        let stream = self.screen.stream.as_ref()?;
+        let checking = stream
+            .poll
+            .as_ref()
+            .is_some_and(|poll| poll.activity == Activity::Checking);
+        if !stream.stopped || checking {
+            self.message(crate::editor::remote_copy::WAIT_FOR_DOWNLOAD);
+            return None;
+        }
+        self.open_picker(picker::Mode::SaveRemote, self.screen.tab, None)
     }
 
     fn ready(&self) -> bool {
@@ -2706,6 +2738,13 @@ impl AppState {
                 self.focus = Some(Control::Content);
                 Some(Intent::Editor(Action::RetryRefresh(self.screen.tab?)))
             }
+            // Before the first bytes arrive there is no document yet; the
+            // wait message still answers the key.
+            Command::Save | Command::SaveAs
+                if self.switching.is_none() && self.screen.tab.is_some() && self.remote_tab() =>
+            {
+                self.save_remote_copy()
+            }
             Command::Save if self.ready() && self.screen.tab.is_some() => {
                 if !self.screen.can_replace {
                     self.message("Document is read-only");
@@ -3758,7 +3797,96 @@ mod tests {
         }
     }
 
-    /// Open URL… validates against Remote settings before reaching the editor,
+    /// Save and Save As on a remote tab open the file browser with an empty
+    /// name and send the chosen path as a local copy; both wait while the
+    /// download or a check runs. Stdin tabs stay read-only.
+    #[test]
+    fn saving_a_remote_tab_asks_for_a_new_local_path() {
+        use crate::editor::polling::{Activity, PollStatus};
+        let area = Rect::new(0, 0, 80, 24);
+        let remote = |stopped: bool, activity: Activity| crate::editor::StreamStatus {
+            phase: if stopped { "Downloaded" } else { "Downloading" },
+            stopped,
+            remote: Some(Arc::new(crate::remote::Status {
+                requested: crate::remote::Url::parse("https://example.com/a/0f3c9e.bin").unwrap(),
+                fetched: None,
+            })),
+            poll: Some(PollStatus {
+                activity,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for command in [Command::Save, Command::SaveAs] {
+            let mut app = AppState::new();
+            app.set_launch_directory("/tmp/launch".into());
+            app.screen.document = Some(crate::document::DocumentId(1));
+            app.screen.tab = Some(TabId(1));
+            app.screen.loading = false;
+            app.screen.can_replace = false;
+            app.screen.document = None;
+            app.screen.loading = true;
+            app.screen.stream = Some(remote(false, Activity::Idle));
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            assert!(app.input(Input::Command(command), &layout).is_none());
+            assert!(app.modal.is_none(), "{command:?} waits while connecting");
+            assert_eq!(
+                app.status.text(),
+                crate::editor::remote_copy::WAIT_FOR_DOWNLOAD
+            );
+            app.message("Ready");
+            app.screen.document = Some(crate::document::DocumentId(1));
+            app.screen.loading = false;
+            for (stopped, activity) in [(false, Activity::Idle), (true, Activity::Checking)] {
+                app.screen.stream = Some(remote(stopped, activity));
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                assert!(app.input(Input::Command(command), &layout).is_none());
+                assert!(app.modal.is_none(), "{command:?} waits");
+                assert_eq!(
+                    app.status.text(),
+                    crate::editor::remote_copy::WAIT_FOR_DOWNLOAD
+                );
+            }
+
+            app.screen.stream = Some(remote(true, Activity::Waiting));
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            app.input(Input::Command(command), &layout);
+            let Some(Modal::Open(dialog)) = &app.modal else {
+                panic!("{command:?} opens the file browser");
+            };
+            assert_eq!(dialog.mode, picker::Mode::SaveRemote);
+            assert_eq!(
+                dialog.field.text, "/tmp/launch/",
+                "no file name is suggested"
+            );
+            assert_eq!(dialog.directory, std::path::Path::new("/tmp/launch"));
+            app.picker_reply(picker::Reply {
+                generation: app.picker_generation,
+                result: Ok(picker::Outcome::File("/tmp/launch/copy.bin".into())),
+            });
+            let layout = LayoutSnapshot::for_app(area, &app, 2);
+            let intent = app.finish_picker(&layout);
+            assert!(
+                matches!(
+                    &intent,
+                    Some(Intent::Editor(Action::SaveRemoteCopy(TabId(1), path)))
+                        if path == std::path::Path::new("/tmp/launch/copy.bin")
+                ),
+                "{command:?}"
+            );
+
+            app.screen.stream = Some(crate::editor::StreamStatus {
+                stopped: true,
+                ..Default::default()
+            });
+            let layout = LayoutSnapshot::for_app(area, &app, 3);
+            assert!(app.input(Input::Command(command), &layout).is_none());
+            assert!(app.modal.is_none());
+            assert_eq!(app.status.text(), "Document is read-only");
+        }
+    }
+
+    /// Open Remote File… validates against Remote settings before reaching the editor,
     /// and Tab Details describes a remote tab.
     #[test]
     fn open_url_checks_settings_and_details_describe_remote_tabs() {

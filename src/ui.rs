@@ -132,10 +132,6 @@ pub(crate) enum Control {
     TogglePoll,
     /// `[Refresh]` left of a remote tab's Poll toggle.
     RefreshRemote,
-    /// The clickable `Follow: On|Off` segment at the right of the status bar.
-    StatusFollow,
-    /// The clickable `Poll: On|Off|Waiting` segment at the right of the status bar.
-    StatusPoll,
     /// Tab Details' Follow toggle for the tab it describes.
     DetailsFollow,
     /// Tab Details' Poll toggle for the tab it describes.
@@ -206,10 +202,8 @@ impl Control {
             Self::RetryRefresh => Some(Command::RetryRefresh),
             Self::WelcomeOpen => Some(Command::Open),
             Self::WelcomeNew => Some(Command::New),
-            Self::ToggleFollow | Self::StatusFollow | Self::DetailsFollow => {
-                Some(Command::ToggleFollow)
-            }
-            Self::TogglePoll | Self::StatusPoll | Self::DetailsPoll => Some(Command::TogglePoll),
+            Self::ToggleFollow | Self::DetailsFollow => Some(Command::ToggleFollow),
+            Self::TogglePoll | Self::DetailsPoll => Some(Command::TogglePoll),
             Self::RefreshRemote | Self::DetailsRefresh => Some(Command::RefreshRemote),
             Self::Menu => Some(Command::Menu),
             Self::SaveErrorAs => Some(Command::SaveAs),
@@ -269,8 +263,6 @@ impl Control {
             Self::ToggleFollow
             | Self::TogglePoll
             | Self::RefreshRemote
-            | Self::StatusFollow
-            | Self::StatusPoll
             | Self::DetailsFollow
             | Self::DetailsPoll
             | Self::DetailsRefresh => "",
@@ -901,7 +893,22 @@ impl LayoutSnapshot {
                 }
                 result.add(Control::PathCancel, Rect::new(overlay.x + 1, y, 10, 1));
             }
-            Some(Modal::GoTo(_) | Modal::OpenUrl(_)) => {
+            Some(Modal::OpenUrl(_)) => {
+                // `URL: ` labels the field on its own row; the notes follow.
+                let label = OPEN_URL_LABEL.width() as u16;
+                result.add(
+                    Control::PathField,
+                    Rect::new(
+                        overlay.x + 1 + label,
+                        overlay.y + 1,
+                        overlay.width.saturating_sub(2 + label),
+                        1,
+                    ),
+                );
+                result.add(Control::PathSubmit, Rect::new(overlay.x + 2, y, 6, 1));
+                result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
+            }
+            Some(Modal::GoTo(_)) => {
                 result.add(
                     Control::PathField,
                     Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
@@ -1299,13 +1306,12 @@ impl LayoutSnapshot {
         }
         result
     }
-    /// Lay out a live tab's controls: the top-right buttons on the rule
-    /// under the tab strip, and the status-bar toggle.
+    /// Lay out a live tab's top-right buttons on the rule under the tab strip.
     ///
-    /// Remote tabs get `[Refresh] [Poll: …]`; Stdin and Follow tabs get
+    /// Remote tabs get `[Refresh]` and `[Poll: …]`; Stdin and Follow tabs get
     /// `[Follow: …]`. Each button sits right-aligned in a fixed slot, so a
-    /// label change never moves its neighbour. The buttons need 40 columns
-    /// and the status segment 64.
+    /// label change never moves its neighbour. The buttons need 40 columns.
+    /// The status bar carries no twin of them, to leave its width to text.
     fn add_stream_controls(&mut self, app: &AppState, remote: bool) {
         let area = self.area;
         if area.width >= MIN_STREAM_CONTROLS_WIDTH {
@@ -1321,18 +1327,6 @@ impl LayoutSnapshot {
                 self.add(control, Rect::new(right - width, y, width, 1));
                 right -= slot + 1;
             }
-        }
-        if area.width >= 64 {
-            let control = if remote {
-                Control::StatusPoll
-            } else {
-                Control::StatusFollow
-            };
-            let width = stream_label(app, control).width() as u16;
-            self.add(
-                control,
-                Rect::new(area.right() - width, area.bottom() - 1, width, 1),
-            );
         }
     }
 
@@ -2236,22 +2230,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             row,
         );
     }
-    // The live-tab controls sit on a blank stretch at the right of the rule.
-    let rule = layout.upper_rule();
-    if let Some(left) = [
-        Control::RefreshRemote,
-        Control::TogglePoll,
-        Control::ToggleFollow,
-    ]
-    .into_iter()
-    .filter_map(|control| layout.target_area(control))
-    .filter(|area| area.y == rule.y)
-    .map(|area| area.x)
-    .min()
-    {
-        let start = left.saturating_sub(1).max(rule.x);
-        frame.render_widget(Clear, Rect::new(start, rule.y, rule.right() - start, 1));
-    }
+    // The live-tab buttons are drawn over the rule, which shows between them.
     if app.screen.tabs.is_empty()
         && let Some(button) = layout
             .target_area(Control::Sessions)
@@ -2443,6 +2422,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Mode::Follow => " Follow file ",
                 Mode::Save => " Save As (new path) ",
                 Mode::Export => " Export Retained Copy (new path) ",
+                Mode::SaveRemote if app.partial_download() => {
+                    " Save partial download as (new path) "
+                }
+                Mode::SaveRemote => " Save As (new path) ",
             },
             Some(Modal::Tabs(_)) => &tabs_title,
             Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
@@ -2461,7 +2444,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
             Some(Modal::GoTo(_)) => " Go to line[:cell] (from 1) ",
-            Some(Modal::OpenUrl(_)) => " Open URL ",
+            Some(Modal::OpenUrl(_)) => " Open Remote File ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
                 " Discard stream history "
@@ -2771,13 +2754,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     Rect::new(inner.x, inner.y + 2, inner.width, 1),
                 );
             }
-        } else if let Some(Modal::GoTo(field) | Modal::OpenUrl(field)) = &app.modal {
+        } else if let Some(Modal::OpenUrl(field)) = &app.modal {
+            render_open_url(frame, app, field, inner);
+        } else if let Some(Modal::GoTo(field)) = &app.modal {
             frame.render_widget(
-                Paragraph::new(if matches!(app.modal, Some(Modal::OpenUrl(_))) {
-                    "Read-only http:// or https:// URL:"
-                } else {
-                    "Line[:cell], starting at 1:"
-                }),
+                Paragraph::new("Line[:cell], starting at 1:"),
                 Rect::new(inner.x, inner.y, inner.width, 1),
             );
             render_field(
@@ -2918,10 +2899,6 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         index == dialog.highlight,
                     )
                 }),
-            (Control::StatusFollow | Control::StatusPoll, _) => Some((
-                stream_label(app, target.control),
-                app.focus == Some(target.control),
-            )),
             (Control::PickerOpen, Some(Modal::Open(dialog))) => {
                 let label = dialog.mode.label();
                 let focused = app.focus == Some(Control::PickerOpen);
@@ -3076,24 +3053,16 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
 }
-/// Give feedback the full width up to the follow control before placing document fields.
+/// Give feedback the full width before placing document fields at the right.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let status = layout.status_row();
-    let follow = layout
-        .target_area(Control::StatusFollow)
-        .or_else(|| layout.target_area(Control::StatusPoll));
     let start = layout
         .target_area(Control::UseDefaults)
         .map_or(status.x, |control| control.right());
-    // A fixed slot keeps messages from moving when the toggle's text changes.
-    let end = follow.map_or(status.right(), |_| {
-        status.right().saturating_sub(STATUS_TOGGLE_SLOT)
-    });
-    let width = end - start;
+    let width = status.right() - start;
     let row = Rect::new(start, status.y, width, 1);
     let messages = footer_messages(app, layout, width);
-    let fields_end = width - u16::from(follow.is_some());
-    let available = usize::from(fields_end).saturating_sub(footer_text_width(&messages) + 1);
+    let available = usize::from(width).saturating_sub(footer_text_width(&messages) + 1);
     frame.render_widget(Paragraph::new(messages), row);
     let fields = app.active_document_fields();
     let suffix = footer_document_fields(&fields, available);
@@ -3101,7 +3070,7 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         let width = footer_text_width(&suffix) as u16;
         frame.render_widget(
             Paragraph::new(suffix),
-            Rect::new(row.x + fields_end - width, row.y, width, 1),
+            Rect::new(row.right() - width, row.y, width, 1),
         );
     }
 }
@@ -3304,8 +3273,6 @@ fn stream_signature(app: &AppState) -> String {
 
 /// Narrowest workspace that shows a live tab's top-right buttons.
 pub(crate) const MIN_STREAM_CONTROLS_WIDTH: u16 = 40;
-/// Cells reserved at the right of the status bar for its stream toggle.
-const STATUS_TOGGLE_SLOT: u16 = 16;
 
 /// Text of a live tab's control, from the state of the tab it acts on.
 ///
@@ -3322,7 +3289,7 @@ pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
     let on = |on: bool| if on { "On" } else { "Off" };
     match control {
         Control::RefreshRemote | Control::DetailsRefresh => "Refresh".into(),
-        Control::ToggleFollow | Control::DetailsFollow | Control::StatusFollow => format!(
+        Control::ToggleFollow | Control::DetailsFollow => format!(
             "Follow: {}",
             on(stream.is_some_and(|stream| stream.following))
         ),
@@ -3685,6 +3652,40 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     if focused {
         frame.set_cursor_position((area.x + caret as u16, area.y));
+    }
+}
+
+/// Label in front of the Open Remote File field.
+const OPEN_URL_LABEL: &str = "URL: ";
+
+/// Draw Open Remote File: the `URL:` row, then two notes, or the validation
+/// error in red where the notes would be.
+fn render_open_url(frame: &mut Frame<'_>, app: &AppState, field: &str, inner: Rect) {
+    let label = OPEN_URL_LABEL.width() as u16;
+    frame.render_widget(
+        Paragraph::new(OPEN_URL_LABEL),
+        Rect::new(inner.x, inner.y, label.min(inner.width), 1),
+    );
+    render_field(
+        frame,
+        app,
+        field,
+        Rect::new(
+            inner.x + label,
+            inner.y,
+            inner.width.saturating_sub(label),
+            1,
+        ),
+    );
+    let row = |offset: u16| Rect::new(inner.x, inner.y + offset, inner.width, 1);
+    if let Some(error) = &app.field_error {
+        frame.render_widget(
+            Paragraph::new(safe(error)).style(Style::default().fg(Color::Red)),
+            row(1),
+        );
+    } else {
+        frame.render_widget(Paragraph::new("Must be http:// or https://."), row(1));
+        frame.render_widget(Paragraph::new("Opens read-only."), row(2));
     }
 }
 
@@ -4764,7 +4765,6 @@ mod tests {
                         app = AppState::new();
                         app.screen.tab = Some(TabId(1));
                         app.screen.stream = Some(StreamStatus::default());
-                        app.focus = Some(Control::StatusFollow);
                         set_status(&mut app, Severity::Info, "Ready");
                     }
                     _ => unreachable!(),
@@ -4794,14 +4794,8 @@ mod tests {
                     failures.push(format!("{width} {state}: incomplete footer colors"));
                 }
                 if state == "follow" {
-                    assert_eq!(
-                        layout.hit(width - 1, 23),
-                        (width == 80).then_some(Control::StatusFollow)
-                    );
-                    assert_eq!(row.ends_with("Follow: On"), width == 80);
-                    if width == 80 {
-                        assert!(buffer[(70, 23)].modifier.contains(Modifier::BOLD));
-                    }
+                    assert_eq!(layout.hit(width - 1, 23), None);
+                    assert!(!row.contains("Follow"), "{width}: {row:?}");
                 }
             }
         }
@@ -4965,8 +4959,9 @@ mod tests {
     }
 
     /// Live tabs put their toggles at the top right of the rule under the
-    /// tab strip, in fixed slots, with a status-bar twin; both act on the
-    /// active tab, and the buttons hide below 40 columns.
+    /// tab strip, in fixed slots, with the rule running between and after
+    /// them; they act on the active tab and hide below 40 columns. The
+    /// status bar has no twin of them.
     #[test]
     fn live_tab_controls_sit_top_right_and_act_on_the_tab() {
         use crate::editor::polling::{Activity, PollStatus};
@@ -4985,13 +4980,11 @@ mod tests {
         assert_eq!((poll.right(), poll.width), (80, 10));
         assert_eq!((refresh.right(), refresh.y), (80 - 16, 1));
         assert!(
-            line(&buffer, 1).ends_with("[Refresh]      [Poll: On]"),
+            line(&buffer, 1).ends_with("──[Refresh]──────[Poll: On]"),
             "{}",
             line(&buffer, 1)
         );
-        assert!(line(&buffer, 1).ends_with("─ [Refresh]      [Poll: On]"));
-        assert!(line(&buffer, 23).ends_with("Poll: On"));
-        assert_eq!(layout.target_area(Control::StatusPoll).unwrap().y, 23);
+        assert!(!line(&buffer, 23).contains("Poll"), "{}", line(&buffer, 23));
 
         // A wider label keeps Refresh where it was.
         app.screen
@@ -5005,7 +4998,7 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         assert_eq!(layout.target_area(Control::RefreshRemote), Some(refresh));
         assert!(
-            line(&buffer, 1).ends_with("[Refresh] [Poll: Waiting]"),
+            line(&buffer, 1).ends_with("─[Refresh]─[Poll: Waiting]"),
             "{}",
             line(&buffer, 1)
         );
@@ -5027,10 +5020,6 @@ mod tests {
         let (layout, _) = draw(&mut app, WIDE);
         assert_eq!(
             press_control(&mut app, &layout, Control::TogglePoll),
-            "TogglePoll(TabId(1))"
-        );
-        assert_eq!(
-            press_control(&mut app, &layout, Control::StatusPoll),
             "TogglePoll(TabId(1))"
         );
         assert_eq!(
@@ -5059,9 +5048,14 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(!layout.contains(Control::TogglePoll));
         assert!(
-            line(&buffer, 1).ends_with("[Follow: On]"),
+            line(&buffer, 1).ends_with("──[Follow: On]"),
             "{}",
             line(&buffer, 1)
+        );
+        assert!(
+            !line(&buffer, 23).contains("Follow"),
+            "{}",
+            line(&buffer, 23)
         );
         assert_eq!(
             press_control(&mut app, &layout, Control::ToggleFollow),
@@ -5070,10 +5064,78 @@ mod tests {
 
         let (layout, _) = draw(&mut app, Rect::new(0, 0, 39, 24));
         assert!(!layout.contains(Control::ToggleFollow));
-        assert!(!layout.contains(Control::StatusFollow));
         let (layout, _) = draw(&mut app, Rect::new(0, 0, 40, 24));
         assert!(layout.contains(Control::ToggleFollow));
-        assert!(!layout.contains(Control::StatusFollow));
+    }
+
+    /// Saving a remote tab titles the file browser Save As, or Save partial
+    /// download as when the download failed part-way.
+    #[test]
+    fn saving_a_remote_tab_titles_partial_downloads() {
+        for (phase, title) in [
+            ("Downloaded", " Save As (new path) "),
+            (
+                crate::editor::INCOMPLETE_DOWNLOAD,
+                " Save partial download as (new path) ",
+            ),
+        ] {
+            let mut app = AppState::new();
+            app.screen.tab = Some(TabId(1));
+            app.screen.stream = Some(crate::editor::StreamStatus {
+                phase,
+                stopped: true,
+                ..remote_stream(Default::default())
+            });
+            app.modal = Some(Modal::Open(Box::new(crate::picker::Dialog::new(
+                "/tmp".into(),
+                Mode::SaveRemote,
+            ))));
+            let (layout, buffer) = draw(&mut app, WIDE);
+            let top = line(&buffer, layout.overlay.unwrap().y);
+            assert!(top.contains(title), "{top}");
+        }
+    }
+
+    /// Open Remote File puts the field on a `URL:` row with two notes under
+    /// it, at the widest and the smallest window; an error takes the notes'
+    /// place in red.
+    #[test]
+    fn open_remote_file_dialog_shows_url_row_and_notes() {
+        for area in [WIDE, Rect::new(0, 0, 40, 8)] {
+            let mut app = AppState::new();
+            app.input(
+                crate::input::Input::Command(crate::command::Command::OpenUrl),
+                &LayoutSnapshot::for_app(area, &app, 1),
+            );
+            assert!(matches!(app.modal, Some(Modal::OpenUrl(_))));
+            let (layout, buffer) = draw(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let text = |row: u16| line(&buffer, overlay.y + row);
+            assert!(text(0).contains(" Open Remote File "), "{}", text(0));
+            assert!(text(1).contains("│URL: "), "{}", text(1));
+            let field = layout.target_area(Control::PathField).unwrap();
+            assert_eq!((field.x, field.y), (overlay.x + 6, overlay.y + 1));
+            assert_eq!(field.right(), overlay.right() - 1);
+            assert!(
+                text(2).contains("Must be http:// or https://."),
+                "{}",
+                text(2)
+            );
+            assert!(text(3).contains("Opens read-only."), "{}", text(3));
+            let submit = layout.target_area(Control::PathSubmit).unwrap();
+            assert!(submit.y > overlay.y + 3, "buttons sit below the notes");
+
+            app.field_error = Some("Only http:// and https:// URLs open".into());
+            let (_, buffer) = draw(&mut app, area);
+            let text = |row: u16| line(&buffer, overlay.y + row);
+            assert!(text(2).contains("Only http://"), "{}", text(2));
+            assert_eq!(buffer[(overlay.x + 1, overlay.y + 2)].fg, Color::Red);
+            assert!(!text(3).contains("Opens read-only."), "{}", text(3));
+        }
+        assert_eq!(
+            crate::command::Command::OpenUrl.label(),
+            "Open Remote File…"
+        );
     }
 
     /// A label that changes width rebuilds the layout, so a reused layout

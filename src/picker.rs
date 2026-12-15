@@ -83,18 +83,20 @@ pub(crate) enum Mode {
     Follow,
     Save,
     Export,
+    /// Save or Save As on a remote tab: a new file the tab then becomes.
+    SaveRemote,
 }
 
 impl Mode {
     pub fn destination(self) -> bool {
-        matches!(self, Self::Save | Self::Export)
+        matches!(self, Self::Save | Self::Export | Self::SaveRemote)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
             Self::Follow => "Follow",
-            Self::Save => "Save",
+            Self::Save | Self::SaveRemote => "Save",
             Self::Export => "Export",
         }
     }
