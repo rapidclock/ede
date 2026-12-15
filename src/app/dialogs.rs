@@ -329,7 +329,6 @@ impl AppState {
                 if !enter {
                     dialog.mirror_row();
                 }
-                dialog.offending = None;
                 self.field_error = None;
                 self.dirty = true;
                 return None;
@@ -339,6 +338,7 @@ impl AppState {
                 completion,
                 diagnostic,
                 message,
+                last,
             }) => {
                 if let Some((range, replacement)) = completion
                     && let Err(error) = dialog.field.replace(range, &replacement)
@@ -349,7 +349,7 @@ impl AppState {
                 if let Some(page) = page {
                     dialog.accept(page, false);
                 }
-                dialog.offending = diagnostic.as_ref().map(|error| error.component.clone());
+                dialog.paint_checked(diagnostic.as_ref().map(|error| &error.component), last);
                 self.field_error = None;
                 match (diagnostic, message) {
                     (Some(error), Some(message)) => {
@@ -439,6 +439,28 @@ impl AppState {
         }
         self.inspect_picker(picker::Inspect::Preview)
             .or(Some(Intent::CancelPicker))
+    }
+
+    /// Browse the directory of a clicked Path segment, as Enter on that
+    /// directory would: list it, make it the relative base, and reset the
+    /// field to it. Focus stays in the field.
+    pub(super) fn picker_browse_segment(
+        &mut self,
+        directory: std::path::PathBuf,
+    ) -> Option<Intent> {
+        if let Some(Modal::Open(dialog)) = &mut self.modal {
+            // Like Enter in the field: the primary button keeps acting on the
+            // Path field, not on the first row of the new listing.
+            dialog.field_target = true;
+        }
+        self.focus = Some(Control::PathField);
+        self.revoke_picker_paste();
+        self.request_picker(picker::Operation::Browse {
+            directory,
+            page: Browse::First,
+            prefix: None,
+            enter: true,
+        })
     }
 
     pub(super) fn picker_select_row(&mut self) -> Option<Intent> {
@@ -1292,6 +1314,7 @@ mod tests {
                 completion: Some((0..2, "draft.txt".into())),
                 diagnostic: None,
                 message: None,
+                last: None,
             }),
         });
         let tiny = LayoutSnapshot::for_app(Rect::new(0, 0, 39, 7), &app, 1);

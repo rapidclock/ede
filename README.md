@@ -293,7 +293,18 @@ range.
 Open and Follow File start in the active file's parent or the launch directory.
 Save As and Export Retained Copy start in the launch directory. Arrows, the
 wheel, and clicks select a row and fill the Path field. Enter or double-click a
-directory to browse it. Use Up and the page buttons to navigate the listing.
+directory to browse it. **Up** at the bottom left opens the parent directory,
+and the primary button and **Cancel** sit at the bottom right. A directory with
+more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
+Path field (compact **‹** and **›** buttons at the smallest size). The top row
+of the dialog shows errors on a red bar and notes such as Export's extent.
+
+The Path field colors what each part names: `/` separators are yellow,
+existing directories cyan, and an existing file green in Open and Follow.
+A missing or unusable part, and everything after it, is red, as is an existing
+file chosen as a Save As or Export destination. A partial name that still has
+matches, and a new destination name, stay uncolored. Click a cyan directory,
+or the leading `/`, to browse it; clicks elsewhere place the caret.
 
 Type or paste to edit the displayed path. Use Ctrl+A to replace it or enter
 an absolute path starting with `/` or `~` at the end of a path supplied by the

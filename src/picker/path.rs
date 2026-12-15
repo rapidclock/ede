@@ -1,6 +1,6 @@
 //! Resolve typed components without normalizing native path traversal.
 
-use super::{Browse, Diagnostic, Entry, Inspect, Mode, Outcome, Page, list, scan};
+use super::{Browse, Diagnostic, Entry, Inspect, Mode, Outcome, Page, Segment, Tint, list, scan};
 use crate::{document::Cancellation, text::safe};
 use std::{
     env, fs, io,
@@ -93,12 +93,87 @@ fn invalid(draft: &str, component: Range<usize>, reason: &str) -> Diagnostic {
 }
 
 fn advisory(page: Option<Page>, diagnostic: Option<Diagnostic>) -> Outcome {
+    named(page, diagnostic, None)
+}
+
+/// An advisory result whose valid final component names `last`.
+fn named(page: Option<Page>, diagnostic: Option<Diagnostic>, last: Option<Tint>) -> Outcome {
     Outcome::Draft {
         page,
         completion: None,
         diagnostic,
         message: None,
+        last,
     }
+}
+
+/// Byte offset where editable components begin, without touching the
+/// filesystem: after a leading `/`, after `~/`, or after a bare `~`.
+fn root_start(draft: &str) -> usize {
+    if draft.starts_with('/') {
+        1
+    } else if draft == "~" || draft.starts_with("~/") {
+        draft.len().min(2)
+    } else {
+        0
+    }
+}
+
+/// Color the components of `draft` from a check of that exact text.
+///
+/// `invalid` is the first component the check rejected (or the root, for an
+/// unavailable home directory); it and every component after it are
+/// [`Tint::Invalid`]. Components before the final one passed as readable
+/// directories, as did a leading `~`. The final component takes `last`, or
+/// stays plain when `last` is `None` (a partial or new name). Separators are
+/// never segments; the renderer colors every `/` itself.
+pub(crate) fn paint(
+    draft: &str,
+    invalid: Option<&Range<usize>>,
+    last: Option<Tint>,
+) -> Vec<Segment> {
+    let start = root_start(draft);
+    let tainted = |range: &Range<usize>| invalid.is_some_and(|bad| range.end > bad.start);
+    let mut segments = Vec::new();
+    if start > 0 && draft.starts_with('~') {
+        let home = 0..1;
+        let tint = if tainted(&home) {
+            Tint::Invalid
+        } else {
+            Tint::Directory
+        };
+        segments.push(Segment { range: home, tint });
+    }
+    let parts: Vec<_> = components(draft, start).collect();
+    for (index, range) in parts.iter().enumerate() {
+        let tint = if tainted(range) {
+            Tint::Invalid
+        } else if index + 1 == parts.len() {
+            match last {
+                Some(tint) => tint,
+                None => continue,
+            }
+        } else {
+            Tint::Directory
+        };
+        segments.push(Segment {
+            range: range.clone(),
+            tint,
+        });
+    }
+    segments
+}
+
+/// The native directory that `draft[..end]` names, resolved like the draft:
+/// against the root, the home directory, or the relative `base`. `None` when
+/// the home directory is unavailable.
+pub(super) fn resolve(base: &Path, draft: &str, end: usize) -> Option<PathBuf> {
+    let root = Root::new(base, draft).ok()?;
+    Some(if end <= root.start {
+        root.directory
+    } else {
+        root.through(draft, end)
+    })
 }
 
 fn invalid_with_parent(
@@ -201,7 +276,7 @@ pub(super) fn inspect(
             cancel,
         ) {
             Ok(page) if submit => Ok(Outcome::Page { page, enter: true }),
-            Ok(page) => Ok(advisory(Some(page), None)),
+            Ok(page) => Ok(named(Some(page), None, Some(Tint::Directory))),
             Err(error) => Ok(advisory(
                 None,
                 Some(invalid(draft, 0..root.start, &error.to_string())),
@@ -223,7 +298,7 @@ pub(super) fn inspect(
                 cancel,
             ) {
                 Ok(page) if submit => return Ok(Outcome::Page { page, enter: true }),
-                Ok(page) => return Ok(advisory(Some(page), None)),
+                Ok(page) => return Ok(named(Some(page), None, Some(Tint::Directory))),
                 Err(error) => error.to_string(),
             }
         }
@@ -244,7 +319,7 @@ pub(super) fn inspect(
                 list(&parent, &Browse::At(native), None, cancel)
             });
             match page {
-                Ok(page) => return Ok(advisory(Some(page), None)),
+                Ok(page) => return Ok(named(Some(page), None, Some(Tint::File))),
                 Err(error) => error.to_string(),
             }
         }
@@ -300,7 +375,9 @@ fn complete(
     cancel: &Cancellation,
 ) -> io::Result<Outcome> {
     if caret < root.start {
-        return Ok(advisory(None, None));
+        // Nothing to complete before the root, but the reply still colors the
+        // field, so check the draft as a preview would.
+        return inspect(base, draft, mode, Inspect::Preview, cancel);
     }
     let start = draft[..caret]
         .rfind('/')
@@ -353,6 +430,7 @@ fn complete(
     let Outcome::Draft {
         page: preview,
         diagnostic,
+        last,
         ..
     } = inspect(base, &completed, mode, Inspect::Preview, cancel)?
     else {
@@ -367,6 +445,7 @@ fn complete(
         completion,
         diagnostic,
         message: first.is_none().then_some("No matching names"),
+        last,
     })
 }
 
@@ -380,6 +459,123 @@ mod tests {
 
     fn checked(base: &Path, draft: &str, mode: Mode, purpose: Inspect) -> Outcome {
         inspect(base, draft, mode, purpose, &Cancellation::default()).unwrap()
+    }
+
+    fn segments(pairs: &[(Range<usize>, Tint)]) -> Vec<Segment> {
+        pairs
+            .iter()
+            .map(|(range, tint)| Segment {
+                range: range.clone(),
+                tint: *tint,
+            })
+            .collect()
+    }
+
+    /// Directories before the final component are cyan, the final one takes
+    /// the checked kind, and the first invalid component taints the rest.
+    #[test]
+    fn paints_components_by_what_they_name() {
+        use Tint::{Directory, File, Invalid};
+        assert_eq!(
+            paint("/a/b/c.txt", None, Some(File)),
+            segments(&[(1..2, Directory), (3..4, Directory), (5..10, File)])
+        );
+        assert_eq!(
+            paint("a/bogus/x/", Some(&(2..7)), None),
+            segments(&[(0..1, Directory), (2..7, Invalid), (8..9, Invalid)])
+        );
+        assert_eq!(
+            paint("src//Carg", None, None),
+            segments(&[(0..3, Directory)])
+        );
+        assert_eq!(
+            paint("~/src/", None, Some(Directory)),
+            segments(&[(0..1, Directory), (2..5, Directory)])
+        );
+        assert_eq!(
+            paint("~/x", Some(&(0..1)), None),
+            segments(&[(0..1, Invalid), (2..3, Invalid)])
+        );
+        assert_eq!(paint("~notes", None, Some(File)), segments(&[(0..6, File)]));
+        assert!(paint("", None, Some(Directory)).is_empty());
+        assert!(paint("/", None, Some(Directory)).is_empty());
+    }
+
+    /// The check names the final component's kind only when it is an exact,
+    /// usable entry for the dialog's mode.
+    #[test]
+    fn inspection_names_the_final_component() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::create_dir(base.join("one")).unwrap();
+        fs::write(base.join("one/report.txt"), "").unwrap();
+        let last = |draft: &str, mode: Mode| match checked(base, draft, mode, Inspect::Preview) {
+            Outcome::Draft {
+                diagnostic, last, ..
+            } => (diagnostic.map(|error| error.component), last),
+            _ => panic!("preview is advisory"),
+        };
+        assert_eq!(last("one", Mode::Open), (None, Some(Tint::Directory)));
+        assert_eq!(last("one/", Mode::Follow), (None, Some(Tint::Directory)));
+        assert_eq!(last("one/report.txt", Mode::Open), (None, Some(Tint::File)));
+        assert_eq!(last("one/rep", Mode::Open), (None, None));
+        assert_eq!(last("one/zzz", Mode::Open), (Some(4..7), None));
+        assert_eq!(last("one/new.txt", Mode::Save), (None, None));
+        assert_eq!(last("one/report.txt", Mode::Save), (Some(4..14), None));
+        assert_eq!(last("", Mode::Open), (None, Some(Tint::Directory)));
+        assert!(matches!(
+            checked(base, "one/rep", Mode::Open, Inspect::Complete(7)),
+            Outcome::Draft {
+                completion: Some(_),
+                last: Some(Tint::File),
+                ..
+            }
+        ));
+        // Completing before the root still checks the draft, so an invalid
+        // component is reported rather than passed as a directory.
+        let draft = format!("{}/no_such_zz/x", base.display());
+        let missing = draft.find("no_such_zz").unwrap();
+        for caret in [0, 1] {
+            assert!(matches!(
+                checked(base, &draft, Mode::Open, Inspect::Complete(caret)),
+                Outcome::Draft { completion: None, diagnostic: Some(error), .. }
+                    if error.component.start == missing
+            ));
+        }
+        // The same holds inside `~/`, whose root ends after byte 2.
+        let name = "ede-no-such-component-zz";
+        if let Some(home) = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && !path.join(name).exists())
+        {
+            assert!(home.is_dir());
+            let draft = format!("~/{name}/x");
+            for caret in [0, 1] {
+                assert!(matches!(
+                    checked(base, &draft, Mode::Open, Inspect::Complete(caret)),
+                    Outcome::Draft { completion: None, diagnostic: Some(error), .. }
+                        if error.component == (2..2 + name.len())
+                ));
+            }
+        }
+    }
+
+    /// A clicked component resolves like the draft itself: against the base,
+    /// the root, or the home directory.
+    #[test]
+    fn resolves_a_draft_prefix_to_its_directory() {
+        let base = Path::new("/base/dir");
+        assert_eq!(resolve(base, "one/two/x", 3), Some(base.join("one")));
+        assert_eq!(resolve(base, "one/two/x", 7), Some(base.join("one/two")));
+        assert_eq!(resolve(base, "/tmp/x", 4), Some(PathBuf::from("/tmp")));
+        assert_eq!(resolve(base, "/tmp/x", 1), Some(PathBuf::from("/")));
+        if let Some(home) = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            assert_eq!(resolve(base, "~/src/x", 1), Some(home.clone()));
+            assert_eq!(resolve(base, "~/src/x", 5), Some(home.join("src")));
+        }
     }
 
     #[test]
