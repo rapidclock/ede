@@ -237,3 +237,18 @@ CI on `8d678b6`: the Linux job failed once in
 window for the terminal's keyboard reply (`src/runtime.rs`), which this
 change does not touch. The test passed 15/15 locally, and this was its only
 failure in the last 40 failed runs. The job was re-run once.
+
+CI on `e7354d5`: the macOS job failed in
+`editor::polling::tests::due_check_waits_for_a_free_live_slot` (slots 2, not
+3). The cause is a test race:
+- A reader's thread shows the end of its download or check, and only then
+  exits and frees its live slot.
+- The test overwrote the slot count before the download's slot was freed,
+  and asserted the count before the check's slot was freed.
+- `remote_tab_downloads_read_only_and_exports` asserted zero slots with the
+  same race.
+
+Reproduced by delaying the slot release by 30 ms (temporary edit in
+`stream.rs`): both tests then fail. The fix makes the tests wait for each
+release, under the usual test deadline. With the delay, all library tests
+pass; without it, the full suite passes.

@@ -1249,6 +1249,11 @@ mod tests {
     fn due_check_waits_for_a_free_live_slot() {
         let (server, _) = versioned();
         let (mut owner, tab) = open(&server, "/feed.txt", false, Duration::from_secs(3600));
+        // The reader shows the end of the download just before its thread
+        // exits and frees the slot; take the count over only after that.
+        wait(&mut owner, "the download's slot", |owner| {
+            owner.reader_slots.load(Ordering::Acquire) == 0
+        });
         owner.reader_slots.store(4, Ordering::Release);
         owner.refresh_remote(tab);
         owner.poll_remote().unwrap();
@@ -1261,10 +1266,11 @@ mod tests {
         assert_eq!(owner.tab.screen.message, CHECK_RUNNING);
         assert_eq!(server.requests().len(), 1);
         owner.reader_slots.store(3, Ordering::Release);
-        wait(&mut owner, "the waiting check", |owner| {
+        // The check's thread frees its slot just after its result is shown.
+        wait(&mut owner, "the waiting check and its slot", |owner| {
             last_outcome(owner, tab) == Some(Outcome::Unchanged)
+                && owner.reader_slots.load(Ordering::Acquire) == 3
         });
-        assert_eq!(owner.reader_slots.load(Ordering::Acquire), 3);
         assert_eq!(server.requests().len(), 2);
     }
 

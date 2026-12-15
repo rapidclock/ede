@@ -849,11 +849,15 @@ mod tests {
             Path::new("config.json"),
             "URL file name wins when it is recognized"
         );
-        assert_eq!(
-            owner.reader_slots.load(Ordering::Acquire),
-            0,
-            "a finished download holds no live-source slot"
-        );
+        // The reader's thread frees its slot just after it shows the end.
+        let end = crate::test_support::deadline();
+        while owner.reader_slots.load(Ordering::Acquire) != 0 {
+            assert!(
+                Instant::now() < end,
+                "a finished download holds no live-source slot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
 
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("copy.json");
