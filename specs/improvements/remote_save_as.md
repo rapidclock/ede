@@ -1,8 +1,10 @@
 # Improvement Spec — Remote tabs: Save As a local copy, Open Remote File, tidier controls
 
-**Status** — Approved by the user 2026-12-15; implementation in progress.
+**Status** — Implemented, reviewed, CI green on Linux and macOS at `bb965cd`
+(`0.2.7-dev.1`); version finalized at `0.2.7` with the user's approval
+(2026-12-15). Not merged; the user merges.
 **Release** — Target `0.2.7`, a patch from `0.2.6` on `main` (given by the
-user). Development builds use `0.2.7-dev.N`.
+user). Development builds used `0.2.7-dev.1`; finalized at `0.2.7`.
 **Branch** — `enhance/remote_save_as`, based on `main` at `7aaeda0` (0.2.6).
 
 ## Current behavior (0.2.6)
