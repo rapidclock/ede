@@ -216,7 +216,21 @@ the dialog test failed on the old ` Open URL ` title.
 Independent review, round 1 (fresh agent, `REVIEW.md`): findings 1
 (destination not reserved), 2 (failure after catalog conversion), 3 (checks
 during the copy), 5 (nothing to save), 6 (refusal not shown), and 7 (input
-epoch) fixed as above; 4 accepted and documented. Re-review: pending.
+epoch) fixed as above; 4 accepted and documented.
+
+Re-review at `e7354d5` (same agent): all findings resolved or accepted. The
+reviewer reproduced the mutation results. Experiments confirmed the
+following:
+- Close and Quit during a copy cancel it, release the claim before
+  replaying, and prompt as usual.
+- Close Session and Move Tabs are refused while the claim is held.
+- The window's own claim does not block its own conversion.
+
+Two notes are left as is:
+- A failed claim release says "release pending" and is not retried, the
+  same as Save As.
+- A memory-budget failure taking the path charge is reported as an action
+  failure rather than through the save status.
 
 CI on `8d678b6`: the Linux job failed once in
 `enhanced_cmd_delivery_and_restoration`. The cause is a fixed 500 ms startup
