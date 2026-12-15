@@ -5,8 +5,8 @@
 `enhance/file-dialog-layout`, PR
 [#45](https://github.com/rapidclock/ede/pull/45). Not merged.
 **Release** — Target `0.2.8`, a patch from `0.2.7` on `main` (confirmed by the
-user). Development builds use `0.2.8-dev.N`; the final `0.2.8` is set after
-review and with both CI jobs green on the ready PR.
+user). Development used `0.2.8-dev.1`; the user asked for the version to be
+finalized at `0.2.8` after review, and both CI jobs run on that final commit.
 **Branch** — `enhance/file-dialog-layout`, based on `main` at `82f26f4`
 (0.2.7).
 
@@ -189,5 +189,9 @@ preview, completion, submission, and worker revocation are unchanged.
 - Local macOS 27.2.1 ARM64 — `cargo fmt --all -- --check`, strict all-targets Clippy, and
   `cargo test --workspace --locked` passed: lib 470 passed / 3 ignored, terminal 131
   passed / 13 ignored, other binaries all passed.
-- CI — pending on the PR.
+- Version finalization — Manifest and lockfile both read `0.2.8`; the binary reports
+  `ede 0.2.8`. `main` still reads `0.2.7`.
+- CI — Draft PR (macOS job): passed on `fee1fb3` and on `98f3319` after a rerun (the
+  first attempts at `8a15768` and `98f3319` were cancelled before any step ran, while
+  waiting for a runner). Ready PR on the final commit: see the PR checks.
 - Limitations — Not run on the Ubuntu guest locally; Linux coverage comes from CI.
