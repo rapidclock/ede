@@ -292,6 +292,23 @@ impl Default for Keymap {
             C::NarrowFolderPanel,
             Some(Chord(K::Left, M::ALT)),
         );
+        map.add(
+            X::Folder,
+            C::FolderContextMenu,
+            Some(Chord(K::F(10), M::SHIFT)),
+        );
+        map.add(
+            X::Folder,
+            C::RenameFolderEntry,
+            Some(Chord(K::Char('r'), M::CONTROL)),
+        );
+        map.add(
+            X::Folder,
+            C::DeleteFolderEntry,
+            Some(Chord(K::Delete, M::NONE)),
+        );
+        map.add(X::Global, C::NewFolderFile, None);
+        map.add(X::Global, C::NewFolderDirectory, None);
         for context in X::ALL.into_iter().filter(|context| *context != X::Global) {
             map.add(context, C::Cancel, Some(Chord(K::Esc, M::NONE)));
             if context == X::Editor {
@@ -596,6 +613,13 @@ impl Keymap {
             ),
             (X::Folder, C::WidenFolderPanel, Chord(K::Right, M::ALT)),
             (X::Folder, C::NarrowFolderPanel, Chord(K::Left, M::ALT)),
+            (X::Folder, C::FolderContextMenu, Chord(K::F(10), M::SHIFT)),
+            (
+                X::Folder,
+                C::RenameFolderEntry,
+                Chord(K::Char('r'), M::CONTROL),
+            ),
+            (X::Folder, C::DeleteFolderEntry, Chord(K::Delete, M::NONE)),
         ] {
             // A global default meets every context that also dispatches
             // globals; a panel default meets the panel and globals.

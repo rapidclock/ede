@@ -72,6 +72,10 @@ pub(crate) enum RowKind {
     Error(String),
     /// The dim `… N more not shown` child of a large folder.
     More(usize),
+    /// The temporary row of New File or New Folder, holding the name field.
+    Draft(Kind),
+    /// The red validation or file-system error under a name field.
+    DraftError(String),
 }
 
 /// One visible row: its depth below the root (root children are 0) and kind.
@@ -98,6 +102,8 @@ impl Row {
             RowKind::Loading => "loading…".into(),
             RowKind::Error(message) => message.clone(),
             RowKind::More(count) => format!("… {count} more not shown"),
+            RowKind::Draft(_) => String::new(),
+            RowKind::DraftError(message) => message.clone(),
         }
     }
 }
@@ -110,6 +116,16 @@ pub(crate) fn display_name(name: &OsStr) -> String {
         .collect()
 }
 
+/// Where the inline name field is, so its rows can be placed in the tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Draft {
+    /// New File or New Folder: a temporary row at the top of `folder`'s
+    /// children (root-relative).
+    New { folder: PathBuf, kind: Kind },
+    /// Rename: the field replaces the name of the row for `path`.
+    Rename(PathBuf),
+}
+
 /// The expandable model of one opened folder.
 pub(crate) struct Tree {
     listings: HashMap<PathBuf, Listing>,
@@ -118,6 +134,11 @@ pub(crate) struct Tree {
     /// arrived yet. If one turns out to be missing, it is dropped silently.
     restoring: HashSet<PathBuf>,
     show_hidden: bool,
+    /// Hidden entries shown anyway because they were just created or renamed
+    /// here; forgotten when their folder is collapsed.
+    revealed: HashSet<PathBuf>,
+    /// The inline name field's place and its error, if one is open.
+    draft: Option<(Draft, Option<String>)>,
     rows: Vec<Row>,
     revision: u64,
 }
@@ -132,6 +153,8 @@ impl Tree {
             restoring: expanded.iter().cloned().collect(),
             expanded,
             show_hidden,
+            revealed: HashSet::new(),
+            draft: None,
             rows: Vec::new(),
             revision: 0,
         };
@@ -162,7 +185,7 @@ impl Tree {
                     let path = folder.join(&entry.name);
                     if entry.kind == Kind::Folder
                         && self.expanded.contains(&path)
-                        && (self.show_hidden || !entry.hidden())
+                        && self.visible(entry, &path)
                     {
                         self.collect_wanted(path, wanted);
                     }
@@ -247,6 +270,9 @@ impl Tree {
         };
         if changed {
             self.restoring.remove(folder);
+            if !expand {
+                self.revealed.retain(|path| path.parent() != Some(folder));
+            }
             if expand {
                 // A folder that failed before is listed again on expand.
                 if matches!(self.listings.get(folder), Some(Listing::Failed(_))) {
@@ -263,6 +289,86 @@ impl Tree {
         self.rows.iter().position(|row| row.path() == Some(path))
     }
 
+    /// Open, move or close the inline name field, with its current error.
+    pub(crate) fn set_draft(&mut self, draft: Option<(Draft, Option<String>)>) {
+        if self.draft != draft {
+            self.draft = draft;
+            self.rebuild();
+            // A rename keeps the rows but adds the name field's target, so
+            // the layout must be rebuilt even when no row changed.
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// The index of the row holding the name field, if it is visible.
+    pub(crate) fn draft_index(&self) -> Option<usize> {
+        match &self.draft.as_ref()?.0 {
+            Draft::New { .. } => self
+                .rows
+                .iter()
+                .position(|row| matches!(row.kind, RowKind::Draft(_))),
+            Draft::Rename(path) => self.index_of(path),
+        }
+    }
+
+    /// Show `path` even if it is hidden, until its folder is collapsed.
+    pub(crate) fn reveal(&mut self, path: &Path) {
+        if self.revealed.insert(path.to_path_buf()) {
+            self.rebuild();
+        }
+    }
+
+    /// Whether `folder` has a finished listing, so it can be listed again
+    /// without first showing `loading…`.
+    pub(crate) fn listed(&self, folder: &Path) -> bool {
+        matches!(self.listings.get(folder), Some(Listing::Loaded(_)))
+    }
+
+    /// Follow a rename of the entry at `from` to `to` (root-relative): its
+    /// name in the parent's listing, its expanded state, listings and
+    /// revealed state move with it, so nothing collapses or flickers.
+    pub(crate) fn renamed(&mut self, from: &Path, to: &Path) {
+        let rebase = |path: &PathBuf| {
+            path.strip_prefix(from).ok().map(|rest| {
+                if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                }
+            })
+        };
+        let move_set = |set: &mut BTreeSet<PathBuf>| {
+            *set = set
+                .iter()
+                .map(|path| rebase(path).unwrap_or_else(|| path.clone()))
+                .collect();
+        };
+        move_set(&mut self.expanded);
+        self.restoring = self
+            .restoring
+            .iter()
+            .map(|path| rebase(path).unwrap_or_else(|| path.clone()))
+            .collect();
+        self.revealed = self
+            .revealed
+            .iter()
+            .map(|path| rebase(path).unwrap_or_else(|| path.clone()))
+            .collect();
+        self.listings = std::mem::take(&mut self.listings)
+            .into_iter()
+            .map(|(path, listing)| (rebase(&path).unwrap_or(path), listing))
+            .collect();
+        let parent = from.parent().unwrap_or(Path::new(""));
+        if let (Some(old), Some(new)) = (from.file_name(), to.file_name())
+            && let Some(Listing::Loaded(entries)) = self.listings.get_mut(parent)
+            && let Some(entry) = entries.iter_mut().find(|entry| entry.name == old)
+        {
+            entry.name = new.to_os_string();
+            sort(entries);
+        }
+        self.rebuild();
+    }
+
     fn rebuild(&mut self) {
         let mut rows = Vec::new();
         self.flatten(Path::new(""), 0, &mut rows);
@@ -272,7 +378,37 @@ impl Tree {
         }
     }
 
+    /// Whether `entry` at `path` is shown under the hidden-files option.
+    fn visible(&self, entry: &Entry, path: &Path) -> bool {
+        self.show_hidden || !entry.hidden() || self.revealed.contains(path)
+    }
+
+    /// Push the error row under the name field, if there is an error.
+    fn push_draft_error(&self, depth: usize, rows: &mut Vec<Row>) {
+        if let Some((_, Some(error))) = &self.draft {
+            rows.push(Row {
+                depth,
+                kind: RowKind::DraftError(error.clone()),
+            });
+        }
+    }
+
     fn flatten(&self, folder: &Path, depth: usize, rows: &mut Vec<Row>) {
+        if let Some((
+            Draft::New {
+                folder: target,
+                kind,
+            },
+            _,
+        )) = &self.draft
+            && target == folder
+        {
+            rows.push(Row {
+                depth,
+                kind: RowKind::Draft(*kind),
+            });
+            self.push_draft_error(depth, rows);
+        }
         match self.listings.get(folder) {
             None | Some(Listing::Loading) => rows.push(Row {
                 depth,
@@ -287,7 +423,7 @@ impl Tree {
                 let mut more = 0;
                 for entry in entries
                     .iter()
-                    .filter(|entry| self.show_hidden || !entry.hidden())
+                    .filter(|entry| self.visible(entry, &folder.join(&entry.name)))
                 {
                     if shown == ENTRY_LIMIT {
                         more += 1;
@@ -304,6 +440,10 @@ impl Tree {
                             expanded,
                         },
                     });
+                    if matches!(&self.draft, Some((Draft::Rename(renamed), _)) if *renamed == path)
+                    {
+                        self.push_draft_error(depth, rows);
+                    }
                     if expanded {
                         self.flatten(&path, depth + 1, rows);
                     }

@@ -32,7 +32,7 @@ enabled in [stage 04](04_delete.md).
   below that row. Up, Down, Enter, Escape. Escape or an outside click closes it
   with no effect.
 - Action row buttons and keys act on the selected row without opening the
-  menu: **+File**, **+Dir**, **Ren** (F2, `rename_folder_entry`), **Del**
+  menu: **+File**, **+Dir**, **Ren** (Ctrl+R, `rename_folder_entry`; see amendments), **Del**
   (Delete, `delete_folder_entry`). New File and New Folder also get commands
   `new_folder_file` and `new_folder_directory` without default keys.
 
@@ -123,6 +123,75 @@ new entry is still selected and shown until the folder is collapsed.
 - **Live (pending).** Right-click delivery in macOS Terminal with mouse
   reporting on and in Ubuntu Ptyxis; case-only rename on APFS.
 
+## Implementation notes and amendments
+
+- **Rename key.** F2 is the global Actions key and a panel chord that
+  shadows a global one fails keymap validation, so (confirmed by the user) Rename defaults to
+  Ctrl+R in the `folder` context. It is rebindable like every command.
+- **Delete.** `delete_folder_entry` (Delete), the **Del** button and the
+  menu item are registered and drawn but disabled until stage 04.
+- **Catalog.** `Change::RetargetPaths { from, to }` rewrites every tab row
+  whose path is `from` or lies under it, in every session, in one
+  generation. Rows keep their membership, so peer dirty claims stay valid
+  and peer windows retarget the loaded tab in place on their next poll,
+  unsaved edits included. The change is refused (`A tab for NAME is
+  already open.`) when the same session already has a tab for a new path.
+- **Ordering.** The rename runs under the profile's file-save lock after a
+  catalog precheck. If the catalog commit then fails, the entry is renamed
+  back. A local tab that is saving, queued or uncertain, or still opening,
+  and a peer Save As transition into the renamed path, block the rename
+  with `Wait for NAME to finish saving.` (or `…finish opening.`).
+- **Baseline.** The document's supplied and resolved paths move to the new
+  location. The baseline version is refreshed only when the file's identity
+  and content are unchanged apart from the rename (ctime may move), so a
+  file that changed on disk meanwhile still raises the normal conflict.
+- **No-replace rename.** `renameat2(RENAME_NOREPLACE)` on Linux,
+  `renamex_np(RENAME_EXCL)` on macOS; on `EINVAL`, `ENOSYS` or `ENOTSUP` a
+  file falls back to hard link plus unlink, and a folder is refused. A
+  case-only rename is allowed when the existing name is the same inode.
+- **Keys while naming.** Field keys edit the name; Copy, Cut and Paste act
+  on the field; any other command (Quit, Ctrl+E, Tab) leaves the field
+  and runs as usual. macOS CI caught Ctrl+Q being swallowed while a New
+  File name was still waiting for its answer.
+- **Hidden entries.** A new dot-entry stays shown while hidden files are off
+  until its parent is collapsed.
+- **Limitation.** A folder session whose root lies inside a renamed folder
+  keeps its old root; that session shows the missing-folder state.
+
 ## Validation record
 
-Pending. The stage is a design draft.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage3.dev.1`; the
+finalized build reports `ede 0.3.0-stage3`. Draft CI on macOS passed.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| C1 | `app::folder::tests::context_menu_opens_by_right_click_and_shift_f10` (file, folder and empty space at the pointer, fitted near the right and bottom edges; right-click on the document leaves caret and selection; Shift+F10 below the selection; header and action rows ignored; Escape and outside click close) | Pass |
+| C2 | `new_entries_go_where_the_selection_says` (folder, file, nothing; menu, buttons, commands), `editor::shared::entries::tests::create_makes_files_and_folders_once` (new file opens in a tab) | Pass |
+| C3 | `app::folder::name::tests::*` (every rule, 255-byte boundary with multi-byte names), `names_are_checked_inline_and_cancelled_cleanly` (existing name reported from the OS), `entries::tests::case_only_rename_works_on_either_kind_of_volume`, `no_replace_rename_refuses_an_existing_name` | Pass (APFS live pending) |
+| C4 | `entries::tests::rename_retargets_tabs_in_every_window_and_session` (local and peer dirty tabs, second session, undo and redo, Save to the new path, folder rename then file rename), `rename_onto_an_existing_name_changes_nothing`, `rename_waits_for_a_queued_save`, `rename_edits_in_place_and_follows_the_entry` (expanded state and selection follow) | Pass |
+| C5 | `names_are_checked_inline_and_cancelled_cleanly` (Escape, focus loss, outside click with an invalid name; disk unchanged) | Pass |
+| PTY | `tests/terminal.rs::folder_panel_renames_and_creates_entries` (Ctrl+R rename with stem selected, Shift+F10 New File opens a tab) | Pass |
+| Mutation | Skipping the baseline refresh in `Document::retarget` fails the rename test with "b.txt changed on disk"; dropping the revision bump in `Tree::set_draft` fails `rename_edits_in_place_and_follows_the_entry` (the PTY test caught this as a real bug: the field never got focus) | Fails as intended |
+| Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
+
+Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): right-click
+delivery with mouse reporting on, Shift+F10 and Ctrl+R delivery, case-only
+rename on APFS, role colors and the dim Delete item in a dark and a light
+theme.
+
+### Handoff to stage 04
+
+- Entry operations run on the coordinator in
+  `src/editor/shared/entries.rs` (`EntryRequest`, `EntryKind`,
+  `Coordinator::folder_entry`), answered by `Event::FolderEntry`. Add an
+  `EntryKind::Delete` there; reuse the affected-tab scan and the file-save
+  lock from `rename_entry`.
+- Panel side: `src/app/folder.rs` (`Sent`, `folder_entry_done`,
+  `folder_command`). `Command::DeleteFolderEntry` is a no-op and
+  `Menu::enabled(3)` returns false; the **Del** button is drawn dim in
+  `ui/folder.rs::render`. Enable all three.
+- `Tree::set_draft` must bump the revision whenever the draft changes; any
+  new inline state that adds a layout target needs the same, because the
+  runtime rebuilds the layout only when `LayoutSnapshot::signature` changes.
+- Catalog path rewrite is in `recovery/catalog/registry/retarget.rs`
+  (`rebase`, `check_retarget`); peer claim checks in `registry/work.rs`.

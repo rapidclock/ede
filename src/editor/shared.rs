@@ -13,6 +13,8 @@ use crate::recovery::{
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod entries;
+pub(crate) use entries::{EntryKind, EntryRequest};
 mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
@@ -133,6 +135,8 @@ struct Observation {
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
+    /// The profile directory, for the lock that file saves publish under.
+    root: PathBuf,
     selected: Option<Session>,
     generation: Option<u64>,
     focus: HashMap<Id, Option<TabId>>,
@@ -169,6 +173,7 @@ impl Shared {
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
         Ok(Self {
+            root: options.root.clone(),
             profile: Profile::new(options)?,
             selected: None,
             generation: None,
@@ -1127,6 +1132,21 @@ impl Coordinator {
             .find(|t| t.id == id)
             .ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
+        // Another window renamed this tab's file or a folder containing it:
+        // the row keeps its membership and only its path changes. Follow it
+        // in place, keeping unsaved edits, even while this window has a claim.
+        if current.row.membership == row.membership
+            && let (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. }) =
+                (&current.row.kind, &row.kind)
+            && old != new
+        {
+            let (old, new) = (old.clone(), new.clone());
+            if current.loaded == Some(current.authority()) {
+                self.retarget_tab(id, &old, &new);
+                return Ok(());
+            }
+            return self.configure_shared_row(id, row, false);
+        }
         if current.claim {
             return Ok(());
         }
@@ -1513,7 +1533,7 @@ mod tests {
     use std::{fs, thread};
 
     /// A window attached to `default` on the profile at `options`.
-    fn window(options: &Options) -> Coordinator {
+    pub(in crate::editor) fn window(options: &Options) -> Coordinator {
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
         local.attach_startup(false, None).unwrap();
@@ -1521,7 +1541,10 @@ mod tests {
     }
 
     /// Poll `local` until `done` holds, failing after ten seconds.
-    fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
+    pub(in crate::editor) fn settle(
+        local: &mut Coordinator,
+        mut done: impl FnMut(&Coordinator) -> bool,
+    ) {
         let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");

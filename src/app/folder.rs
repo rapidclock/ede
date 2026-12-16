@@ -14,7 +14,10 @@
 use super::{AppState, Intent, Modal};
 use crate::{
     command::{Command, Movement},
-    editor::{Action, shared::SessionRow},
+    editor::{
+        Action,
+        shared::{EntryKind, EntryRequest, SessionRow},
+    },
     input::CLICK_INTERVAL,
     recovery::{
         Id,
@@ -28,8 +31,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod name;
 pub(crate) mod tree;
-use tree::{Kind, Lister, RowKind, Tree};
+use name::NameField;
+use tree::{Draft, Kind, Lister, RowKind, Tree};
 
 /// How long the panel state must stay unchanged before it is saved.
 pub(crate) const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -86,6 +91,47 @@ pub(crate) fn geometry(columns: u16, width: u16, collapsed: bool) -> Geometry {
     }
 }
 
+/// The side panel's context menu, opened by right-click or Shift+F10.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Menu {
+    /// The entry it acts on (root-relative) and its kind, or `None` for the
+    /// root (a right-click on empty space).
+    pub(crate) target: Option<(PathBuf, Kind)>,
+    /// The cell its top-left corner is wanted at; the layout fits it on screen.
+    pub(crate) anchor: (u16, u16),
+}
+
+impl Menu {
+    /// Whether item `index` ([`Control::FolderMenuItem`] order) can be chosen.
+    /// Rename needs an entry; Delete arrives in a later stage.
+    pub(crate) fn enabled(&self, index: u8) -> bool {
+        match index {
+            0 | 1 => true,
+            2 => self.target.is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// An inline name being typed for New File, New Folder or Rename.
+#[derive(Clone, Debug)]
+pub(crate) struct Edit {
+    /// Where the field is in the tree.
+    pub(crate) draft: Draft,
+    pub(crate) field: NameField,
+    /// The message under the field, if the last attempt failed.
+    pub(crate) error: Option<String>,
+    /// The request sent to the editor, while its answer is outstanding.
+    request: Option<u64>,
+}
+
+/// What a sent create or rename request does to the tree when it succeeds.
+#[derive(Clone, Debug)]
+enum Sent {
+    New { directory: bool },
+    Rename { from: PathBuf },
+}
+
 /// One window's side panel for the folder session it is attached to.
 pub(crate) struct Panel {
     /// The folder session this panel belongs to.
@@ -101,6 +147,9 @@ pub(crate) struct Panel {
     pub(crate) show_buttons: bool,
     /// The selected row's entry path, kept across tree changes.
     selected: Option<PathBuf>,
+    /// An entry to select as soon as it is shown (a new or renamed entry
+    /// whose folder is being listed again).
+    wanted: Option<PathBuf>,
     /// The selected row's index.
     pub(crate) cursor: usize,
     /// The first visible row.
@@ -118,6 +167,13 @@ pub(crate) struct Panel {
     click: Option<(usize, u16, Instant)>,
     /// A divider drag is in progress.
     pub(crate) dragging: bool,
+    /// The inline name field, while one is open.
+    pub(crate) edit: Option<Edit>,
+    /// The last request id used, and the outstanding request.
+    requests: u64,
+    sent: Option<(u64, Sent)>,
+    /// A right-button press on the tree: its target and layout generation.
+    right_press: Option<(Control, u64)>,
 }
 
 impl Panel {
@@ -136,6 +192,7 @@ impl Panel {
             collapsed: saved.collapsed,
             show_buttons: saved.show_buttons,
             selected: None,
+            wanted: None,
             cursor: 0,
             top: 0,
             rows_shown: 0,
@@ -144,6 +201,10 @@ impl Panel {
             unsaved: false,
             click: None,
             dragging: false,
+            edit: None,
+            requests: 0,
+            sent: None,
+            right_press: None,
         };
         panel.request_wanted();
         Some(panel)
@@ -202,8 +263,18 @@ impl Panel {
     /// Keep the selection on its entry after the rows change, or on the
     /// same index when the entry is gone.
     fn reselect(&mut self) {
+        if let Some(index) = self.wanted.as_deref().and_then(|p| self.tree.index_of(p)) {
+            self.selected = self.wanted.take();
+            self.cursor = index;
+            self.keep_visible();
+            return;
+        }
         let rows = self.tree.rows();
-        if let Some(index) = self.selected.as_deref().and_then(|p| self.tree.index_of(p)) {
+        if self.edit.is_some()
+            && let Some(index) = self.tree.draft_index()
+        {
+            self.cursor = index;
+        } else if let Some(index) = self.selected.as_deref().and_then(|p| self.tree.index_of(p)) {
             self.cursor = index;
         } else {
             self.cursor = self.cursor.min(rows.len().saturating_sub(1));
@@ -216,6 +287,7 @@ impl Panel {
 
     /// Select row `index` and scroll it into view.
     pub(crate) fn select(&mut self, index: usize) {
+        self.wanted = None;
         let rows = self.tree.rows();
         let index = index.min(rows.len().saturating_sub(1));
         self.cursor = index;
@@ -260,6 +332,53 @@ impl Panel {
             self.top.saturating_sub(rows)
         };
         self.clamp_top();
+    }
+
+    /// List `folder` (root-relative) again after a change made here. A
+    /// folder already shown keeps its rows until the new listing arrives.
+    fn relist(&mut self, folder: &Path) {
+        if self.tree.listed(folder) {
+            if let Err(folder) = self.lister.request(folder.to_path_buf()) {
+                self.tree
+                    .apply(folder, Err("Folder listing stopped".into()));
+            }
+        } else {
+            self.request_wanted();
+        }
+    }
+
+    /// Select the row for `path` as soon as it is shown.
+    fn select_path(&mut self, path: &Path) {
+        self.wanted = Some(path.to_path_buf());
+        self.reselect();
+    }
+
+    /// Show the name field's rows (and its error) in the tree, and select
+    /// the field's row.
+    fn sync_draft(&mut self) {
+        let draft = self
+            .edit
+            .as_ref()
+            .map(|edit| (edit.draft.clone(), edit.error.clone()));
+        self.tree.set_draft(draft);
+        if let Some(index) = self.tree.draft_index() {
+            self.cursor = index;
+            if let Draft::Rename(path) = &self.edit.as_ref().expect("an open edit").draft {
+                self.selected = Some(path.clone());
+            }
+            self.keep_visible();
+        }
+    }
+
+    /// The menu's target, or the selected entry, as an entry and its kind.
+    fn target_or_selected(
+        &self,
+        target: Option<Option<(PathBuf, Kind)>>,
+    ) -> Option<(PathBuf, Kind)> {
+        match target {
+            Some(target) => target,
+            None => self.selected_entry().map(|(path, kind, _)| (path, kind)),
+        }
     }
 
     /// The selected row's entry, if it is an entry row.
@@ -376,6 +495,17 @@ impl AppState {
             }
             self.dirty = true;
         }
+        // Focus leaving the name field (to the document, a dialog, another
+        // control) cancels it, unless its request is already on its way.
+        if self.folder.as_ref().is_some_and(|panel| {
+            panel
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.request.is_none())
+        }) && !self.folder_naming()
+        {
+            self.folder_cancel_edit();
+        }
         if let Some(panel) = &mut self.folder {
             if panel.poll() {
                 self.dirty = true;
@@ -419,6 +549,7 @@ impl AppState {
                 | Control::FolderTree
                 | Control::FolderRow(_)
                 | Control::FolderDivider
+                | Control::FolderName
         )
     }
 
@@ -431,6 +562,424 @@ impl AppState {
                 .is_some_and(|focus| Self::folder_control(focus) && focus != Control::FolderExpand)
     }
 
+    /// Whether the inline name field has keyboard focus.
+    pub(crate) fn folder_naming(&self) -> bool {
+        self.modal.is_none()
+            && !self.help
+            && self.focus == Some(Control::FolderName)
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|panel| panel.edit.is_some())
+    }
+
+    /// Start New File or New Folder for `target` (the menu's), or for the
+    /// selected row: inside a folder, next to a file, or in the root.
+    fn folder_begin_new(&mut self, target: Option<Option<(PathBuf, Kind)>>, directory: bool) {
+        let Some(panel) = self.folder.as_mut() else {
+            self.message(NOT_FOLDER);
+            return;
+        };
+        if panel.sent.is_some() {
+            return;
+        }
+        let folder = match panel.target_or_selected(target) {
+            Some((path, Kind::Folder)) => {
+                panel.set_expanded(&path, true);
+                path
+            }
+            Some((path, _)) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => PathBuf::new(),
+        };
+        panel.set_collapsed(false);
+        let kind = if directory { Kind::Folder } else { Kind::File };
+        panel.edit = Some(Edit {
+            draft: Draft::New { folder, kind },
+            field: NameField::new("", 0..0),
+            error: None,
+            request: None,
+        });
+        panel.sync_draft();
+        self.focus = Some(Control::FolderName);
+        self.dirty = true;
+    }
+
+    /// Start Rename for `target` (the menu's), or for the selected row.
+    fn folder_begin_rename(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
+        let Some(panel) = self.folder.as_mut() else {
+            self.message(NOT_FOLDER);
+            return;
+        };
+        if panel.sent.is_some() {
+            return;
+        }
+        let Some((path, kind)) = panel.target_or_selected(target) else {
+            return;
+        };
+        panel.set_collapsed(false);
+        let shown = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let selected = name::stem(&shown, kind == Kind::Folder);
+        panel.edit = Some(Edit {
+            draft: Draft::Rename(path),
+            field: NameField::new(&shown, selected),
+            error: None,
+            request: None,
+        });
+        panel.sync_draft();
+        self.focus = Some(Control::FolderName);
+        self.dirty = true;
+    }
+
+    /// Close the name field without changing anything.
+    pub(crate) fn folder_cancel_edit(&mut self) {
+        let Some(panel) = self.folder.as_mut() else {
+            return;
+        };
+        if panel.edit.take().is_some() {
+            panel.sync_draft();
+            if self.focus == Some(Control::FolderName) {
+                self.focus = Some(Control::FolderTree);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Enter: validate the name and send the request, or show why not.
+    fn folder_commit(&mut self) -> Option<Intent> {
+        let panel = self.folder.as_mut()?;
+        let root = panel.root.clone();
+        let edit = panel.edit.as_mut()?;
+        if edit.request.is_some() {
+            return None;
+        }
+        let name = match name::validate(&edit.field.text) {
+            Ok(name) => name,
+            Err(error) => {
+                edit.error = Some(error.into());
+                panel.sync_draft();
+                self.dirty = true;
+                return None;
+            }
+        };
+        let (kind, sent) = match &edit.draft {
+            Draft::New { folder, kind } => (
+                EntryKind::Create {
+                    folder: root.join(folder),
+                    name,
+                    directory: *kind == Kind::Folder,
+                },
+                Sent::New {
+                    directory: *kind == Kind::Folder,
+                },
+            ),
+            Draft::Rename(path) => {
+                // An unchanged name, including a name shown lossily because
+                // it is not UTF-8, renames nothing.
+                if path.file_name() == Some(name.as_os_str())
+                    || path.file_name().map(|old| old.to_string_lossy())
+                        == Some(edit.field.text.trim().into())
+                        && path.file_name().and_then(|old| old.to_str()).is_none()
+                {
+                    self.folder_cancel_edit();
+                    return None;
+                }
+                (
+                    EntryKind::Rename {
+                        from: root.join(path),
+                        name,
+                    },
+                    Sent::Rename { from: path.clone() },
+                )
+            }
+        };
+        panel.requests += 1;
+        let id = panel.requests;
+        edit.request = Some(id);
+        edit.error = None;
+        panel.sent = Some((id, sent));
+        panel.sync_draft();
+        self.dirty = true;
+        Some(Intent::Editor(Action::FolderEntry(EntryRequest {
+            id,
+            kind,
+        })))
+    }
+
+    /// A click elsewhere in the panel: keep a valid name, drop an invalid one.
+    fn folder_commit_or_cancel(&mut self) -> Option<Intent> {
+        let valid =
+            self.folder.as_ref()?.edit.as_ref().is_some_and(|edit| {
+                edit.request.is_none() && name::validate(&edit.field.text).is_ok()
+            });
+        if valid {
+            self.folder_commit()
+        } else {
+            if self
+                .folder
+                .as_ref()
+                .and_then(|panel| panel.edit.as_ref())
+                .is_some_and(|edit| edit.request.is_none())
+            {
+                self.folder_cancel_edit();
+            }
+            None
+        }
+    }
+
+    /// The editor's answer to a create or rename request.
+    pub(super) fn folder_entry_done(
+        &mut self,
+        id: u64,
+        result: Result<PathBuf, String>,
+    ) -> Option<Intent> {
+        let panel = self.folder.as_mut()?;
+        let sent = match panel.sent.take() {
+            Some((sent_id, sent)) if sent_id == id => sent,
+            other => {
+                panel.sent = other;
+                return None;
+            }
+        };
+        let open = panel
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.request == Some(id));
+        self.dirty = true;
+        let path = match result {
+            Ok(path) => path,
+            Err(error) => {
+                let naming = self.focus == Some(Control::FolderName) && self.modal.is_none();
+                let panel = self.folder.as_mut()?;
+                if open
+                    && naming
+                    && let Some(edit) = panel.edit.as_mut()
+                {
+                    edit.request = None;
+                    edit.error = Some(error);
+                    panel.sync_draft();
+                } else {
+                    if open {
+                        panel.edit = None;
+                        panel.sync_draft();
+                    }
+                    self.message(&error);
+                }
+                return None;
+            }
+        };
+        if open {
+            panel.edit = None;
+            panel.sync_draft();
+        }
+        let Ok(relative) = path.strip_prefix(&panel.root).map(Path::to_path_buf) else {
+            return None;
+        };
+        let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
+        match sent {
+            Sent::New { directory, .. } => {
+                panel.tree.reveal(&relative);
+                panel.relist(&parent);
+                if directory {
+                    panel.set_expanded(&relative, true);
+                }
+                panel.select_path(&relative);
+                if open {
+                    // A new file opens in a focused tab; a new folder keeps
+                    // the panel focused.
+                    self.focus = Some(if directory {
+                        Control::FolderTree
+                    } else {
+                        Control::Content
+                    });
+                }
+            }
+            Sent::Rename { from } => {
+                panel.tree.renamed(&from, &relative);
+                panel.tree.reveal(&relative);
+                panel.touch();
+                panel.relist(&parent);
+                panel.select_path(&relative);
+                if open {
+                    self.focus = Some(Control::FolderTree);
+                }
+            }
+        }
+        None
+    }
+
+    /// Open the context menu for `target` with its corner at `anchor`.
+    fn folder_open_menu(&mut self, target: Option<(PathBuf, Kind)>, anchor: (u16, u16)) {
+        if self
+            .folder
+            .as_ref()
+            .is_none_or(|panel| panel.sent.is_some())
+        {
+            return;
+        }
+        self.opener = Some(Control::FolderTree);
+        self.modal = Some(Modal::FolderMenu(Menu { target, anchor }));
+        self.focus = Some(Control::FolderMenuItem(0));
+        self.capture = None;
+        self.dirty = true;
+    }
+
+    /// Shift+F10: the menu for the selected row, just below it.
+    fn folder_menu_for_selection(&mut self, layout: &LayoutSnapshot) {
+        let Some(panel) = self.folder.as_mut() else {
+            self.message(NOT_FOLDER);
+            return;
+        };
+        panel.set_collapsed(false);
+        let target = panel.selected_entry().map(|(path, kind, _)| (path, kind));
+        let (x, y) = layout
+            .folder
+            .map_or((layout.area.x, layout.area.y), |geometry| {
+                let depth = panel
+                    .tree
+                    .rows()
+                    .get(panel.cursor)
+                    .map_or(0, |row| row.depth);
+                let row = panel.cursor.saturating_sub(panel.top) as u16;
+                (
+                    geometry.tree.x + 2 * depth as u16,
+                    geometry.tree.y + row.min(geometry.tree.height) + 1,
+                )
+            });
+        self.folder_open_menu(target, (x, y));
+    }
+
+    /// Keys while the context menu is open.
+    fn folder_menu_command(&mut self, command: Command) -> Option<Intent> {
+        let Some(Modal::FolderMenu(menu)) = &self.modal else {
+            return None;
+        };
+        let menu = menu.clone();
+        self.dirty = true;
+        let current = match self.focus {
+            Some(Control::FolderMenuItem(index)) => index,
+            _ => 0,
+        };
+        let step = |forward: bool| {
+            let mut index = current;
+            for _ in 0..4 {
+                index = if forward {
+                    (index + 1) % 4
+                } else {
+                    (index + 3) % 4
+                };
+                if menu.enabled(index) {
+                    break;
+                }
+            }
+            Some(Control::FolderMenuItem(index))
+        };
+        match command {
+            Command::Move(Movement::Up, _) | Command::FocusPrevious => self.focus = step(false),
+            Command::Move(Movement::Down, _) | Command::FocusNext | Command::Tab => {
+                self.focus = step(true);
+            }
+            Command::Move(Movement::Home | Movement::Start, _) => {
+                self.focus = Some(Control::FolderMenuItem(0));
+            }
+            Command::Activate | Command::Newline if menu.enabled(current) => {
+                self.modal = None;
+                self.opener = None;
+                self.focus = Some(Control::FolderTree);
+                let target = Some(menu.target);
+                match current {
+                    0 => self.folder_begin_new(target, false),
+                    1 => self.folder_begin_new(target, true),
+                    _ => self.folder_begin_rename(target),
+                }
+            }
+            Command::Cancel => {
+                self.modal = None;
+                self.focus = self.opener.take().or(Some(Control::FolderTree));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Keys while the name field has focus. Editing keys use the Open
+    /// picker's path field bindings; Enter commits and Escape cancels.
+    ///
+    /// Returns `None` when the key is not the field's: the caller dispatches
+    /// it as usual, so global commands such as Quit still work while naming.
+    pub(super) fn folder_name_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<Option<Intent>> {
+        use crate::picker::FieldEdit as Edit;
+        let command = self.settings.applied.map.picker_field_command(key);
+        let edit = match command {
+            Some(Command::Activate | Command::Newline) => return Some(self.folder_commit()),
+            Some(Command::Cancel) => {
+                if self
+                    .folder
+                    .as_ref()
+                    .and_then(|panel| panel.edit.as_ref())
+                    .is_some_and(|edit| edit.request.is_none())
+                {
+                    self.folder_cancel_edit();
+                }
+                return Some(None);
+            }
+            Some(Command::Move(Movement::Left, _)) => Edit::Left,
+            Some(Command::Move(Movement::Right, _)) => Edit::Right,
+            Some(Command::Move(Movement::Home | Movement::Start, _)) => Edit::Home,
+            Some(Command::Move(Movement::End | Movement::Finish, _)) => Edit::End,
+            Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
+            Some(Command::Delete) => Edit::Delete,
+            Some(Command::SelectAll) => Edit::SelectAll,
+            // The clipboard acts on the field where it is focused.
+            Some(Command::Copy | Command::Cut | Command::Paste) => return None,
+            Some(_) => {
+                // Any other command leaves the field, as focus leaving the
+                // panel does; a name already sent keeps waiting for its answer.
+                if self
+                    .folder
+                    .as_ref()
+                    .and_then(|panel| panel.edit.as_ref())
+                    .is_some_and(|edit| edit.request.is_none())
+                {
+                    self.folder_cancel_edit();
+                }
+                return None;
+            }
+            None => Edit::Text(crate::input::text(key)?.to_string()),
+        };
+        self.folder_name_edit(edit);
+        Some(None)
+    }
+
+    /// Apply one edit to the name field, unless its request is outstanding.
+    pub(super) fn folder_name_edit(&mut self, edit: crate::picker::FieldEdit) -> bool {
+        let Some(field) = self
+            .folder
+            .as_mut()
+            .and_then(|panel| panel.edit.as_mut())
+            .filter(|edit| edit.request.is_none())
+        else {
+            return false;
+        };
+        match field.field.edit(edit) {
+            Ok(()) => {
+                self.field_error = None;
+                self.dirty = true;
+                true
+            }
+            Err(error) => {
+                self.field_message(error);
+                false
+            }
+        }
+    }
+
     /// Handle folder commands and keys while the panel or Folder Options has
     /// focus. `None` leaves the command to the ordinary handlers.
     pub(super) fn folder_command(
@@ -441,6 +990,9 @@ impl AppState {
         if matches!(self.modal, Some(Modal::FolderOptions)) {
             return Some(self.folder_options_command(command));
         }
+        if matches!(self.modal, Some(Modal::FolderMenu(_))) {
+            return Some(self.folder_menu_command(command));
+        }
         let workspace = self.modal.is_none() && !self.help;
         let global = matches!(
             command,
@@ -449,6 +1001,11 @@ impl AppState {
                 | Command::FolderOptions
                 | Command::WidenFolderPanel
                 | Command::NarrowFolderPanel
+                | Command::FolderContextMenu
+                | Command::NewFolderFile
+                | Command::NewFolderDirectory
+                | Command::RenameFolderEntry
+                | Command::DeleteFolderEntry
         );
         if global {
             if !workspace {
@@ -478,6 +1035,12 @@ impl AppState {
                     }
                 }
                 Command::FolderOptions => self.open_folder_options(),
+                Command::FolderContextMenu => self.folder_menu_for_selection(layout),
+                Command::NewFolderFile => self.folder_begin_new(None, false),
+                Command::NewFolderDirectory => self.folder_begin_new(None, true),
+                Command::RenameFolderEntry => self.folder_begin_rename(None),
+                // Delete arrives in a later stage; the command is disabled.
+                Command::DeleteFolderEntry => {}
                 Command::WidenFolderPanel | Command::NarrowFolderPanel => {
                     if let Some(width) = panel.effective_width(columns) {
                         let width = if command == Command::WidenFolderPanel {
@@ -519,7 +1082,19 @@ impl AppState {
                     self.focus = Some(Control::Content);
                     None
                 }
-                // The action buttons are disabled until stages 03 and 04.
+                Some(Control::FolderAction(0)) => {
+                    self.folder_begin_new(None, false);
+                    None
+                }
+                Some(Control::FolderAction(1)) => {
+                    self.folder_begin_new(None, true);
+                    None
+                }
+                Some(Control::FolderAction(2)) => {
+                    self.folder_begin_rename(None);
+                    None
+                }
+                // Del is disabled until a later stage.
                 _ => None,
             }),
             Command::Move(movement, _)
@@ -698,6 +1273,97 @@ impl AppState {
             return None;
         }
         let guarded = self.guard_request.is_some();
+        let tree_hit = matches!(
+            hit,
+            Some(Control::FolderRow(_) | Control::FolderTree | Control::FolderName)
+        );
+        // Right-click: a press and release on the same target of the same
+        // layout opens the context menu at the pointer. Elsewhere in the
+        // panel it does nothing; outside the panel the ordinary handlers
+        // ignore the right button.
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                let panel = self.folder.as_mut()?;
+                panel.right_press = None;
+                if !tree_hit || guarded {
+                    return None;
+                }
+                panel.right_press = hit.map(|control| (control, layout.generation));
+                let intent = self.folder_commit_or_cancel();
+                self.dirty = true;
+                return Some(intent);
+            }
+            MouseEventKind::Up(MouseButton::Right) => {
+                let panel = self.folder.as_mut()?;
+                let press = panel.right_press.take();
+                if !tree_hit || guarded || press != hit.map(|control| (control, layout.generation))
+                {
+                    return None;
+                }
+                let target = match hit {
+                    Some(Control::FolderRow(index)) => {
+                        panel.select(index);
+                        panel.selected_entry().map(|(path, kind, _)| (path, kind))
+                    }
+                    Some(Control::FolderName) => {
+                        panel.selected_entry().map(|(path, kind, _)| (path, kind))
+                    }
+                    _ => None,
+                };
+                self.focus = Some(Control::FolderTree);
+                self.folder_open_menu(target, (mouse.column, mouse.row));
+                return Some(None);
+            }
+            MouseEventKind::Down(MouseButton::Left) if hit == Some(Control::FolderName) => {
+                let start = self
+                    .folder
+                    .as_ref()
+                    .and_then(|panel| panel.edit.as_ref())
+                    .map(|edit| {
+                        edit.field.scroll(usize::from(
+                            layout
+                                .target_area(Control::FolderName)
+                                .map_or(1, |rect| rect.width),
+                        ))
+                    });
+                if let (Some(start), Some(rect), Some(edit)) = (
+                    start,
+                    layout.target_area(Control::FolderName),
+                    self.folder.as_ref().and_then(|panel| panel.edit.as_ref()),
+                ) {
+                    let offset = edit
+                        .field
+                        .hit(start, usize::from(mouse.column.saturating_sub(rect.x)));
+                    self.focus = Some(Control::FolderName);
+                    self.folder_name_edit(crate::picker::FieldEdit::Click(offset));
+                }
+                self.capture = None;
+                self.dirty = true;
+                return Some(None);
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if hit.is_some_and(Self::folder_control)
+                    && self
+                        .folder
+                        .as_ref()
+                        .is_some_and(|panel| panel.edit.is_some()) =>
+            {
+                // A click elsewhere in the panel ends the edit: a valid name
+                // is kept, an invalid one dropped.
+                let intent = self.folder_commit_or_cancel();
+                if intent.is_some()
+                    || self
+                        .folder
+                        .as_ref()
+                        .is_some_and(|panel| panel.edit.is_some())
+                {
+                    self.capture = None;
+                    self.dirty = true;
+                    return Some(intent);
+                }
+            }
+            _ => {}
+        }
         let panel = self.folder.as_mut()?;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
@@ -801,7 +1467,13 @@ mod tests {
         settings::Context,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        buffer::Buffer,
+        layout::Rect,
+        style::{Color, Modifier},
+    };
     use std::fs;
 
     /// `src/` (`main.rs`, `lib/`), `docs/`, `.env`, `README.md`, `b.txt`.
@@ -1489,5 +2161,515 @@ mod tests {
         assert_eq!(geometry(32, 0, false), Geometry::Hidden);
         assert_eq!(geometry(80, 30, true), Geometry::Collapsed);
         assert_eq!(geometry(20, 30, true), Geometry::Hidden);
+    }
+
+    /// Press and release the right button at a cell.
+    fn right_click(
+        app: &mut AppState,
+        layout: &LayoutSnapshot,
+        column: u16,
+        row: u16,
+    ) -> Option<Intent> {
+        let down = mouse(
+            app,
+            layout,
+            MouseEventKind::Down(MouseButton::Right),
+            column,
+            row,
+        );
+        let up = mouse(
+            app,
+            layout,
+            MouseEventKind::Up(MouseButton::Right),
+            column,
+            row,
+        );
+        down.or(up)
+    }
+
+    fn type_text(app: &mut AppState, layout: &LayoutSnapshot, text: &str) {
+        for ch in text.chars() {
+            key(app, layout, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+    }
+
+    /// Do what the editor would for a panel request, on the real disk, and
+    /// deliver its answer.
+    fn answer(app: &mut AppState, intent: Option<Intent>) -> Result<PathBuf, String> {
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a folder entry request, got {intent:?}");
+        };
+        let result = match request.kind {
+            EntryKind::Create {
+                folder,
+                name,
+                directory,
+            } => {
+                let path = folder.join(name);
+                if directory {
+                    fs::create_dir(&path)
+                } else {
+                    fs::File::create_new(&path).map(drop)
+                }
+                .map(|()| path)
+                .map_err(|error| error.to_string())
+            }
+            EntryKind::Rename { from, name } => {
+                let to = from.parent().unwrap().join(name);
+                fs::rename(&from, &to)
+                    .map(|()| to)
+                    .map_err(|error| error.to_string())
+            }
+        };
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            result.clone(),
+        ));
+        settle(app);
+        // A folder that was already listed is listed again in the background.
+        if let Ok(path) = &result {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while selected(app) != name {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name} never appeared: {:?} {:?}",
+                    labels(app),
+                    app.folder.as_ref().unwrap().selected
+                );
+                app.folder_tick(Duration::ZERO);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        result
+    }
+
+    fn menu(app: &AppState) -> Menu {
+        match &app.modal {
+            Some(Modal::FolderMenu(menu)) => menu.clone(),
+            other => panic!("no context menu: {other:?}"),
+        }
+    }
+
+    fn draft(app: &AppState) -> Option<(Draft, String, Option<String>)> {
+        let edit = app.folder.as_ref()?.edit.as_ref()?;
+        Some((
+            edit.draft.clone(),
+            edit.field.text.clone(),
+            edit.error.clone(),
+        ))
+    }
+
+    /// C1. Right-click opens the menu at the pointer for a row or, below the
+    /// tree, for the root; it is fitted on screen. A press and release on
+    /// different targets, the header, and the document do nothing.
+    /// Shift+F10 opens it below the selected row.
+    #[test]
+    fn context_menu_opens_by_right_click_and_shift_f10() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("b.txt"))
+            .unwrap();
+        let y = row_y(&layout, index);
+        assert!(right_click(&mut app, &layout, 6, y).is_none());
+        let opened = menu(&app);
+        assert_eq!(opened.target, Some((PathBuf::from("b.txt"), Kind::File)));
+        assert_eq!(opened.anchor, (6, y));
+        assert!(
+            opened.enabled(2) && !opened.enabled(3),
+            "Delete waits for stage 04"
+        );
+        assert_eq!(selected(&app), "b.txt");
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let overlay = layout.overlay.unwrap();
+        assert_eq!((overlay.x, overlay.y), (6, y));
+        let item = layout.target_area(Control::FolderMenuItem(0)).unwrap();
+        assert_eq!(buffer[(item.x + 1, item.y)].fg, Color::Green);
+        assert!(
+            buffer[(item.x + 1, item.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        let rename = layout.target_area(Control::FolderMenuItem(2)).unwrap();
+        assert_eq!(buffer[(rename.x + 1, rename.y)].fg, Color::Yellow);
+        let delete = layout.target_area(Control::FolderMenuItem(3)).unwrap();
+        assert!(
+            buffer[(delete.x + 1, delete.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        // Escape closes it with no effect.
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::FolderTree));
+
+        // Empty space below the tree: the root, where Rename is disabled and
+        // the keyboard skips it.
+        let (layout, _) = frame(&mut app, 80, 24);
+        let tree = layout.folder.unwrap().tree;
+        right_click(&mut app, &layout, 3, tree.y + 10);
+        assert_eq!(menu(&app).target, None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
+        // An outside click closes it.
+        press(&mut app, &layout, 60, 10);
+        assert!(app.modal.is_none());
+
+        // Near the bottom-right corner the menu shifts to fit.
+        let (layout, _) = frame(&mut app, 80, 24);
+        right_click(&mut app, &layout, tree.right() - 1, tree.bottom() - 1);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let overlay = layout.overlay.unwrap();
+        assert!(
+            overlay.bottom() <= 24 && overlay.right() <= 80,
+            "{overlay:?}"
+        );
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        // Press and release on different rows, the header, or the document
+        // open nothing, and the document caret does not move.
+        let (layout, _) = frame(&mut app, 80, 24);
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Down(MouseButton::Right),
+            4,
+            row_y(&layout, 3),
+        );
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Right),
+            4,
+            row_y(&layout, 4),
+        );
+        assert!(app.modal.is_none());
+        let header = layout.folder.unwrap().panel.y;
+        assert!(right_click(&mut app, &layout, 2, header).is_none());
+        assert!(app.modal.is_none());
+        app.focus = Some(Control::Content);
+        assert!(right_click(&mut app, &layout, 50, 10).is_none());
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::Content));
+
+        // Shift+F10 in the panel: below the selected row.
+        app.focus = Some(Control::FolderTree);
+        let index = app.folder.as_ref().unwrap().cursor;
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        let opened = menu(&app);
+        assert_eq!(opened.anchor.1, row_y(&layout, index) + 1);
+    }
+
+    /// C2. New File and New Folder create inside a selected folder
+    /// (expanding it), next to a selected file, and in the root from empty
+    /// space, by menu, buttons and commands. A new file opens in a focused
+    /// tab; a new folder is selected and expanded.
+    #[test]
+    fn new_entries_go_where_the_selection_says() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        // Folder selected, +File button: inside it, and it expands.
+        app.folder.as_mut().unwrap().select(1);
+        app.focus = Some(Control::FolderAction(0));
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        settle(&mut app);
+        let (draft_place, ..) = draft(&app).unwrap();
+        assert_eq!(
+            draft_place,
+            Draft::New {
+                folder: "src".into(),
+                kind: Kind::File
+            }
+        );
+        assert_eq!(app.focus, Some(Control::FolderName));
+        assert_eq!(
+            labels(&app)[1..3],
+            ["src", "  "],
+            "the field is the first child"
+        );
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let field = layout.target_area(Control::FolderName).unwrap();
+        assert_eq!(field.y, row_y(&layout, 2));
+        assert_eq!(buffer[(field.x - 2, field.y)].symbol(), "-");
+        type_text(&mut app, &layout, "x.rs");
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        assert_eq!(line(&buffer, field.y, 12).trim_end(), "  - x.rs");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("src/x.rs")));
+        assert!(draft(&app).is_none());
+        assert_eq!(selected(&app), "x.rs");
+        assert_eq!(
+            app.focus,
+            Some(Control::Content),
+            "the new file's tab has focus"
+        );
+
+        // File selected, menu New Folder: next to it; selected and expanded.
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("README.md"))
+            .unwrap();
+        right_click(&mut app, &layout, 4, row_y(&layout, index));
+        let (layout, _) = frame(&mut app, 80, 24);
+        press(
+            &mut app,
+            &layout,
+            layout.target_area(Control::FolderMenuItem(1)).unwrap().x + 1,
+            layout.target_area(Control::FolderMenuItem(1)).unwrap().y,
+        );
+        assert_eq!(
+            draft(&app).unwrap().0,
+            Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::Folder
+            }
+        );
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "notes");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("notes")));
+        assert!(root.path().join("notes").is_dir());
+        assert_eq!(selected(&app), "notes");
+        assert!(
+            app.folder
+                .as_ref()
+                .unwrap()
+                .tree
+                .expanded()
+                .contains(&PathBuf::from("notes"))
+        );
+        assert_eq!(app.focus, Some(Control::FolderTree));
+
+        // Empty space: the root. Command New File from the Actions menu.
+        let (layout, _) = frame(&mut app, 80, 24);
+        let tree = layout.folder.unwrap().tree;
+        right_click(&mut app, &layout, 3, tree.y + 15);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            draft(&app).unwrap().0,
+            Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::File
+            }
+        );
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        app.focus = Some(Control::Content);
+        app.input(Input::Command(Command::NewFolderDirectory), &layout);
+        assert!(matches!(
+            draft(&app).unwrap().0,
+            Draft::New {
+                kind: Kind::Folder,
+                ..
+            }
+        ));
+        assert_eq!(app.focus, Some(Control::FolderName));
+    }
+
+    /// C3, C5. Name rules show under the field and keep it open; Escape, a
+    /// click elsewhere with an invalid name, and focus leaving cancel with
+    /// nothing on disk; a click elsewhere with a valid name commits. A
+    /// hidden name stays shown while Show hidden files is off.
+    #[test]
+    fn names_are_checked_inline_and_cancelled_cleanly() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        app.folder.as_mut().unwrap().set_show_hidden(false);
+        settle(&mut app);
+        let before: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert_eq!(draft(&app).unwrap().2.as_deref(), Some("Enter a name."));
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let field = layout.target_area(Control::FolderName).unwrap();
+        assert_eq!(line(&buffer, field.y + 1, 15).trim(), "Enter a name.");
+        assert_eq!(buffer[(field.x, field.y + 1)].fg, Color::Red);
+        type_text(&mut app, &layout, "a/b");
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert_eq!(
+            draft(&app).unwrap().2.as_deref(),
+            Some("Names cannot contain /.")
+        );
+        // Escape cancels.
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(draft(&app).is_none());
+        assert_eq!(app.focus, Some(Control::FolderTree));
+        // A click elsewhere in the panel with an invalid name cancels.
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "..");
+        let last = app.folder.as_ref().unwrap().tree.rows().len() - 1;
+        assert!(press(&mut app, &layout, 4, row_y(&layout, last)).is_none());
+        assert!(draft(&app).is_none());
+        // A global command such as Quit still runs while naming.
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "quit.txt");
+        assert!(matches!(
+            key(&mut app, &layout, KeyCode::Char('q'), KeyModifiers::CONTROL),
+            Some(Intent::Editor(Action::Guard(crate::editor::After::Quit)))
+        ));
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(draft(&app).is_none());
+        // Focus leaving the panel cancels.
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "kept.txt");
+        app.focus = Some(Control::Content);
+        app.folder_tick(Duration::ZERO);
+        assert!(draft(&app).is_none());
+        let after: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(before, after, "nothing changed on disk");
+        // A click elsewhere with a valid (hidden) name commits it, and the
+        // hidden entry is shown and selected.
+        let file = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("b.txt"))
+            .unwrap();
+        app.folder.as_mut().unwrap().select(file);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, ".hidden");
+        let last = app.folder.as_ref().unwrap().tree.rows().len() - 1;
+        let intent = press(&mut app, &layout, 4, row_y(&layout, last));
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join(".hidden")));
+        assert_eq!(selected(&app), ".hidden");
+        assert!(
+            !labels(&app).contains(&".env".to_string()),
+            "other hidden names stay hidden"
+        );
+        // An error from the file system shows under a still-open field.
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.focus = Some(Control::FolderTree);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        type_text(&mut app, &layout, "b.txt");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(answer(&mut app, intent).is_err());
+        assert!(draft(&app).unwrap().2.is_some());
+        assert_eq!(app.focus, Some(Control::FolderName));
+    }
+
+    /// C3, C4 (panel side). Rename starts with the stem selected, renames
+    /// in place, keeps a renamed folder expanded with its children, and
+    /// leaves an unchanged name alone.
+    #[test]
+    fn rename_edits_in_place_and_follows_the_entry() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("README.md"))
+            .unwrap();
+        press(&mut app, &layout, 4, row_y(&layout, index));
+        let before = LayoutSnapshot::signature(&app);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        // The runtime rebuilds the layout only when the signature changes;
+        // the field's target must appear even though no row changed.
+        assert_ne!(LayoutSnapshot::signature(&app), before);
+        let edit = app.folder.as_ref().unwrap().edit.clone().unwrap();
+        assert_eq!(edit.draft, Draft::Rename("README.md".into()));
+        assert_eq!(edit.field.selection(), 0..6);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let field = layout.target_area(Control::FolderName).unwrap();
+        assert!(
+            buffer[(field.x, field.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        type_text(&mut app, &layout, "NOTES");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("NOTES.md")));
+        assert_eq!(selected(&app), "NOTES.md");
+        assert!(!labels(&app).contains(&"README.md".to_string()));
+
+        // Unchanged: nothing is sent.
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert!(draft(&app).is_none());
+
+        // A folder with its child expanded keeps its state under the new name.
+        let panel = app.folder.as_mut().unwrap();
+        panel.set_expanded(Path::new("src"), true);
+        settle(&mut app);
+        let panel = app.folder.as_mut().unwrap();
+        panel.set_expanded(Path::new("src/lib"), true);
+        settle(&mut app);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("src"))
+            .unwrap();
+        app.folder.as_mut().unwrap().select(index);
+        app.focus = Some(Control::FolderTree);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.folder
+                .as_ref()
+                .unwrap()
+                .edit
+                .as_ref()
+                .unwrap()
+                .field
+                .selection(),
+            0..3,
+            "a folder's whole name is selected"
+        );
+        type_text(&mut app, &layout, "code");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("code")));
+        let shown = labels(&app);
+        assert!(shown.contains(&"code".to_string()), "{shown:?}");
+        assert!(shown.contains(&"    mod.rs".to_string()), "{shown:?}");
+        let expanded = app.folder.as_ref().unwrap().tree.expanded();
+        assert_eq!(expanded, [PathBuf::from("code"), PathBuf::from("code/lib")]);
+        assert_eq!(selected(&app), "code");
+    }
+
+    /// The action row uses role colors; Del stays dim until Delete arrives.
+    #[test]
+    fn action_buttons_use_role_colors() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, buffer) = frame(&mut app, 120, 24);
+        for (index, color) in [(0u8, Color::Green), (1, Color::Green), (2, Color::Yellow)] {
+            let rect = layout.target_area(Control::FolderAction(index)).unwrap();
+            assert_eq!(buffer[(rect.x + 1, rect.y)].fg, color);
+        }
+        let del = layout.target_area(Control::FolderAction(3)).unwrap();
+        assert!(buffer[(del.x + 1, del.y)].modifier.contains(Modifier::DIM));
+        app.focus = Some(Control::FolderAction(3));
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert!(draft(&app).is_none() && app.modal.is_none());
     }
 }

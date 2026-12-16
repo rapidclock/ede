@@ -124,7 +124,7 @@ stage that introduces them.
 | Enter | Panel | Toggle a folder or open a file. |
 | Alt+Left / Alt+Right | Panel | Narrow / widen the panel by two columns. |
 | Shift+F10 | Panel | Open the context menu for the selected row. |
-| F2 / Delete | Panel | Rename / Delete the selected row. |
+| Ctrl+R / Delete | Panel | Rename / Delete the selected row. F2 stays the global Actions key (amended in stage 03). |
 | Escape | Panel | Return focus to the document. |
 
 ### Colors

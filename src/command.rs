@@ -123,6 +123,16 @@ pub(crate) enum Command {
     WidenFolderPanel,
     /// Narrow the side panel by two columns.
     NarrowFolderPanel,
+    /// Open the side panel's context menu for the selected row.
+    FolderContextMenu,
+    /// Create a file next to or inside the selected row, named inline.
+    NewFolderFile,
+    /// Create a folder next to or inside the selected row, named inline.
+    NewFolderDirectory,
+    /// Rename the selected row inline.
+    RenameFolderEntry,
+    /// Delete the selected row (enabled in a later 0.3.0 stage).
+    DeleteFolderEntry,
 }
 /// Exact default chord before contextual routing.
 pub(crate) struct Binding {
@@ -310,6 +320,11 @@ impl Command {
             Self::FolderOptions => "folder_options",
             Self::WidenFolderPanel => "widen_folder_panel",
             Self::NarrowFolderPanel => "narrow_folder_panel",
+            Self::FolderContextMenu => "folder_context_menu",
+            Self::NewFolderFile => "new_folder_file",
+            Self::NewFolderDirectory => "new_folder_directory",
+            Self::RenameFolderEntry => "rename_folder_entry",
+            Self::DeleteFolderEntry => "delete_folder_entry",
         }
     }
 
@@ -416,6 +431,11 @@ impl Command {
             Self::FolderOptions => "Folder Options…",
             Self::WidenFolderPanel => "Widen Folder Panel",
             Self::NarrowFolderPanel => "Narrow Folder Panel",
+            Self::FolderContextMenu => "Folder Context Menu",
+            Self::NewFolderFile => "New File in Folder",
+            Self::NewFolderDirectory => "New Folder in Folder",
+            Self::RenameFolderEntry => "Rename in Folder",
+            Self::DeleteFolderEntry => "Delete in Folder",
         }
     }
     /// Only local, repeatable interactions accept enhanced-key repeat events.

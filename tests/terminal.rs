@@ -2788,6 +2788,43 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
     reopened.assert_restored();
 }
 
+/// Stage 03: Ctrl+R renames in place and Shift+F10 creates a file that opens in a tab.
+#[test]
+fn folder_panel_renames_and_creates_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "renamed body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, End selects README.md, Ctrl+R opens the
+    // field with the stem selected, so typing replaces only `README`.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\x12");
+    process.send(b"NOTES\r");
+    process.expect("- NOTES.md");
+    let deadline = support::deadline();
+    while !folder.join("NOTES.md").exists() {
+        assert!(Instant::now() < deadline, "rename did not reach the disk");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("README.md").exists());
+    // Shift+F10 opens the menu for the selection; Enter picks New File.
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\r");
+    process.send(b"todo.txt\r");
+    process.expect("- todo.txt");
+    // The new file opens in a focused tab.
+    process.expect("todo.txt ×");
+    assert_eq!(std::fs::read(folder.join("todo.txt")).unwrap(), b"");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {

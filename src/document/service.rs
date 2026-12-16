@@ -120,6 +120,16 @@ pub enum Request {
     },
     /// Reclaim unreachable working data; external leases must first be released.
     Compact(DocumentId),
+    /// Follow a rename on disk: a saved path at or inside `from` moves to the
+    /// same place under `to`. Answers with the document's new [`Response::Info`].
+    Retarget {
+        /// Document whose save destination moves.
+        document: DocumentId,
+        /// The renamed entry's old absolute path.
+        from: PathBuf,
+        /// Its new absolute path.
+        to: PathBuf,
+    },
     /// Capture immutable clean named state for background refresh preparation.
     PrepareRefresh(DocumentId),
     #[doc(hidden)]
@@ -166,7 +176,9 @@ impl Request {
             | Self::Apply { document, .. }
             | Self::Undo { document, .. }
             | Self::Redo { document, .. } => Some(*document),
-            Self::Refresh { document, .. } | Self::FinishEdit { document, .. } => Some(*document),
+            Self::Refresh { document, .. }
+            | Self::FinishEdit { document, .. }
+            | Self::Retarget { document, .. } => Some(*document),
         }
     }
     /// Conservative owned payload charge. Staged file contents do not reside in memory.
@@ -1221,6 +1233,10 @@ fn execute(
                 .document;
             match request {
                 Request::Info(_) => Ok(Response::Info(document.info()?)),
+                Request::Retarget { from, to, .. } => {
+                    document.retarget(&from, &to);
+                    Ok(Response::Info(document.info()?))
+                }
                 Request::Snapshot(_) => Ok(Response::Snapshot(document.snapshot()?)),
                 Request::BackgroundSnapshot(_) => {
                     Ok(Response::Snapshot(document.background_snapshot()?))
