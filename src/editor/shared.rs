@@ -4,7 +4,7 @@ use super::*;
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab, TabKind,
+        Binding, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab, TabKind, folder,
         registry::{CatalogView, Change, NewTab, TabAuthority, TabChange, Work},
     },
     profile::{Profile, reap_streams, transact, transact_tab},
@@ -32,6 +32,11 @@ pub(crate) struct SessionRow {
     pub(crate) label: String,
     pub(crate) name: Option<String>,
     pub(crate) default: bool,
+    /// The folder of a folder session.
+    pub(crate) folder: Option<PathBuf>,
+    /// Why the folder cannot be used, as of the last listing. Such a row can
+    /// be renamed or closed but not switched to.
+    pub(crate) folder_error: Option<String>,
 }
 
 /// Live state for one stable row. A dirty buffer keeps the revision it first edited.
@@ -233,16 +238,24 @@ impl Coordinator {
         self.shared.as_ref()?.selected.as_ref().map(session_row)
     }
 
-    pub(super) fn attach_startup(&mut self, explicit: bool) -> Result<(), Error> {
+    /// Attach the window's first session. An explicit launch (files, stdin,
+    /// Follow or URLs) creates a new session; `ede DIR` passes `folder` and
+    /// creates a folder session for it. A plain launch attaches `default`.
+    pub(super) fn attach_startup(
+        &mut self,
+        explicit: bool,
+        folder: Option<PathBuf>,
+    ) -> Result<(), Error> {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let target = if explicit {
-            Some(shared.profile.call(|registry| {
+        let target = if explicit || folder.is_some() {
+            Some(shared.profile.call(move |registry| {
                 let generation = transact(
                     registry,
                     Change::Create {
                         name: String::new(),
+                        folder,
                     },
                 )?;
                 registry.created_at(generation)
@@ -274,7 +287,7 @@ impl Coordinator {
         shared.selected = session;
         let next = (page.len() == crate::recovery::PAGE_ENTRIES)
             .then(|| page.last().expect("full page").cursor());
-        let rows: Arc<_> = page.iter().map(session_row).collect();
+        let rows: Arc<_> = page.iter().map(listed_row).collect();
         shared.sessions_page = Some(after);
         shared.due = Instant::now();
         self.event(Event::Sessions(rows, next));
@@ -287,10 +300,46 @@ impl Coordinator {
         }
     }
 
+    /// Switch this window to a session the user chose in Sessions.
+    ///
+    /// A folder session is usable only while its folder can be listed, so a
+    /// missing folder refuses the switch. Internal attachments, such as
+    /// showing a session that is being closed, skip this check so a session
+    /// whose folder is gone can still be closed.
+    pub(super) fn select_session(&mut self, id: Id) -> Result<(), Error> {
+        let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+        let session = shared
+            .profile
+            .call(move |registry| Ok(registry.snapshot(Some(id), None)?.map(|v| v.session)))?;
+        if let Some(session) = session
+            && let Some(folder) = &session.folder
+        {
+            folder::check_root(&folder.root)
+                .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
+        }
+        self.attach_session(Some(id))
+    }
+
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
+        self.create_and_attach(name, None)
+    }
+
+    /// Open `path` as a new folder session and switch this window to it.
+    ///
+    /// The path is made absolute against the launch directory and checked
+    /// before anything is created. Every call creates a new session, so the
+    /// same folder can be open in several sessions (`src`, `src (2)`, …).
+    pub(super) fn open_folder(&mut self, path: &Path) -> Result<(), Error> {
+        let root = folder::normalize_root(path, &self.launch_directory);
+        folder::check_root(&root)
+            .map_err(|reason| io::Error::other(format!("{}: {reason}", root.display())))?;
+        self.create_and_attach(String::new(), Some(root))
+    }
+
+    fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let id = shared.profile.call(move |registry| {
-            let generation = transact(registry, Change::Create { name })?;
+            let generation = transact(registry, Change::Create { name, folder })?;
             registry.created_at(generation)
         })?;
         self.attach_session(Some(id))
@@ -1408,6 +1457,19 @@ fn session_row(session: &Session) -> SessionRow {
         label: session.label(),
         name: session.name.clone(),
         default: session.ordinal == 0,
+        folder: session.folder.as_ref().map(|folder| folder.root.clone()),
+        folder_error: None,
+    }
+}
+
+/// A Sessions pane row, with its folder checked when the pane lists it.
+fn listed_row(session: &Session) -> SessionRow {
+    SessionRow {
+        folder_error: session
+            .folder
+            .as_ref()
+            .and_then(|folder| folder::check_root(&folder.root).err()),
+        ..session_row(session)
     }
 }
 
@@ -1428,7 +1490,7 @@ mod tests {
     fn window(options: &Options) -> Coordinator {
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local
     }
 
@@ -1476,5 +1538,82 @@ mod tests {
             Some(renamed.to_string_lossy().as_ref()),
             "Close and Quit prompts name the file the tab now saves to"
         );
+    }
+    /// Open Folder creates a new named folder session each time and switches
+    /// to it; a folder that disappears can no longer be switched to, and the
+    /// Sessions listing reports why.
+    #[test]
+    fn open_folder_creates_sessions_and_missing_folders_cannot_be_switched_to() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let mut local = window(&options);
+        let default = local.session_scope().unwrap();
+        local.launch_directory = root.path().into();
+
+        local
+            .action(Action::OpenFolder("project/.".into()))
+            .unwrap();
+        let first = local.session_row().unwrap();
+        assert_eq!(first.label, "project");
+        assert_eq!(first.folder.as_deref(), Some(folder.as_path()));
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let second = local.session_row().unwrap();
+        assert_eq!(second.label, "project (2)");
+        assert_ne!(second.id, first.id);
+
+        let missing = local.action(Action::OpenFolder(root.path().join("absent")));
+        assert!(missing.is_err());
+        assert_eq!(local.session_scope(), Some(second.id));
+
+        local.action(Action::SelectSession(default)).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        let refused = local.action(Action::SelectSession(first.id));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("Folder not found")),
+            "{refused:?}"
+        );
+        assert_eq!(local.session_scope(), Some(default));
+
+        let rows: Vec<_> = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.page(None))
+            .unwrap()
+            .iter()
+            .map(listed_row)
+            .collect();
+        assert_eq!(rows[0].folder_error, None);
+        assert_eq!(rows[1].folder_error.as_deref(), Some("Folder not found"));
+
+        fs::create_dir(&folder).unwrap();
+        local.action(Action::SelectSession(first.id)).unwrap();
+        assert_eq!(local.session_scope(), Some(first.id));
+    }
+
+    /// `ede DIR` starts in a new folder session for that folder.
+    #[test]
+    fn startup_folder_attaches_a_new_folder_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options).unwrap());
+        local
+            .attach_startup(false, Some(root.path().to_path_buf()))
+            .unwrap();
+        let row = local.session_row().unwrap();
+        assert!(!row.default);
+        assert_eq!(row.folder.as_deref(), Some(root.path()));
     }
 }

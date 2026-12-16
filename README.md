@@ -30,6 +30,7 @@ cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
 cargo run --locked -- https://example.com/notes.md
 cargo run --locked -- --safe-config path/to/file.txt
+cargo run --locked -- path/to/project
 ```
 
 Run in a terminal with a usable `TERM`, at least 40 columns by 8 rows. Smaller
@@ -42,6 +43,18 @@ the current session's name; click it to switch, create, rename, or close
 sessions. Long names are shortened there and shown in full in the Sessions
 list. **Back**, Escape, or a click outside closes the Sessions pane. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
 (Ctrl+N).
+
+### Folder sessions
+
+`ede path/to/project` or **Open Folder** in the Open dialog opens a folder in a
+new folder session named after it. Opening the same folder again creates
+another session, `project (2)`, so separate windows can work on one folder
+without affecting each other. A folder argument must be the only path, without
+stdin or `--follow`. Rename a folder session like any other; clearing its name
+restores the folder's name. The Sessions list shows each folder session's
+folder after its name. If the folder is missing or unreadable, the row shows
+why in red and the session can be renamed or closed but not opened until the
+folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -291,6 +304,8 @@ caret on a grapheme boundary. The exact-match highlight shows the replacement
 range.
 
 Open and Follow File start in the active file's parent or the launch directory.
+In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
+in Path, else the highlighted folder, else the folder being browsed.
 Save As and Export Retained Copy start in the launch directory. Arrows, the
 wheel, and clicks select a row and fill the Path field. Enter or double-click a
 directory to browse it. **Up** at the bottom left opens the parent directory,

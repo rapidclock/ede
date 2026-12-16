@@ -17,6 +17,7 @@ use unicase::UniCase;
 
 mod audit;
 mod codec;
+pub(crate) mod folder;
 pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
@@ -28,6 +29,18 @@ pub(crate) struct Session {
     pub(crate) name: Option<String>,
     pub(crate) membership: u64,
     pub(crate) focus: Option<Id>,
+    /// The folder this session was opened for, or `None` for an ordinary session.
+    pub(crate) folder: Option<Folder>,
+}
+
+/// The directory a folder session is bound to.
+///
+/// The root is stored as the user chose it: absolute, with `.` and `..`
+/// resolved lexically, but with symlinks left in place. It is native bytes and
+/// need not be UTF-8. Later stages add panel state to this record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Folder {
+    pub(crate) root: PathBuf,
 }
 
 /// A stable tab identity with membership authority independent of document content.
@@ -247,6 +260,7 @@ fn default_session(id: Id, focus: Option<Id>, generation: u64) -> Session {
         name: None,
         membership: generation,
         focus,
+        folder: None,
     }
 }
 

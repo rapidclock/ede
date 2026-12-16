@@ -223,6 +223,19 @@ impl AppState {
             self.revoke_clipboard_target();
             return Some(Intent::Editor(Action::MoveTabs(request)));
         }
+        // A folder session whose folder is missing can only be renamed or closed.
+        if let Some(Modal::Sessions(d)) = &mut self.modal
+            && let Some(row) = d.rows.iter().find(|r| r.id == id)
+            && let Some(error) = &row.folder_error
+        {
+            d.error = Some(format!(
+                "{}: {error}. Restore the folder or close the session.",
+                row.label
+            ));
+            d.click = None;
+            self.dirty = true;
+            return None;
+        }
         self.modal = None;
         self.close_search();
         self.revoke_clipboard_target();
@@ -365,6 +378,8 @@ mod tests {
             label: name.into(),
             name: (!default).then(|| name.into()),
             default,
+            folder: None,
+            folder_error: None,
         }
     }
 
@@ -493,6 +508,59 @@ mod tests {
         assert!(layout.contains(Control::SessionBack));
     }
 
+    /// F4. A folder session shows its folder after its name. One whose folder
+    /// is missing shows the reason in red, has no Switch, and Enter explains
+    /// instead of switching; Rename and Close stay available.
+    #[test]
+    fn folder_rows_show_their_folder_and_missing_folders_cannot_switch() {
+        use ratatui::style::{Color, Modifier};
+        let mut folder = session_row("src", false);
+        folder.folder = Some("/home/user/src".into());
+        let mut broken = session_row("gone", false);
+        broken.folder = Some("/home/user/gone".into());
+        broken.folder_error = Some("Folder not found".into());
+        let rows = vec![session_row("default", true), folder.clone(), broken.clone()];
+        let mut app = AppState::new();
+        app.screen.session = Some(rows[0].clone());
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.sessions_reply(rows.into(), None);
+        app.focus = Some(Control::SessionList);
+        let (layout, buffer) = render(&mut app, Rect::new(0, 0, 80, 24));
+        let line = |id| {
+            let area = layout.target_area(Control::SessionRow(id)).unwrap();
+            let text: String = (area.x..area.right())
+                .map(|x| buffer[(x, area.y)].symbol())
+                .collect();
+            (area, text)
+        };
+        let (area, text) = line(folder.id);
+        assert!(text.starts_with("  src  /home/user/src"), "{text:?}");
+        assert!(
+            buffer[(area.x + 7, area.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        let (area, text) = line(broken.id);
+        assert!(text.starts_with("  gone  ! Folder not found"), "{text:?}");
+        assert_eq!(buffer[(area.x + 8, area.y)].fg, Color::Red);
+
+        if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+            dialog.highlight = 2;
+        }
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(!layout.contains(Control::SessionSwitch));
+        assert!(layout.contains(Control::SessionRename));
+        assert!(layout.contains(Control::SessionClose));
+        assert!(app.command(Command::Activate, &layout).is_none());
+        let Some(Modal::Sessions(dialog)) = &app.modal else {
+            panic!("the pane stays open");
+        };
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some("gone: Folder not found. Restore the folder or close the session.")
+        );
+    }
+
     /// U3. The destination chooser and the name dialog put Back or Cancel at
     /// the left and the confirming button at the right.
     #[test]
@@ -568,6 +636,8 @@ mod tests {
             label: name.into(),
             name: Some(name.into()),
             default: false,
+            folder: None,
+            folder_error: None,
         };
         let mut app = AppState::new();
         app.screen.session = Some(row("Source"));

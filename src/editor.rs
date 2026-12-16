@@ -299,6 +299,8 @@ pub(crate) enum Action {
     CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
+    /// Open a folder as a new folder session and switch to it.
+    OpenFolder(PathBuf),
     RenameSession(crate::recovery::Id, Option<String>, String),
     OpenRetained {
         generation: u64,
@@ -1116,6 +1118,7 @@ impl Coordinator {
         self.launch_directory = launch_directory.clone();
         if let Err(error) = self.attach_startup(
             startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
+            startup.folder.clone(),
         ) {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
@@ -1908,8 +1911,9 @@ impl Coordinator {
             }
             Action::ListSessions(after) => self.list_sessions(after)?,
             Action::DismissSessions => self.dismiss_sessions(),
-            Action::SelectSession(id) => self.attach_session(Some(id))?,
+            Action::SelectSession(id) => self.select_session(id)?,
             Action::NewSession(name) => self.create_session(name)?,
+            Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::OpenRetained {
                 generation,
@@ -2937,7 +2941,7 @@ mod tests {
             ..Default::default()
         });
         local.shared = Some(shared::Shared::new(options).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         let wait = |local: &mut Coordinator, until: fn(&Coordinator) -> bool| {
             let deadline = crate::test_support::deadline();
             while !until(local) {
@@ -3017,7 +3021,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(shared::Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local.action(Action::New).unwrap();
         let tab = local.tab.screen.tab.unwrap();
         local.action(Action::Guard(After::Close(tab))).unwrap();
@@ -3105,7 +3109,7 @@ mod tests {
                 ..Default::default()
             });
             worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
-            worker.attach_startup(false).unwrap();
+            worker.attach_startup(false, None).unwrap();
             let original = directory.path().join("original.txt");
             if close_clean_tab {
                 std::fs::write(&original, b"kept").unwrap();
@@ -3188,6 +3192,7 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
+                    folder: None,
                     urls: Vec::new(),
                     paths: vec![path.clone()],
                     source: None,

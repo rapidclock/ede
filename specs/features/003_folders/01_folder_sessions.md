@@ -110,6 +110,66 @@ the path they chose. Store native bytes; do not require UTF-8.
 - **Live (pending until stage 06 or earlier).** Picker button placement and
   focus at 40×8 and a normal size, in macOS Terminal and Ubuntu Ptyxis.
 
+## Implementation notes and amendments
+
+- **Catalog record.** Instead of a separate folder record, a folder session is
+  a session record of kind 4: a layout byte (`1`), the ordinary session fields,
+  then the root path as native bytes. Ordinary sessions keep kind 1, so a
+  profile without folder sessions is unchanged for `0.2.x`. A dangling folder
+  record cannot exist. A relative root, a folder `default` session or an
+  unknown layout byte is an invalid catalog. Stage 02 adds panel fields by
+  bumping the layout byte.
+- **Names.** The folder-derived name is stored as the session's custom name,
+  so the existing case-insensitive uniqueness rule and catalog audit cover
+  it. A blank rename recomputes the derived name. `/` is a valid name.
+- **Startup with a missing root.** A plain launch always attaches `default`
+  and `ede DIR` always creates a new session, so no launch attaches an
+  existing folder session. That section needs no behavior.
+- **Switch.** As for other unavailable actions in the Sessions pane, Switch
+  keeps its slot but is not drawn for a broken row. Enter or double-click
+  shows `NAME: REASON. Restore the folder or close the session.` in the pane's
+  notice row. The folder check runs only for a user's switch
+  (`select_session`); internal attachments, such as showing a session while
+  it closes, skip it, so a broken session can be closed with any scratch
+  choice.
+- **Open Folder.** The button shortens to `[Folder]` and then `[Dir]` rather
+  than wrap the button row (40×8 with paging uses `[Dir]`). The picker worker
+  checks the target and reports `NAME is not a folder` in the message row.
+- **CLI.** The usage errors are: `open one folder at a time`,
+  `a folder cannot be opened together with files`, and
+  `a folder cannot be opened with piped input or --follow` (with `--follow`,
+  the existing `--follow requires terminal stdin` message comes first).
+
 ## Validation record
 
-Pending. The stage is a design draft.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage1.dev.1`; the
+finalized build reports `ede 0.3.0-stage1`.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| F1 | `app::dialogs::tests::open_folder_targets_and_reply`, `picker::tests::folder_operation_accepts_only_folders`, picker layout tests in `ui::tests` (80×24, 40×9, 40×8 with paging, focus order Open → Open Folder) | Pass |
+| F2 | `recovery::catalog::folder::tests::*`, `recovery::catalog::tests::folder_sessions_take_unique_folder_names_and_persist`, `folder_session_renames_keep_the_folder_and_blank_restores_its_name`, `concurrent_folder_opens_get_distinct_names` | Pass |
+| F3 | `tests/cli.rs::folder_arguments_must_stand_alone` (exit 2, stdin unread, profile untouched); `tests/terminal.rs::folder_argument_opens_a_named_folder_session_that_survives_relaunch` | Pass |
+| F4 | `editor::shared::tests::open_folder_creates_sessions_and_missing_folders_cannot_be_switched_to`, `editor::shared::closing::tests::a_folder_session_with_a_missing_folder_can_be_closed`, `app::sessions::tests::folder_rows_show_their_folder_and_missing_folders_cannot_switch`, the terminal test above | Pass |
+| F5 | `codec::tests::folder_sessions_round_trip_and_ordinary_sessions_keep_kind_1`, `invalid_folder_sessions_are_rejected` | Pass |
+| Mutation | Making `unique_name` ignore taken names fails `concurrent_folder_opens_get_distinct_names` (the catalog audit rejects the duplicate) | Fails as intended |
+| Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
+
+Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): Open Folder
+button placement and focus at 40×8 and a normal size, the Sessions folder
+column and red error row, and `ede DIR` from a real shell. Planned for
+[stage 07](07_integrated_live_acceptance.md) unless run earlier.
+
+### Handoff to stage 02
+
+- Folder state lives in `recovery::catalog::Folder` on `Session.folder`, encoded
+  in `catalog/codec.rs` as session record kind 4 with `FOLDER_LAYOUT`. Add the
+  panel fields there and bump the layout byte; keep decoding layout `1`.
+- Root normalization, naming and the root check are in
+  `src/recovery/catalog/folder.rs`. `SessionRow.folder` carries the root to
+  the app; `Coordinator::select_session` is the user-switch entry point.
+- The picker's `Operation::Folder` / `Outcome::Folder` and
+  `Action::OpenFolder` are the open path; the CLI path is
+  `lib.rs::startup_folder` → `Startup.folder` → `attach_startup`.
+- Known flaky test outside this feature: issue #38
+  (`clipboard_settings_validate_save_and_reload`).

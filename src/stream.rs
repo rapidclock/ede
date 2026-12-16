@@ -49,6 +49,9 @@ pub(crate) struct Startup {
     /// `http(s)://` arguments; the App opens them once settings have loaded.
     pub urls: Vec<String>,
     pub source: Option<Source>,
+    /// `ede DIR`: open this folder as a new folder session. It excludes paths,
+    /// URLs and a source, which the command line rejects alongside it.
+    pub folder: Option<PathBuf>,
 }
 
 /// An observation that can supersede earlier progress without losing terminal status.

@@ -409,7 +409,14 @@ mod tests {
     }
 
     fn create(registry: &mut Registry, name: &str) -> Session {
-        let generation = transact(registry, Change::Create { name: name.into() }).unwrap();
+        let generation = transact(
+            registry,
+            Change::Create {
+                name: name.into(),
+                folder: None,
+            },
+        )
+        .unwrap();
         let id = registry.created_at(generation).unwrap();
         tabs::require_session(&registry.path(), id).unwrap()
     }

@@ -938,7 +938,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(explicit).unwrap();
+        local.attach_startup(explicit, None).unwrap();
         (local, inbox)
     }
 
@@ -1121,6 +1121,52 @@ pub(in crate::editor) mod tests {
         local.close_command(CloseCommand::Choose(again.plan, CloseChoice::DiscardAll));
         assert!(closed(&mut local, &inbox).is_ok());
         assert_eq!(fs::read(&path).unwrap(), b"one\r\n", "saved file survives");
+    }
+
+    /// F4. A folder session whose folder is gone can still be closed, including
+    /// Save Individually, which shows the session to offer Save As.
+    #[test]
+    fn a_folder_session_with_a_missing_folder_can_be_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        local.attach_session(None).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert!(local.action(Action::SelectSession(target)).is_err());
+
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!(summary.scratches, 1);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(local.session_scope(), Some(target));
+        let path = root.path().join("kept.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), false) if id == tab)
+                .then_some(())
+        });
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        assert!(sessions(&local).iter().all(|session| session.id != target));
     }
 
     /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
@@ -2500,7 +2546,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         let target = local.session_scope().unwrap();
         local.action(Action::New).unwrap();
         local.action(Action::Insert("base".into())).unwrap();
@@ -2656,7 +2702,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         let target = local.session_scope().unwrap();
         local.action(Action::New).unwrap();
         local.action(Action::Insert("base".into())).unwrap();

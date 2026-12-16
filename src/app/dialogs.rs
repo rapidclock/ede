@@ -363,6 +363,12 @@ impl AppState {
                 return None;
             }
             Ok(picker::Outcome::File(path)) => path,
+            Ok(picker::Outcome::Folder(path)) => {
+                self.modal = None;
+                self.field_paste = None;
+                self.field_submit = None;
+                return self.tab_change(Action::OpenFolder(path));
+            }
             Err(error) => {
                 self.field_message(&error);
                 return None;
@@ -582,6 +588,11 @@ impl AppState {
                             return None;
                         }
                         return self.inspect_picker(picker::Inspect::Submit);
+                    }
+                    Control::PickerOpenFolder => {
+                        let operation = picker::Operation::Folder(dialog.folder_target());
+                        self.revoke_picker_paste();
+                        return self.request_picker(operation);
                     }
                     Control::PickerUp => {
                         let operation = picker::Operation::Parent(dialog.directory.clone());
@@ -1263,6 +1274,47 @@ mod tests {
         app.event(Event::Failure("open failed".into()));
         app.command(Command::Cancel, &layout);
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// F1. Open Folder targets a typed path, else the highlighted folder, else
+    /// the browsed folder, and a checked reply opens a folder session.
+    #[test]
+    fn open_folder_targets_and_reply() {
+        let mut app = AppState::new();
+        app.open_picker(picker::Mode::Open, None, None);
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        let mut page = picker::Page::files("/tmp/project".into(), &["a.txt"]);
+        page.entries.insert(0, picker::Entry::folder("src"));
+        dialog.accept(page, true);
+        assert_eq!(dialog.folder_target(), PathBuf::from("/tmp/project/src"));
+        dialog.highlight = 1;
+        dialog.mirror_row();
+        assert_eq!(dialog.folder_target(), PathBuf::from("/tmp/project"));
+        app.picker_edit(picker::FieldEdit::Text("/var/data".into()));
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert_eq!(dialog.folder_target(), PathBuf::from("/var/data"));
+
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.focus = Some(Control::PickerOpenFolder);
+        let Some(Intent::Picker(request)) = app.command(Command::Activate, &layout) else {
+            panic!("Open Folder asks the picker to check the folder");
+        };
+        assert!(
+            matches!(&request.operation, picker::Operation::Folder(path) if path == std::path::Path::new("/var/data"))
+        );
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::Folder("/var/data".into())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::OpenFolder(path))) if path == std::path::Path::new("/var/data")
+        ));
+        assert!(app.modal.is_none());
     }
 
     /// Each intent that changes the selected target invalidates older in-flight replies.

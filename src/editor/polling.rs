@@ -1315,7 +1315,7 @@ mod tests {
     fn shared_window(options: &crate::recovery::Options) -> Coordinator {
         let mut local = super::super::tests::coordinator(OpenOptions::default());
         local.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local.apply_remote_settings(RemoteSettings {
             policy: policy(),
             poll: true,

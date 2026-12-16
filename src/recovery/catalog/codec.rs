@@ -1,8 +1,8 @@
 //! Bounded framing for the session catalog. All fields use little-endian encoding.
 
 use super::{
-    Binding, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails, RemoteRow, SavedView,
-    Session, StreamSource, Tab, TabKind,
+    Binding, Folder, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails, RemoteRow,
+    SavedView, Session, StreamSource, Tab, TabKind,
 };
 use crate::document::{Format, Newline};
 use crate::recovery::{Id, View, invalid, private_open};
@@ -10,12 +10,14 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"EDECAT02";
 const HEADER_BYTES: u64 = 24;
 const MAX_RECORD_BYTES: usize = 64 << 10;
+/// Layout of a folder session record (kind 4); bump when fields are added.
+const FOLDER_LAYOUT: u8 = 1;
 
 /// A reader retains the open catalog inode and allocates at most one record payload.
 pub(super) struct Reader {
@@ -89,13 +91,22 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
     let mut bytes = Encoder(Vec::new());
     match record {
         Record::Session(session) => {
-            bytes.byte(1);
+            // Ordinary sessions keep kind 1 so 0.2.x can still read a profile
+            // without folder sessions. Kind 4 (introduced in 0.3.0) adds a
+            // layout version and the folder fields after the common ones.
+            bytes.byte(if session.folder.is_some() { 4 } else { 1 });
+            if session.folder.is_some() {
+                bytes.byte(FOLDER_LAYOUT);
+            }
             bytes.id(session.id);
             bytes.word(session.ordinal);
             bytes.word(session.created);
             bytes.optional(session.name, |bytes, name| bytes.string(name))?;
             bytes.word(session.membership);
             bytes.id(session.focus.unwrap_or_default());
+            if let Some(folder) = session.folder {
+                bytes.bytes(folder.root.as_os_str().as_bytes())?;
+            }
         }
         Record::Tab(tab) => {
             bytes.byte(2);
@@ -187,14 +198,28 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
 
 fn decode(mut data: &[u8]) -> io::Result<Record> {
     let record = match data.byte()? {
-        1 => Record::Session(Session {
-            id: data.id()?,
-            ordinal: data.word()?,
-            created: data.word()?,
-            name: data.optional(Decoder::string)?,
-            membership: data.word()?,
-            focus: data.optional_id()?,
-        }),
+        kind @ (1 | 4) => {
+            if kind == 4 && data.byte()? != FOLDER_LAYOUT {
+                return Err(invalid("Unknown folder session layout"));
+            }
+            let mut session = Session {
+                id: data.id()?,
+                ordinal: data.word()?,
+                created: data.word()?,
+                name: data.optional(Decoder::string)?,
+                membership: data.word()?,
+                focus: data.optional_id()?,
+                folder: None,
+            };
+            if kind == 4 {
+                let root = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
+                if !root.is_absolute() || session.ordinal == 0 {
+                    return Err(invalid("Invalid folder session"));
+                }
+                session.folder = Some(Folder { root });
+            }
+            Record::Session(session)
+        }
         2 => {
             let id = data.id()?;
             let session = data.id()?;
@@ -538,5 +563,56 @@ mod tests {
         let (bytes, decoded) = round_trip(legacy.clone());
         assert_eq!(bytes[4 + 1 + 16 + 16 + 8 + 8], 3, "0.2.4 layout");
         assert_eq!(decoded, legacy);
+    }
+    fn session(folder: Option<Folder>) -> Session {
+        Session {
+            id: Id(1),
+            ordinal: 2,
+            created: 3,
+            name: Some("src (2)".into()),
+            membership: 4,
+            focus: Some(Id(5)),
+            folder,
+        }
+    }
+
+    fn encode(session: Session) -> Vec<u8> {
+        let mut output = Vec::new();
+        write_record(&mut output, Record::Session(session)).unwrap();
+        output
+    }
+
+    /// Ordinary sessions keep the 0.2.x layout. Folder sessions use record
+    /// kind 4 with a layout byte and keep a non-UTF-8 root byte for byte.
+    #[test]
+    fn folder_sessions_round_trip_and_ordinary_sessions_keep_kind_1() {
+        let plain = session(None);
+        let bytes = encode(plain.clone());
+        assert_eq!(bytes[4], 1);
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(plain));
+
+        let root = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/caf\xe9".to_vec()));
+        let folder = session(Some(Folder { root }));
+        let bytes = encode(folder.clone());
+        assert_eq!(bytes[4..6], [4, FOLDER_LAYOUT]);
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(folder));
+    }
+
+    #[test]
+    fn invalid_folder_sessions_are_rejected() {
+        let relative = encode(session(Some(Folder {
+            root: "relative".into(),
+        })));
+        assert!(decode(&relative[4..]).is_err());
+        let mut default = session(Some(Folder {
+            root: "/tmp".into(),
+        }));
+        default.ordinal = 0;
+        assert!(decode(&encode(default)[4..]).is_err());
+        let mut future = encode(session(Some(Folder {
+            root: "/tmp".into(),
+        })));
+        future[5] = FOLDER_LAYOUT + 1;
+        assert!(decode(&future[4..]).is_err());
     }
 }

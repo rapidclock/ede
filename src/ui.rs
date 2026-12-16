@@ -154,6 +154,8 @@ pub(crate) enum Control {
     PickerRow(usize),
     PickerUp,
     PickerOpen,
+    /// Open mode's Open Folder: open a folder as a new folder session.
+    PickerOpenFolder,
     PickerPrevious,
     PickerNext,
     HelpQuit,
@@ -308,6 +310,7 @@ impl Control {
             Self::TabListDetails => "Details",
             Self::PickerUp => "Up",
             Self::PickerOpen => "Open",
+            Self::PickerOpenFolder => PICKER_OPEN_FOLDER,
             Self::PickerPrevious => "Prev",
             Self::PickerNext => "Next",
             Self::Menu => "Menu",
@@ -959,7 +962,10 @@ impl LayoutSnapshot {
                         vec![
                             (Control::SessionNew, true),
                             (Control::SessionRename, regular),
-                            (Control::SessionSwitch, !dialog.rows.is_empty()),
+                            (
+                                Control::SessionSwitch,
+                                highlighted.is_some_and(|row| row.folder_error.is_none()),
+                            ),
                             (Control::SessionClose, regular),
                         ],
                     )
@@ -1226,8 +1232,24 @@ impl LayoutSnapshot {
                     group.push((Control::PickerNext, 3));
                 }
                 group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
+                if dialog.mode == picker::Mode::Open {
+                    group.push(button(Control::PickerOpenFolder));
+                }
                 group.push(button(Control::PathCancel));
                 let up = dialog.parent().map(|_| button(Control::PickerUp));
+                // Shorten Open Folder (`[Folder]`, then `[Dir]`) rather than wrap the row.
+                if let Some(index) = group
+                    .iter()
+                    .position(|(control, _)| *control == Control::PickerOpenFolder)
+                {
+                    for label in PICKER_OPEN_FOLDER_LABELS {
+                        group[index].1 = label.width() as u16 + 2;
+                        let span = up.iter().chain(&group).map(|(_, w)| w + 1).sum::<u16>();
+                        if span <= width + 1 {
+                            break;
+                        }
+                    }
+                }
                 let (buttons, _) = dialog_buttons(Rect::new(x, overlay.y, width, 1), y, up, &group);
                 for (control, area) in buttons {
                     result.add(control, area);
@@ -2038,6 +2060,39 @@ fn compact_width(control: Control, width: u16) -> u16 {
 }
 
 /// Button width for a label: the text plus its two bracket cells.
+/// After a folder session's name, show its folder dimmed, or in red with a
+/// `!` the reason it cannot be used. Clipped with `…` to the row.
+fn render_session_folder(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    label_width: u16,
+    row: &crate::editor::shared::SessionRow,
+) {
+    let Some(folder) = &row.folder else {
+        return;
+    };
+    let start = label_width.saturating_add(2);
+    let Some(cells) = area.width.checked_sub(start).filter(|&cells| cells > 0) else {
+        return;
+    };
+    let (text, style) = match &row.folder_error {
+        Some(error) => (
+            format!("! {}", safe(error)),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        None => (
+            safe(&folder.to_string_lossy()),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    };
+    let text = fit_cells(&text, cells);
+    buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
+}
+
+/// Open mode's folder button label, then its compact forms for narrow dialogs.
+const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
+const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
+
 fn button(control: Control) -> (Control, u16) {
     (control, control.label().width() as u16 + 2)
 }
@@ -2875,6 +2930,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         index == dialog.highlight,
                     )
                 }),
+            (Control::PickerOpenFolder, Some(Modal::Open(_))) => {
+                let cells = layout
+                    .target_area(Control::PickerOpenFolder)
+                    .map_or(0, |area| area.width);
+                let label = PICKER_OPEN_FOLDER_LABELS
+                    .into_iter()
+                    .find(|label| label.width() as u16 + 2 <= cells)
+                    .unwrap_or(PICKER_OPEN_FOLDER_LABELS[2]);
+                let focused = app.focus == Some(Control::PickerOpenFolder);
+                let text = if focused {
+                    format!(">{label}<")
+                } else {
+                    format!("[{label}]")
+                };
+                Some((text, focused))
+            }
             (Control::PickerOpen, Some(Modal::Open(dialog))) => {
                 let label = dialog.mode.label();
                 let focused = app.focus == Some(Control::PickerOpen);
@@ -2973,7 +3044,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 Style::default()
             };
+            let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
+            if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
+                (target.control, &app.modal)
+                && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
+            {
+                render_session_folder(frame.buffer_mut(), target.area, label_width, row);
+            }
             // The Tabs bar spans the whole row, checkbox and gap included.
             if let (true, Control::TabListRow(id)) = (focused, target.control)
                 && let Some(mark) = layout.target_area(Control::TabMark(id))
@@ -3985,6 +4063,8 @@ mod tests {
             label: label.into(),
             name: Some(label.into()),
             default: false,
+            folder: None,
+            folder_error: None,
         }
     }
 
@@ -5212,7 +5292,14 @@ mod tests {
         assert!(!path.contains("[Tab]"), "{path:?}");
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
         assert!(buttons.starts_with("[Up] "), "{buttons:?}");
-        assert!(buttons.ends_with(" [Open] [Cancel]"), "{buttons:?}");
+        assert!(
+            buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            "{buttons:?}"
+        );
+        assert_eq!(
+            layout.next(Some(Control::PickerOpen), false),
+            Some(Control::PickerOpenFolder)
+        );
         assert_eq!(
             layout.target_area(Control::PathCancel).unwrap().right(),
             overlay.right() - 1
@@ -5358,7 +5445,10 @@ mod tests {
             "{rule:?}"
         );
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
-        assert!(buttons.starts_with("[Up] ") && buttons.ends_with(" [Open] [Cancel]"));
+        assert!(
+            buttons.starts_with("[Up] ") && buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            "{buttons:?}"
+        );
     }
 
     /// A6. Paging links sit on the rule and take focus before the Path field.
@@ -5396,7 +5486,7 @@ mod tests {
     /// to compact buttons beside Open and Cancel.
     #[test]
     fn picker_minimum_size_keeps_a_list_row_and_compact_paging() {
-        for (mode, label) in [(Mode::Open, "[Open]"), (Mode::Follow, "[Follow]")] {
+        for (mode, label) in [(Mode::Open, "[Open] [Dir]"), (Mode::Follow, "[Follow]")] {
             let mut app = picker_app(mode, true, true);
             let (layout, buffer) = draw(&mut app, COMPACT);
             let overlay = layout.overlay.unwrap();

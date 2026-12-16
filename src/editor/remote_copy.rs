@@ -259,7 +259,7 @@ mod tests {
         let (events, inbox) = std::sync::mpsc::sync_channel(256);
         owner.events = events;
         owner.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
-        owner.attach_startup(false).unwrap();
+        owner.attach_startup(false, None).unwrap();
         owner.apply_remote_settings(RemoteSettings {
             policy: policy(),
             poll: false,
