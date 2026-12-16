@@ -149,6 +149,10 @@ new entry is still selected and shown until the folder is collapsed.
   `renamex_np(RENAME_EXCL)` on macOS; on `EINVAL`, `ENOSYS` or `ENOTSUP` a
   file falls back to hard link plus unlink, and a folder is refused. A
   case-only rename is allowed when the existing name is the same inode.
+- **Keys while naming.** Field keys edit the name; Copy, Cut and Paste act
+  on the field; any other command (Quit, Ctrl+E, Tab) leaves the field
+  and runs as usual. macOS CI caught Ctrl+Q being swallowed while a New
+  File name was still waiting for its answer.
 - **Hidden entries.** A new dot-entry stays shown while hidden files are off
   until its parent is collapsed.
 - **Limitation.** A folder session whose root lies inside a renamed folder

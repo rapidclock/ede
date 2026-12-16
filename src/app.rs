@@ -1880,8 +1880,10 @@ impl AppState {
     }
 
     fn key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) -> Option<Intent> {
-        if self.folder_naming() {
-            return self.folder_name_key(key);
+        if self.folder_naming()
+            && let Some(intent) = self.folder_name_key(key)
+        {
+            return intent;
         }
         let context = self.key_context();
         let map = &self.settings.applied.map;

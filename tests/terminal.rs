@@ -2817,7 +2817,8 @@ fn folder_panel_renames_and_creates_entries() {
     process.send(b"\r");
     process.send(b"todo.txt\r");
     process.expect("- todo.txt");
-    process.expect("todo.txt");
+    // The new file opens in a focused tab.
+    process.expect("todo.txt ×");
     assert_eq!(std::fs::read(folder.join("todo.txt")).unwrap(), b"");
     process.send(b"\x11");
     assert!(process.wait().success());

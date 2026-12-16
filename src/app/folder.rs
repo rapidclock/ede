@@ -907,12 +907,40 @@ impl AppState {
 
     /// Keys while the name field has focus. Editing keys use the Open
     /// picker's path field bindings; Enter commits and Escape cancels.
-    pub(super) fn folder_name_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Intent> {
+    ///
+    /// Returns `None` when the key is not the field's: the caller dispatches
+    /// it as usual, so global commands such as Quit still work while naming.
+    pub(super) fn folder_name_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<Option<Intent>> {
         use crate::picker::FieldEdit as Edit;
         let command = self.settings.applied.map.picker_field_command(key);
         let edit = match command {
-            Some(Command::Activate | Command::Newline) => return self.folder_commit(),
+            Some(Command::Activate | Command::Newline) => return Some(self.folder_commit()),
             Some(Command::Cancel) => {
+                if self
+                    .folder
+                    .as_ref()
+                    .and_then(|panel| panel.edit.as_ref())
+                    .is_some_and(|edit| edit.request.is_none())
+                {
+                    self.folder_cancel_edit();
+                }
+                return Some(None);
+            }
+            Some(Command::Move(Movement::Left, _)) => Edit::Left,
+            Some(Command::Move(Movement::Right, _)) => Edit::Right,
+            Some(Command::Move(Movement::Home | Movement::Start, _)) => Edit::Home,
+            Some(Command::Move(Movement::End | Movement::Finish, _)) => Edit::End,
+            Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
+            Some(Command::Delete) => Edit::Delete,
+            Some(Command::SelectAll) => Edit::SelectAll,
+            // The clipboard acts on the field where it is focused.
+            Some(Command::Copy | Command::Cut | Command::Paste) => return None,
+            Some(_) => {
+                // Any other command leaves the field, as focus leaving the
+                // panel does; a name already sent keeps waiting for its answer.
                 if self
                     .folder
                     .as_ref()
@@ -923,18 +951,10 @@ impl AppState {
                 }
                 return None;
             }
-            Some(Command::Move(Movement::Left, _)) => Edit::Left,
-            Some(Command::Move(Movement::Right, _)) => Edit::Right,
-            Some(Command::Move(Movement::Home | Movement::Start, _)) => Edit::Home,
-            Some(Command::Move(Movement::End | Movement::Finish, _)) => Edit::End,
-            Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
-            Some(Command::Delete) => Edit::Delete,
-            Some(Command::SelectAll) => Edit::SelectAll,
-            Some(_) => return None,
             None => Edit::Text(crate::input::text(key)?.to_string()),
         };
         self.folder_name_edit(edit);
-        None
+        Some(None)
     }
 
     /// Apply one edit to the name field, unless its request is outstanding.
@@ -2497,6 +2517,16 @@ mod tests {
         type_text(&mut app, &layout, "..");
         let last = app.folder.as_ref().unwrap().tree.rows().len() - 1;
         assert!(press(&mut app, &layout, 4, row_y(&layout, last)).is_none());
+        assert!(draft(&app).is_none());
+        // A global command such as Quit still runs while naming.
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "quit.txt");
+        assert!(matches!(
+            key(&mut app, &layout, KeyCode::Char('q'), KeyModifiers::CONTROL),
+            Some(Intent::Editor(Action::Guard(crate::editor::After::Quit)))
+        ));
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
         assert!(draft(&app).is_none());
         // Focus leaving the panel cancels.
         app.input(Input::Command(Command::NewFolderFile), &layout);
