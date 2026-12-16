@@ -113,6 +113,15 @@ echo "# then: ede $P"
   `src/recovery/catalog/registry/retarget.rs`), and `RetargetPaths` rebases
   rows under each one. Renaming a symlink still moves only tabs opened through
   the link itself.
+- **Changes outside the folder** (review finding; human decision
+  2026-12-16: allow, but warn). New, Rename and Delete still act on entries
+  reached through a followed link to a folder outside the opened folder.
+  When the entry's real location (its folder resolved, plus its name) is
+  outside the resolved root, Delete's confirmation adds `It is outside
+  ROOT, at REAL`, and New and Rename show the warning `Creating outside
+  ROOT: REAL` or `Renaming outside ROOT: REAL` in the status line. A link
+  that sits inside the folder, and entries inside it, get no warning
+  (`changes_outside_the_folder_name_the_real_path`).
 
 ## Validation record
 
@@ -143,6 +152,13 @@ belongs to one dialog and restarts at the top for the next, and Home goes
 to the top (`dialog_text_scroll_resets_for_the_next_dialog`; removing the
 reset fails it).
 
+A full-suite run on Linux failed once in the existing PTY test
+`mouse_tabs_overflow_and_stale_release`: the click on **[Tabs]** focused the
+button but the pane did not open. Its screen shows `tab-4` joining the strip
+after the press, so the release landed on a changed layout and was ignored as
+stale, which is the intended behavior. The test now repeats the click until
+the pane opens (`click_label_until`); the terminal suite then passed twice.
+
 ### Independent review — 2026-12-16
 
 Review under `REVIEW.md` of `e095149..384a6bb` plus the stage 07 change. It
@@ -154,7 +170,8 @@ found two issues:
   `Renamed::prefix` match only the literal path fails both tests; ignoring the
   spellings found in the catalog fails the first.
 - New, Rename and Delete act on files outside the opened folder when they are
-  reached through a followed link. Awaiting the human's decision.
+  reached through a followed link. The human chose to allow it with a
+  warning; see Decisions.
 
 ### Live acceptance
 

@@ -2438,6 +2438,32 @@ impl PtyChild {
         self.send(click.repeat(count).as_bytes());
     }
 
+    /// Click `label` until the screen shows `text`.
+    ///
+    /// Use this while background loads can still reflow the row under the
+    /// pointer: a release that lands after the layout changed is ignored as
+    /// stale, as it should be, so the click is repeated on the new layout.
+    #[track_caller]
+    fn click_label_until(&mut self, label: &str, text: &str) {
+        let deadline = support::deadline();
+        loop {
+            self.click_label(label, 1);
+            let retry = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < retry {
+                self.drain();
+                if self.parser.screen().contents().contains(text) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {text:?} after clicking {label:?}: {}",
+                self.parser.screen().contents()
+            );
+        }
+    }
+
     /// Send actual bytes a conventional terminal would transmit.
     fn send(&mut self, bytes: &[u8]) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -5022,8 +5048,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.send(b"\x1b[<0;14;1M\x1b[19~"); // Press the next tab, then switch via F8.
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
-    process.click_label("[Tabs]", 1);
-    process.expect("Tabs — Enter to switch");
+    // Later tabs may still be loading and reflow the strip under the click.
+    process.click_label_until("[Tabs]", "Tabs — Enter to switch");
     process.expect("tab-6");
     // Pending startup loads can still change the layout between a press and release.
     process.expect_absent("…");

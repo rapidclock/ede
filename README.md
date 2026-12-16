@@ -104,7 +104,10 @@ chain or an unreadable target shows a red `-` and the reason in the status line
 when selected. A linked folder expands one level at a time like any other, and
 may lead outside the opened folder; one that leads back to the opened folder or
 a folder above it is marked `loop` and does not expand. Opening a file through
-a link keeps the link's path, and Tab Details also shows the resolved path.
+a link keeps the link's path, and Tab Details also shows the resolved path. New
+File, New Folder, Rename and Delete work inside a linked folder outside the
+opened folder too; they warn with the real path, and Delete's confirmation
+names it.
 
 The tree follows changes made outside ede: folders on screen (or shown within
 the last minute) are checked every two seconds and listed again when they

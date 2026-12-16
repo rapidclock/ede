@@ -33,6 +33,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where `entry` really is when a followed link puts it outside `root`:
+/// its folder with links resolved, joined with its name. `None` inside the
+/// root, or when it cannot be resolved. A link itself is not followed.
+pub(crate) fn outside_root(entry: &Path, root: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(entry.parent()?)
+        .ok()?
+        .join(entry.file_name()?);
+    let root = std::fs::canonicalize(root).ok()?;
+    (!real.starts_with(&root)).then_some(real)
+}
+
+/// The warning for New or Rename acting on `real`, outside the folder.
+fn outside_warning(verb: &str, root: &Path, real: &Path) -> StatusMessage {
+    StatusMessage::new(
+        Severity::Warning,
+        &format!(
+            "{verb} outside {}: {}",
+            folder::base_name(root),
+            real.display()
+        ),
+    )
+}
+
 pub(crate) mod delete;
 pub(crate) mod name;
 pub(crate) mod tree;
@@ -918,6 +941,9 @@ impl AppState {
             None => PathBuf::new(),
         };
         panel.set_collapsed(false);
+        // A placeholder name: the check is on where the folder really is.
+        let outside = outside_root(&panel.root.join(&folder).join("new"), &panel.root)
+            .and_then(|real| Some(outside_warning("Creating", &panel.root, real.parent()?)));
         let kind = if directory { Kind::Folder } else { Kind::File };
         panel.edit = Some(Edit {
             draft: Draft::New { folder, kind },
@@ -928,6 +954,9 @@ impl AppState {
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
         self.dirty = true;
+        if let Some(warning) = outside {
+            self.notify(warning);
+        }
     }
 
     /// Start Rename for `target` (the menu's), or for the selected row.
@@ -956,6 +985,8 @@ impl AppState {
             .to_string_lossy()
             .into_owned();
         let selected = name::stem(&shown, kind == Kind::Folder);
+        let outside = outside_root(&panel.root.join(&path), &panel.root)
+            .map(|real| outside_warning("Renaming", &panel.root, &real));
         panel.edit = Some(Edit {
             draft: Draft::Rename(path),
             field: NameField::new(&shown, selected),
@@ -965,6 +996,9 @@ impl AppState {
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
         self.dirty = true;
+        if let Some(warning) = outside {
+            self.notify(warning);
+        }
     }
 
     /// Start Delete for `target` (the menu's), or for the selected row: open
@@ -996,8 +1030,13 @@ impl AppState {
         let path = panel.root.join(&relative);
         panel.counter = Some(delete::Counter::start(id, path.clone()));
         let name = tree::display_name(relative.file_name().unwrap_or_default());
+        let outside = outside_root(&path, &panel.root).map(|real| delete::Outside {
+            root: folder::base_name(&panel.root),
+            real,
+        });
         self.modal = Some(Modal::FolderDelete(Box::new(delete::Dialog {
             id,
+            outside,
             path,
             relative,
             name,
@@ -3451,6 +3490,68 @@ mod tests {
         assert!(!menu(&app).enabled(3));
         app.folder_begin_delete(Some(None));
         assert!(!matches!(app.modal, Some(Modal::FolderDelete(_))));
+    }
+
+    /// Entries reached through a link to a folder outside the opened folder
+    /// can be changed, but Delete names their real path and New and Rename
+    /// warn with it. The link itself, and entries inside the folder, get no
+    /// warning.
+    #[test]
+    fn changes_outside_the_folder_name_the_real_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("proj");
+        let outside = fixture.path().join("elsewhere");
+        fs::create_dir_all(root.join("inner")).unwrap();
+        fs::create_dir_all(outside.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("ext")).unwrap();
+        let real = fs::canonicalize(&outside).unwrap();
+        let mut app = folder_app(&root, None);
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("ext"), true);
+        settle(&mut app);
+
+        select_entry(&mut app, "ext/docs");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        assert_eq!(
+            delete_dialog(&app).text(),
+            format!(
+                "Delete folder docs and everything in it permanently?\n\
+                 It is outside proj, at {}\n0 files and 0 folders",
+                real.join("docs").display()
+            )
+        );
+        app.modal = None;
+
+        select_entry(&mut app, "ext/docs");
+        app.folder_begin_rename(None);
+        assert_eq!(
+            app.status.text(),
+            format!("Renaming outside proj: {}", real.join("docs").display())
+        );
+        app.folder.as_mut().unwrap().edit = None;
+        app.status = StatusMessage::new(Severity::Info, "");
+        app.folder_begin_new(None, false);
+        assert_eq!(
+            app.status.text(),
+            format!("Creating outside proj: {}", real.join("docs").display())
+        );
+        app.folder.as_mut().unwrap().edit = None;
+        app.status = StatusMessage::new(Severity::Info, "");
+
+        // The link itself, and an entry inside the folder: no warning.
+        for entry in ["ext", "inner"] {
+            select_entry(&mut app, entry);
+            app.folder_begin_delete(None);
+            wait_ready(&mut app);
+            assert!(delete_dialog(&app).outside.is_none(), "{entry}");
+            app.modal = None;
+            app.folder_begin_rename(None);
+            assert_eq!(app.status.text(), "", "{entry}");
+            app.folder.as_mut().unwrap().edit = None;
+        }
     }
 
     /// After a delete the rows go and the next sibling, else the previous

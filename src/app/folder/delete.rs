@@ -125,11 +125,23 @@ pub(crate) enum Stage {
     Unsaved(Vec<String>),
 }
 
+/// Where an entry reached through a followed link really is, when that is
+/// outside the opened folder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Outside {
+    /// The opened folder's name.
+    pub(crate) root: String,
+    /// The entry's real path.
+    pub(crate) real: PathBuf,
+}
+
 /// The Delete confirmation for one entry.
 #[derive(Clone, Debug)]
 pub(crate) struct Dialog {
     /// Matches the counter and the editor's answers.
     pub(crate) id: u64,
+    /// Set when the entry is outside the opened folder.
+    pub(crate) outside: Option<Outside>,
     /// The entry's absolute path.
     pub(crate) path: PathBuf,
     /// The entry's path relative to the folder session's root.
@@ -210,17 +222,26 @@ impl Dialog {
         };
         let link = identity.is_some_and(|identity| identity.link);
         let folder = identity.map_or(self.listed_folder, |identity| identity.folder);
-        if link {
-            format!("Delete link {name}?\nIts target is not touched.")
+        let mut lines = vec![if link {
+            format!("Delete link {name}?")
         } else if folder {
-            let question = format!("Delete folder {name} and everything in it permanently?");
-            match self.count_line() {
-                Some(line) => format!("{question}\n{line}"),
-                None => question,
-            }
+            format!("Delete folder {name} and everything in it permanently?")
         } else {
             format!("Delete {name} permanently?")
+        }];
+        if let Some(outside) = &self.outside {
+            lines.push(format!(
+                "It is outside {}, at {}",
+                outside.root,
+                outside.real.display()
+            ));
         }
+        if link {
+            lines.push("Its target is not touched.".into());
+        } else if folder && let Some(line) = self.count_line() {
+            lines.push(line);
+        }
+        lines.join("\n")
     }
 }
 
@@ -231,6 +252,7 @@ mod tests {
     fn dialog(survey: Survey) -> Dialog {
         Dialog {
             id: 1,
+            outside: None,
             path: "/p/src".into(),
             relative: "src".into(),
             name: "src".into(),
