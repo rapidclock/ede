@@ -16,13 +16,14 @@ use crate::{
     command::{Command, Movement},
     editor::{
         Action,
-        shared::{EntryKind, EntryRequest, SessionRow},
+        shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow},
     },
     input::CLICK_INTERVAL,
     recovery::{
         Id,
         catalog::{FolderPanel, folder},
     },
+    status::{Severity, StatusMessage},
     ui::{Control, LayoutSnapshot},
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -31,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod delete;
 pub(crate) mod name;
 pub(crate) mod tree;
 use name::NameField;
@@ -50,6 +52,8 @@ const WIDTH_STEP: u16 = 2;
 const WHEEL_ROWS: usize = 3;
 /// Message for folder commands outside a folder session.
 pub(crate) const NOT_FOLDER: &str = "Not a folder session.";
+/// Shown when a panel change is asked for while a deletion runs.
+pub(crate) const WAIT_FOR_DELETE: &str = "Wait for the delete to finish.";
 
 /// The panel's place in a terminal `width` columns wide.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,11 +107,12 @@ pub(crate) struct Menu {
 
 impl Menu {
     /// Whether item `index` ([`Control::FolderMenuItem`] order) can be chosen.
-    /// Rename needs an entry; Delete arrives in a later stage.
+    /// Rename and Delete need an entry: the root cannot be renamed or
+    /// deleted.
     pub(crate) fn enabled(&self, index: u8) -> bool {
         match index {
             0 | 1 => true,
-            2 => self.target.is_some(),
+            2 | 3 => self.target.is_some(),
             _ => false,
         }
     }
@@ -174,6 +179,10 @@ pub(crate) struct Panel {
     sent: Option<(u64, Sent)>,
     /// A right-button press on the tree: its target and layout generation.
     right_press: Option<(Control, u64)>,
+    /// The survey behind an open Delete confirmation.
+    counter: Option<delete::Counter>,
+    /// A running deletion: its request id, root-relative path and name.
+    deleting: Option<(u64, PathBuf, String)>,
 }
 
 impl Panel {
@@ -205,6 +214,8 @@ impl Panel {
             requests: 0,
             sent: None,
             right_press: None,
+            counter: None,
+            deleting: None,
         };
         panel.request_wanted();
         Some(panel)
@@ -506,6 +517,7 @@ impl AppState {
         {
             self.folder_cancel_edit();
         }
+        self.folder_delete_tick();
         if let Some(panel) = &mut self.folder {
             if panel.poll() {
                 self.dirty = true;
@@ -583,6 +595,10 @@ impl AppState {
         if panel.sent.is_some() {
             return;
         }
+        if panel.deleting.is_some() {
+            self.message(WAIT_FOR_DELETE);
+            return;
+        }
         let folder = match panel.target_or_selected(target) {
             Some((path, Kind::Folder)) => {
                 panel.set_expanded(&path, true);
@@ -613,6 +629,10 @@ impl AppState {
         if panel.sent.is_some() {
             return;
         }
+        if panel.deleting.is_some() {
+            self.message(WAIT_FOR_DELETE);
+            return;
+        }
         let Some((path, kind)) = panel.target_or_selected(target) else {
             return;
         };
@@ -632,6 +652,239 @@ impl AppState {
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
         self.dirty = true;
+    }
+
+    /// Start Delete for `target` (the menu's), or for the selected row: open
+    /// the confirmation and start surveying the entry. The root cannot be
+    /// deleted.
+    fn folder_begin_delete(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
+        let Some(panel) = self.folder.as_mut() else {
+            self.message(NOT_FOLDER);
+            return;
+        };
+        if panel.sent.is_some() {
+            return;
+        }
+        if panel.deleting.is_some() {
+            self.message(WAIT_FOR_DELETE);
+            return;
+        }
+        let Some((relative, kind)) = panel.target_or_selected(target) else {
+            return;
+        };
+        if relative.as_os_str().is_empty() {
+            return;
+        }
+        panel.requests += 1;
+        let id = panel.requests;
+        let path = panel.root.join(&relative);
+        panel.counter = Some(delete::Counter::start(id, path.clone()));
+        let name = tree::display_name(relative.file_name().unwrap_or_default());
+        self.modal = Some(Modal::FolderDelete(Box::new(delete::Dialog {
+            id,
+            path,
+            relative,
+            name,
+            listed_folder: kind == Kind::Folder,
+            stage: delete::Stage::Confirm,
+            survey: delete::Survey::default(),
+            slow: false,
+        })));
+        self.opener = Some(Control::FolderTree);
+        self.focus = Some(Control::FolderDeleteCancel);
+        self.capture = None;
+        self.dirty = true;
+        self.folder_delete_tick();
+    }
+
+    /// Feed the open Delete confirmation from its counter, and stop a
+    /// counter whose dialog is gone.
+    fn folder_delete_tick(&mut self) {
+        let Some(panel) = self.folder.as_mut() else {
+            return;
+        };
+        let Some(counter) = &panel.counter else {
+            return;
+        };
+        let Some(Modal::FolderDelete(dialog)) = &mut self.modal else {
+            panel.counter = None;
+            return;
+        };
+        if dialog.id != counter.id {
+            panel.counter = None;
+            return;
+        }
+        let survey = counter.snapshot();
+        let slow = counter.slow();
+        if dialog.survey != survey || dialog.slow != slow {
+            dialog.survey = survey;
+            dialog.slow = slow;
+            self.dirty = true;
+        }
+        if dialog.survey.done {
+            panel.counter = None;
+        }
+    }
+
+    /// Keys while the Delete confirmation is open. `None` leaves Escape to
+    /// the ordinary dismissal; nothing else reaches the panel behind it.
+    fn folder_delete_command(
+        &mut self,
+        command: Command,
+        layout: &LayoutSnapshot,
+    ) -> Option<Option<Intent>> {
+        let Some(Modal::FolderDelete(dialog)) = &mut self.modal else {
+            return None;
+        };
+        let checking = dialog.stage == delete::Stage::Checking;
+        match command {
+            // A confirmed delete is being checked: wait for the answer.
+            Command::Cancel if checking => Some(None),
+            Command::Cancel => None,
+            Command::Tab | Command::FocusNext | Command::FocusPrevious | Command::Move(..) => {
+                self.focus = layout.next(
+                    self.focus,
+                    matches!(
+                        command,
+                        Command::FocusPrevious | Command::Move(Movement::Left | Movement::Up, _)
+                    ),
+                );
+                self.dirty = true;
+                Some(None)
+            }
+            Command::Activate | Command::Newline => {
+                let confirm = matches!(
+                    self.focus,
+                    Some(Control::FolderDeleteConfirm | Control::FolderDeleteAnyway)
+                ) && self.focus.is_some_and(|focus| layout.contains(focus));
+                if checking {
+                    return Some(None);
+                }
+                if !confirm {
+                    self.folder_delete_close();
+                    return Some(None);
+                }
+                let identity = dialog.ready()?;
+                let confirmed = match &dialog.stage {
+                    delete::Stage::Unsaved(files) => Some(files.clone()),
+                    _ => None,
+                };
+                dialog.stage = delete::Stage::Checking;
+                let request = DeleteRequest {
+                    id: dialog.id,
+                    path: dialog.path.clone(),
+                    root: self.folder.as_ref()?.root.clone(),
+                    identity,
+                    confirmed,
+                };
+                self.focus = None;
+                self.capture = None;
+                self.dirty = true;
+                Some(Some(Intent::Editor(Action::FolderDelete(request))))
+            }
+            _ => Some(None),
+        }
+    }
+
+    /// Close the Delete confirmation and return focus to the tree.
+    fn folder_delete_close(&mut self) {
+        if matches!(self.modal, Some(Modal::FolderDelete(_))) {
+            self.modal = None;
+            self.opener = None;
+            self.focus = Some(Control::FolderTree);
+            self.capture = None;
+            self.dirty = true;
+        }
+    }
+
+    /// The editor's answers about a confirmed delete.
+    pub(super) fn folder_delete_reply(&mut self, id: u64, reply: DeleteReply) {
+        let current = matches!(&self.modal, Some(Modal::FolderDelete(dialog))
+            if dialog.id == id && dialog.stage == delete::Stage::Checking);
+        match reply {
+            DeleteReply::Unsaved(files) if current => {
+                if let Some(Modal::FolderDelete(dialog)) = &mut self.modal {
+                    dialog.stage = delete::Stage::Unsaved(files);
+                }
+                self.focus = Some(Control::FolderDeleteCancel);
+                self.dirty = true;
+            }
+            DeleteReply::Refused(reason) if current => {
+                self.folder_delete_close();
+                self.notify(StatusMessage::new(Severity::Warning, &reason));
+            }
+            DeleteReply::Started if current => {
+                let Some(Modal::FolderDelete(dialog)) = &self.modal else {
+                    return;
+                };
+                let (relative, name) = (dialog.relative.clone(), dialog.name.clone());
+                self.folder_delete_close();
+                self.message(&format!("Deleting {name}…"));
+                if let Some(panel) = &mut self.folder {
+                    panel.deleting = Some((id, relative, name));
+                }
+            }
+            DeleteReply::Progress(deleted) => {
+                if let Some((running, _, name)) =
+                    self.folder.as_ref().and_then(|p| p.deleting.as_ref())
+                    && *running == id
+                {
+                    let text = format!(
+                        "Deleting {name}… {deleted} {} deleted",
+                        if deleted == 1 { "item" } else { "items" }
+                    );
+                    self.message(&text);
+                }
+            }
+            DeleteReply::Done(result) => {
+                let Some(panel) = self.folder.as_mut() else {
+                    return;
+                };
+                let Some((_, relative, name)) =
+                    panel.deleting.take_if(|(running, ..)| *running == id)
+                else {
+                    return;
+                };
+                self.dirty = true;
+                match result {
+                    Ok(_) => {
+                        let next = panel.tree.after_removal(&relative);
+                        let selected = panel
+                            .selected
+                            .as_deref()
+                            .is_none_or(|selected| selected.starts_with(&relative));
+                        panel.tree.removed(&relative);
+                        panel.touch();
+                        if selected {
+                            match next {
+                                Some(next) => panel.select_path(&next),
+                                None => panel.select(0),
+                            }
+                        } else {
+                            panel.reselect();
+                        }
+                        self.message(&format!("Deleted {name}."));
+                    }
+                    Err(reason) => {
+                        // Some of it may be gone: list what remains.
+                        let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let listed: Vec<PathBuf> = panel
+                            .tree
+                            .expanded()
+                            .into_iter()
+                            .filter(|folder| folder.starts_with(&relative))
+                            .collect();
+                        panel.relist(&parent);
+                        for folder in listed {
+                            panel.relist(&folder);
+                        }
+                        self.notify(StatusMessage::new(Severity::Warning, &reason));
+                    }
+                }
+            }
+            // A late answer for a dialog that is gone or no longer waiting.
+            _ => {}
+        }
     }
 
     /// Close the name field without changing anything.
@@ -893,7 +1146,8 @@ impl AppState {
                 match current {
                     0 => self.folder_begin_new(target, false),
                     1 => self.folder_begin_new(target, true),
-                    _ => self.folder_begin_rename(target),
+                    2 => self.folder_begin_rename(target),
+                    _ => self.folder_begin_delete(target),
                 }
             }
             Command::Cancel => {
@@ -993,6 +1247,9 @@ impl AppState {
         if matches!(self.modal, Some(Modal::FolderMenu(_))) {
             return Some(self.folder_menu_command(command));
         }
+        if matches!(self.modal, Some(Modal::FolderDelete(_))) {
+            return self.folder_delete_command(command, layout);
+        }
         let workspace = self.modal.is_none() && !self.help;
         let global = matches!(
             command,
@@ -1039,8 +1296,7 @@ impl AppState {
                 Command::NewFolderFile => self.folder_begin_new(None, false),
                 Command::NewFolderDirectory => self.folder_begin_new(None, true),
                 Command::RenameFolderEntry => self.folder_begin_rename(None),
-                // Delete arrives in a later stage; the command is disabled.
-                Command::DeleteFolderEntry => {}
+                Command::DeleteFolderEntry => self.folder_begin_delete(None),
                 Command::WidenFolderPanel | Command::NarrowFolderPanel => {
                     if let Some(width) = panel.effective_width(columns) {
                         let width = if command == Command::WidenFolderPanel {
@@ -1094,7 +1350,10 @@ impl AppState {
                     self.folder_begin_rename(None);
                     None
                 }
-                // Del is disabled until a later stage.
+                Some(Control::FolderAction(3)) => {
+                    self.folder_begin_delete(None);
+                    None
+                }
                 _ => None,
             }),
             Command::Move(movement, _)
@@ -2281,10 +2540,7 @@ mod tests {
         let opened = menu(&app);
         assert_eq!(opened.target, Some((PathBuf::from("b.txt"), Kind::File)));
         assert_eq!(opened.anchor, (6, y));
-        assert!(
-            opened.enabled(2) && !opened.enabled(3),
-            "Delete waits for stage 04"
-        );
+        assert!(opened.enabled(2) && opened.enabled(3));
         assert_eq!(selected(&app), "b.txt");
         let (layout, buffer) = frame(&mut app, 80, 24);
         let overlay = layout.overlay.unwrap();
@@ -2299,11 +2555,7 @@ mod tests {
         let rename = layout.target_area(Control::FolderMenuItem(2)).unwrap();
         assert_eq!(buffer[(rename.x + 1, rename.y)].fg, Color::Yellow);
         let delete = layout.target_area(Control::FolderMenuItem(3)).unwrap();
-        assert!(
-            buffer[(delete.x + 1, delete.y)]
-                .modifier
-                .contains(Modifier::DIM)
-        );
+        assert_eq!(buffer[(delete.x + 1, delete.y)].fg, Color::Red);
         // Escape closes it with no effect.
         key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.modal.is_none());
@@ -2656,20 +2908,319 @@ mod tests {
         assert_eq!(selected(&app), "code");
     }
 
-    /// The action row uses role colors; Del stays dim until Delete arrives.
+    fn delete_dialog(app: &AppState) -> delete::Dialog {
+        match &app.modal {
+            Some(Modal::FolderDelete(dialog)) => (**dialog).clone(),
+            other => panic!("no Delete confirmation: {other:?}"),
+        }
+    }
+
+    /// Run the panel until the Delete confirmation has its survey.
+    fn wait_ready(app: &mut AppState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !delete_dialog(app).survey.done {
+            assert!(Instant::now() < deadline, "survey did not finish");
+            app.folder_tick(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn select_entry(app: &mut AppState, path: &str) {
+        let panel = app.folder.as_mut().unwrap();
+        let index = panel.tree.index_of(Path::new(path)).expect("shown");
+        panel.select(index);
+        app.focus = Some(Control::FolderTree);
+    }
+
+    fn sent_delete(intent: Option<Intent>) -> DeleteRequest {
+        match intent {
+            Some(Intent::Editor(Action::FolderDelete(request))) => request,
+            other => panic!("expected a delete request, got {other:?}"),
+        }
+    }
+
+    /// Finish a started delete on the real disk and deliver the result.
+    fn finish_delete(app: &mut AppState, request: &DeleteRequest) {
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Started,
+        ));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.status.text(),
+            format!(
+                "Deleting {}…",
+                request.path.file_name().unwrap().to_string_lossy()
+            )
+        );
+        if request.identity.folder {
+            fs::remove_dir_all(&request.path).unwrap();
+        } else {
+            fs::remove_file(&request.path).unwrap();
+        }
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Done(Ok(1)),
+        ));
+        settle(app);
+    }
+
+    /// D1. Delete by key, menu and button: the confirmation counts a
+    /// folder exactly, focuses Cancel, and Cancel, Escape and an outside
+    /// click change nothing. Delete appears only once counting finished.
+    #[test]
+    fn delete_confirms_with_exact_counts_and_backs_out_cleanly() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("src"), true);
+        settle(&mut app);
+        select_entry(&mut app, "src");
+        let (layout, _) = frame(&mut app, 120, 24);
+
+        // Delete key; Cancel by Enter on the focused Cancel.
+        assert!(key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE).is_none());
+        assert_eq!(app.focus, Some(Control::FolderDeleteCancel));
+        wait_ready(&mut app);
+        assert_eq!(
+            delete_dialog(&app).text(),
+            "Delete folder src and everything in it permanently?\n2 files and 1 folder"
+        );
+        // Both buttons fit the smallest supported terminal.
+        let (small, _) = frame(&mut app, 40, 8);
+        assert!(small.contains(Control::FolderDeleteConfirm));
+        assert!(small.contains(Control::FolderDeleteCancel));
+        let (layout, buffer) = frame(&mut app, 120, 24);
+        assert!(layout.contains(Control::FolderDeleteConfirm));
+        let confirm = layout.target_area(Control::FolderDeleteConfirm).unwrap();
+        assert_eq!(buffer[(confirm.x + 1, confirm.y)].fg, Color::Red);
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::FolderTree));
+
+        // Escape.
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let (layout, _) = frame(&mut app, 120, 24);
+        assert!(key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE).is_none());
+        assert!(app.modal.is_none());
+
+        // The context menu's Delete, dismissed by an outside click.
+        let (layout, _) = frame(&mut app, 120, 24);
+        let y = row_y(&layout, app.folder.as_ref().unwrap().cursor);
+        right_click(&mut app, &layout, 4, y);
+        assert!(menu(&app).enabled(3));
+        app.focus = Some(Control::FolderMenuItem(3));
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let overlay = layout.overlay.unwrap();
+        assert!(press(&mut app, &layout, overlay.x.saturating_sub(1), overlay.y).is_none());
+        assert!(app.modal.is_none());
+
+        // The Del button, then Delete: the request carries the survey.
+        app.focus = Some(Control::FolderAction(3));
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let confirm = layout.target_area(Control::FolderDeleteConfirm).unwrap();
+        let request = sent_delete(press(&mut app, &layout, confirm.x + 1, confirm.y));
+        assert_eq!(request.path, root.path().join("src"));
+        assert!(request.identity.folder && !request.identity.link);
+        assert_eq!(request.confirmed, None);
+        // Waiting for the editor: Escape and outside clicks wait too.
+        let (layout, _) = frame(&mut app, 120, 24);
+        assert!(!layout.contains(Control::FolderDeleteConfirm));
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_some());
+
+        // Unsaved edits: the second confirmation; Cancel backs out.
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(vec!["main.rs in src".into()]),
+        ));
+        assert_eq!(app.focus, Some(Control::FolderDeleteCancel));
+        assert_eq!(
+            delete_dialog(&app).text(),
+            "Unsaved edits will be lost in 1 file:\nmain.rs in src"
+        );
+        let (layout, _) = frame(&mut app, 120, 24);
+        assert!(layout.contains(Control::FolderDeleteAnyway));
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none());
+        assert!(root.path().join("src/main.rs").exists());
+
+        // Delete Anyway sends the files the user agreed to lose.
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(vec!["main.rs in src".into()]),
+        ));
+        app.focus = Some(Control::FolderDeleteAnyway);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(request.confirmed, Some(vec!["main.rs in src".into()]));
+
+        // A refusal closes the dialog and says why.
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Refused("Wait for main.rs to finish saving.".into()),
+        ));
+        assert!(app.modal.is_none());
+        assert_eq!(app.status.text(), "Wait for main.rs to finish saving.");
+        assert!(root.path().join("src").exists());
+    }
+
+    /// The root cannot be deleted: the menu's Delete is disabled for empty
+    /// space and nothing opens without a selected entry.
+    #[test]
+    fn the_root_cannot_be_deleted() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let tree = layout.folder.unwrap().tree;
+        right_click(&mut app, &layout, tree.x + 2, tree.bottom() - 1);
+        assert!(!menu(&app).enabled(3));
+        app.folder_begin_delete(Some(None));
+        assert!(!matches!(app.modal, Some(Modal::FolderDelete(_))));
+    }
+
+    /// After a delete the rows go and the next sibling, else the previous
+    /// one, else the parent is selected. Panel changes wait while a delete
+    /// runs.
+    #[test]
+    fn deleted_rows_go_and_the_selection_moves_to_a_neighbour() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        {
+            let panel = app.folder.as_mut().unwrap();
+            panel.set_expanded(Path::new("src"), true);
+            panel.set_expanded(Path::new("src/lib"), true);
+        }
+        settle(&mut app);
+        assert_eq!(
+            labels(&app),
+            [
+                "docs",
+                "src",
+                "  lib",
+                "    mod.rs",
+                "  main.rs",
+                ".env",
+                "b.txt",
+                "README.md"
+            ]
+        );
+
+        // A folder: the next sibling.
+        select_entry(&mut app, "src");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Started,
+        ));
+        // While it runs, other panel changes wait.
+        app.folder_begin_rename(None);
+        assert_eq!(app.status.text(), WAIT_FOR_DELETE);
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Progress(3),
+        ));
+        assert_eq!(app.status.text(), "Deleting src… 3 items deleted");
+        fs::remove_dir_all(root.path().join("src")).unwrap();
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Done(Ok(5)),
+        ));
+        assert_eq!(app.status.text(), "Deleted src.");
+        assert_eq!(labels(&app), ["docs", ".env", "b.txt", "README.md"]);
+        assert_eq!(selected(&app), ".env");
+        assert!(app.folder.as_ref().unwrap().state().expanded.is_empty());
+
+        // The last entry: the previous sibling.
+        select_entry(&mut app, "README.md");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        assert_eq!(delete_dialog(&app).text(), "Delete README.md permanently?");
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        finish_delete(&mut app, &request);
+        assert_eq!(labels(&app), ["docs", ".env", "b.txt"]);
+        assert_eq!(selected(&app), "b.txt");
+
+        // An only child: the parent.
+        fs::write(root.path().join("docs/only.md"), "x").unwrap();
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("docs"), true);
+        settle(&mut app);
+        select_entry(&mut app, "docs/only.md");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        finish_delete(&mut app, &request);
+        assert_eq!(selected(&app), "docs");
+
+        // A failure part-way lists what remains and reports it.
+        fs::create_dir_all(root.path().join("docs/keep")).unwrap();
+        select_entry(&mut app, "docs");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Started,
+        ));
+        let reason = "Could not delete docs/keep: Permission denied. 1 item was deleted.";
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Done(Err(reason.into())),
+        ));
+        assert_eq!(app.status.text(), reason);
+        assert_eq!(app.status.severity, Severity::Warning);
+        settle(&mut app);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !labels(&app).contains(&"  keep".to_owned()) {
+            assert!(Instant::now() < deadline, "{:?}", labels(&app));
+            app.folder_tick(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The action row uses role colors.
     #[test]
     fn action_buttons_use_role_colors() {
         let root = fixture();
         let mut app = folder_app(root.path(), None);
         let (layout, buffer) = frame(&mut app, 120, 24);
-        for (index, color) in [(0u8, Color::Green), (1, Color::Green), (2, Color::Yellow)] {
+        for (index, color) in [
+            (0u8, Color::Green),
+            (1, Color::Green),
+            (2, Color::Yellow),
+            (3, Color::Red),
+        ] {
             let rect = layout.target_area(Control::FolderAction(index)).unwrap();
             assert_eq!(buffer[(rect.x + 1, rect.y)].fg, color);
         }
-        let del = layout.target_area(Control::FolderAction(3)).unwrap();
-        assert!(buffer[(del.x + 1, del.y)].modifier.contains(Modifier::DIM));
-        app.focus = Some(Control::FolderAction(3));
-        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
-        assert!(draft(&app).is_none() && app.modal.is_none());
     }
 }

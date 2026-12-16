@@ -38,6 +38,13 @@ pub(super) struct Claim {
     destination: Option<PathBuf>,
 }
 
+impl Claim {
+    /// The Save As path this claim reserved, if any.
+    pub(super) fn destination(&self) -> Option<&Path> {
+        self.destination.as_deref()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) active: Option<Id>,

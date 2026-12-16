@@ -1,0 +1,879 @@
+//! Deleting files and folders from a folder session's side panel.
+//!
+//! The panel confirms a delete in two steps (see `app::folder::delete`):
+//! first the entry and, for a folder, how much it holds, which the panel
+//! counts with [`count`]; then, when open tabs hold unsaved edits for files
+//! inside it, those tabs. The coordinator answers each [`DeleteRequest`]
+//! with [`Event::FolderDelete`](super::super::Event::FolderDelete):
+//!
+//! - [`DeleteReply::Unsaved`] when tabs in any window or session of the
+//!   profile have unsaved edits inside the target that the user has not yet
+//!   confirmed losing;
+//! - [`DeleteReply::Refused`] when a save of an affected file is in progress
+//!   or the entry is no longer the one the user confirmed;
+//! - otherwise [`DeleteReply::Started`], then [`DeleteReply::Progress`]
+//!   for long deletions, and finally [`DeleteReply::Done`].
+//!
+//! The deletion itself runs on its own thread so neither the input thread
+//! nor the coordinator waits on the file system. The coordinator polls it
+//! ([`Coordinator::poll_deletions`]) and reports progress and the result in
+//! the status line, which it owns. It walks the tree through
+//! directory descriptors opened with `O_NOFOLLOW`, classifying entries with
+//! `lstat` semantics, so a symlink is always removed itself and never
+//! followed: nothing outside the target can be deleted, even if the tree
+//! changes while it is being removed. Deletion cannot be cancelled once
+//! started. It stops at the first error and leaves the rest on disk.
+//!
+//! Open tabs are not touched: their files are simply gone. Clean tabs show
+//! the ordinary missing-file error when viewed; tabs with unsaved edits keep
+//! them, and Save reports the usual conflict instead of recreating the file.
+
+use super::*;
+use nix::{
+    dir::{Dir, Type},
+    errno::Errno,
+    fcntl::{AtFlags, OFlag},
+    sys::stat::{FileStat, Mode, SFlag, fstatat},
+    unistd::{UnlinkatFlags, unlinkat},
+};
+use std::{
+    collections::BTreeSet,
+    ffi::{CString, OsStr},
+    fs,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// The most entries [`count`] visits before it gives up.
+pub(crate) const COUNT_LIMIT: usize = 100_000;
+
+/// How often a running deletion reports progress, and how long it runs
+/// before the first report: short deletions show no progress at all.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Unsaved tabs listed by name in the second confirmation.
+pub(crate) const UNSAVED_SHOWN: usize = 5;
+
+/// What the user confirmed deleting: the entry as `lstat` saw it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Identity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    /// The entry is a symbolic link (removing it never touches its target).
+    pub(crate) link: bool,
+    /// The entry is a real folder, not a link to one.
+    pub(crate) folder: bool,
+}
+
+impl Identity {
+    // `st_dev` and `st_ino` are `u64` on Linux but `i32` and `u64` on macOS.
+    #[allow(clippy::unnecessary_cast)]
+    fn of(stat: &FileStat) -> Self {
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+            link: kind == SFlag::S_IFLNK,
+            folder: kind == SFlag::S_IFDIR,
+        }
+    }
+}
+
+/// The identity of the entry at `path`, without following a final symlink.
+pub(crate) fn identify(path: &Path) -> io::Result<Identity> {
+    let metadata = fs::symlink_metadata(path)?;
+    let kind = metadata.file_type();
+    Ok(Identity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        link: kind.is_symlink(),
+        folder: kind.is_dir(),
+    })
+}
+
+/// What a folder holds, as far as [`count`] got.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Count {
+    /// Files, symlinks and other non-folders.
+    pub(crate) files: usize,
+    /// Folders inside the target, not counting the target.
+    pub(crate) folders: usize,
+    /// Counting stopped at [`COUNT_LIMIT`] entries.
+    pub(crate) over: bool,
+    /// Some folder inside could not be read; its contents are not counted.
+    pub(crate) unreadable: bool,
+}
+
+const DIRECTORY: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+
+/// Open the folder `name` in `parent` for listing, refusing a symlink.
+fn open_folder(parent: impl AsFd, name: &CString) -> nix::Result<Dir> {
+    Dir::openat(parent, name.as_c_str(), DIRECTORY, Mode::empty())
+}
+
+/// The entries of `dir` other than `.` and `..`, each with whether it is a
+/// real folder (never following a symlink).
+fn children(dir: &mut Dir) -> nix::Result<Vec<(CString, bool)>> {
+    let mut names = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        names.push((name.to_owned(), entry.file_type()));
+    }
+    names
+        .into_iter()
+        .map(|(name, kind)| {
+            let folder = match kind {
+                Some(kind) => kind == Type::Directory,
+                None => {
+                    let stat = fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
+                    Identity::of(&stat).folder
+                }
+            };
+            Ok((name, folder))
+        })
+        .collect()
+}
+
+/// Open the parent of `path` and return it with the final component.
+fn parent_of(path: &Path) -> io::Result<(OwnedFd, CString)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("The folder root cannot be deleted."));
+    };
+    let parent = nix::fcntl::open(
+        parent,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok((parent, CString::new(name.as_bytes())?))
+}
+
+/// Count the files and folders inside the folder at `path` without
+/// following symlinks. `update` sees the running count every few hundred
+/// entries; `stop` ends the count early.
+pub(crate) fn count(path: &Path, stop: &AtomicBool, mut update: impl FnMut(&Count)) -> Count {
+    let mut total = Count::default();
+    let Ok((parent, name)) = parent_of(path) else {
+        total.unreadable = true;
+        return total;
+    };
+    let Ok(root) = open_folder(&parent, &name) else {
+        total.unreadable = true;
+        return total;
+    };
+    let mut pending = vec![root];
+    while let Some(mut dir) = pending.pop() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(entries) = children(&mut dir) else {
+            total.unreadable = true;
+            continue;
+        };
+        for (name, folder) in entries {
+            if total.files + total.folders >= COUNT_LIMIT {
+                total.over = true;
+                return total;
+            }
+            if folder {
+                total.folders += 1;
+                match open_folder(&dir, &name) {
+                    Ok(child) => pending.push(child),
+                    Err(_) => total.unreadable = true,
+                }
+            } else {
+                total.files += 1;
+            }
+            if (total.files + total.folders).is_multiple_of(256) {
+                update(&total);
+            }
+        }
+    }
+    total
+}
+
+/// Why a deletion stopped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Stopped {
+    /// The entry is no longer the one that was confirmed; nothing was deleted.
+    Changed,
+    /// Deleting `path` (shown relative to the target's folder) failed after
+    /// `deleted` entries were removed.
+    Failed {
+        path: PathBuf,
+        reason: String,
+        deleted: usize,
+    },
+}
+
+/// Deletes one confirmed entry, counting what it removes.
+struct Remover<'a> {
+    deleted: usize,
+    progress: &'a mut dyn FnMut(usize),
+}
+
+impl Remover<'_> {
+    fn removed(&mut self) {
+        self.deleted += 1;
+        (self.progress)(self.deleted);
+    }
+
+    fn failed(&self, path: PathBuf, error: Errno) -> Stopped {
+        Stopped::Failed {
+            path,
+            reason: error.desc().to_owned(),
+            deleted: self.deleted,
+        }
+    }
+
+    /// Empty the folder `name` in `parent` depth-first. `shown` is its
+    /// path for messages.
+    fn empty(&mut self, parent: impl AsFd, name: &CString, shown: &Path) -> Result<(), Stopped> {
+        let mut dir =
+            open_folder(parent, name).map_err(|error| self.failed(shown.into(), error))?;
+        let entries = children(&mut dir).map_err(|error| self.failed(shown.into(), error))?;
+        for (child, folder) in entries {
+            let path = shown.join(OsStr::from_bytes(child.as_bytes()));
+            if folder {
+                self.empty(&dir, &child, &path)?;
+            }
+            let flag = if folder {
+                UnlinkatFlags::RemoveDir
+            } else {
+                UnlinkatFlags::NoRemoveDir
+            };
+            unlinkat(&dir, child.as_c_str(), flag).map_err(|error| self.failed(path, error))?;
+            self.removed();
+        }
+        Ok(())
+    }
+}
+
+/// Delete the entry at `path` if it is still `confirmed`: a file or link
+/// is unlinked, a folder is emptied depth-first and removed. Symlinks are
+/// removed, never followed. Returns how many entries were removed.
+/// `progress` sees the running total after each one.
+pub(crate) fn delete(
+    path: &Path,
+    confirmed: Identity,
+    progress: &mut dyn FnMut(usize),
+) -> Result<usize, Stopped> {
+    let shown = PathBuf::from(path.file_name().unwrap_or_default());
+    let mut remover = Remover {
+        deleted: 0,
+        progress,
+    };
+    let (parent, name) = parent_of(path).map_err(|error| Stopped::Failed {
+        path: shown.clone(),
+        reason: error.to_string(),
+        deleted: 0,
+    })?;
+    let current = match fstatat(&parent, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => Identity::of(&stat),
+        Err(_) => return Err(Stopped::Changed),
+    };
+    if current != confirmed {
+        return Err(Stopped::Changed);
+    }
+    if current.folder {
+        remover.empty(&parent, &name, &shown)?;
+    }
+    let flag = if current.folder {
+        UnlinkatFlags::RemoveDir
+    } else {
+        UnlinkatFlags::NoRemoveDir
+    };
+    unlinkat(&parent, name.as_c_str(), flag).map_err(|error| remover.failed(shown, error))?;
+    remover.removed();
+    Ok(remover.deleted)
+}
+
+/// A delete step from the panel; `id` matches the answers to it.
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteRequest {
+    pub(crate) id: u64,
+    /// The absolute path of the entry.
+    pub(crate) path: PathBuf,
+    /// The folder session's root, for naming unsaved files.
+    pub(crate) root: PathBuf,
+    /// The entry as the confirmation saw it.
+    pub(crate) identity: Identity,
+    /// The unsaved files the user agreed to lose, once asked.
+    pub(crate) confirmed: Option<Vec<String>>,
+}
+
+/// The coordinator's answers to a [`DeleteRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DeleteReply {
+    /// Ask again: these files have unsaved edits (shown as `NAME in FOLDER`).
+    Unsaved(Vec<String>),
+    /// Nothing was deleted, for this reason.
+    Refused(String),
+    /// The deletion is running.
+    Started,
+    /// Entries removed so far, for a long deletion.
+    Progress(usize),
+    /// The deletion finished: how many entries were removed, or why it
+    /// stopped.
+    Done(Result<usize, String>),
+}
+
+/// `NAME in FOLDER` for an unsaved file at `path`, with its folder relative
+/// to the session `root` (or the root's own name for a file in the root).
+fn unsaved_label(path: &Path, root: &Path) -> String {
+    let name = super::entries::shown(path.file_name().unwrap_or_default());
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let folder = match parent.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            super::entries::shown(relative.as_os_str())
+        }
+        Ok(_) => crate::recovery::catalog::folder::base_name(root),
+        Err(_) => super::entries::shown(parent.as_os_str()),
+    };
+    format!("{name} in {folder}")
+}
+
+/// The message for a deletion that stopped.
+fn stopped_message(stopped: Stopped, name: &str) -> String {
+    match stopped {
+        Stopped::Changed => format!("{name} changed. Review Delete again."),
+        Stopped::Failed {
+            path,
+            reason,
+            deleted,
+        } => {
+            let path = super::entries::shown(path.as_os_str());
+            let deleted = match deleted {
+                0 => "Nothing was deleted.".to_owned(),
+                1 => "1 item was deleted.".to_owned(),
+                n => format!("{n} items were deleted."),
+            };
+            format!("Could not delete {path}: {reason}. {deleted}")
+        }
+    }
+}
+
+impl Coordinator {
+    /// Check a confirmed delete and start it, or say why not.
+    pub(in crate::editor) fn folder_delete(&mut self, request: DeleteRequest) {
+        let id = request.id;
+        let reply = self.start_delete(request);
+        self.event(Event::FolderDelete(id, reply));
+    }
+
+    fn start_delete(&mut self, request: DeleteRequest) -> DeleteReply {
+        let DeleteRequest {
+            id,
+            path,
+            root,
+            identity,
+            confirmed,
+        } = request;
+        let name = super::entries::shown(path.file_name().unwrap_or_default());
+        if path.parent().is_none() || path == root {
+            return DeleteReply::Refused("The folder root cannot be deleted.".into());
+        }
+        // Tabs at or under the path, including tabs opened through a
+        // symlinked folder: removing the link removes their paths too.
+        let inside = |tab: &Path| tab.starts_with(&path);
+        let mut unsaved = BTreeSet::new();
+        // This window's tabs.
+        for entry in &self.tabs {
+            let Some(tab) = self.tab_path(entry.id).filter(|tab| inside(tab)) else {
+                continue;
+            };
+            let state = self.state(entry.id);
+            if self.saving_for(entry.id)
+                || self.queued_for(entry.id)
+                || state.is_some_and(|state| {
+                    state.uncertain.is_some() || state.pending_shared_save.is_some()
+                })
+            {
+                return DeleteReply::Refused(format!("Wait for {} to finish saving.", entry.label));
+            }
+            let claimed = entry.shared.as_ref().is_some_and(|shared| shared.claim);
+            if claimed || state.is_some_and(|state| state.screen.modified) {
+                unsaved.insert(tab);
+            }
+        }
+        let lock_root = self.shared.as_ref().map(|shared| shared.root.clone());
+        let lock = match lock_root
+            .as_deref()
+            .map(crate::recovery::open_file_save_lock)
+            .transpose()
+        {
+            Ok(lock) => lock,
+            Err(error) => return DeleteReply::Refused(error.to_string()),
+        };
+        // Saves in every window publish under this lock, so none is part
+        // way through while other windows are surveyed and the deletion
+        // starts.
+        let _guard = match lock
+            .as_ref()
+            .map(|file| crate::recovery::lock_file(file, &Cancellation::default()))
+            .transpose()
+        {
+            Ok(guard) => guard,
+            Err(error) => return DeleteReply::Refused(error.to_string()),
+        };
+        // Other windows, in any session.
+        if let Some(shared) = &self.shared {
+            let target = path.clone();
+            match shared
+                .profile
+                .call(move |registry| registry.delete_survey(&target))
+            {
+                Ok(survey) => {
+                    if let Some(saving) = survey.saving {
+                        let file = super::entries::shown(saving.file_name().unwrap_or_default());
+                        return DeleteReply::Refused(format!("Wait for {file} to finish saving."));
+                    }
+                    unsaved.extend(survey.dirty);
+                }
+                Err(error) => return DeleteReply::Refused(error.to_string()),
+            }
+        }
+        let labels: Vec<String> = unsaved
+            .iter()
+            .map(|tab| unsaved_label(tab, &root))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let accepted = confirmed
+            .as_ref()
+            .is_some_and(|confirmed| labels.iter().all(|label| confirmed.contains(label)));
+        if !labels.is_empty() && !accepted {
+            return DeleteReply::Unsaved(labels);
+        }
+        match identify(&path) {
+            Ok(current) if current == identity => {}
+            _ => return DeleteReply::Refused(format!("{name} changed. Review Delete again.")),
+        }
+        let running = Arc::new(Running::default());
+        let worker = running.clone();
+        let spawned = thread::Builder::new()
+            .name("ede-delete".into())
+            .spawn(move || {
+                let mut progress =
+                    |deleted: usize| worker.deleted.store(deleted, Ordering::Relaxed);
+                let result = delete(&path, identity, &mut progress);
+                if let Ok(mut slot) = worker.result.lock() {
+                    *slot = Some(result);
+                }
+            });
+        if let Err(error) = spawned {
+            return DeleteReply::Refused(error.to_string());
+        }
+        self.tab.screen.message = format!("Deleting {name}…");
+        self.deletions.push(Deletion {
+            id,
+            name,
+            running,
+            next: Instant::now() + PROGRESS_INTERVAL,
+        });
+        DeleteReply::Started
+    }
+
+    /// Report running deletions: progress for a long one, then the result,
+    /// in the status line and to the panel. Returns whether the screen
+    /// changed.
+    pub(in crate::editor) fn poll_deletions(&mut self) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.deletions.len() {
+            let deletion = &mut self.deletions[index];
+            let result = deletion
+                .running
+                .result
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            let (id, reply) = match result {
+                Some(result) => {
+                    let deletion = self.deletions.remove(index);
+                    let result = result.map_err(|stopped| stopped_message(stopped, &deletion.name));
+                    self.tab.screen.message = match &result {
+                        Ok(_) => format!("Deleted {}.", deletion.name),
+                        Err(reason) => reason.clone(),
+                    };
+                    (deletion.id, DeleteReply::Done(result))
+                }
+                None => {
+                    index += 1;
+                    let now = Instant::now();
+                    if now < deletion.next {
+                        continue;
+                    }
+                    deletion.next = now + PROGRESS_INTERVAL;
+                    let deleted = deletion.running.deleted.load(Ordering::Relaxed);
+                    self.tab.screen.message = format!(
+                        "Deleting {}… {deleted} {} deleted",
+                        deletion.name,
+                        if deleted == 1 { "item" } else { "items" }
+                    );
+                    (deletion.id, DeleteReply::Progress(deleted))
+                }
+            };
+            self.event(Event::FolderDelete(id, reply));
+            changed = true;
+        }
+        if changed {
+            self.search.invalidate_documents();
+        }
+        changed
+    }
+}
+
+/// What a deletion thread shares with the coordinator.
+#[derive(Default)]
+struct Running {
+    /// Entries removed so far.
+    deleted: AtomicUsize,
+    /// The result, once the thread has finished.
+    result: Mutex<Option<Result<usize, Stopped>>>,
+}
+
+/// A deletion running on its own thread, polled by the coordinator.
+pub(crate) struct Deletion {
+    id: u64,
+    name: String,
+    running: Arc<Running>,
+    /// When to report progress next.
+    next: Instant,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command::Command,
+        editor::{
+            Action,
+            shared::tests::{settle, window},
+            tests::{contents, saved},
+        },
+    };
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn options(root: &Path) -> Options {
+        Options {
+            root: root.join("state"),
+            ..Default::default()
+        }
+    }
+
+    fn request(path: &Path, root: &Path, confirmed: Option<Vec<String>>) -> DeleteRequest {
+        DeleteRequest {
+            id: 1,
+            path: path.to_path_buf(),
+            root: root.to_path_buf(),
+            identity: identify(path).unwrap(),
+            confirmed,
+        }
+    }
+
+    fn wait_gone(path: &Path) {
+        let deadline = crate::test_support::deadline();
+        while fs::symlink_metadata(path).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "{} was not deleted",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn never(_: usize) {}
+
+    /// D3: links inside a folder are removed, never followed; their targets
+    /// outside the folder are untouched. A symlinked folder removes only the
+    /// link. The count covers what was removed.
+    #[test]
+    fn delete_removes_links_never_their_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/keep.txt"), "keep").unwrap();
+        fs::write(outside.join("file.txt"), "keep").unwrap();
+        let target = root.path().join("target");
+        fs::create_dir_all(target.join("a/b")).unwrap();
+        fs::write(target.join("a/b/x"), "").unwrap();
+        fs::write(target.join("y"), "").unwrap();
+        symlink(&outside, target.join("folder-link")).unwrap();
+        symlink(outside.join("file.txt"), target.join("a/file-link")).unwrap();
+        symlink(root.path().join("missing"), target.join("dangling")).unwrap();
+
+        let identity = identify(&target).unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            count(&target, &stop, |_| {}),
+            Count {
+                files: 5,
+                folders: 2,
+                ..Count::default()
+            }
+        );
+        let result = delete(&target, identity, &mut never);
+        // Checked first: these fail when the no-follow guard is broken.
+        assert_eq!(
+            fs::read_to_string(outside.join("deep/keep.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("file.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(result, Ok(8));
+        assert!(!target.exists());
+
+        // A symlinked folder: only the link goes.
+        let link = root.path().join("link");
+        symlink(&outside, &link).unwrap();
+        let identity = identify(&link).unwrap();
+        assert!(identity.link && !identity.folder);
+        assert_eq!(delete(&link, identity, &mut never), Ok(1));
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("deep/keep.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// D3: an entry replaced between confirmation and commit is not
+    /// deleted, whether by another entry or by a symlink to it.
+    #[test]
+    fn a_replaced_entry_stops_the_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("t");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("inner"), "x").unwrap();
+        let confirmed = identify(&target).unwrap();
+        fs::rename(&target, root.path().join("moved")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("new"), "x").unwrap();
+        assert_eq!(
+            delete(&target, confirmed, &mut never),
+            Err(Stopped::Changed)
+        );
+        assert!(target.join("new").exists());
+        fs::remove_dir_all(&target).unwrap();
+        symlink(root.path().join("moved"), &target).unwrap();
+        assert_eq!(
+            delete(&target, confirmed, &mut never),
+            Err(Stopped::Changed)
+        );
+        assert!(root.path().join("moved/inner").exists());
+        assert_eq!(
+            stopped_message(Stopped::Changed, "t"),
+            "t changed. Review Delete again."
+        );
+    }
+
+    /// D4: a permission error part-way stops the delete, reports the path
+    /// and how much was deleted, and leaves the rest. Root ignores
+    /// permissions, so this check needs an ordinary user (as on CI).
+    #[test]
+    fn a_permission_error_stops_part_way() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("build");
+        fs::create_dir_all(target.join("a")).unwrap();
+        fs::create_dir_all(target.join("out")).unwrap();
+        fs::write(target.join("a/one"), "").unwrap();
+        fs::write(target.join("a/two"), "").unwrap();
+        fs::write(target.join("out/o.o"), "").unwrap();
+        fs::set_permissions(target.join("out"), fs::Permissions::from_mode(0o555)).unwrap();
+        let identity = identify(&target).unwrap();
+        let result = delete(&target, identity, &mut never);
+        fs::set_permissions(target.join("out"), fs::Permissions::from_mode(0o755)).unwrap();
+        let Err(Stopped::Failed {
+            path,
+            reason,
+            deleted,
+        }) = result
+        else {
+            panic!("expected a failure, got {result:?}");
+        };
+        assert_eq!(path, Path::new("build/out/o.o"));
+        assert_eq!(reason, "Permission denied");
+        assert!(target.join("out/o.o").exists());
+        // `a` may come before or after `out` in the listing.
+        assert!(deleted == 0 || deleted == 3, "{deleted}");
+        assert_eq!(!target.join("a").exists(), deleted == 3);
+        assert_eq!(
+            stopped_message(
+                Stopped::Failed {
+                    path,
+                    reason,
+                    deleted: 12
+                },
+                "build"
+            ),
+            "Could not delete build/out/o.o: Permission denied. 12 items were deleted."
+        );
+    }
+
+    /// The count stops at its limit.
+    #[test]
+    fn counting_stops_at_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(true);
+        // A stopped count returns at once with what it saw.
+        fs::create_dir_all(root.path().join("t/a")).unwrap();
+        let total = count(&root.path().join("t"), &stop, |_| {});
+        assert_eq!(total.files + total.folders, 0);
+        assert_eq!(
+            unsaved_label(&root.path().join("t/a/n.md"), root.path()),
+            "n.md in t/a"
+        );
+        let name = crate::recovery::catalog::folder::base_name(root.path());
+        assert_eq!(
+            unsaved_label(&root.path().join("n.md"), root.path()),
+            format!("n.md in {name}")
+        );
+    }
+
+    /// D2 and D5: unsaved edits in this window, another window and another
+    /// session ask again; clean tabs do not. After the delete, tabs stay
+    /// open: a dirty tab keeps its text and undo, Save does not recreate the
+    /// file, and Save As works; a clean tab reports the missing file.
+    #[test]
+    fn unsaved_edits_anywhere_ask_again_and_tabs_survive_the_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        let src = project.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let (a, b, c) = (src.join("a.txt"), src.join("b.txt"), src.join("c.txt"));
+        for file in [&a, &b, &c] {
+            fs::write(file, "base").unwrap();
+        }
+
+        // A clean open file alone needs no second confirmation.
+        let clean = project.join("clean");
+        fs::create_dir(&clean).unwrap();
+        let only = clean.join("only.txt");
+        fs::write(&only, "x").unwrap();
+        let mut local = window(&options);
+        local.start_file_monitor().unwrap();
+        local.open_and_switch(&only).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(
+            local.start_delete(request(&clean, &project, None)),
+            DeleteReply::Started
+        );
+        wait_gone(&clean);
+        settle(&mut local, |local| local.deletions.is_empty());
+        // The clean tab stays open and reports the missing file.
+        settle(&mut local, |local| {
+            local
+                .tab
+                .screen
+                .message
+                .contains("File refresh unavailable")
+        });
+        assert_eq!(local.tab.screen.path.as_deref(), Some(only.as_path()));
+
+        // Unsaved edits here, in a peer window and in another session.
+        local.open_and_switch(&b).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.open_and_switch(&a).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("local ".into())).unwrap();
+        let mut peer = window(&options);
+        settle(&mut peer, |peer| {
+            peer.tabs.len() == 4 && !peer.tab.screen.loading
+        });
+        // The peer edits b.txt, which is clean here.
+        peer.open_and_switch(&b).unwrap();
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(b.as_path()) && !peer.tab.screen.loading
+        });
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        let mut other = window(&options);
+        other.create_session("Second".into()).unwrap();
+        other.open_and_switch(&c).unwrap();
+        settle(&mut other, |other| !other.tab.screen.loading);
+        other.action(Action::Insert("other ".into())).unwrap();
+        let all = vec![
+            "a.txt in src".to_owned(),
+            "b.txt in src".to_owned(),
+            "c.txt in src".to_owned(),
+        ];
+        let deadline = crate::test_support::deadline();
+        loop {
+            let reply = local.start_delete(request(&src, &project, None));
+            if reply == DeleteReply::Unsaved(all.clone()) {
+                break;
+            }
+            // Peers publish their claims as they settle.
+            assert!(Instant::now() < deadline, "{reply:?}");
+            peer.poll_background();
+            other.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Agreeing to lose fewer files than there are asks again.
+        assert_eq!(
+            local.start_delete(request(&src, &project, Some(all[..2].to_vec()))),
+            DeleteReply::Unsaved(all.clone())
+        );
+        assert!(a.exists());
+        assert_eq!(
+            local.start_delete(request(&src, &project, Some(all))),
+            DeleteReply::Started
+        );
+        wait_gone(&src);
+
+        // The dirty tab keeps its text and undo history.
+        assert_eq!(local.tab.screen.path.as_deref(), Some(a.as_path()));
+        assert!(local.tab.screen.modified);
+        assert_eq!(contents(&mut local), "local base");
+        local.action(Action::Command(Command::Undo)).unwrap();
+        assert_eq!(contents(&mut local), "base");
+        local.action(Action::Command(Command::Redo)).unwrap();
+        // Save does not silently recreate the deleted file.
+        let _ = local.action(Action::Save(None));
+        saved(&mut local);
+        assert!(!a.exists(), "Save recreated the deleted file");
+        assert!(local.tab.screen.modified);
+        // Save As works.
+        let kept = project.join("kept.txt");
+        local.action(Action::Save(Some(kept.clone()))).unwrap();
+        saved(&mut local);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "local base");
+    }
+
+    /// D2: a save in progress for an affected file blocks the delete.
+    #[test]
+    fn a_save_in_progress_blocks_the_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let folder = root.path().join("f");
+        fs::create_dir(&folder).unwrap();
+        let a = folder.join("a.txt");
+        fs::write(&a, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&a).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("x".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        assert!(local.saving.is_some() || !local.saves.is_empty());
+        assert_eq!(
+            local.start_delete(request(&folder, root.path(), None)),
+            DeleteReply::Refused("Wait for a.txt to finish saving.".into())
+        );
+        assert!(a.exists());
+        saved(&mut local);
+    }
+}

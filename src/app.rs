@@ -180,6 +180,8 @@ pub(crate) enum Modal {
     FolderOptions,
     /// The folder side panel's context menu.
     FolderMenu(folder::Menu),
+    /// The folder side panel's Delete confirmation.
+    FolderDelete(Box<folder::delete::Dialog>),
 }
 /// Captured pointer target and its geometry; text capture never activates crossed controls.
 #[derive(Clone, Copy)]
@@ -971,6 +973,7 @@ impl AppState {
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
@@ -3431,6 +3434,12 @@ impl AppState {
                 | Modal::FolderOptions
                 | Modal::FolderMenu(_),
             ) => layout.overlay,
+            // A confirmed delete being checked waits for its answer.
+            Some(Modal::FolderDelete(dialog))
+                if dialog.stage != folder::delete::Stage::Checking =>
+            {
+                layout.overlay
+            }
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {

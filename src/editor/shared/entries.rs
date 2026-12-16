@@ -41,7 +41,7 @@ pub(crate) enum EntryKind {
 }
 
 /// A user-visible name: lossy UTF-8 with control characters replaced.
-fn shown(name: &OsStr) -> String {
+pub(super) fn shown(name: &OsStr) -> String {
     name.to_string_lossy()
         .chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
@@ -192,7 +192,7 @@ impl Coordinator {
     }
 
     /// The path tab `id` saves to, from its document or its catalog row.
-    fn tab_path(&self, id: TabId) -> Option<PathBuf> {
+    pub(super) fn tab_path(&self, id: TabId) -> Option<PathBuf> {
         if let Some(path) = self.state(id).and_then(|state| state.screen.path.clone()) {
             return Some(path);
         }

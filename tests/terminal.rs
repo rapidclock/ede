@@ -2825,6 +2825,47 @@ fn folder_panel_renames_and_creates_entries() {
     process.assert_restored();
 }
 
+/// D1 (terminal): Delete in the panel confirms with a count, Escape backs
+/// out, and Delete removes the folder and its row.
+#[test]
+fn folder_panel_deletes_after_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("build/obj")).unwrap();
+    std::fs::write(folder.join("build/obj/out.o"), "o").unwrap();
+    std::fs::write(folder.join("build/log.txt"), "l").unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects `build`, Delete asks.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 folder");
+    process.expect(">Cancel<");
+    // Escape backs out; nothing changes.
+    process.send(b"\x1b");
+    process.expect_absent("2 files and 1 folder");
+    assert!(folder.join("build/obj/out.o").exists());
+    // Delete again, move to Delete and confirm.
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 folder");
+    process.send(b"\t");
+    process.expect(">Delete<");
+    process.send(b"\r");
+    process.expect("Deleted build.");
+    let deadline = support::deadline();
+    while folder.join("build").exists() {
+        assert!(Instant::now() < deadline, "build was not deleted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(folder.join("README.md").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {
