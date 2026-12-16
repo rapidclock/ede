@@ -3902,7 +3902,10 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
         let panel = app.folder.as_mut().unwrap();
-        assert!(panel.checking, "a check was sent");
+        // The same tick polls the lister, which may already have answered,
+        // so `checking` can be false again here; the check time shows it
+        // was sent.
+        assert_eq!(panel.last_check, Some(clock), "a check was sent");
         clock += POLL_INTERVAL;
         let due = panel.checks_due(clock);
         assert_eq!(due.len(), POLL_LIMIT);

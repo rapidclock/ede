@@ -174,9 +174,10 @@ from `claude/project-thread-iudnp1`, finalized at `0.3.0-stage6`
 
 Linux container: `cargo fmt --check`, `cargo clippy --all-targets`, and
 `cargo test --no-fail-fast` with `ulimit -Sn 256` pass (574 unit tests, all
-integration suites). `app::folder::tests::polling_is_bounded_and_off_the_input_thread`
-(a 250 ms timing bound from stage 05) failed once under full parallel load
-and passed on every rerun.
+integration suites). `app::folder::tests::polling_is_bounded_and_off_the_input_thread` (stage 05)
+failed once on macOS CI at `a check was sent`: the same tick that sends the
+check also polls the lister, which can already have answered and cleared
+`checking`. The test now asserts the check time instead.
 
 ### Review
 
