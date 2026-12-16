@@ -151,7 +151,7 @@ Escape, Cancel or an outside click backs out at either step with no change.
 
 ## Validation record
 
-Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage4.dev.1`.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage4.dev.1`; the finalized build reports `ede 0.3.0-stage4`.
 
 | Check | Evidence | Result |
 | --- | --- | --- |
