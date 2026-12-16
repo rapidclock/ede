@@ -108,12 +108,23 @@ Escape, Cancel or an outside click backs out at either step with no change.
   - `src/recovery/catalog/registry/deletion.rs`: `Registry::delete_survey`
     reads other live windows' dirty and Save As claims on rows under the
     target.
-- **Ordering.** The coordinator checks this window's tabs, takes the
-  profile's file-save lock, surveys peers, rechecks the identity (device,
-  inode, link and folder flags) and starts the deletion thread, then releases
-  the lock. A save that begins in another window while a large folder is
-  being removed can recreate a file; the folder's removal then stops with
-  `Directory not empty` and reports it.
+- **Matching.** A tab or save is inside the target when its path starts
+  with the target's path, or when it resolves (following links) inside the
+  target's resolved path. So a tab opened through a symlinked folder or
+  another root spelling still asks for the second confirmation. A symlink
+  target is matched by its own path only.
+- **Ordering.** The coordinator checks this window's tabs and every running
+  or queued save of this window (a Save As from any tab into the target
+  blocks), takes the profile's file-save lock, surveys peers, rechecks the
+  identity (device, inode, link and folder flags) and starts the deletion
+  thread, then releases the lock. While a deletion runs, a save in this
+  window into the target is refused (`Wait for the delete to finish.`). A
+  save that another window begins during a long folder removal is not held
+  back; the removal then usually stops with `Directory not empty`.
+- **Descriptors.** Counting is depth-first and holds one open folder per
+  level, so wide folders count exactly under a 256-descriptor limit. Delete
+  also holds one per level; a tree deeper than the limit stops with
+  `Too many open files` and reports how much was removed.
 - **No-follow walk.** Folders are opened with `openat(O_DIRECTORY |
   O_NOFOLLOW)` relative to their parent descriptor, entries are classified
   without following links (`d_type`, else `fstatat(AT_SYMLINK_NOFOLLOW)`),
@@ -137,12 +148,13 @@ Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage4.dev.1`.
 | Check | Evidence | Result |
 | --- | --- | --- |
 | D1 | `app::folder::tests::delete_confirms_with_exact_counts_and_backs_out_cleanly` (Delete key, context menu, **Del** button; exact `2 files and 1 folder`; Cancel focused; Cancel, Escape and outside click change nothing; **Delete** appears only after counting; both buttons fit 40×8), `app::folder::delete::tests::*` (text, counting, `Counting…`, five-plus-more list), `the_root_cannot_be_deleted` | Pass |
-| D2 | `editor::shared::delete::tests::unsaved_edits_anywhere_ask_again_and_tabs_survive_the_delete` (dirty tabs in this window, a peer window and a second session; a clean open file needs no second step; a shorter confirmed list asks again), `a_save_in_progress_blocks_the_delete` | Pass |
-| D3 | `delete_removes_links_never_their_targets` (links inside, a dangling link, a symlinked folder), `a_replaced_entry_stops_the_delete` (replaced by a folder and by a symlink) | Pass |
+| D2 | `editor::shared::delete::tests::unsaved_edits_anywhere_ask_again_and_tabs_survive_the_delete` (dirty tabs in this window, a peer window and a second session; a clean open file needs no second step; a shorter confirmed list asks again), `unsaved_edits_through_another_path_ask_again` (tab opened through a symlinked folder), `a_save_in_progress_blocks_the_delete`, `saves_into_the_target_block_or_wait` (Save As from an outside tab blocks; a save during a running deletion waits) | Pass |
+| D3 | `delete_removes_links_never_their_targets` (links inside, a dangling link, a symlinked folder), `a_replaced_entry_stops_the_delete` (replaced by a folder and by a symlink, in the deletion thread), `start_delete_refuses_a_replaced_entry` (the editor's own recheck), `counting_a_wide_folder_is_exact` (1,200 folders under `ulimit -Sn 256`) | Pass |
 | D4 | `a_permission_error_stops_part_way` (run as an unprivileged user; root ignores permissions so the test returns early as root) | Pass |
 | D5 | `unsaved_edits_anywhere_…` (clean tab shows `File refresh unavailable`; dirty tab keeps text, undo and redo; Save does not recreate the file; Save As writes), `deleted_rows_go_and_the_selection_moves_to_a_neighbour` (next, previous, parent; panel changes wait; partial failure relists) | Pass |
 | PTY | `tests/terminal.rs::folder_panel_deletes_after_confirmation` (Delete key, count, Escape, Tab to **Delete**, `Deleted build.`) | Pass |
-| Mutation | Dropping `O_NOFOLLOW` and classifying entries with a following `fstatat` makes `delete_removes_links_never_their_targets` fail on `outside/deep/keep.txt` (deleted through the link) | Fails as intended |
+| Mutation | Dropping `O_NOFOLLOW` and classifying entries with a following `fstatat` makes `delete_removes_links_never_their_targets` fail on `outside/deep/keep.txt` (deleted through the link). Skipping this window's save-destination check fails `saves_into_the_target_block_or_wait`; matching by path only fails `unsaved_edits_through_another_path_ask_again` | Fails as intended |
+| Review | Independent review per `REVIEW.md`: a Save As from this window into the target was not blocked, aliased paths skipped the second confirmation, and counting held a descriptor per pending folder. All three were fixed with the tests above | Addressed |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
 
 Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): confirmation

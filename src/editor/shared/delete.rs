@@ -159,46 +159,59 @@ fn parent_of(path: &Path) -> io::Result<(OwnedFd, CString)> {
 
 /// Count the files and folders inside the folder at `path` without
 /// following symlinks. `update` sees the running count every few hundred
-/// entries; `stop` ends the count early.
+/// entries; `stop` ends the count early. The walk is depth-first and holds
+/// one open folder per level, so wide folders cannot exhaust descriptors.
 pub(crate) fn count(path: &Path, stop: &AtomicBool, mut update: impl FnMut(&Count)) -> Count {
     let mut total = Count::default();
-    let Ok((parent, name)) = parent_of(path) else {
-        total.unreadable = true;
-        return total;
-    };
-    let Ok(root) = open_folder(&parent, &name) else {
-        total.unreadable = true;
-        return total;
-    };
-    let mut pending = vec![root];
-    while let Some(mut dir) = pending.pop() {
-        if stop.load(Ordering::Relaxed) {
-            break;
+    match parent_of(path).and_then(|(parent, name)| Ok(open_folder(&parent, &name)?)) {
+        Ok(mut root) => {
+            count_in(&mut root, &mut total, stop, &mut update);
         }
-        let Ok(entries) = children(&mut dir) else {
-            total.unreadable = true;
-            continue;
-        };
-        for (name, folder) in entries {
-            if total.files + total.folders >= COUNT_LIMIT {
-                total.over = true;
-                return total;
-            }
-            if folder {
-                total.folders += 1;
-                match open_folder(&dir, &name) {
-                    Ok(child) => pending.push(child),
-                    Err(_) => total.unreadable = true,
+        Err(_) => total.unreadable = true,
+    }
+    total
+}
+
+/// Add what `dir` holds to `total`. Returns `false` once counting must
+/// stop (asked to, or at the limit).
+fn count_in(
+    dir: &mut Dir,
+    total: &mut Count,
+    stop: &AtomicBool,
+    update: &mut dyn FnMut(&Count),
+) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(entries) = children(dir) else {
+        total.unreadable = true;
+        return true;
+    };
+    for (name, folder) in entries {
+        if total.files + total.folders >= COUNT_LIMIT {
+            total.over = true;
+            return false;
+        }
+        if folder {
+            total.folders += 1;
+        } else {
+            total.files += 1;
+        }
+        if (total.files + total.folders).is_multiple_of(256) {
+            update(total);
+        }
+        if folder {
+            match open_folder(&*dir, &name) {
+                Ok(mut child) => {
+                    if !count_in(&mut child, total, stop, update) {
+                        return false;
+                    }
                 }
-            } else {
-                total.files += 1;
-            }
-            if (total.files + total.folders).is_multiple_of(256) {
-                update(&total);
+                Err(_) => total.unreadable = true,
             }
         }
     }
-    total
+    true
 }
 
 /// Why a deletion stopped.
@@ -297,6 +310,44 @@ pub(crate) fn delete(
     Ok(remover.deleted)
 }
 
+/// A delete target, matched by its path and, for a real file or folder,
+/// by where that path resolves, so tabs and saves that reach it through
+/// another path (a symlinked folder, another root spelling) match too.
+#[derive(Clone, Debug)]
+pub(crate) struct Target {
+    path: PathBuf,
+    resolved: Option<PathBuf>,
+}
+
+/// Where `path` resolves to, following symlinks; for a path that does not
+/// exist yet, where its parent resolves to, joined with its name.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().or_else(|| {
+        let parent = fs::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    })
+}
+
+impl Target {
+    /// The target at `path`. A symlink is matched by its own path only:
+    /// removing it leaves what it points to.
+    pub(crate) fn new(path: &Path, identity: Identity) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            resolved: (!identity.link).then(|| resolve(path)).flatten(),
+        }
+    }
+
+    /// Whether `path` is the target or lies inside it.
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.path)
+            || self
+                .resolved
+                .as_ref()
+                .is_some_and(|target| resolve(path).is_some_and(|path| path.starts_with(target)))
+    }
+}
+
 /// A delete step from the panel; `id` matches the answers to it.
 #[derive(Clone, Debug)]
 pub(crate) struct DeleteRequest {
@@ -382,9 +433,19 @@ impl Coordinator {
         if path.parent().is_none() || path == root {
             return DeleteReply::Refused("The folder root cannot be deleted.".into());
         }
-        // Tabs at or under the path, including tabs opened through a
-        // symlinked folder: removing the link removes their paths too.
-        let inside = |tab: &Path| tab.starts_with(&path);
+        // Tabs at or under the path, by any spelling, including tabs opened
+        // through a symlinked folder: removing the link removes their paths.
+        let target = Target::new(&path, identity);
+        let inside = |tab: &Path| target.contains(tab);
+        // This window's saves, of any tab, that write inside the target.
+        if let Some(saving) = self
+            .save_destinations()
+            .into_iter()
+            .find(|destination| inside(destination))
+        {
+            let file = super::entries::shown(saving.file_name().unwrap_or_default());
+            return DeleteReply::Refused(format!("Wait for {file} to finish saving."));
+        }
         let mut unsaved = BTreeSet::new();
         // This window's tabs.
         for entry in &self.tabs {
@@ -427,7 +488,7 @@ impl Coordinator {
         };
         // Other windows, in any session.
         if let Some(shared) = &self.shared {
-            let target = path.clone();
+            let target = target.clone();
             match shared
                 .profile
                 .call(move |registry| registry.delete_survey(&target))
@@ -476,11 +537,19 @@ impl Coordinator {
         self.tab.screen.message = format!("Deleting {name}…");
         self.deletions.push(Deletion {
             id,
+            target,
             name,
             running,
             next: Instant::now() + PROGRESS_INTERVAL,
         });
         DeleteReply::Started
+    }
+
+    /// Whether `path` lies inside a deletion that is still running.
+    pub(in crate::editor) fn deleting(&self, path: &Path) -> bool {
+        self.deletions
+            .iter()
+            .any(|deletion| deletion.target.contains(path))
     }
 
     /// Report running deletions: progress for a long one, then the result,
@@ -545,6 +614,7 @@ struct Running {
 /// A deletion running on its own thread, polled by the coordinator.
 pub(crate) struct Deletion {
     id: u64,
+    target: Target,
     name: String,
     running: Arc<Running>,
     /// When to report progress next.
@@ -875,5 +945,112 @@ mod tests {
         );
         assert!(a.exists());
         saved(&mut local);
+    }
+
+    /// Counting a wide folder holds one descriptor per level, so it stays
+    /// exact under a low descriptor limit (macOS defaults to 256).
+    #[test]
+    fn counting_a_wide_folder_is_exact() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("wide");
+        for n in 0..600 {
+            fs::create_dir_all(target.join(format!("p{n}/lib"))).unwrap();
+        }
+        let total = count(&target, &AtomicBool::new(false), |_| {});
+        assert_eq!(
+            total,
+            Count {
+                files: 0,
+                folders: 1200,
+                ..Count::default()
+            }
+        );
+    }
+
+    /// The editor rechecks the entry before starting: a replaced folder is
+    /// refused, not deleted.
+    #[test]
+    fn start_delete_refuses_a_replaced_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let target = root.path().join("t");
+        fs::create_dir(&target).unwrap();
+        let confirmed = request(&target, root.path(), None);
+        fs::rename(&target, root.path().join("old")).unwrap();
+        fs::create_dir(&target).unwrap();
+        let mut local = window(&options);
+        assert_eq!(
+            local.start_delete(confirmed),
+            DeleteReply::Refused("t changed. Review Delete again.".into())
+        );
+        assert!(target.exists());
+        assert!(local.deletions.is_empty());
+    }
+
+    /// A Save As from a tab outside the target into it blocks the delete,
+    /// and a save into a folder being deleted waits for the delete.
+    #[test]
+    fn saves_into_the_target_block_or_wait() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let folder = root.path().join("f");
+        fs::create_dir(&folder).unwrap();
+        let inside = folder.join("in.txt");
+        fs::write(&inside, "in").unwrap();
+        let outside = root.path().join("b.txt");
+        fs::write(&outside, "b").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&outside).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("x".into())).unwrap();
+        local
+            .action(Action::Save(Some(folder.join("new.txt"))))
+            .unwrap();
+        assert!(local.saving.is_some() || !local.saves.is_empty());
+        assert_eq!(
+            local.start_delete(request(&folder, root.path(), None)),
+            DeleteReply::Refused("Wait for new.txt to finish saving.".into())
+        );
+        saved(&mut local);
+        assert!(folder.join("new.txt").exists());
+
+        // While a deletion of the folder runs, a save into it waits.
+        local.open_and_switch(&inside).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("y".into())).unwrap();
+        let identity = identify(&folder).unwrap();
+        local.deletions.push(Deletion {
+            id: 9,
+            target: Target::new(&folder, identity),
+            name: "f".into(),
+            running: Arc::new(Running::default()),
+            next: Instant::now() + Duration::from_secs(3600),
+        });
+        assert!(local.action(Action::Save(None)).is_err());
+        assert!(local.saving.is_none() && local.saves.is_empty());
+        local.deletions.clear();
+    }
+
+    /// A dirty tab that reaches a file inside the target through a
+    /// symlinked folder still asks for the second confirmation.
+    #[test]
+    fn unsaved_edits_through_another_path_ask_again() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let folder = root.path().join("f");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.txt"), "a").unwrap();
+        let alias = root.path().join("alias");
+        symlink(&folder, &alias).unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&alias.join("a.txt")).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("x".into())).unwrap();
+        let reply = local.start_delete(request(&folder, root.path(), None));
+        assert!(
+            matches!(reply, DeleteReply::Unsaved(ref files) if files.len() == 1),
+            "{reply:?}"
+        );
+        assert!(folder.join("a.txt").exists());
     }
 }

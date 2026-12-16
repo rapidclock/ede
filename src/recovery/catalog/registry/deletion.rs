@@ -8,12 +8,8 @@
 //! delete must wait).
 
 use super::{Reader, Record, Registry, lock_file};
-use crate::{document::Cancellation, recovery::catalog::TabKind};
-use std::{
-    collections::HashMap,
-    io,
-    path::{Path, PathBuf},
-};
+use crate::{document::Cancellation, editor::shared::DeleteTarget, recovery::catalog::TabKind};
+use std::{collections::HashMap, io, path::PathBuf};
 
 /// Other windows' work at or under a delete target.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -26,7 +22,7 @@ pub(crate) struct DeleteSurvey {
 
 impl Registry {
     /// Survey other live windows' claims on tabs at or under `target`.
-    pub(crate) fn delete_survey(&self, target: &Path) -> io::Result<DeleteSurvey> {
+    pub(crate) fn delete_survey(&self, target: &DeleteTarget) -> io::Result<DeleteSurvey> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         let path = self.path();
         self.verify(&path)?;
@@ -36,7 +32,7 @@ impl Registry {
                 continue;
             };
             if let TabKind::Named { path: file, .. } = &tab.kind
-                && file.starts_with(target)
+                && target.contains(file)
             {
                 rows.insert(tab.id, file.clone());
             }
@@ -53,7 +49,7 @@ impl Registry {
                     }
                 }
                 if let Some(destination) = claim.destination()
-                    && destination.starts_with(target)
+                    && target.contains(destination)
                 {
                     survey
                         .saving
