@@ -12,7 +12,7 @@
 //! [`Coordinator::reconcile_existing`]).
 
 use super::*;
-use crate::recovery::catalog::registry::rebase;
+use crate::recovery::catalog::registry::{Renamed, rebase};
 use nix::libc;
 use std::{
     ffi::{CString, OsStr, OsString},
@@ -213,17 +213,15 @@ impl Coordinator {
         if to == from {
             return Ok(to);
         }
-        // This window's tabs: nothing affected may be saving or opening.
-        let affected: Vec<TabId> = self
+        // This window's tabs, under whichever spelling of `from` each uses:
+        // nothing affected may be saving or opening.
+        let renamed = Renamed::new(from);
+        let affected: Vec<(TabId, PathBuf)> = self
             .tabs
             .iter()
-            .map(|tab| tab.id)
-            .filter(|id| {
-                self.tab_path(*id)
-                    .is_some_and(|path| rebase(&path, from, &to).is_some())
-            })
+            .filter_map(|tab| Some((tab.id, renamed.prefix(&self.tab_path(tab.id)?)?)))
             .collect();
-        for &id in &affected {
+        for &(id, _) in &affected {
             let label = self
                 .tabs
                 .iter()
@@ -250,16 +248,21 @@ impl Coordinator {
             _ => error.to_string(),
         };
         // Other windows: no affected save in progress, no duplicate tabs.
-        let lock_root = if let Some(shared) = &self.shared {
-            let (check_from, check_to) = (from.to_path_buf(), to.clone());
-            shared
+        let (lock_root, mut prefixes) = if let Some(shared) = &self.shared {
+            let (check, check_to) = (renamed.clone(), to.clone());
+            let prefixes = shared
                 .profile
-                .call(move |registry| registry.check_retarget(&check_from, &check_to))
+                .call(move |registry| registry.check_retarget(&check, &check_to))
                 .map_err(busy)?;
-            Some(shared.root.clone())
+            (Some(shared.root.clone()), prefixes)
         } else {
-            None
+            (None, vec![renamed.from().to_path_buf()])
         };
+        for (_, prefix) in &affected {
+            if !prefixes.contains(prefix) {
+                prefixes.push(prefix.clone());
+            }
+        }
         {
             // Saves in every window publish under this lock, so none can
             // write to the old name between the checks and the rename.
@@ -277,7 +280,7 @@ impl Coordinator {
         }
         if let Some(shared) = &mut self.shared {
             let change = Change::RetargetPaths {
-                from: from.to_path_buf(),
+                from: prefixes,
                 to: to.clone(),
             };
             if let Err(error) = shared
@@ -295,8 +298,8 @@ impl Coordinator {
             }
             shared.refresh_after_publication();
         }
-        for id in affected {
-            self.retarget_tab(id, from, &to);
+        for (id, prefix) in affected {
+            self.retarget_tab(id, &prefix, &to);
         }
         self.search.invalidate_documents();
         Ok(to)
@@ -361,6 +364,8 @@ mod tests {
             tests::{contents, saved},
         },
     };
+
+    use std::os::unix::fs::symlink;
 
     fn options(root: &Path) -> Options {
         Options {
@@ -443,6 +448,112 @@ mod tests {
         saved(&mut local);
         assert!(!local.tab.screen.modified, "{}", local.tab.screen.message);
         assert_eq!(fs::read_to_string(&renamed).unwrap(), "local again base");
+    }
+
+    /// A tab that reaches the renamed entry through another spelling (a
+    /// symlinked folder, a `..` component) follows it like any other, in
+    /// this window, a peer window and another session; Save then writes the
+    /// new name without a conflict.
+    #[test]
+    fn rename_retargets_tabs_opened_through_another_path() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/a.txt"), "base").unwrap();
+        let alias = root.path().join("alias");
+        symlink(&project, &alias).unwrap();
+        let through_link = alias.join("src/a.txt");
+        let dotted = project.join("src/../src/a.txt");
+
+        let mut local = window(&options);
+        local.open_and_switch(&through_link).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("local ".into())).unwrap();
+        let mut peer = window(&options);
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(through_link.as_path())
+                && !peer.tab.screen.loading
+        });
+        let mut other = window(&options);
+        other.create_session("Second".into()).unwrap();
+        other.open_and_switch(&dotted).unwrap();
+        settle(&mut other, |other| !other.tab.screen.loading);
+        other.action(Action::Insert("other ".into())).unwrap();
+
+        // Renaming the file: the alias spelling keeps its folder part.
+        let file = project.join("src/b.txt");
+        assert_eq!(
+            local.rename_entry(&project.join("src/a.txt"), OsStr::new("b.txt")),
+            Ok(file.clone())
+        );
+        assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+        assert!(local.tab.screen.modified);
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(file.as_path())
+        });
+        settle(&mut other, |other| {
+            other.tab.screen.path.as_deref() == Some(file.as_path())
+        });
+        assert!(
+            other.tab.screen.modified,
+            "the other session keeps its edits"
+        );
+
+        // Renaming the folder moves them again.
+        let moved = project.join("lib/b.txt");
+        assert_eq!(
+            local.rename_entry(&project.join("src"), OsStr::new("lib")),
+            Ok(project.join("lib"))
+        );
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        settle(&mut other, |other| {
+            other.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert!(!local.tab.screen.modified, "{}", local.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "local base");
+        assert!(!project.join("src").exists());
+    }
+
+    /// Renaming a symlink moves only tabs opened through the link itself;
+    /// a tab on what it points to stays. A tab reached through another
+    /// spelling still blocks the rename while it saves.
+    #[test]
+    fn rename_of_a_link_leaves_its_target_and_aliases_wait_for_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let target = root.path().join("a.txt");
+        fs::write(&target, "a").unwrap();
+        let link = root.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&target).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(
+            local.rename_entry(&link, OsStr::new("other.txt")),
+            Ok(root.path().join("other.txt"))
+        );
+        assert_eq!(local.tab.screen.path.as_deref(), Some(target.as_path()));
+
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("c.txt");
+        fs::write(&file, "c").unwrap();
+        let alias = root.path().join("alias");
+        symlink(&folder, &alias).unwrap();
+        local.open_and_switch(&alias.join("c.txt")).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("y".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        assert!(local.saving.is_some() || !local.saves.is_empty());
+        assert_eq!(
+            local.rename_entry(&file, OsStr::new("d.txt")),
+            Err("Wait for c.txt to finish saving.".into())
+        );
+        assert!(file.exists());
+        saved(&mut local);
     }
 
     /// A rename never replaces an existing entry, and a refused rename

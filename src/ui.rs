@@ -431,6 +431,13 @@ pub(crate) struct Signature {
     folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
 }
 
+impl Signature {
+    /// Help, or the kind of dialog shown: what a scrolled text view belongs to.
+    pub(crate) fn scroll_view(&self) -> (bool, u8) {
+        (self.help, self.modal)
+    }
+}
+
 /// The tab strip's visible window, kept for scrolling and arrow labels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TabScroll {

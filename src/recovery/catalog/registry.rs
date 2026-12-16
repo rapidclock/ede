@@ -21,7 +21,7 @@ mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
 mod retarget;
-pub(crate) use retarget::rebase;
+pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -76,11 +76,13 @@ pub(crate) enum Change {
     Tab(TabChange),
     Move(MoveBatch),
     Close(CloseBatch),
-    /// A file or folder was renamed from `from` to `to` (both absolute):
-    /// every named tab at or inside `from`, in any session, follows it.
-    /// The rows keep their membership; see [`retarget`].
+    /// A file or folder was renamed to `to`. `from` holds every absolute
+    /// spelling of its old path that a tab uses (see
+    /// [`Registry::check_retarget`]): every named tab at or inside one of
+    /// them, in any session, follows it. The rows keep their membership;
+    /// see [`retarget`].
     RetargetPaths {
-        from: PathBuf,
+        from: Vec<PathBuf>,
         to: PathBuf,
     },
 }

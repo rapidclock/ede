@@ -32,6 +32,15 @@ pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 
+/// Scroll a text view one line, or to its top for Home and document start.
+fn scroll_text(scroll: u16, movement: Movement) -> u16 {
+    match movement {
+        Movement::Home | Movement::Start => 0,
+        Movement::Up | Movement::PageUp => scroll.saturating_sub(1),
+        _ => scroll.saturating_add(1),
+    }
+}
+
 /// Share the one-based display and unavailable state between footer and details.
 fn format_cursor_position(coordinates: Option<(u64, u64)>) -> String {
     coordinates.map_or_else(
@@ -301,6 +310,8 @@ pub(crate) struct AppState {
     pub search: search::Panel,
     pub help: bool,
     pub help_scroll: u16,
+    /// Help or dialog kind that `help_scroll` belongs to; a new one starts at the top.
+    scroll_view: (bool, u8),
     pub modal: Option<Modal>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
@@ -383,6 +394,7 @@ impl AppState {
             search: search::Panel::default(),
             help: false,
             help_scroll: 0,
+            scroll_view: (false, 0),
             modal: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
@@ -717,6 +729,11 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        let view = layout.signature.scroll_view();
+        if view != self.scroll_view {
+            self.scroll_view = view;
+            self.help_scroll = 0;
+        }
         self.settle_tab_strip(None);
         if let Some(panel) = &mut self.folder
             && let Some(geometry) = layout.folder
@@ -2268,12 +2285,9 @@ impl AppState {
             return self.recovery_command(command, layout);
         }
         if self.help && matches!(command, Command::Move(..)) {
-            self.help_scroll =
-                if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                    self.help_scroll.saturating_sub(1)
-                } else {
-                    self.help_scroll.saturating_add(1).min(2048)
-                };
+            if let Command::Move(movement, _) = command {
+                self.help_scroll = scroll_text(self.help_scroll, movement).min(2048);
+            }
             self.dirty = true;
             return None;
         }
@@ -2473,12 +2487,9 @@ impl AppState {
         }
         if let Some(Modal::SaveError(_)) = self.modal {
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
                 return None;
             }
@@ -2573,12 +2584,9 @@ impl AppState {
                 return None;
             }
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
             }
             if matches!(command, Command::Activate | Command::Newline)

@@ -1043,6 +1043,31 @@ mod tests {
         (app, layout)
     }
 
+    /// Keys scroll a dialog's text, Home returns to its top, and the next
+    /// dialog starts at its top: a scrolled save error once hid the first
+    /// line of the Replace All confirmation.
+    #[test]
+    fn dialog_text_scroll_resets_for_the_next_dialog() {
+        use crate::command::Movement;
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::Move(Movement::End, false), &layout);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        assert_eq!(app.help_scroll, 2);
+        app.command(Command::Move(Movement::Home, false), &layout);
+        assert_eq!(app.help_scroll, 0);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        assert_eq!(app.help_scroll, 1);
+        // The same dialog keeps its position across frames.
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 3);
+        app.sync_layout(&layout);
+        assert_eq!(app.help_scroll, 1);
+
+        app.modal = Some(Modal::Details("next".into()));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 4);
+        app.sync_layout(&layout);
+        assert_eq!(app.help_scroll, 0);
+    }
+
     /// U5. Dismissing a save error that stopped a batch, by Escape or its
     /// Cancel button, returns to Tabs with the stopped tab highlighted.
     #[test]

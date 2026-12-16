@@ -18,7 +18,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -36,23 +36,92 @@ pub(crate) fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Where `path` lies on disk: its longest existing ancestor with links
+/// resolved, joined with the components that do not exist.
+fn resolve_existing(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|ancestor| {
+        let resolved = fs::canonicalize(ancestor).ok()?;
+        Some(resolved.join(path.strip_prefix(ancestor).ok()?))
+    })
+}
+
+/// An entry about to be renamed, matched by its own path and, for a real
+/// file or folder, by where it resolves, so that a tab reaching it through
+/// another spelling (a symlinked folder, `..`, `/tmp` and `/private/tmp`)
+/// follows the rename too. Build it before the rename.
+#[derive(Clone, Debug)]
+pub(crate) struct Renamed {
+    from: PathBuf,
+    resolved: Option<PathBuf>,
+}
+
+impl Renamed {
+    /// `from` as it is now. A symlink is matched by its own path only:
+    /// renaming it leaves tabs on what it points to alone.
+    pub(crate) fn new(from: &Path) -> Self {
+        let link = fs::symlink_metadata(from).map_or(true, |meta| meta.file_type().is_symlink());
+        Self {
+            from: from.to_path_buf(),
+            resolved: (!link).then(|| fs::canonicalize(from).ok()).flatten(),
+        }
+    }
+
+    /// The renamed entry's path.
+    pub(crate) fn from(&self) -> &Path {
+        &self.from
+    }
+
+    /// The spelling of the renamed entry that `path` starts with, if `path`
+    /// is the entry or lies inside it: `from` itself, or an alias of it.
+    pub(crate) fn prefix(&self, path: &Path) -> Option<PathBuf> {
+        if path.starts_with(&self.from) {
+            return Some(self.from.clone());
+        }
+        let rest = resolve_existing(path)?
+            .strip_prefix(self.resolved.as_ref()?)
+            .ok()?
+            .to_path_buf();
+        let components: Vec<_> = path.components().collect();
+        let kept = components.len().checked_sub(rest.components().count())?;
+        let (head, tail) = components.split_at(kept);
+        tail.iter()
+            .map(|part| part.as_os_str())
+            .eq(rest.components().map(|part| part.as_os_str()))
+            .then(|| head.iter().collect())
+    }
+}
+
 impl Registry {
-    /// Check, before anything moves on disk, that renaming `from` to `to`
+    /// Check, before anything moves on disk, that renaming the entry to `to`
     /// can be followed by every tab: no other window is saving an affected
-    /// tab or has reserved a Save As path inside `from`, and no session would
-    /// end up with two tabs for one path.
-    pub(crate) fn check_retarget(&self, from: &Path, to: &Path) -> io::Result<()> {
+    /// tab or has reserved a Save As path inside it, and no session would
+    /// end up with two tabs for one path. Returns every spelling of the
+    /// entry that a tab uses, the entry's own path first, for
+    /// [`super::Change::RetargetPaths`].
+    pub(crate) fn check_retarget(&self, renamed: &Renamed, to: &Path) -> io::Result<Vec<PathBuf>> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         let path = self.path();
         self.verify(&path)?;
-        self.retargeted_rows(&path, from, to).map(|_| ())
+        let mut prefixes = vec![renamed.from.clone()];
+        for row in Reader::open(&path)? {
+            if let Record::Tab(tab) = row?
+                && let TabKind::Named { path: current, .. } = &tab.kind
+                && let Some(prefix) = renamed.prefix(current)
+                && !prefixes.contains(&prefix)
+            {
+                prefixes.push(prefix);
+            }
+        }
+        self.retargeted_rows(&path, &prefixes, to)?;
+        Ok(prefixes)
     }
 
-    /// The catalog update for a rename: every affected row with its new path.
+    /// The catalog update for a rename: every row at or inside one of the
+    /// entry's spellings `from`, with its new path.
     pub(super) fn prepare_retarget(
         &self,
         path: &Path,
-        from: &Path,
+        from: &[PathBuf],
         to: &Path,
     ) -> io::Result<Update> {
         let tabs = self
@@ -72,8 +141,16 @@ impl Registry {
 
     /// Affected rows with their paths already rebased, after checking peers
     /// and per-session path uniqueness.
-    fn retargeted_rows(&self, path: &Path, from: &Path, to: &Path) -> io::Result<Vec<super::Tab>> {
-        if !from.is_absolute() || !to.is_absolute() || from == to {
+    fn retargeted_rows(
+        &self,
+        path: &Path,
+        from: &[PathBuf],
+        to: &Path,
+    ) -> io::Result<Vec<super::Tab>> {
+        if from.is_empty()
+            || !to.is_absolute()
+            || from.iter().any(|from| !from.is_absolute() || from == to)
+        {
             return Err(invalid("Invalid rename paths"));
         }
         let mut moved = Vec::new();
@@ -86,7 +163,7 @@ impl Registry {
             let TabKind::Named { path: current, .. } = &mut tab.kind else {
                 continue;
             };
-            match rebase(current, from, to) {
+            match from.iter().find_map(|from| rebase(current, from, to)) {
                 Some(rebased) => {
                     if rebased.as_os_str().len() > MAX_PATH_BYTES {
                         return Err(invalid("The new path is too long for an open tab"));
