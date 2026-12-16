@@ -430,26 +430,44 @@ mod tests {
         for folder in ["beta", "Alpha", "zeta"] {
             fs::create_dir(root.join(folder)).unwrap();
         }
-        for file in ["b.txt", "A.txt", "a.txt", ".hidden", "Zed"] {
+        // macOS volumes usually fold case, so names that differ only by
+        // case are checked in memory below rather than on disk.
+        for file in ["b.txt", "A.txt", ".hidden", "Zed"] {
             fs::write(root.join(file), "").unwrap();
         }
         let entries = list(root).unwrap();
         assert_eq!(
             names(&entries),
-            [
-                "Alpha", "beta", "zeta", ".hidden", "A.txt", "a.txt", "b.txt", "Zed"
-            ]
+            ["Alpha", "beta", "zeta", ".hidden", "A.txt", "b.txt", "Zed"]
         );
         assert_eq!(entries[0].kind, Kind::Folder);
         assert_eq!(entries[3].kind, Kind::File);
+
+        let mut entries: Vec<Entry> = ["b.txt", "a.txt", "A.txt"]
+            .into_iter()
+            .map(|name| Entry {
+                name: name.into(),
+                kind: Kind::File,
+            })
+            .collect();
+        sort(&mut entries);
+        assert_eq!(names(&entries), ["A.txt", "a.txt", "b.txt"]);
     }
 
     #[test]
     fn non_utf8_names_display_lossily_and_keep_their_bytes() {
         let fixture = tempfile::tempdir().unwrap();
         let name = OsString::from_vec(b"caf\xe9".to_vec());
-        fs::write(fixture.path().join(&name), "").unwrap();
-        let entries = list(fixture.path()).unwrap();
+        // Linux keeps any bytes; macOS refuses names that are not UTF-8, so
+        // there the listing step is skipped and the entry is built directly.
+        let entries = match fs::write(fixture.path().join(&name), "") {
+            Ok(()) => list(fixture.path()).unwrap(),
+            Err(error) if error.raw_os_error() == Some(nix::libc::EILSEQ) => vec![Entry {
+                name: name.clone(),
+                kind: Kind::File,
+            }],
+            Err(error) => panic!("{error}"),
+        };
         assert_eq!(entries[0].name, name);
         let mut tree = Tree::new(&[], true);
         tree.wanted();
