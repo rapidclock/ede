@@ -1204,7 +1204,7 @@ impl Coordinator {
             .map(|(path, _): &(Arc<Path>, document::Permit)| path.to_path_buf())
             .or_else(|| self.state(id).and_then(|state| state.screen.path.clone()));
         if written.is_some_and(|path| self.deleting(&path)) {
-            return Err(Error::ResourceLimit("Wait for the delete to finish."));
+            return Err(super::shared::wait_for_delete());
         }
         self.saves.push_back(SaveIntent {
             tab: id,
@@ -1215,9 +1215,14 @@ impl Coordinator {
         self.start_next_save()
     }
 
-    /// Where this window's running and queued saves write to: a Save As
-    /// destination, or the tab's own path.
+    /// Where this window's running and queued saves, and a running export
+    /// or remote-tab copy, write to: a Save As destination, or the tab's own
+    /// path.
     pub(super) fn save_destinations(&self) -> Vec<PathBuf> {
+        let export = self
+            .export
+            .as_ref()
+            .map(|export| export.written().to_path_buf());
         self.saving
             .iter()
             .map(|save| &save.intent)
@@ -1228,6 +1233,7 @@ impl Coordinator {
                     .state(intent.tab)
                     .and_then(|state| state.screen.path.clone()),
             })
+            .chain(export)
             .collect()
     }
 

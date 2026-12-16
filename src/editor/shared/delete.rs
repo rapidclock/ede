@@ -310,6 +310,14 @@ pub(crate) fn delete(
     Ok(remover.deleted)
 }
 
+/// The refusal of a save or copy into a folder that is being deleted.
+pub(crate) fn wait_for_delete() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Wait for the delete to finish.",
+    ))
+}
+
 /// A delete target, matched by its path and, for a real file or folder,
 /// by where that path resolves, so tabs and saves that reach it through
 /// another path (a symlinked folder, another root spelling) match too.
@@ -1026,8 +1034,16 @@ mod tests {
             running: Arc::new(Running::default()),
             next: Instant::now() + Duration::from_secs(3600),
         });
-        assert!(local.action(Action::Save(None)).is_err());
+        let refused = local.action(Action::Save(None)).unwrap_err();
+        assert_eq!(refused.to_string(), "Wait for the delete to finish.");
         assert!(local.saving.is_none() && local.saves.is_empty());
+        // So does an export or a remote tab's local copy into it.
+        let tab = local.tab.screen.tab.unwrap();
+        let refused = local
+            .start_export(tab, folder.join("copy.txt"), None)
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "Wait for the delete to finish.");
+        assert!(local.export.is_none());
         local.deletions.clear();
     }
 

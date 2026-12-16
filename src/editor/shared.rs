@@ -16,7 +16,7 @@ mod checkpoint;
 mod delete;
 pub(crate) use delete::{
     Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
-    count, identify,
+    count, identify, wait_for_delete,
 };
 mod entries;
 pub(crate) use entries::{EntryKind, EntryRequest};

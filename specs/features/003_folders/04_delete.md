@@ -117,8 +117,10 @@ Escape, Cancel or an outside click backs out at either step with no change.
   or queued save of this window (a Save As from any tab into the target
   blocks), takes the profile's file-save lock, surveys peers, rechecks the
   identity (device, inode, link and folder flags) and starts the deletion
-  thread, then releases the lock. While a deletion runs, a save in this
-  window into the target is refused (`Wait for the delete to finish.`). A
+  thread, then releases the lock. A running Export Retained Copy or remote
+  tab Save As counts as a save. While a deletion runs, a save, export or
+  remote copy in this window into the target is refused (`Wait for the
+  delete to finish.`). A
   save that another window begins during a long folder removal is not held
   back; the removal then usually stops with `Directory not empty`.
 - **Descriptors.** Counting is depth-first and holds one open folder per
@@ -138,8 +140,14 @@ Escape, Cancel or an outside click backs out at either step with no change.
   it; `Tree::after_removal` picks the next sibling, else the previous, else
   the parent. After a partial failure the parent and every expanded folder
   inside the target are listed again.
-- **Limitation.** A folder session whose root lies inside a deleted folder is
-  not warned about; that session shows the missing-folder state.
+- **Limitations.** A folder session whose root lies inside a deleted folder
+  is not warned about; that session shows the missing-folder state. A
+  symlink being deleted is matched by the spelling it was confirmed with, so
+  a tab reaching the same link under another root spelling (`/tmp` and
+  `/private/tmp` on macOS) is not listed as unsaved; its edits stay in the
+  tab and Save reports the usual conflict. Resolved-path matching for other
+  windows' claims shares `Target::contains` with this window's check but
+  has no test of its own.
 
 ## Validation record
 
@@ -154,7 +162,7 @@ Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage4.dev.1`.
 | D5 | `unsaved_edits_anywhere_…` (clean tab shows `File refresh unavailable`; dirty tab keeps text, undo and redo; Save does not recreate the file; Save As writes), `deleted_rows_go_and_the_selection_moves_to_a_neighbour` (next, previous, parent; panel changes wait; partial failure relists) | Pass |
 | PTY | `tests/terminal.rs::folder_panel_deletes_after_confirmation` (Delete key, count, Escape, Tab to **Delete**, `Deleted build.`) | Pass |
 | Mutation | Dropping `O_NOFOLLOW` and classifying entries with a following `fstatat` makes `delete_removes_links_never_their_targets` fail on `outside/deep/keep.txt` (deleted through the link). Skipping this window's save-destination check fails `saves_into_the_target_block_or_wait`; matching by path only fails `unsaved_edits_through_another_path_ask_again` | Fails as intended |
-| Review | Independent review per `REVIEW.md`: a Save As from this window into the target was not blocked, aliased paths skipped the second confirmation, and counting held a descriptor per pending folder. All three were fixed with the tests above | Addressed |
+| Review | Independent review per `REVIEW.md`: a Save As from this window into the target was not blocked, aliased paths skipped the second confirmation, and counting held a descriptor per pending folder. All three were fixed with the tests above. A second pass found exports and remote-tab copies uncovered and the refusal worded as a storage error; both fixed (`saves_into_the_target_block_or_wait`) | Addressed |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
 
 Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): confirmation
