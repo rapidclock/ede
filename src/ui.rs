@@ -465,6 +465,13 @@ impl LayoutSnapshot {
         let mut before = self.signature.clone();
         before.welcome = next.signature.welcome;
         before.session.clone_from(&next.signature.session);
+        // Tree rows arriving or scrolling move only panel targets; the
+        // caller's exact target comparison still guards a press on them.
+        if let (Some(old), Some(new)) = (&mut before.folder, &next.signature.folder)
+            && (old.0, old.1, old.2, old.3) == (new.0, new.1, new.2, new.3)
+        {
+            (old.4, old.5) = (new.4, new.5);
+        }
         before == next.signature
     }
 

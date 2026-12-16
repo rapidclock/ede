@@ -401,6 +401,13 @@ impl AppState {
         Some(Action::SaveFolderPanel(panel.session, state))
     }
 
+    /// A save was refused; keep the state unsaved so it is tried again.
+    pub(crate) fn folder_retry(&mut self) {
+        if let Some(panel) = &mut self.folder {
+            panel.touch();
+        }
+    }
+
     /// Whether `control` belongs to the side panel.
     pub(crate) fn folder_control(control: Control) -> bool {
         matches!(
@@ -681,6 +688,16 @@ impl AppState {
         layout: &LayoutSnapshot,
     ) -> Option<Option<Intent>> {
         let geometry = layout.folder.as_ref()?;
+        // A press that started elsewhere (a document selection drag, a
+        // button) ends through the ordinary handlers wherever it is released.
+        if self
+            .capture
+            .is_some_and(|capture| !Self::folder_control(capture.control))
+            && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+        {
+            return None;
+        }
+        let guarded = self.guard_request.is_some();
         let panel = self.folder.as_mut()?;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
@@ -696,10 +713,24 @@ impl AppState {
                 return Some(None);
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if geometry.panel.contains(point) =>
+                if geometry.panel.contains(point)
+                    && !layout
+                        .search_bounds()
+                        .is_some_and(|window| window.contains(point)) =>
             {
                 panel.scroll(mouse.kind == MouseEventKind::ScrollDown, WHEEL_ROWS);
                 self.dirty = true;
+                return Some(None);
+            }
+            // While a save or quit confirmation is pending, the panel
+            // neither opens files nor changes the tree.
+            MouseEventKind::Down(MouseButton::Left)
+                if guarded
+                    && matches!(
+                        hit,
+                        Some(Control::FolderRow(_) | Control::FolderTree | Control::FolderDivider)
+                    ) =>
+            {
                 return Some(None);
             }
             MouseEventKind::Down(MouseButton::Left) => {}
@@ -1153,6 +1184,68 @@ mod tests {
         let options = layout.target_area(Control::FolderOptions).unwrap();
         press(&mut app, &layout, options.x, options.y);
         assert!(matches!(app.modal, Some(Modal::FolderOptions)));
+    }
+
+    /// P3. Presses that start outside the panel end wherever they are
+    /// released, and a pending guard keeps the panel from opening files.
+    #[test]
+    fn panel_respects_outside_drags_guards_and_find() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        // A document selection drag released over a tree row ends.
+        app.capture = Some(super::super::Capture {
+            control: Control::Content,
+            generation: layout.generation,
+            press: 1,
+            x: 30,
+            y: 10,
+            click: false,
+        });
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Drag(MouseButton::Left),
+            5,
+            row_y(&layout, 0),
+        );
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Left),
+            5,
+            row_y(&layout, 0),
+        );
+        assert!(app.capture.is_none());
+        assert!(app.tick(Duration::from_secs(5), &layout).is_none());
+        // While a guard is pending, a double-click opens nothing.
+        app.guard_request = Some(7);
+        let y = row_y(&layout, 4);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        app.guard_request = None;
+        // At 44 columns Find extends over the panel; the wheel there scrolls
+        // Find, not the tree.
+        app.search.open = true;
+        let (layout, _) = frame(&mut app, 44, 20);
+        let window = layout.search_bounds().unwrap();
+        let folder = layout.folder.unwrap();
+        assert!(window.x < folder.panel.right(), "{window:?}");
+        let top = app.folder.as_ref().unwrap().top;
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::ScrollDown,
+            window.x,
+            window.y + 1,
+        );
+        assert_eq!(app.folder.as_ref().unwrap().top, top);
+        // A refused save stays pending.
+        app.folder.as_mut().unwrap().set_collapsed(true);
+        assert!(app.folder_flush().is_some());
+        assert!(app.folder_flush().is_none());
+        app.folder_retry();
+        assert!(app.folder_flush().is_some());
     }
 
     /// P4. Every panel key, focus moves, and the commands outside a folder
