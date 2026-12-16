@@ -309,6 +309,7 @@ impl Default for Keymap {
         );
         map.add(X::Global, C::NewFolderFile, None);
         map.add(X::Global, C::NewFolderDirectory, None);
+        map.add(X::Global, C::RefreshFolderPanel, None);
         for context in X::ALL.into_iter().filter(|context| *context != X::Global) {
             map.add(context, C::Cancel, Some(Chord(K::Esc, M::NONE)));
             if context == X::Editor {

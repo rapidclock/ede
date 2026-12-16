@@ -131,8 +131,11 @@ pub(crate) enum Command {
     NewFolderDirectory,
     /// Rename the selected row inline.
     RenameFolderEntry,
-    /// Delete the selected row (enabled in a later 0.3.0 stage).
+    /// Delete the selected row after confirmation.
     DeleteFolderEntry,
+    /// List the opened folder and its expanded folders again, or retry a
+    /// missing root.
+    RefreshFolderPanel,
 }
 /// Exact default chord before contextual routing.
 pub(crate) struct Binding {
@@ -325,6 +328,7 @@ impl Command {
             Self::NewFolderDirectory => "new_folder_directory",
             Self::RenameFolderEntry => "rename_folder_entry",
             Self::DeleteFolderEntry => "delete_folder_entry",
+            Self::RefreshFolderPanel => "refresh_folder_panel",
         }
     }
 
@@ -436,6 +440,7 @@ impl Command {
             Self::NewFolderDirectory => "New Folder in Folder",
             Self::RenameFolderEntry => "Rename in Folder",
             Self::DeleteFolderEntry => "Delete in Folder",
+            Self::RefreshFolderPanel => "Refresh Folder Panel",
         }
     }
     /// Only local, repeatable interactions accept enhanced-key repeat events.
