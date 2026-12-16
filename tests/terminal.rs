@@ -266,7 +266,7 @@ fn search_options_use_vertical_arrows() {
             process.expect(label);
         }
         process.send(b"\r");
-        process.expect(">All open tabs<");
+        process.expect(">Current session<");
         process.send(&b"\x1b[A".repeat(6));
         process.expect(">⌄ Options");
         process.send(b"\x1b[D");

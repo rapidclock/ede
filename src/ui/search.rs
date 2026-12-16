@@ -301,6 +301,7 @@ pub(super) fn details(report: &Summary, width: u16) -> Paragraph<'static> {
     let mut lines = vec![Line::styled(safe(&report.headline), heading)];
     for (label, rows) in [
         ("Tabs", &report.tabs),
+        ("Unopened files", &report.files),
         ("Replacement", &report.replacements),
         ("Notices", &report.notices),
     ] {
@@ -338,6 +339,9 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         error.clone()
     } else if rows.is_some_and(|rows| rows.feedback_incomplete) {
         "Replacement feedback incomplete · see Summary".into()
+    } else if status.busy && status.folder.as_ref().is_some_and(|folder| folder.scanning) {
+        // `Searching 1,240 files…` once the tabs are done.
+        status.message.clone()
     } else if status.busy {
         format!(
             "{} · {}/{} bytes",
@@ -522,7 +526,10 @@ fn render_row(
         prefix.push_str(" · ");
     }
     prefix.push_str(&format!("{}:{} ", row.line, row.column));
-    if app.search.all
+    if let Some(file) = &row.file {
+        prefix.push_str(&tail_cells(&safe(file), (area.width / 3).max(6)));
+        prefix.push_str("  ");
+    } else if app.search.all
         && let Some(tab) = app.screen.tabs.iter().find(|tab| tab.id == row.tab)
     {
         let duplicate = app
@@ -573,6 +580,7 @@ mod tests {
         app.modal = Some(Modal::SearchDetails(Summary {
             headline: "24 matches".into(),
             tabs,
+            files: vec![],
             replacements: vec![],
             notices: vec![],
         }));

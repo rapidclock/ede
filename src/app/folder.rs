@@ -4090,4 +4090,68 @@ mod tests {
         let mut clock = Duration::ZERO;
         poll_until(&mut app, &mut clock, |app| has(app, "  back.md"));
     }
+
+    /// S1, S5: Current session in a folder session carries the folder, the
+    /// Replace All confirmation counts first and cannot be accepted until
+    /// its count is complete, and then states what will change.
+    #[test]
+    fn replace_all_in_a_folder_session_counts_before_confirming() {
+        use crate::editor::{
+            Action,
+            search::{Counts, Operation, Status},
+        };
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 100, 30);
+        app.command(Command::Replace, &layout);
+        app.search.query.literal = "x".into();
+        app.command(Command::ToggleSearchScope, &layout);
+        assert!(app.search.all);
+        assert_eq!(app.search.scope_label(), "Current session");
+        let Some(Intent::Editor(Action::Search(count))) = app.command(Command::ReplaceAll, &layout)
+        else {
+            panic!("Replace All did not start a count");
+        };
+        assert_eq!(count.operation, Operation::List);
+        assert_eq!(count.folder.as_ref().unwrap().root, root.path());
+        let token = count.count.unwrap();
+        let (layout, buffer) = frame(&mut app, 100, 30);
+        let text: String = (0..30).map(|y| line(&buffer, y, 100)).collect();
+        assert!(text.contains("Counting matches… 0 so far"), "{text}");
+        assert!(text.contains("Unopened files open as tabs; one undo step each"));
+        app.focus = Some(Control::Search(15));
+        assert!(app.command(Command::Activate, &layout).is_none());
+        assert!(
+            matches!(app.modal, Some(Modal::ReplaceAll(_))),
+            "not counted yet"
+        );
+
+        let mut screen = app.screen.clone();
+        let mut status = Status::default();
+        status.counted = Some((
+            token,
+            Counts {
+                tabs: 1,
+                tab_matches: 4,
+                files: 7,
+                file_matches: 38,
+                complete: true,
+            },
+        ));
+        screen.search = std::sync::Arc::new(status);
+        app.update(screen, false);
+        let (layout, buffer) = frame(&mut app, 100, 30);
+        let text: String = (0..30).map(|y| line(&buffer, y, 100)).collect();
+        assert!(
+            text.contains("Replace 42 matches in 1 tab and 7 unopened files?"),
+            "{text}"
+        );
+        app.focus = Some(Control::Search(15));
+        let Some(Intent::Editor(Action::Search(replace))) = app.command(Command::Activate, &layout)
+        else {
+            panic!("confirmation was not accepted");
+        };
+        assert_eq!(replace.operation, Operation::ReplaceAll);
+        assert!(replace.all && replace.folder.is_some() && replace.count.is_none());
+    }
 }

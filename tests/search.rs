@@ -41,6 +41,20 @@ fn ranges(text: &str, query: &str, case: bool, word: bool) -> Vec<(u64, u64)> {
             |_| {},
         )
         .unwrap();
+    // The folder search's in-memory matcher must agree with the paged scan
+    // on every input these tests use.
+    let mut in_memory = Vec::new();
+    let count = matcher
+        .find_in(text, &cancel, |range| {
+            in_memory.push((range.start as u64, range.end as u64));
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        in_memory, actual,
+        "in-memory matches for {query:?} in {text:?}"
+    );
+    assert_eq!(count, actual.len() as u64);
     actual
 }
 

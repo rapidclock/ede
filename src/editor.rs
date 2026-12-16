@@ -1501,6 +1501,33 @@ impl Coordinator {
         self.tab.view_retry = None;
         Ok(())
     }
+    /// Move the active tab's caret to `column` cells into zero-based `line`.
+    fn go_to(&mut self, line: u64, column: u64) -> Result<(), Error> {
+        let cancel = self
+            .cancel
+            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+        if let Ok(mut active) = self.view_cancel.lock() {
+            *active = cancel.clone();
+        }
+        let snapshot = self.snapshot()?;
+        if line >= snapshot.line_count() {
+            return Err(Error::InvalidRange);
+        }
+        let caret = Text::new(&snapshot, &cancel).at_column(line, column, &mut self.cache)?;
+        if caret != self.tab.screen.position.caret {
+            self.tab.pause_follow();
+        }
+        self.tab.screen.position.move_to(caret, false);
+        self.tab.preferred = None;
+        self.layout(true)
+    }
+
+    /// Move the active tab to the start of zero-based `line`, or its last line.
+    pub(super) fn go_to_line(&mut self, line: u64) -> Result<(), Error> {
+        let last = self.snapshot()?.line_count().saturating_sub(1);
+        self.go_to(line.min(last), 0)
+    }
+
     /// Publish background changes and surface failures without blocking terminal input.
     fn poll_background(&mut self) -> bool {
         let result = (|| {
@@ -1898,9 +1925,11 @@ impl Coordinator {
         match action {
             Action::Search(request) => self.start_search(request)?,
             Action::SearchPage(request) => self.search.page(request),
-            Action::CancelSearch | Action::InvalidateSearch => self
-                .search
-                .cancel(matches!(action, Action::InvalidateSearch)),
+            Action::CancelSearch | Action::InvalidateSearch => {
+                self.search
+                    .cancel(matches!(action, Action::InvalidateSearch));
+                self.search.stop_folder();
+            }
             Action::InvalidateReplacement => {
                 if self.search.status.replacing {
                     self.search.cancel(false);
@@ -2164,26 +2193,7 @@ impl Coordinator {
                 self.tab.left = left;
                 self.layout(false)?;
             }
-            Action::GoTo { line, column } => {
-                let cancel = self
-                    .cancel
-                    .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
-                if let Ok(mut active) = self.view_cancel.lock() {
-                    *active = cancel.clone();
-                }
-                let snapshot = self.snapshot()?;
-                if line >= snapshot.line_count() {
-                    return Err(Error::InvalidRange);
-                }
-                let caret =
-                    Text::new(&snapshot, &cancel).at_column(line, column, &mut self.cache)?;
-                if caret != self.tab.screen.position.caret {
-                    self.tab.pause_follow();
-                }
-                self.tab.screen.position.move_to(caret, false);
-                self.tab.preferred = None;
-                self.layout(true)?;
-            }
+            Action::GoTo { line, column } => self.go_to(line, column)?,
             Action::ClearSelection => {
                 if self.tab.screen.document.is_some() {
                     self.tab.screen.position.anchor = self.tab.screen.position.caret;
@@ -4468,6 +4478,8 @@ mod search_tests {
             operation,
             browse: false,
             expected: None,
+            folder: None,
+            count: None,
         }
     }
 
@@ -5335,6 +5347,8 @@ mod search_tests {
             operation: search::Operation::Next,
             browse: false,
             expected: None,
+            folder: None,
+            count: None,
         };
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
