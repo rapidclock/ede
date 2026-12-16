@@ -98,6 +98,23 @@ the missing-file error, and unsaved edits are kept: Save reports a conflict
 rather than recreating the file, and Save As still works. The folder itself
 cannot be deleted from its panel.
 
+Symlinks show an italic name followed by a dim `→`, colored by what they point
+to. A link chain is followed at most three links deep; a broken link, a longer
+chain or an unreadable target shows a red `-` and the reason in the status line
+when selected. A linked folder expands one level at a time like any other, and
+may lead outside the opened folder; one that leads back to the opened folder or
+a folder above it is marked `loop` and does not expand. Opening a file through
+a link keeps the link's path, and Tab Details also shows the resolved path.
+
+The tree follows changes made outside ede: folders on screen (or shown within
+the last minute) are checked every two seconds and listed again when they
+change. **Refresh** in the context menu or Folder Options (or
+`refresh_folder_panel`) lists every expanded folder at once, and expanding a
+folder again lists it again. The selection stays on its entry, or moves to the
+nearest one that remains. If the opened folder disappears, the panel shows
+`Folder not found` with **Retry**; tabs and editing carry on, and the tree comes
+back with its expanded folders once the folder returns.
+
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
 highlighting overrides and query files and disables Reload Highlighting. Press
@@ -664,6 +681,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
 | `global` | `recovery` | — |
+| `global` | `refresh_folder_panel` | — |
 | `global` | `refresh_remote` | — |
 | `global` | `reload_highlighting` | — |
 | `global` | `reload_settings` | — |

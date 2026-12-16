@@ -28,6 +28,7 @@ use crate::{
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -36,7 +37,7 @@ pub(crate) mod delete;
 pub(crate) mod name;
 pub(crate) mod tree;
 use name::NameField;
-use tree::{Draft, Kind, Lister, RowKind, Tree};
+use tree::{Draft, Kind, Lister, Mark, Reply, RowKind, Tree};
 
 /// How long the panel state must stay unchanged before it is saved.
 pub(crate) const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -54,6 +55,13 @@ const WHEEL_ROWS: usize = 3;
 pub(crate) const NOT_FOLDER: &str = "Not a folder session.";
 /// Shown when a panel change is asked for while a deletion runs.
 pub(crate) const WAIT_FOR_DELETE: &str = "Wait for the delete to finish.";
+/// How often expanded folders are checked for outside changes; each folder
+/// is checked at most this often.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Folders shown within this long are still checked after scrolling away.
+pub(crate) const SEEN_WINDOW: Duration = Duration::from_secs(60);
+/// The most folders one check reads.
+pub(crate) const POLL_LIMIT: usize = 200;
 
 /// The panel's place in a terminal `width` columns wide.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,12 +119,15 @@ impl Menu {
     /// deleted.
     pub(crate) fn enabled(&self, index: u8) -> bool {
         match index {
-            0 | 1 => true,
+            0 | 1 | 4 => true,
             2 | 3 => self.target.is_some(),
             _ => false,
         }
     }
 }
+
+/// Context menu items: New File, New Folder, Rename, Delete, Refresh.
+pub(crate) const MENU_ITEMS: u8 = 5;
 
 /// An inline name being typed for New File, New Folder or Rename.
 #[derive(Clone, Debug)]
@@ -183,6 +194,29 @@ pub(crate) struct Panel {
     counter: Option<delete::Counter>,
     /// A running deletion: its request id, root-relative path and name.
     deleting: Option<(u64, PathBuf, String)>,
+    /// When each folder (root-relative) was last on screen, for polling.
+    seen: HashMap<PathBuf, Duration>,
+    /// When the last check or root retry was sent.
+    last_check: Option<Duration>,
+    /// A check is with the lister.
+    checking: bool,
+    /// A listing of the missing root is with the lister.
+    root_listing: bool,
+    /// A message for the status line from the last change (an inline name
+    /// field cancelled because its place vanished).
+    notice: Option<String>,
+    /// The selected entry whose link problem was last reported.
+    announced: Option<PathBuf>,
+}
+
+/// The rows before listings were applied, to keep the selection and the
+/// scroll position steady.
+struct Before {
+    /// Entry rows: their index and path.
+    entries: Vec<(usize, PathBuf)>,
+    cursor: usize,
+    /// The selected row's distance from the top, when it was on screen.
+    offset: Option<usize>,
 }
 
 impl Panel {
@@ -216,6 +250,12 @@ impl Panel {
             right_press: None,
             counter: None,
             deleting: None,
+            seen: HashMap::new(),
+            last_check: None,
+            checking: false,
+            root_listing: false,
+            notice: None,
+            announced: None,
         };
         panel.request_wanted();
         Some(panel)
@@ -242,33 +282,241 @@ impl Panel {
         for folder in self.tree.wanted() {
             if let Err(folder) = self.lister.request(folder) {
                 self.tree
-                    .apply(folder, Err("Folder listing stopped".into()));
+                    .apply_listing(folder, Err("Folder listing stopped".into()));
             }
         }
         self.reselect();
     }
 
     /// Apply finished listings. Returns whether the rows changed.
+    ///
+    /// A listing may come from this panel's own change or from a check for
+    /// outside changes. The selection stays on its entry, or moves to the
+    /// nearest entry that survived; the selected row keeps its place on
+    /// screen. An inline name field whose folder (or renamed entry)
+    /// vanished is cancelled with a [`Panel::notice`].
     pub(crate) fn poll(&mut self) -> bool {
         let revision = self.tree.revision();
+        let before = self.before();
         let mut listed = false;
-        while let Some((folder, result)) = self.lister.poll() {
-            let expanded = self.tree.expanded().len();
-            self.tree.apply(folder, result);
-            // A restored folder that vanished leaves the saved state.
-            if self.tree.expanded().len() != expanded {
-                self.touch();
+        while let Some(reply) = self.lister.poll() {
+            match reply {
+                Reply::Checked => self.checking = false,
+                Reply::Listed(folder, result) => {
+                    if folder.as_os_str().is_empty() {
+                        self.root_listing = false;
+                    }
+                    // A restored or shown folder that vanished leaves the
+                    // saved state.
+                    if self.tree.apply_listing(folder, result) {
+                        self.touch();
+                    }
+                    listed = true;
+                }
             }
-            listed = true;
         }
         if !listed {
             return false;
         }
+        for parent in self.tree.take_relists() {
+            self.relist(&parent);
+        }
         let changed = self.tree.revision() != revision;
         if changed {
-            self.request_wanted();
+            self.settle(before);
         }
         changed
+    }
+
+    /// Note where the selection is before rows change.
+    fn before(&self) -> Before {
+        let entries = self
+            .tree
+            .rows()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.path().map(|path| (index, path.to_path_buf())))
+            .collect();
+        Before {
+            entries,
+            cursor: self.cursor,
+            offset: self
+                .cursor
+                .checked_sub(self.top)
+                .filter(|offset| *offset < self.rows_shown.max(1)),
+        }
+    }
+
+    /// After listings changed the rows: close a name field that lost its
+    /// place, keep the selection on the nearest surviving entry, list what
+    /// newly needs it, and keep the selected row's place on screen.
+    fn settle(&mut self, before: Before) {
+        if let Some(edit) = &self.edit
+            && edit.request.is_none()
+        {
+            let lost = match &edit.draft {
+                Draft::New { folder, .. } => (!self.tree.has_entry(folder, true)).then(|| {
+                    format!(
+                        "{} no longer exists.",
+                        tree::display_name(folder.file_name().unwrap_or_default())
+                    )
+                }),
+                Draft::Rename(path) => (!self.tree.has_entry(path, false)).then(|| {
+                    format!(
+                        "{} no longer exists.",
+                        tree::display_name(path.file_name().unwrap_or_default())
+                    )
+                }),
+            };
+            if let Some(message) = lost {
+                self.edit = None;
+                self.sync_draft();
+                self.notice = Some(message);
+            }
+        }
+        if self.edit.is_none()
+            && self.wanted.is_none()
+            && let Some(selected) = self.selected.clone()
+            && self.tree.index_of(&selected).is_none()
+        {
+            let present: HashSet<&Path> =
+                self.tree.rows().iter().filter_map(|r| r.path()).collect();
+            let position = before
+                .entries
+                .iter()
+                .position(|(_, path)| *path == selected)
+                .unwrap_or_else(|| {
+                    before
+                        .entries
+                        .iter()
+                        .position(|(index, _)| *index >= before.cursor)
+                        .unwrap_or(before.entries.len())
+                });
+            let nearest = before.entries[position.min(before.entries.len())..]
+                .iter()
+                .chain(
+                    before.entries[..position.min(before.entries.len())]
+                        .iter()
+                        .rev(),
+                )
+                .map(|(_, path)| path)
+                .find(|path| present.contains(path.as_path()))
+                .cloned();
+            self.selected = nearest;
+        }
+        self.request_wanted();
+        if let Some(offset) = before.offset {
+            self.top = self.cursor.saturating_sub(offset);
+            self.clamp_top();
+        }
+    }
+
+    /// Record which folders are on screen and, every [`POLL_INTERVAL`],
+    /// send the lister a check of up to [`POLL_LIMIT`] listed, expanded
+    /// folders seen within [`SEEN_WINDOW`], most recently seen first. While
+    /// the root is missing, list it again instead.
+    pub(crate) fn schedule(&mut self, now: Duration) {
+        if !self.collapsed {
+            let shown = self
+                .tree
+                .rows()
+                .iter()
+                .enumerate()
+                .skip(self.top)
+                .take(self.rows_shown);
+            for (index, row) in shown {
+                if let Some(folder) = self.tree.row_folder(index) {
+                    self.seen.insert(folder, now);
+                }
+                if let RowKind::Entry {
+                    path,
+                    expanded: true,
+                    ..
+                } = &row.kind
+                {
+                    self.seen.insert(path.clone(), now);
+                }
+            }
+        }
+        // The root is always watched, so a vanished root is noticed.
+        self.seen.insert(PathBuf::new(), now);
+        if self
+            .last_check
+            .is_some_and(|at| now.saturating_sub(at) < POLL_INTERVAL)
+        {
+            return;
+        }
+        if self.tree.root_error().is_some() {
+            if !self.root_listing {
+                self.list_root();
+                self.last_check = Some(now);
+            }
+            return;
+        }
+        if self.checking {
+            return;
+        }
+        let due = self.checks_due(now);
+        self.last_check = Some(now);
+        if !due.is_empty() {
+            self.checking = self.lister.check(due);
+        }
+    }
+
+    /// The folders the next check reads: listed, expanded folders seen
+    /// within [`SEEN_WINDOW`] of `now`, most recently seen first, at most
+    /// [`POLL_LIMIT`], with the stamps of their listings. Forgets folders
+    /// not seen for longer.
+    fn checks_due(&mut self, now: Duration) -> Vec<(PathBuf, tree::Stamp)> {
+        self.seen
+            .retain(|_, at| now.saturating_sub(*at) <= SEEN_WINDOW);
+        let mut due: Vec<(Duration, PathBuf, tree::Stamp)> = self
+            .seen
+            .iter()
+            .filter(|(folder, _)| self.tree.is_expanded(folder))
+            .filter_map(|(folder, at)| Some((*at, folder.clone(), self.tree.stamp(folder)?)))
+            .collect();
+        due.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        due.truncate(POLL_LIMIT);
+        due.into_iter()
+            .map(|(_, folder, stamp)| (folder, stamp))
+            .collect()
+    }
+
+    /// List the root again (Retry, or polling while it is missing).
+    fn list_root(&mut self) {
+        if self.lister.request(PathBuf::new()).is_ok() {
+            self.root_listing = true;
+        }
+    }
+
+    /// Refresh: list the root and every expanded folder again. Shown rows
+    /// stay until the new listings arrive.
+    pub(crate) fn refresh(&mut self) {
+        if self.tree.root_error().is_some() {
+            if !self.root_listing {
+                self.list_root();
+            }
+            return;
+        }
+        for folder in self.tree.refreshable() {
+            if let Err(folder) = self.lister.request(folder) {
+                self.tree
+                    .apply_listing(folder, Err("Folder listing stopped".into()));
+            }
+        }
+    }
+
+    /// The red message shown instead of the tree while the root cannot be
+    /// listed.
+    pub(crate) fn root_message(&self) -> Option<String> {
+        let error = self.tree.root_error()?;
+        let root = crate::text::safe(&self.root.to_string_lossy());
+        Some(if error == tree::NOT_FOUND {
+            format!("Folder not found: {root}")
+        } else {
+            format!("{error}: {root}")
+        })
     }
 
     /// Keep the selection on its entry after the rows change, or on the
@@ -351,7 +599,7 @@ impl Panel {
         if self.tree.listed(folder) {
             if let Err(folder) = self.lister.request(folder.to_path_buf()) {
                 self.tree
-                    .apply(folder, Err("Folder listing stopped".into()));
+                    .apply_listing(folder, Err("Folder listing stopped".into()));
             }
         } else {
             self.request_wanted();
@@ -399,15 +647,28 @@ impl Panel {
                 path,
                 kind,
                 expanded,
+                ..
             } => Some((path.clone(), *kind, *expanded)),
             _ => None,
         }
     }
 
-    /// Expand or collapse a folder and request what it needs listed.
+    /// The selected row's mark, if it is an entry row.
+    fn selected_mark(&self) -> Option<&Mark> {
+        match &self.tree.rows().get(self.cursor)?.kind {
+            RowKind::Entry { mark, .. } => Some(mark),
+            _ => None,
+        }
+    }
+
+    /// Expand or collapse a folder and request what it needs listed. A
+    /// folder expanded again is listed again; its rows stay meanwhile.
     fn set_expanded(&mut self, folder: &Path, expand: bool) {
         if self.tree.set_expanded(folder, expand) {
             self.touch();
+            if expand && self.tree.listed(folder) {
+                self.relist(folder);
+            }
             self.request_wanted();
         }
     }
@@ -518,16 +779,39 @@ impl AppState {
             self.folder_cancel_edit();
         }
         self.folder_delete_tick();
+        let focused = self.folder_focused();
         if let Some(panel) = &mut self.folder {
+            panel.schedule(now);
             if panel.poll() {
                 self.dirty = true;
             }
-            if let Some(state) = panel.due(now) {
-                saves.push(Intent::Editor(Action::SaveFolderPanel(
-                    panel.session,
-                    state,
-                )));
+            let notice = panel.notice.take();
+            // A link that cannot be followed explains itself in the status
+            // line once when the user selects it.
+            let selected = focused.then(|| panel.selected.clone()).flatten();
+            let problem = if panel.announced != selected {
+                panel.announced.clone_from(&selected);
+                match panel.selected_mark() {
+                    Some(Mark::Problem(problem)) if selected.is_some() => Some(problem.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if self.focus == Some(Control::FolderName) && notice.is_some() {
+                self.focus = Some(Control::FolderTree);
             }
+            if let Some(message) = notice.or(problem) {
+                self.message(&message);
+            }
+        }
+        if let Some(panel) = &mut self.folder
+            && let Some(state) = panel.due(now)
+        {
+            saves.push(Intent::Editor(Action::SaveFolderPanel(
+                panel.session,
+                state,
+            )));
         }
         match saves.len() {
             0 => None,
@@ -558,6 +842,7 @@ impl AppState {
                 | Control::FolderCollapse
                 | Control::FolderExpand
                 | Control::FolderAction(_)
+                | Control::FolderRetry
                 | Control::FolderTree
                 | Control::FolderRow(_)
                 | Control::FolderDivider
@@ -585,9 +870,22 @@ impl AppState {
                 .is_some_and(|panel| panel.edit.is_some())
     }
 
+    /// Report why the tree cannot be changed while the root is missing.
+    /// Returns whether it is missing.
+    fn folder_root_missing(&mut self) -> bool {
+        let Some(message) = self.folder.as_ref().and_then(Panel::root_message) else {
+            return false;
+        };
+        self.notify(StatusMessage::new(Severity::Warning, &message));
+        true
+    }
+
     /// Start New File or New Folder for `target` (the menu's), or for the
     /// selected row: inside a folder, next to a file, or in the root.
     fn folder_begin_new(&mut self, target: Option<Option<(PathBuf, Kind)>>, directory: bool) {
+        if self.folder_root_missing() {
+            return;
+        }
         let Some(panel) = self.folder.as_mut() else {
             self.message(NOT_FOLDER);
             return;
@@ -622,6 +920,9 @@ impl AppState {
 
     /// Start Rename for `target` (the menu's), or for the selected row.
     fn folder_begin_rename(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
+        if self.folder_root_missing() {
+            return;
+        }
         let Some(panel) = self.folder.as_mut() else {
             self.message(NOT_FOLDER);
             return;
@@ -658,6 +959,9 @@ impl AppState {
     /// the confirmation and start surveying the entry. The root cannot be
     /// deleted.
     fn folder_begin_delete(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
+        if self.folder_root_missing() {
+            return;
+        }
         let Some(panel) = self.folder.as_mut() else {
             self.message(NOT_FOLDER);
             return;
@@ -1066,6 +1370,9 @@ impl AppState {
 
     /// Open the context menu for `target` with its corner at `anchor`.
     fn folder_open_menu(&mut self, target: Option<(PathBuf, Kind)>, anchor: (u16, u16)) {
+        if self.folder_root_missing() {
+            return;
+        }
         if self
             .folder
             .as_ref()
@@ -1118,11 +1425,11 @@ impl AppState {
         };
         let step = |forward: bool| {
             let mut index = current;
-            for _ in 0..4 {
+            for _ in 0..MENU_ITEMS {
                 index = if forward {
-                    (index + 1) % 4
+                    (index + 1) % MENU_ITEMS
                 } else {
-                    (index + 3) % 4
+                    (index + MENU_ITEMS - 1) % MENU_ITEMS
                 };
                 if menu.enabled(index) {
                     break;
@@ -1147,7 +1454,8 @@ impl AppState {
                     0 => self.folder_begin_new(target, false),
                     1 => self.folder_begin_new(target, true),
                     2 => self.folder_begin_rename(target),
-                    _ => self.folder_begin_delete(target),
+                    3 => self.folder_begin_delete(target),
+                    _ => self.folder_refresh(),
                 }
             }
             Command::Cancel => {
@@ -1263,6 +1571,7 @@ impl AppState {
                 | Command::NewFolderDirectory
                 | Command::RenameFolderEntry
                 | Command::DeleteFolderEntry
+                | Command::RefreshFolderPanel
         );
         if global {
             if !workspace {
@@ -1297,6 +1606,7 @@ impl AppState {
                 Command::NewFolderDirectory => self.folder_begin_new(None, true),
                 Command::RenameFolderEntry => self.folder_begin_rename(None),
                 Command::DeleteFolderEntry => self.folder_begin_delete(None),
+                Command::RefreshFolderPanel => self.folder_refresh(),
                 Command::WidenFolderPanel | Command::NarrowFolderPanel => {
                     if let Some(width) = panel.effective_width(columns) {
                         let width = if command == Command::WidenFolderPanel {
@@ -1329,6 +1639,10 @@ impl AppState {
                 Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
                 Some(Control::FolderOptions) => {
                     self.open_folder_options();
+                    None
+                }
+                Some(Control::FolderRetry) => {
+                    self.folder_refresh();
                     None
                 }
                 Some(Control::FolderCollapse) => {
@@ -1430,6 +1744,19 @@ impl AppState {
     fn folder_activate(&mut self) -> Option<Intent> {
         let panel = self.folder.as_mut()?;
         let (path, kind, expanded) = panel.selected_entry()?;
+        let name = tree::display_name(path.file_name().unwrap_or_default());
+        match panel.selected_mark() {
+            Some(Mark::Loop) => {
+                self.message(&format!("{name} leads back to a folder above it."));
+                return None;
+            }
+            Some(Mark::Problem(problem)) => {
+                let problem = problem.clone();
+                self.message(&problem);
+                return None;
+            }
+            _ => {}
+        }
         match kind {
             Kind::Folder => {
                 panel.set_expanded(&path, !expanded);
@@ -1437,11 +1764,20 @@ impl AppState {
             }
             Kind::File => Some(Intent::Editor(Action::Open(panel.root.join(path)))),
             Kind::Special => {
-                let name = tree::display_name(path.file_name().unwrap_or_default());
                 self.message(&format!("{name} is not a regular file."));
                 None
             }
         }
+    }
+
+    /// Refresh: list the tree again, or retry a missing root.
+    fn folder_refresh(&mut self) {
+        let Some(panel) = self.folder.as_mut() else {
+            self.message(NOT_FOLDER);
+            return;
+        };
+        panel.refresh();
+        self.dirty = true;
     }
 
     fn open_folder_options(&mut self) {
@@ -1457,9 +1793,10 @@ impl AppState {
 
     /// Keys in Folder Options: move between its controls, toggle, close.
     fn folder_options_command(&mut self, command: Command) -> Option<Intent> {
-        const ORDER: [Control; 3] = [
+        const ORDER: [Control; 4] = [
             Control::FolderOptionHidden,
             Control::FolderOptionButtons,
+            Control::FolderOptionsRefresh,
             Control::FolderOptionsClose,
         ];
         self.dirty = true;
@@ -1497,6 +1834,7 @@ impl AppState {
                         panel.set_show_buttons(show);
                     }
                 }
+                Control::FolderOptionsRefresh => self.folder_refresh(),
                 _ => self.close_folder_options(),
             },
             Command::Cancel => self.close_folder_options(),
@@ -1694,6 +2032,7 @@ impl AppState {
                     path,
                     kind: Kind::Folder,
                     expanded,
+                    ..
                 } = &row.kind
                     && mouse.column == indicator
                 {
@@ -2044,6 +2383,7 @@ mod tests {
                     .map(|n| tree::Entry {
                         name: format!("f{n:02}").into(),
                         kind: Kind::File,
+                        link: None,
                     })
                     .collect()),
             );
@@ -2569,6 +2909,8 @@ mod tests {
         assert_eq!(menu(&app).target, None);
         let (layout, _) = frame(&mut app, 80, 24);
         key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(4)), "Refresh");
         key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
         // An outside click closes it.
@@ -3222,5 +3564,434 @@ mod tests {
             let rect = layout.target_area(Control::FolderAction(index)).unwrap();
             assert_eq!(buffer[(rect.x + 1, rect.y)].fg, color);
         }
+    }
+
+    /// Tick with the clock moved past each poll interval until `done`.
+    fn poll_until(app: &mut AppState, clock: &mut Duration, done: impl Fn(&AppState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(
+                Instant::now() < deadline,
+                "never happened: {:?} {:?}",
+                labels(app),
+                app.status.text()
+            );
+            *clock += POLL_INTERVAL;
+            app.folder_tick(*clock);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Tick a few cycles, giving the lister time to answer, without
+    /// expecting anything.
+    fn idle_cycles(app: &mut AppState, clock: &mut Duration) {
+        for _ in 0..5 {
+            *clock += POLL_INTERVAL;
+            app.folder_tick(*clock);
+            std::thread::sleep(Duration::from_millis(20));
+            app.folder_tick(*clock);
+        }
+    }
+
+    fn has(app: &AppState, label: &str) -> bool {
+        labels(app).iter().any(|row| row == label)
+    }
+
+    /// L3: outside changes to folders on screen are picked up by polling;
+    /// the selection stays on its entry and row, or moves to the nearest
+    /// survivor; a vanished expanded folder goes from the tree and the
+    /// saved state.
+    #[test]
+    fn outside_changes_are_followed_and_the_selection_stays() {
+        let root = fixture();
+        for index in 0..30 {
+            fs::write(root.path().join(format!("f{index:02}")), "").unwrap();
+        }
+        let saved = FolderPanel {
+            expanded: vec!["src".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let mut clock = Duration::ZERO;
+        let _ = frame(&mut app, 80, 14);
+        // `src` is on screen now, and still checked after scrolling away.
+        app.folder_tick(clock);
+        select_entry(&mut app, "f20");
+        let _ = frame(&mut app, 80, 14);
+        let panel = app.folder.as_ref().unwrap();
+        let (cursor, offset) = (panel.cursor, panel.cursor - panel.top);
+        assert!(panel.top > 0, "the tree is scrolled");
+
+        fs::write(root.path().join("a.txt"), "").unwrap();
+        fs::create_dir(root.path().join("src/new")).unwrap();
+        fs::remove_file(root.path().join("f03")).unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            has(app, "a.txt") && has(app, "  new") && !has(app, "f03")
+        });
+        let panel = app.folder.as_ref().unwrap();
+        assert_eq!(selected(&app), "f20");
+        assert_eq!(panel.cursor, cursor + 1, "one row more above");
+        assert_eq!(panel.cursor - panel.top, offset, "same place on screen");
+
+        // The selected entry vanishes: the nearest survivor is selected.
+        fs::remove_file(root.path().join("f20")).unwrap();
+        poll_until(&mut app, &mut clock, |app| !has(app, "f20"));
+        assert_eq!(selected(&app), "f21");
+
+        // An expanded folder that vanished leaves the tree and saved state.
+        fs::remove_dir_all(root.path().join("src")).unwrap();
+        poll_until(&mut app, &mut clock, |app| !has(app, "src"));
+        assert!(!labels(&app).iter().any(|row| row.contains("main.rs")));
+        assert!(app.folder.as_ref().unwrap().state().expanded.is_empty());
+        assert_eq!(
+            app.folder_tick(clock + SAVE_DELAY + POLL_INTERVAL)
+                .map(|_| ())
+                .or_else(|| app.folder_flush().map(|_| ())),
+            Some(()),
+            "the change is saved"
+        );
+    }
+
+    /// L3: folders off screen for a minute and collapsed folders are not
+    /// polled; expanding again and Refresh list them.
+    #[test]
+    fn hidden_and_collapsed_folders_wait_for_expand_or_refresh() {
+        let root = fixture();
+        let saved = FolderPanel {
+            expanded: vec!["src".into(), "docs".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let mut clock = Duration::ZERO;
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.folder_tick(clock);
+
+        // Collapsed: not polled; expanding again lists it again.
+        select_entry(&mut app, "docs");
+        key(&mut app, &layout, KeyCode::Left, KeyModifiers::NONE);
+        fs::write(root.path().join("docs/guide.md"), "").unwrap();
+        idle_cycles(&mut app, &mut clock);
+        key(&mut app, &layout, KeyCode::Right, KeyModifiers::NONE);
+        assert!(has(&app, "docs"), "rows stay while listing again");
+        poll_until(&mut app, &mut clock, |app| has(app, "  guide.md"));
+
+        // Hidden for over a minute (panel collapsed): not polled.
+        key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.folder.as_ref().unwrap().collapsed);
+        clock += SEEN_WINDOW + POLL_INTERVAL;
+        app.folder_tick(clock);
+        fs::write(root.path().join("src/late.rs"), "").unwrap();
+        idle_cycles(&mut app, &mut clock);
+        assert!(!has(&app, "  late.rs"));
+        // Refresh lists every expanded folder at once.
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RefreshFolderPanel), &layout);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has(&app, "  late.rs") {
+            assert!(Instant::now() < deadline, "{:?}", labels(&app));
+            app.folder_tick(clock);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Refresh is offered by the context menu and Folder Options.
+    #[test]
+    fn refresh_is_in_the_context_menu_and_folder_options() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let clock = Duration::ZERO;
+        app.folder_tick(clock);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let _ = buffer;
+        app.focus = Some(Control::FolderTree);
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let item = layout.target_area(Control::FolderMenuItem(4)).unwrap();
+        assert!(line(&buffer, item.y, 80).contains("Refresh"));
+        fs::write(root.path().join("from_menu"), "").unwrap();
+        for _ in 0..4 {
+            key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(4)));
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let wait = |app: &mut AppState, name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !has(app, name) {
+                assert!(Instant::now() < deadline, "{:?}", labels(app));
+                app.folder_tick(clock);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut app, "from_menu");
+
+        app.input(Input::Command(Command::FolderOptions), &layout);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let button = layout.target_area(Control::FolderOptionsRefresh).unwrap();
+        assert!(line(&buffer, button.y, 80).contains("[Refresh] [Close]"));
+        fs::write(root.path().join("from_options"), "").unwrap();
+        key(&mut app, &layout, KeyCode::Tab, KeyModifiers::NONE);
+        key(&mut app, &layout, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus, Some(Control::FolderOptionsRefresh));
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        wait(&mut app, "from_options");
+    }
+
+    /// L3: a poll during an inline name is ordered against it: a listing
+    /// that already shows the rename leaves the request to finish; one
+    /// that keeps the entry leaves the field alone; one where the entry
+    /// or the New folder vanished cancels the field with a message.
+    #[test]
+    fn polls_and_inline_names_do_not_trip_each_other() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let mut clock = Duration::ZERO;
+        let (layout, _) = frame(&mut app, 80, 24);
+        select_entry(&mut app, "b.txt");
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "c");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a rename request: {intent:?}");
+        };
+        // The editor renamed it; a poll sees the result before the reply.
+        fs::rename(root.path().join("b.txt"), root.path().join("c.txt")).unwrap();
+        poll_until(&mut app, &mut clock, |app| has(app, "c.txt"));
+        let edit = app.folder.as_ref().unwrap().edit.clone().unwrap();
+        assert_eq!(edit.request, Some(request.id), "still waiting");
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Ok(root.path().join("c.txt")),
+        ));
+        assert!(app.folder.as_ref().unwrap().edit.is_none());
+        assert_eq!(selected(&app), "c.txt");
+        assert_eq!(app.focus, Some(Control::FolderTree));
+
+        // A listing that keeps the entry leaves an open field alone.
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "d");
+        fs::write(root.path().join("unrelated"), "").unwrap();
+        poll_until(&mut app, &mut clock, |app| has(app, "unrelated"));
+        let edit = app.folder.as_ref().unwrap().edit.clone().unwrap();
+        assert_eq!(edit.field.text, "d.txt");
+        assert_eq!(app.focus, Some(Control::FolderName));
+        // The entry vanishes: the field closes with a message.
+        fs::remove_file(root.path().join("c.txt")).unwrap();
+        poll_until(&mut app, &mut clock, |app| !has(app, "c.txt"));
+        assert!(app.folder.as_ref().unwrap().edit.is_none());
+        assert_eq!(app.status.text(), "c.txt no longer exists.");
+        assert_eq!(app.focus, Some(Control::FolderTree));
+
+        // New File inside a folder that vanishes.
+        let (layout, _) = frame(&mut app, 80, 24);
+        select_entry(&mut app, "docs");
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        assert!(draft(&app).is_some());
+        fs::remove_dir(root.path().join("docs")).unwrap();
+        poll_until(&mut app, &mut clock, |app| !has(app, "docs"));
+        assert!(draft(&app).is_none());
+        assert_eq!(app.status.text(), "docs no longer exists.");
+    }
+
+    /// L4: a root that disappears is reported with Retry; the panel's
+    /// other commands wait; the tree returns with its expanded folders by
+    /// Retry or by polling.
+    #[test]
+    fn a_vanished_root_is_reported_and_recovers() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        let moved = parent.path().join("moved");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        let saved = FolderPanel {
+            expanded: vec!["src".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(&root, Some(saved));
+        let mut clock = Duration::ZERO;
+        let tree = ["src", "  main.rs", "README.md"].map(String::from).to_vec();
+        assert_eq!(labels(&app), tree);
+        let _ = frame(&mut app, 80, 24);
+
+        fs::rename(&root, &moved).unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            app.folder.as_ref().unwrap().root_message().is_some()
+        });
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let area = layout.folder.unwrap().tree;
+        let message = line(&buffer, area.y, area.width);
+        assert!(message.starts_with("Folder not found: "), "{message}");
+        assert_eq!(buffer[(area.x, area.y)].fg, Color::Red);
+        let retry = layout.target_area(Control::FolderRetry).unwrap();
+        assert!(line(&buffer, retry.y, area.width).starts_with("[Retry]"));
+        assert!(layout.target_area(Control::FolderRow(0)).is_none());
+        // Other panel commands wait; collapse still works.
+        app.focus = Some(Control::FolderTree);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        assert!(draft(&app).is_none());
+        assert!(app.status.text().starts_with("Folder not found: "));
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        assert!(app.modal.is_none());
+        key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.folder.as_ref().unwrap().collapsed);
+        key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        // The saved expanded folders are kept while it is missing.
+        assert_eq!(
+            app.folder.as_ref().unwrap().state().expanded,
+            ["src"].map(PathBuf::from)
+        );
+
+        // Back, and Retry restores the tree with its expanded folders.
+        fs::rename(&moved, &root).unwrap();
+        let (layout, _) = frame(&mut app, 80, 24);
+        let retry = layout.target_area(Control::FolderRetry).unwrap();
+        press(&mut app, &layout, retry.x + 1, retry.y);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while labels(&app) != tree {
+            assert!(Instant::now() < deadline, "{:?}", labels(&app));
+            app.folder_tick(clock);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Gone and back again: polling alone recovers.
+        fs::rename(&root, &moved).unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            app.folder.as_ref().unwrap().root_message().is_some()
+        });
+        fs::rename(&moved, &root).unwrap();
+        poll_until(&mut app, &mut clock, |app| labels(app) == tree);
+    }
+
+    /// L5: with 250 expanded folders on screen a check reads at most 200,
+    /// and the input thread only schedules it.
+    #[test]
+    fn polling_is_bounded_and_off_the_input_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<PathBuf> = (0..250)
+            .map(|n| PathBuf::from(format!("d{n:03}")))
+            .collect();
+        for name in &names {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let saved = FolderPanel {
+            expanded: names.clone(),
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let _ = frame(&mut app, 80, 600);
+        let mut clock = POLL_INTERVAL;
+        let started = Instant::now();
+        app.folder_tick(clock);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        let panel = app.folder.as_mut().unwrap();
+        assert!(panel.checking, "a check was sent");
+        clock += POLL_INTERVAL;
+        let due = panel.checks_due(clock);
+        assert_eq!(due.len(), POLL_LIMIT);
+        // Most recently seen first: the root is seen on every tick.
+        assert_eq!(due[0].0, PathBuf::new());
+        // Nothing more is sent while a check is outstanding.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.folder.as_ref().unwrap().checking {
+            assert!(Instant::now() < deadline);
+            app.folder_tick(clock);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// L1: links in the tree: italic name and a dim `→`, a red indicator
+    /// and a status line reason for a broken link, `loop` for a folder
+    /// leading back; opening keeps the link's path and Tab Details shows
+    /// where it leads.
+    #[test]
+    fn links_display_explain_and_open_through_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real.txt", root.join("link_file")).unwrap();
+        std::os::unix::fs::symlink("dir", root.join("link_dir")).unwrap();
+        std::os::unix::fs::symlink("missing.txt", root.join("broken")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        let mut app = folder_app(root, None);
+        assert_eq!(
+            labels(&app),
+            ["dir", "link_dir", "loop", "broken", "link_file", "real.txt"]
+        );
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let tree = layout.folder.unwrap().tree;
+        let y = |name: &str| {
+            let index = app
+                .folder
+                .as_ref()
+                .unwrap()
+                .tree
+                .index_of(Path::new(name))
+                .unwrap();
+            row_y(&layout, index)
+        };
+        let (file, broken, looped, plain, folder) = (
+            y("link_file"),
+            y("broken"),
+            y("loop"),
+            y("real.txt"),
+            y("link_dir"),
+        );
+        assert!(line(&buffer, file, tree.width).starts_with("- link_file →"));
+        let name = &buffer[(tree.x + 2, file)];
+        assert!(name.modifier.contains(Modifier::ITALIC));
+        let arrow = &buffer[(tree.x + 12, file)];
+        assert_eq!(arrow.symbol(), "→");
+        assert!(arrow.modifier.contains(Modifier::DIM));
+        assert!(
+            !buffer[(tree.x + 2, plain)]
+                .modifier
+                .contains(Modifier::ITALIC)
+        );
+        // A linked folder keeps the folder colors.
+        assert_eq!(buffer[(tree.x, folder)].fg, Color::Yellow);
+        assert_eq!(buffer[(tree.x + 2, folder)].fg, Color::Cyan);
+        assert_eq!(buffer[(tree.x, broken)].fg, Color::Red);
+        assert!(line(&buffer, looped, tree.width).starts_with("> loop → loop"));
+
+        // Selecting the broken link explains it once.
+        app.focus = Some(Control::FolderTree);
+        select_entry(&mut app, "broken");
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(app.status.text(), "Broken link to missing.txt");
+        app.message("other");
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(app.status.text(), "other", "not repeated");
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert_eq!(app.status.text(), "Broken link to missing.txt");
+        // A loop does not expand.
+        select_entry(&mut app, "loop");
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.status.text(), "loop leads back to a folder above it.");
+        key(&mut app, &layout, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(labels(&app).len(), 6);
+        // Opening goes through the link's path.
+        select_entry(&mut app, "link_file");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&intent, Some(Intent::Editor(Action::Open(path))) if *path == root.join("link_file")),
+            "{intent:?}"
+        );
+        // Tab Details shows the link path and the resolved path.
+        app.screen.path = Some(root.join("link_file"));
+        app.focus = Some(Control::Content);
+        app.input(Input::Command(Command::TabDetails), &layout);
+        let details = app.tab_details();
+        let real = fs::canonicalize(root.join("real.txt")).unwrap();
+        assert!(
+            details.starts_with(&format!(
+                "{}\nResolved path: {}",
+                root.join("link_file").display(),
+                real.display()
+            )),
+            "{details}"
+        );
     }
 }

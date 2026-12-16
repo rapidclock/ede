@@ -6,7 +6,24 @@ use crate::picker::Browse;
 impl AppState {
     /// Open a details dialog without changing the active document or its viewport.
     pub(super) fn open_tab_details(&mut self, tab: Option<TabId>, from_tabs: bool) {
-        self.modal = Some(Modal::TabDetails { tab, from_tabs });
+        // A file opened through a link keeps the link's path; show where it
+        // leads too.
+        let resolved = self
+            .screen
+            .path
+            .as_ref()
+            .filter(|_| tab == self.screen.tab)
+            .and_then(|path| {
+                std::fs::canonicalize(path)
+                    .ok()
+                    .filter(|real| real != path)
+                    .map(|real| crate::text::safe(&real.to_string_lossy()))
+            });
+        self.modal = Some(Modal::TabDetails {
+            tab,
+            from_tabs,
+            resolved,
+        });
         self.focus_details();
     }
 
@@ -38,6 +55,7 @@ impl AppState {
             Some(Modal::TabDetails {
                 tab,
                 from_tabs: true,
+                ..
             }) => (Some(Modal::Tabs(*tab)), Some(Control::TabListDetails)),
             Some(
                 Modal::About {

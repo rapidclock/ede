@@ -2866,6 +2866,32 @@ fn folder_panel_deletes_after_confirmation() {
     process.assert_restored();
 }
 
+/// Stage 05: links are marked, outside changes appear by polling, and a
+/// root that vanishes is reported and comes back.
+#[test]
+fn folder_panel_follows_links_and_outside_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    std::os::unix::fs::symlink("README.md", folder.join("notes")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- notes →");
+    std::fs::write(folder.join("added.txt"), "").unwrap();
+    process.expect("- added.txt");
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    std::fs::rename(&moved, &folder).unwrap();
+    process.expect_absent("Folder not found:");
+    process.expect("- added.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {

@@ -13,7 +13,7 @@ use crate::{
         AppState,
         folder::{
             Geometry, Menu, Panel, geometry,
-            tree::{Kind, RowKind},
+            tree::{Kind, Mark, RowKind},
         },
     },
     text::safe,
@@ -28,7 +28,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 /// Context menu items, in [`Control::FolderMenuItem`] order.
-pub(crate) const MENU_LABELS: [&str; 4] = ["New File", "New Folder", "Rename", "Delete"];
+pub(crate) const MENU_LABELS: [&str; 5] = ["New File", "New Folder", "Rename", "Delete", "Refresh"];
 /// Labels of the action row, in [`Control::FolderAction`] order.
 pub(crate) const ACTION_LABELS: [&str; 4] = ["+File", "+Dir", "Ren", "Del"];
 /// Header buttons, right-aligned: Folder Options, then collapse.
@@ -124,6 +124,17 @@ impl LayoutSnapshot {
             }
         }
         self.add(Control::FolderTree, folder.tree);
+        if panel.root_message().is_some() {
+            // The missing-folder message replaces the rows; Retry is below it.
+            let retry = Rect::new(folder.tree.x, folder.tree.y + 1, 7, 1);
+            if folder.tree.height > 1 && folder.tree.width >= retry.width {
+                self.add(Control::FolderRetry, retry);
+            }
+            if let Some(divider) = folder.divider {
+                self.add(Control::FolderDivider, divider);
+            }
+            return;
+        }
         let rows = panel.tree.rows().len();
         for offset in 0..folder.tree.height {
             let index = panel.top + usize::from(offset);
@@ -152,6 +163,7 @@ impl LayoutSnapshot {
                 Control::FolderOptions
                     | Control::FolderCollapse
                     | Control::FolderAction(_)
+                    | Control::FolderRetry
                     | Control::FolderTree
             )
         })
@@ -162,8 +174,8 @@ impl LayoutSnapshot {
 /// Columns of the context menu: the longest label, a space either side,
 /// and the border.
 const MENU_WIDTH: u16 = 14;
-/// Rows of the context menu: four items and the border.
-const MENU_HEIGHT: u16 = 6;
+/// Rows of the context menu: five items and the border.
+const MENU_HEIGHT: u16 = MENU_LABELS.len() as u16 + 2;
 
 /// Where the context menu goes: its corner at the anchor, shifted left or up
 /// so it fits inside `area`.
@@ -227,8 +239,14 @@ pub(super) fn render_menu(
 }
 
 /// Role colors of the context menu items and action buttons: create, create,
-/// change, destroy.
-const MENU_COLORS: [Color; 4] = [Color::Green, Color::Green, Color::Yellow, Color::Red];
+/// change, destroy, neutral.
+const MENU_COLORS: [Color; 5] = [
+    Color::Green,
+    Color::Green,
+    Color::Yellow,
+    Color::Red,
+    Color::Reset,
+];
 
 /// Draw the panel, its divider or the collapsed strip.
 pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
@@ -287,6 +305,24 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             frame.render_widget(Paragraph::new(bracket(label, focused)).style(style), rect);
         }
     }
+    if let Some(message) = panel.root_message() {
+        let tree = folder.tree;
+        if tree.height > 0 {
+            frame.render_widget(
+                Paragraph::new(fit_cells(&message, tree.width))
+                    .style(Style::default().fg(Color::Red)),
+                Rect::new(tree.x, tree.y, tree.width, 1),
+            );
+        }
+        if let Some(rect) = layout.target_area(Control::FolderRetry) {
+            let focused = app.focus == Some(Control::FolderRetry);
+            frame.render_widget(
+                Paragraph::new(bracket("Retry", focused)).style(focus_style(focused)),
+                rect,
+            );
+        }
+        return;
+    }
     let focused = app.focus == Some(Control::FolderTree);
     let rows = panel.tree.rows();
     for offset in 0..folder.tree.height {
@@ -300,8 +336,13 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         let cells = area.width - indent;
         let selected = index == panel.cursor;
         match &row.kind {
-            RowKind::Entry { kind, expanded, .. } => {
-                let (indicator, color, name) = match kind {
+            RowKind::Entry {
+                kind,
+                expanded,
+                mark,
+                ..
+            } => {
+                let (indicator, mut color, mut name) = match kind {
                     Kind::Folder => (
                         if *expanded { "v" } else { ">" },
                         Color::Yellow,
@@ -309,6 +350,12 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     ),
                     Kind::File | Kind::Special => ("-", Color::Magenta, Style::default()),
                 };
+                if let Mark::Problem(_) = mark {
+                    color = Color::Red;
+                }
+                if *mark != Mark::Plain {
+                    name = name.add_modifier(Modifier::ITALIC);
+                }
                 let active = app
                     .screen
                     .path
@@ -326,10 +373,33 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     );
                 }
                 if cells > 2 {
+                    // A link's name is followed by a dim ` →`, and a loop by
+                    // ` → loop`; the marker carries the meaning where italics
+                    // are not rendered, so it is kept when the name is cut.
+                    let suffix = match mark {
+                        Mark::Plain => "",
+                        Mark::Loop => " → loop",
+                        Mark::Link | Mark::Problem(_) => " →",
+                    };
+                    let available = usize::from(cells - 2);
+                    let suffix_cells = suffix.width().min(available);
+                    let label = if available > suffix_cells {
+                        fit_cells(&row.label(), (available - suffix_cells) as u16)
+                    } else {
+                        String::new()
+                    };
+                    let label_cells = label.width() as u16;
                     frame.render_widget(
-                        Paragraph::new(fit_cells(&row.label(), cells - 2)).style(name),
-                        Rect::new(x + 2, y, cells - 2, 1),
+                        Paragraph::new(label).style(name),
+                        Rect::new(x + 2, y, label_cells, 1),
                     );
+                    if suffix_cells > 0 {
+                        frame.render_widget(
+                            Paragraph::new(fit_cells(suffix, suffix_cells as u16))
+                                .style(Style::default().add_modifier(Modifier::DIM)),
+                            Rect::new(x + 2 + label_cells, y, suffix_cells as u16, 1),
+                        );
+                    }
                 }
             }
             RowKind::Draft(kind) => {
@@ -437,6 +507,13 @@ pub(super) fn render_options(frame: &mut Frame<'_>, app: &AppState, layout: &Lay
                 rect,
             );
         }
+    }
+    if let Some(rect) = layout.target_area(Control::FolderOptionsRefresh) {
+        let focused = app.focus == Some(Control::FolderOptionsRefresh);
+        frame.render_widget(
+            Paragraph::new(bracket("Refresh", focused)).style(focus_style(focused)),
+            rect,
+        );
     }
     if let Some(rect) = layout.target_area(Control::FolderOptionsClose) {
         let focused = app.focus == Some(Control::FolderOptionsClose);

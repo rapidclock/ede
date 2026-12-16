@@ -159,6 +159,9 @@ pub(crate) enum Modal {
     TabDetails {
         tab: Option<TabId>,
         from_tabs: bool,
+        /// The active file's path with links resolved, read when the dialog
+        /// opened, when it differs from the path the tab uses.
+        resolved: Option<String>,
     },
     About {
         settings_focus: Option<Control>,
@@ -573,10 +576,18 @@ impl AppState {
             return "Tab is no longer available".into();
         }
         let mut label = if active {
-            self.screen.path.as_ref().map_or_else(
+            let mut label = self.screen.path.as_ref().map_or_else(
                 || self.tab_label(id).to_owned(),
                 |path| crate::text::safe(&path.to_string_lossy()),
-            )
+            );
+            if let Some(Modal::TabDetails {
+                resolved: Some(resolved),
+                ..
+            }) = &self.modal
+            {
+                label.push_str(&format!("\nResolved path: {resolved}"));
+            }
+            label
         } else {
             self.tab_path_hint(id)
                 .unwrap_or_else(|| self.tab_label(id))
@@ -1730,6 +1741,7 @@ impl AppState {
                                 | Control::FolderOptions
                                 | Control::FolderCollapse
                                 | Control::FolderAction(_)
+                                | Control::FolderRetry
                                 | Control::FolderTree
                         )
                     )

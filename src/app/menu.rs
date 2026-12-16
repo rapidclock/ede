@@ -76,6 +76,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::NewFolderDirectory,
             Command::RenameFolderEntry,
             Command::DeleteFolderEntry,
+            Command::RefreshFolderPanel,
         ],
     ),
     ("Help", &[Command::Help, Command::About, Command::Suspend]),

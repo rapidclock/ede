@@ -202,12 +202,16 @@ pub(crate) enum Control {
     FolderOptionHidden,
     /// Folder Options: **Show action buttons**.
     FolderOptionButtons,
+    /// Folder Options: **Refresh**.
+    FolderOptionsRefresh,
     /// Folder Options: **Close**.
     FolderOptionsClose,
+    /// **Retry** under the missing-folder message that replaces the tree.
+    FolderRetry,
     /// The side panel's inline name field (New File, New Folder, Rename).
     FolderName,
     /// A context menu item: 0 **New File**, 1 **New Folder**, 2 **Rename**,
-    /// 3 **Delete**.
+    /// 3 **Delete**, 4 **Refresh**.
     FolderMenuItem(u8),
 }
 impl Control {
@@ -241,6 +245,7 @@ impl Control {
             | Self::FolderMenuItem(_) => None,
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
+            Self::FolderRetry => Some(Command::RefreshFolderPanel),
             Self::UseDefaults => Some(Command::Cancel),
             Self::Search(0 | 1) => None,
             Self::Search(_) | Self::SearchList | Self::SearchResult(_) => Some(Command::Activate),
@@ -379,9 +384,13 @@ impl Control {
             Self::FolderTree | Self::FolderRow(_) | Self::FolderDivider => "",
             Self::FolderOptionHidden => "Show hidden files",
             Self::FolderOptionButtons => "Show action buttons",
+            Self::FolderOptionsRefresh => "Refresh",
             Self::FolderOptionsClose => "Close",
+            Self::FolderRetry => "Retry",
             Self::FolderName => "",
-            Self::FolderMenuItem(index) => folder::MENU_LABELS[usize::from(index) % 4],
+            Self::FolderMenuItem(index) => {
+                folder::MENU_LABELS[usize::from(index) % folder::MENU_LABELS.len()]
+            }
         }
     }
 }
@@ -1441,7 +1450,7 @@ impl LayoutSnapshot {
                 );
             }
             Some(Modal::FolderMenu(_)) => {
-                for index in 0..4u8 {
+                for index in 0..crate::app::folder::MENU_ITEMS {
                     result.add(
                         Control::FolderMenuItem(index),
                         Rect::new(
@@ -1464,8 +1473,12 @@ impl LayoutSnapshot {
                     Rect::new(overlay.x + 2, overlay.y + 2, inner, 1),
                 );
                 result.add(
+                    Control::FolderOptionsRefresh,
+                    Rect::new(overlay.x + 2, y, 9, 1),
+                );
+                result.add(
                     Control::FolderOptionsClose,
-                    Rect::new(overlay.x + 2, y, 7, 1),
+                    Rect::new(overlay.x + 12, y, 7, 1),
                 );
             }
             Some(Modal::PersistenceError(_)) => {
@@ -1914,6 +1927,7 @@ impl LayoutSnapshot {
                     | Control::FolderCollapse
                     | Control::FolderExpand
                     | Control::FolderAction(_)
+                    | Control::FolderRetry
                     | Control::FolderTree
                     | Control::FolderRow(_)
                     | Control::FolderDivider
@@ -5811,6 +5825,7 @@ mod tests {
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(1)),
             from_tabs: false,
+            resolved: None,
         });
         for width in [40, 41, 42, 80] {
             for activity in [Activity::Idle, Activity::Waiting] {
@@ -5872,6 +5887,7 @@ mod tests {
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(2)),
             from_tabs: false,
+            resolved: None,
         });
         let text = app.tab_details();
         assert!(text.contains("Poll: on; delay 90 s"), "{text}");
