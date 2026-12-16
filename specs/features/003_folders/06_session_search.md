@@ -25,6 +25,10 @@ with the change unsaved.
   (folders first, case-insensitive), depth-first.
 - An open tab's unsaved text is searched, never the file on disk, so a file
   open in a tab is never searched twice.
+- The skip rules below apply only to the scan of unopened folder files. Open
+  tabs are always searched in both scopes, whatever their name, location or
+  size: a hidden file, a file under `.git` or a large file that is open in a
+  tab is searched and replaced like any other tab.
 
 ## Folder file scan
 
@@ -89,7 +93,9 @@ pass with only label changes.
   undecodable, unreadable and non-regular files skipped with counts, symlink
   rules, loop guard, and the 100,000 file limit.
 - **S3.** An open file with unsaved edits is matched on its tab text and not
-  on disk; it is not listed twice.
+  on disk; it is not listed twice. An open hidden file, an open file under
+  `.git` and an open file over 16 MiB are searched and replaced in both
+  scopes with **Show hidden files** off.
 - **S4.** Opening a result from an unopened file, including after the file
   changed on disk.
 - **S5.** Replace All across tabs and unopened files: confirmation counts,
