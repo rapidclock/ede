@@ -126,7 +126,7 @@ new entry is still selected and shown until the folder is collapsed.
 ## Implementation notes and amendments
 
 - **Rename key.** F2 is the global Actions key and a panel chord that
-  shadows a global one fails keymap validation, so Rename defaults to
+  shadows a global one fails keymap validation, so (confirmed by the user) Rename defaults to
   Ctrl+R in the `folder` context. It is rebindable like every command.
 - **Delete.** `delete_folder_entry` (Delete), the **Del** button and the
   menu item are registered and drawn but disabled until stage 04.
