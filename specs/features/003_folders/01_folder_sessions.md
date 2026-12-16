@@ -142,7 +142,8 @@ the path they chose. Store native bytes; do not require UTF-8.
 
 ## Validation record
 
-Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage1.dev.1`.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage1.dev.1`; the
+finalized build reports `ede 0.3.0-stage1`.
 
 | Check | Evidence | Result |
 | --- | --- | --- |
