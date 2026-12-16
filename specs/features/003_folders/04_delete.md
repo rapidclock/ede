@@ -1,7 +1,8 @@
 # 04 — Delete
 
 Final stage version `0.3.0-stage4`. Base `feat/folders` with stages 01–03
-merged. Implementation branch `stage/folders_delete` when authorized.
+merged. Implemented on `claude/project-thread-ef8okh` (the session's assigned
+branch, standing in for `stage/folders_delete`).
 
 ## Outcome
 
@@ -77,6 +78,86 @@ Escape, Cancel or an outside click backs out at either step with no change.
 - **Live (pending).** Confirmation focus and dismissal by mouse and keyboard at
   40×8 in macOS Terminal and Ubuntu Ptyxis.
 
+## Implementation notes and amendments
+
+- **Decisions confirmed by the user.** Delete is permanent (no trash), with
+  confirmation. A risky delete is never refused: unsaved edits get the second
+  confirmation instead. The only stops are a save in progress for an
+  affected file (transient) and an entry that changed after confirmation.
+- **Readings of the spec.**
+  - The second dialog reads `Unsaved edits will be lost in N files:` followed
+    by up to five `NAME in FOLDER` lines (FOLDER is relative to the session
+    root, or the root's name for a file in the root) and `… and N more`.
+  - A folder's count reads `N files and M folders` with singular forms for 1.
+    Symlinks and special files count as files; the target itself is not
+    counted. An unreadable subfolder adds `. Some folders could not be read`.
+    When counting stops at 100,000 entries, **Delete** is offered.
+  - While a delete runs in a window, that panel refuses New, Rename and
+    another Delete with `Wait for the delete to finish.`
+  - Tabs opened through a symlinked folder count as inside it: deleting the
+    link removes their paths too.
+  - **Delete Anyway** carries the list the user saw. If another unsaved file
+    appeared meanwhile, the dialog asks again with the new list.
+  - Escape and outside clicks are ignored for the moment the editor checks a
+    confirmed delete (no buttons are shown); its answer always follows.
+- **Pieces.**
+  - `src/app/folder/delete.rs`: the dialog (`Modal::FolderDelete`) and the
+    `Counter` thread that reads the entry's identity (`lstat`) and counts it.
+  - `src/editor/shared/delete.rs`: `count`, `delete`, `DeleteRequest`,
+    `DeleteReply`, `Coordinator::start_delete` and `poll_deletions`.
+  - `src/recovery/catalog/registry/deletion.rs`: `Registry::delete_survey`
+    reads other live windows' dirty and Save As claims on rows under the
+    target.
+- **Ordering.** The coordinator checks this window's tabs, takes the
+  profile's file-save lock, surveys peers, rechecks the identity (device,
+  inode, link and folder flags) and starts the deletion thread, then releases
+  the lock. A save that begins in another window while a large folder is
+  being removed can recreate a file; the folder's removal then stops with
+  `Directory not empty` and reports it.
+- **No-follow walk.** Folders are opened with `openat(O_DIRECTORY |
+  O_NOFOLLOW)` relative to their parent descriptor, entries are classified
+  without following links (`d_type`, else `fstatat(AT_SYMLINK_NOFOLLOW)`),
+  and removed with `unlinkat`. A symlink swapped in mid-walk makes the open
+  fail rather than be followed. This adds nix's `dir` feature (no new crate).
+- **Status line.** The coordinator owns the status text, so it reports
+  `Deleting NAME…`, `Deleting NAME… N items deleted` (every 250 ms after the
+  first 250 ms) and `Deleted NAME.` or the error, and sends the same answers
+  to the panel for the tree update.
+- **Tree.** `Tree::removed` drops the row, listings and expanded state under
+  it; `Tree::after_removal` picks the next sibling, else the previous, else
+  the parent. After a partial failure the parent and every expanded folder
+  inside the target are listed again.
+- **Limitation.** A folder session whose root lies inside a deleted folder is
+  not warned about; that session shows the missing-folder state.
+
 ## Validation record
 
-Pending. The stage is a design draft.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage4.dev.1`.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| D1 | `app::folder::tests::delete_confirms_with_exact_counts_and_backs_out_cleanly` (Delete key, context menu, **Del** button; exact `2 files and 1 folder`; Cancel focused; Cancel, Escape and outside click change nothing; **Delete** appears only after counting; both buttons fit 40×8), `app::folder::delete::tests::*` (text, counting, `Counting…`, five-plus-more list), `the_root_cannot_be_deleted` | Pass |
+| D2 | `editor::shared::delete::tests::unsaved_edits_anywhere_ask_again_and_tabs_survive_the_delete` (dirty tabs in this window, a peer window and a second session; a clean open file needs no second step; a shorter confirmed list asks again), `a_save_in_progress_blocks_the_delete` | Pass |
+| D3 | `delete_removes_links_never_their_targets` (links inside, a dangling link, a symlinked folder), `a_replaced_entry_stops_the_delete` (replaced by a folder and by a symlink) | Pass |
+| D4 | `a_permission_error_stops_part_way` (run as an unprivileged user; root ignores permissions so the test returns early as root) | Pass |
+| D5 | `unsaved_edits_anywhere_…` (clean tab shows `File refresh unavailable`; dirty tab keeps text, undo and redo; Save does not recreate the file; Save As writes), `deleted_rows_go_and_the_selection_moves_to_a_neighbour` (next, previous, parent; panel changes wait; partial failure relists) | Pass |
+| PTY | `tests/terminal.rs::folder_panel_deletes_after_confirmation` (Delete key, count, Escape, Tab to **Delete**, `Deleted build.`) | Pass |
+| Mutation | Dropping `O_NOFOLLOW` and classifying entries with a following `fstatat` makes `delete_removes_links_never_their_targets` fail on `outside/deep/keep.txt` (deleted through the link) | Fails as intended |
+| Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
+
+Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): confirmation
+focus and dismissal by mouse and keyboard at 40×8, the red **Delete**,
+**Delete Anyway** and **Del** in a dark and a light theme, `Counting…` on a
+large folder, and a permission error part-way.
+
+### Handoff to stage 05
+
+- Symlink handling for delete is final: links are removed, never followed
+  (`editor/shared/delete.rs`). Stage 05's symlink descent work should keep
+  `Tree::removed`/`after_removal` in mind when rows come from links.
+- External changes: the panel only relists after its own operations.
+  Stage 05's watcher should replace the targeted relists in
+  `folder_entry_done` and `folder_delete_reply`.
+- Running deletions live in `Coordinator::deletions` and are polled from
+  `poll_background`; they are not cancelled at Quit (the thread is detached
+  and finishes or stops with the process).
