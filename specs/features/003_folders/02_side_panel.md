@@ -68,7 +68,10 @@ relaunch. Sessions without a folder are unchanged.
 | Active tab's file | Bold name, when visible. |
 | Overflowing name | Clipped with `…`. |
 
-Only the 16-color palette is used. Check readability in a dark and a light
+Panel buttons use the Sessions role colors: **+File** and **+Dir** green,
+**Ren** yellow, **Del** red, **⚙**, **‹** and `›` default foreground. In this
+stage the action buttons are disabled and drawn dim; their role colors appear
+when stages 03 and 04 enable them. Only the 16-color palette is used. Check readability in a dark and a light
 terminal theme.
 
 ## Mouse

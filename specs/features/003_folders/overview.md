@@ -132,8 +132,16 @@ stage that introduces them.
 | Symlink | Italic name, dim `→` after it |
 | Unreadable or broken entry | Red indicator, name unchanged, error in the status line when selected |
 | Selection | Reverse video |
+| **+File**, **+Dir**, context menu New File and New Folder | Green (create role) |
+| **Ren**, context menu Rename | Yellow (change role, standard yellow) |
+| **Del**, context menu Delete, the delete confirmations' Delete buttons | Red (destructive role) |
+| **⚙**, **‹**, `›`, Refresh, Folder Options **Close** | Default foreground (neutral role) |
 
-Use the terminal's 16-color palette only, so the user's dark or light theme
+Button colors follow the role colors established in
+[Sessions R2](../002_sessions/06_integrated_live_acceptance.md#r2--button-color-coding),
+with the same `[Label]` and focused `>Label<` forms, so color is never the
+only cue. Disabled buttons are dim regardless of role. Use the terminal's
+16-color palette only, so the user's dark or light theme
 supplies the actual shades. Italic is decorative; the `→` marker carries the
 meaning where italics are not rendered.
 

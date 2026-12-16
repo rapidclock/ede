@@ -25,7 +25,9 @@ enabled in [stage 04](04_delete.md).
 ## Context menu
 
 - Items: **New File**, **New Folder**, **Rename**, **Delete**. Rename and
-  Delete are disabled for the root.
+  Delete are disabled (dim) for the root. Item labels use the role colors
+  from the overview: New items green, Rename yellow, Delete red. The
+  highlighted item uses reverse video.
 - Keyboard: Shift+F10 (`folder_context_menu`) opens it for the selected row
   below that row. Up, Down, Enter, Escape. Escape or an outside click closes it
   with no effect.

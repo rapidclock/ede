@@ -18,7 +18,7 @@ key in the panel. It is unavailable for the root.
 ## Confirmations
 
 1. **Confirm delete.** A dialog in the existing destructive-confirmation style,
-   with **Cancel** focused:
+   with **Cancel** focused and **Delete** in red:
    - File: `Delete NAME permanently?`
    - Folder: `Delete folder NAME and everything in it permanently?` followed by
      a count, `N files and M folders`, computed before the dialog opens. If
@@ -29,7 +29,7 @@ key in the panel. It is unavailable for the root.
 2. **Unsaved edits.** If any tab in any session of this profile has unsaved
    edits for a file inside the target, show a second dialog listing up to five
    of them (`notes.md in src`, `… and N more`) with **Cancel** focused and
-   **Delete Anyway**. A save in progress for one of those files blocks the
+   **Delete Anyway** in red. A save in progress for one of those files blocks the
    delete with `Wait for NAME to finish saving.`
 
 Escape, Cancel or an outside click backs out at either step with no change.
