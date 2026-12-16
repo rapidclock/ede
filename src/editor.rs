@@ -305,6 +305,9 @@ pub(crate) enum Action {
     /// Create or rename an entry from a folder session's side panel; answered
     /// by [`Event::FolderEntry`].
     FolderEntry(shared::EntryRequest),
+    /// A confirmed delete from the folder side panel, answered by
+    /// [`Event::FolderDelete`].
+    FolderDelete(shared::DeleteRequest),
     /// Save a folder session's side panel state (debounced by the shell).
     SaveFolderPanel(crate::recovery::Id, crate::recovery::catalog::FolderPanel),
     OpenRetained {
@@ -463,6 +466,8 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// An answer to [`Action::FolderDelete`] with its request id.
+    FolderDelete(u64, shared::DeleteReply),
 }
 /// Save outcomes that require different handling while a discard is pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1027,6 +1032,8 @@ struct Coordinator {
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
+    /// Folder-panel deletions running on their own threads.
+    deletions: Vec<shared::Deletion>,
     clipboard: Option<Arc<Spool>>,
     cut_clipboard: Option<Arc<Spool>>,
     last_native_write: Option<(u64, bool)>,
@@ -1103,6 +1110,7 @@ impl Coordinator {
             retention: None,
             shared: None,
             monitor: None,
+            deletions: Vec::new(),
             clipboard: None,
             cut_clipboard: None,
             last_native_write: None,
@@ -1505,6 +1513,7 @@ impl Coordinator {
                 | self.poll_opens()?
                 | self.poll_retention()?
                 | self.poll_refreshes()?
+                | self.poll_deletions()
                 | self.poll_search()?;
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
@@ -1811,6 +1820,10 @@ impl Coordinator {
             self.folder_entry(request);
             return Ok(());
         }
+        if let Action::FolderDelete(request) = action {
+            self.folder_delete(request);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -1933,7 +1946,9 @@ impl Coordinator {
             Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
-            Action::FolderEntry(_) => unreachable!("handled before tab dispatch"),
+            Action::FolderEntry(_) | Action::FolderDelete(_) => {
+                unreachable!("handled before tab dispatch")
+            }
             Action::OpenRetained {
                 generation,
                 scratch,

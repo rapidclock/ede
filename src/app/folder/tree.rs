@@ -324,6 +324,42 @@ impl Tree {
         matches!(self.listings.get(folder), Some(Listing::Loaded(_)))
     }
 
+    /// Forget the deleted entry at `path` (root-relative): its row, and the
+    /// expanded state, listings and revealed state of everything inside it.
+    pub(crate) fn removed(&mut self, path: &Path) {
+        self.expanded.retain(|folder| !folder.starts_with(path));
+        self.restoring.retain(|folder| !folder.starts_with(path));
+        self.revealed.retain(|entry| !entry.starts_with(path));
+        self.listings.retain(|folder, _| !folder.starts_with(path));
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if let Some(name) = path.file_name()
+            && let Some(Listing::Loaded(entries)) = self.listings.get_mut(parent)
+        {
+            entries.retain(|entry| entry.name != name);
+        }
+        self.rebuild();
+    }
+
+    /// The entry to select once the entry at `path` is gone: the next
+    /// sibling, else the previous one, else the parent (`None` for the root).
+    pub(crate) fn after_removal(&self, path: &Path) -> Option<PathBuf> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let index = self.index_of(path)?;
+        let next = self.rows[index + 1..]
+            .iter()
+            .filter_map(|row| row.path())
+            .find(|p| !p.starts_with(path))
+            .filter(|p| p.parent() == Some(parent));
+        let previous = self.rows[..index]
+            .iter()
+            .rev()
+            .filter_map(Row::path)
+            .find(|p| p.parent() == Some(parent));
+        next.or(previous)
+            .map(Path::to_path_buf)
+            .or_else(|| (!parent.as_os_str().is_empty()).then(|| parent.to_path_buf()))
+    }
+
     /// Follow a rename of the entry at `from` to `to` (root-relative): its
     /// name in the parent's listing, its expanded state, listings and
     /// revealed state move with it, so nothing collapses or flickers.

@@ -172,6 +172,12 @@ pub(crate) enum Control {
     ConfirmSave,
     ConfirmDiscard,
     ConfirmCancel,
+    /// **Delete** in the folder panel's Delete confirmation.
+    FolderDeleteConfirm,
+    /// **Delete Anyway** when the deletion would lose unsaved edits.
+    FolderDeleteAnyway,
+    /// **Cancel** in the Delete confirmation.
+    FolderDeleteCancel,
     DetailsClose,
     SaveErrorAs,
     KeepEditing,
@@ -363,6 +369,9 @@ impl Control {
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
+            Self::FolderDeleteConfirm => "Delete",
+            Self::FolderDeleteAnyway => "Delete Anyway",
+            Self::FolderDeleteCancel => "Cancel",
             Self::FolderOptions => "⚙",
             Self::FolderCollapse => "‹",
             Self::FolderExpand => "›",
@@ -614,6 +623,16 @@ impl LayoutSnapshot {
             ),
             Some(Modal::About { .. }) => (16, 0),
             Some(Modal::FolderOptions) => (24, 0),
+            Some(Modal::FolderDelete(dialog)) => (
+                26,
+                dialog.id << 3
+                    | match dialog.stage {
+                        crate::app::folder::delete::Stage::Confirm => 0,
+                        crate::app::folder::delete::Stage::Checking => 2,
+                        crate::app::folder::delete::Stage::Unsaved(_) => 4,
+                    }
+                    | u64::from(dialog.ready().is_some()),
+            ),
             Some(Modal::FolderMenu(menu)) => (
                 25,
                 u64::from(menu.anchor.0) << 16 | u64::from(menu.anchor.1),
@@ -801,6 +820,8 @@ impl LayoutSnapshot {
             overlay
         } else if matches!(app.modal, Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
+        } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
+            result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
             folder::menu_rect(area, menu)
         } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
@@ -1205,6 +1226,18 @@ impl LayoutSnapshot {
                 }
                 if dialog.page.next {
                     result.add(Control::RecoveryNext, Rect::new(overlay.x + 8, y, 6, 1));
+                }
+            }
+            Some(Modal::FolderDelete(dialog)) => {
+                use crate::app::folder::delete::Stage;
+                let confirm = match (&dialog.stage, dialog.ready()) {
+                    (Stage::Confirm, Some(_)) => Some(Control::FolderDeleteConfirm),
+                    (Stage::Unsaved(_), Some(_)) => Some(Control::FolderDeleteAnyway),
+                    _ => None,
+                };
+                if dialog.stage != Stage::Checking {
+                    let group: Vec<_> = confirm.into_iter().map(button).collect();
+                    result.add_dialog_buttons(overlay, Some(Control::FolderDeleteCancel), &group);
                 }
             }
             Some(Modal::DiscardRecovery(..)) => {
@@ -2682,6 +2715,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             Some(Modal::FolderOptions) => " Folder Options ",
             Some(Modal::FolderMenu(_)) => "",
+            Some(Modal::FolderDelete(dialog)) => dialog.title(),
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
@@ -2769,6 +2803,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
             }
             Some(Modal::CloseSession(dialog)) => dialog.text(),
+            Some(Modal::FolderDelete(dialog)) => dialog.text(),
             Some(Modal::Recovery(dialog)) => {
                 if dialog.loading {
                     "Loading retained scratches…".into()
@@ -3568,7 +3603,9 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::SessionClose
         | Control::TabListClose
         | Control::CloseDiscardAll
-        | Control::CloseConfirm => Color::Red,
+        | Control::CloseConfirm
+        | Control::FolderDeleteConfirm
+        | Control::FolderDeleteAnyway => Color::Red,
         Control::SessionNew | Control::MoveHere => Color::Green,
         Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
         Control::SessionRename | Control::TabMove => Color::Yellow,

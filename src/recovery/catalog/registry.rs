@@ -16,6 +16,7 @@ use unicase::UniCase;
 
 mod closing;
 pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
+mod deletion;
 mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};

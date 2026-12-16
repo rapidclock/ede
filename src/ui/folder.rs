@@ -275,15 +275,12 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             );
         }
     }
-    // Role colors; Del stays dim until Delete arrives in a later stage.
+    // Role colors: create, create, change, destroy.
     for (index, label) in ACTION_LABELS.iter().enumerate() {
         let control = Control::FolderAction(index as u8);
         if let Some(rect) = layout.target_area(control) {
             let focused = app.focus == Some(control);
             let mut style = Style::default().fg(MENU_COLORS[index]);
-            if index == 3 {
-                style = Style::default().add_modifier(Modifier::DIM);
-            }
             if focused {
                 style = style.add_modifier(Modifier::BOLD);
             }

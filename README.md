@@ -73,16 +73,30 @@ and restored after Quit. Closing the session discards them.
 
 Right-click a row, or press Shift+F10 in the panel, for **New File**, **New
 Folder**, **Rename** and **Delete**; right-click empty space below the tree to
-create in the folder itself. The **+File**, **+Dir** and **Ren** buttons, and
-Ctrl+R for Rename, act on the selected row the same way. On a folder, New
+create in the folder itself. The **+File**, **+Dir**, **Ren** and **Del**
+buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
+way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
 Enter; Escape cancels, as does moving focus away, and a click elsewhere in the
 panel keeps a valid name. Names may not be empty, `.` or `..`, contain `/` or
 control characters, or exceed 255 bytes; an existing name is refused, and a
 rename never replaces another entry. A new file opens in a tab. Renaming a file
 or folder moves every tab open on it, in every window and session, unsaved
-edits included; a file that is still saving must finish first. Delete is not
-yet available.
+edits included; a file that is still saving must finish first.
+
+Delete removes a file, or a folder with everything in it, permanently; there is
+no trash. The confirmation focuses **Cancel** and, for a folder, counts its
+files and folders first (**Delete** is offered once counting has finished). If
+open tabs in any window or session have unsaved edits inside it, a second
+confirmation lists them and asks for **Delete Anyway**; a file that is still
+saving must finish first. Escape, **Cancel** or a click outside backs out.
+Symlinks are removed, never followed: deleting a link to a folder removes only
+the link. If the entry changed after you confirmed, nothing is deleted. A
+deletion stops at the first error and reports how much was removed; a long one
+shows its progress in the status line. Tabs for deleted files stay open with
+the missing-file error, and unsaved edits are kept: Save reports a conflict
+rather than recreating the file, and Save As still works. The folder itself
+cannot be deleted from its panel.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local

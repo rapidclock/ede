@@ -1197,6 +1197,15 @@ impl Coordinator {
             }
             None
         };
+        // A save into a folder that is being deleted could be removed by
+        // the deletion right after it reports success.
+        let written: Option<PathBuf> = destination
+            .as_ref()
+            .map(|(path, _): &(Arc<Path>, document::Permit)| path.to_path_buf())
+            .or_else(|| self.state(id).and_then(|state| state.screen.path.clone()));
+        if written.is_some_and(|path| self.deleting(&path)) {
+            return Err(super::shared::wait_for_delete());
+        }
         self.saves.push_back(SaveIntent {
             tab: id,
             destination,
@@ -1204,6 +1213,28 @@ impl Coordinator {
             close_membership,
         });
         self.start_next_save()
+    }
+
+    /// Where this window's running and queued saves, and a running export
+    /// or remote-tab copy, write to: a Save As destination, or the tab's own
+    /// path.
+    pub(super) fn save_destinations(&self) -> Vec<PathBuf> {
+        let export = self
+            .export
+            .as_ref()
+            .map(|export| export.written().to_path_buf());
+        self.saving
+            .iter()
+            .map(|save| &save.intent)
+            .chain(self.saves.iter())
+            .filter_map(|intent| match &intent.destination {
+                Some((path, _)) => Some(path.to_path_buf()),
+                None => self
+                    .state(intent.tab)
+                    .and_then(|state| state.screen.path.clone()),
+            })
+            .chain(export)
+            .collect()
     }
 
     fn running_save_as(&self, id: TabId) -> bool {

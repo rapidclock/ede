@@ -13,6 +13,11 @@ use crate::recovery::{
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod delete;
+pub(crate) use delete::{
+    Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
+    count, identify, wait_for_delete,
+};
 mod entries;
 pub(crate) use entries::{EntryKind, EntryRequest};
 mod closing;
