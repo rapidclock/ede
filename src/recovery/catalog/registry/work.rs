@@ -258,6 +258,26 @@ impl Registry {
         })
     }
 
+    /// Refuse a rename while another window is saving one of the `tabs`
+    /// being retargeted, or has reserved a Save As path at or under `from`.
+    pub(super) fn check_peer_retarget(&self, tabs: &[Id], from: &Path) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
+            let reserved = claim
+                .destination
+                .as_ref()
+                .is_some_and(|path| path.starts_with(from));
+            if saving || reserved {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window is saving a file being renamed",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
         self.check_peer_claims(|claim| {
             if claim

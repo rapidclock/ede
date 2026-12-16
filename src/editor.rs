@@ -302,6 +302,9 @@ pub(crate) enum Action {
     /// Open a folder as a new folder session and switch to it.
     OpenFolder(PathBuf),
     RenameSession(crate::recovery::Id, Option<String>, String),
+    /// Create or rename an entry from a folder session's side panel; answered
+    /// by [`Event::FolderEntry`].
+    FolderEntry(shared::EntryRequest),
     /// Save a folder session's side panel state (debounced by the shell).
     SaveFolderPanel(crate::recovery::Id, crate::recovery::catalog::FolderPanel),
     OpenRetained {
@@ -457,6 +460,9 @@ pub(crate) enum Event {
     ),
     ProfileUnavailable(String),
     ScratchConflict(NamedConflict, String),
+    /// The answer to [`Action::FolderEntry`] with its request id: the new
+    /// entry's absolute path, or why nothing changed.
+    FolderEntry(u64, Result<PathBuf, String>),
 }
 /// Save outcomes that require different handling while a discard is pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1801,6 +1807,10 @@ impl Coordinator {
             self.close_command(command);
             return Ok(());
         }
+        if let Action::FolderEntry(request) = action {
+            self.folder_entry(request);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -1923,6 +1933,7 @@ impl Coordinator {
             Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
+            Action::FolderEntry(_) => unreachable!("handled before tab dispatch"),
             Action::OpenRetained {
                 generation,
                 scratch,

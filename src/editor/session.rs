@@ -595,6 +595,21 @@ impl Coordinator {
             .reserve_interaction(4096 + path.as_os_str().len().saturating_mul(8))
     }
 
+    /// Name tab `id` after `path` in the strip and in Close and Quit
+    /// prompts, moving its path charge to the new path. If the larger
+    /// charge cannot be reserved, the old charge is kept: the tab still works
+    /// and only the accounting is approximate until it is reopened.
+    pub(super) fn rename_tab_path(&mut self, id: TabId, path: &Path) {
+        let charge = self.reserve_path(path).ok();
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.label = path_label(path);
+            tab.path_hint = Some(tab_path_hint(path));
+            if charge.is_some() {
+                tab.path_charge = charge;
+            }
+        }
+    }
+
     pub(super) fn label_tab(&mut self, id: TabId, label: Arc<str>) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.label = label;

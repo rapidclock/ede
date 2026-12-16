@@ -198,6 +198,11 @@ pub(crate) enum Control {
     FolderOptionButtons,
     /// Folder Options: **Close**.
     FolderOptionsClose,
+    /// The side panel's inline name field (New File, New Folder, Rename).
+    FolderName,
+    /// A context menu item: 0 **New File**, 1 **New Folder**, 2 **Rename**,
+    /// 3 **Delete**.
+    FolderMenuItem(u8),
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -225,7 +230,9 @@ impl Control {
             | Self::FolderAction(_)
             | Self::FolderTree
             | Self::FolderRow(_)
-            | Self::FolderDivider => None,
+            | Self::FolderDivider
+            | Self::FolderName
+            | Self::FolderMenuItem(_) => None,
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::UseDefaults => Some(Command::Cancel),
@@ -364,6 +371,8 @@ impl Control {
             Self::FolderOptionHidden => "Show hidden files",
             Self::FolderOptionButtons => "Show action buttons",
             Self::FolderOptionsClose => "Close",
+            Self::FolderName => "",
+            Self::FolderMenuItem(index) => folder::MENU_LABELS[usize::from(index) % 4],
         }
     }
 }
@@ -605,6 +614,10 @@ impl LayoutSnapshot {
             ),
             Some(Modal::About { .. }) => (16, 0),
             Some(Modal::FolderOptions) => (24, 0),
+            Some(Modal::FolderMenu(menu)) => (
+                25,
+                u64::from(menu.anchor.0) << 16 | u64::from(menu.anchor.1),
+            ),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
             Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
@@ -788,6 +801,8 @@ impl LayoutSnapshot {
             overlay
         } else if matches!(app.modal, Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
+        } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
+            folder::menu_rect(area, menu)
         } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
@@ -1391,6 +1406,19 @@ impl LayoutSnapshot {
                         1,
                     ),
                 );
+            }
+            Some(Modal::FolderMenu(_)) => {
+                for index in 0..4u8 {
+                    result.add(
+                        Control::FolderMenuItem(index),
+                        Rect::new(
+                            overlay.x + 1,
+                            overlay.y + 1 + u16::from(index),
+                            overlay.width.saturating_sub(2),
+                            1,
+                        ),
+                    );
+                }
             }
             Some(Modal::FolderOptions) => {
                 let inner = overlay.width.saturating_sub(4);
@@ -2653,6 +2681,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::ScratchConflict(..)) => " Scratch conflict — work retained ",
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             Some(Modal::FolderOptions) => " Folder Options ",
+            Some(Modal::FolderMenu(_)) => "",
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
@@ -2677,6 +2706,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         }
         if matches!(app.modal, Some(Modal::FolderOptions)) {
             folder::render_options(frame, app, layout);
+            return;
+        }
+        if let Some(Modal::FolderMenu(menu)) = &app.modal {
+            folder::render_menu(frame, app, layout, menu);
             return;
         }
         let inner = Rect::new(
@@ -2717,7 +2750,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
                 | Modal::Tabs(_)
-                | Modal::FolderOptions,
+                | Modal::FolderOptions
+                | Modal::FolderMenu(_),
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
                 if dialog.loading {

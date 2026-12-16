@@ -186,7 +186,7 @@ impl AppState {
         if self.field_open()
             && (matches!(
                 self.focus,
-                Some(Control::PathField | Control::SettingsField)
+                Some(Control::PathField | Control::SettingsField | Control::FolderName)
             ) || self.search_field_focused())
         {
             PasteTarget::Field(self.field_generation)

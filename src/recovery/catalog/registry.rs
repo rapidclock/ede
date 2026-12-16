@@ -19,6 +19,8 @@ pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
 mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
+mod retarget;
+pub(crate) use retarget::rebase;
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -73,6 +75,13 @@ pub(crate) enum Change {
     Tab(TabChange),
     Move(MoveBatch),
     Close(CloseBatch),
+    /// A file or folder was renamed from `from` to `to` (both absolute):
+    /// every named tab at or inside `from`, in any session, follows it.
+    /// The rows keep their membership; see [`retarget`].
+    RetargetPaths {
+        from: PathBuf,
+        to: PathBuf,
+    },
 }
 
 /// A post-rename failure keeps the original request and its local work alive.
@@ -192,6 +201,7 @@ impl Registry {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
+            Change::RetargetPaths { from, to } => self.prepare_retarget(&path, &from, &to)?,
             change => Update {
                 sessions: vec![prepare_session(&path, generation, change)?],
                 tabs: vec![],
@@ -385,7 +395,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             name,
         } => (Some(id), expected_name, name, None),
         Change::FolderPanel { .. } => unreachable!("handled above"),
-        Change::Tab(_) | Change::Move(_) | Change::Close(_) => {
+        Change::Tab(_) | Change::Move(_) | Change::Close(_) | Change::RetargetPaths { .. } => {
             unreachable!("tab mutations have their own preparation")
         }
     };

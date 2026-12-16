@@ -67,10 +67,22 @@ the panel to a `›` strip that reopens it. Ctrl+E moves focus to the panel and
 back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
 Right and Left expand, collapse or move to a child or parent, Enter opens, and
 Escape returns to the document. **⚙** opens Folder Options: **Show hidden
-files** and **Show action buttons**. The **+File**, **+Dir**, **Ren** and
-**Del** buttons are shown but not yet available. Each window keeps its own
-panel; its width, collapsed state, options and expanded folders are saved with
-the session and restored after Quit. Closing the session discards them.
+files** and **Show action buttons**. Each window keeps its own panel; its
+width, collapsed state, options and expanded folders are saved with the session
+and restored after Quit. Closing the session discards them.
+
+Right-click a row, or press Shift+F10 in the panel, for **New File**, **New
+Folder**, **Rename** and **Delete**; right-click empty space below the tree to
+create in the folder itself. The **+File**, **+Dir** and **Ren** buttons, and
+Ctrl+R for Rename, act on the selected row the same way. On a folder, New
+creates inside it; on a file, next to it. Type the name in the tree and press
+Enter; Escape cancels, as does moving focus away, and a click elsewhere in the
+panel keeps a valid name. Names may not be empty, `.` or `..`, contain `/` or
+control characters, or exceed 255 bytes; an existing name is refused, and a
+rename never replaces another entry. A new file opens in a tab. Renaming a file
+or folder moves every tab open on it, in every window and session, unsaved
+edits included; a file that is still saving must finish first. Delete is not
+yet available.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -630,6 +642,8 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `language` | — |
 | `global` | `mouse_capture` | — |
 | `global` | `new` | Ctrl+N / Cmd+N |
+| `global` | `new_folder_directory` | — |
+| `global` | `new_folder_file` | — |
 | `global` | `next_tab` | F8 |
 | `global` | `open` | Ctrl+O / Cmd+O |
 | `global` | `open_url` | — |
@@ -720,8 +734,10 @@ that a command starts unbound and is available when its surface permits it.
 | `search` | `toggle_whole_word` | — |
 | `folder` | `activate` | Enter |
 | `folder` | `cancel` | Escape |
+| `folder` | `delete_folder_entry` | Delete |
 | `folder` | `focus_next` | Tab / F6 |
 | `folder` | `focus_previous` | Shift+Tab / Shift+F6 |
+| `folder` | `folder_context_menu` | Shift+F10 |
 | `folder` | `move_document_end` | Ctrl+End / Ctrl+Shift+End |
 | `folder` | `move_document_start` | Ctrl+Home / Ctrl+Shift+Home |
 | `folder` | `move_down` | Down / Shift+Down |
@@ -733,6 +749,7 @@ that a command starts unbound and is available when its surface permits it.
 | `folder` | `move_right` | Right / Shift+Right |
 | `folder` | `move_up` | Up / Shift+Up |
 | `folder` | `narrow_folder_panel` | Alt+Left |
+| `folder` | `rename_folder_entry` | Ctrl+R |
 | `folder` | `widen_folder_panel` | Alt+Right |
 | `picker` | `activate` | Enter |
 | `picker` | `cancel` | Escape |

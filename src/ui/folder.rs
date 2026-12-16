@@ -11,7 +11,10 @@ use super::{Control, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells};
 use crate::{
     app::{
         AppState,
-        folder::{Geometry, Panel, geometry, tree::Kind, tree::RowKind},
+        folder::{
+            Geometry, Menu, Panel, geometry,
+            tree::{Kind, RowKind},
+        },
     },
     text::safe,
 };
@@ -19,10 +22,13 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
+/// Context menu items, in [`Control::FolderMenuItem`] order.
+pub(crate) const MENU_LABELS: [&str; 4] = ["New File", "New Folder", "Rename", "Delete"];
 /// Labels of the action row, in [`Control::FolderAction`] order.
 pub(crate) const ACTION_LABELS: [&str; 4] = ["+File", "+Dir", "Ren", "Del"];
 /// Header buttons, right-aligned: Folder Options, then collapse.
@@ -129,6 +135,9 @@ impl LayoutSnapshot {
                 Rect::new(folder.tree.x, folder.tree.y + offset, folder.tree.width, 1),
             );
         }
+        if let Some(rect) = name_field(panel, folder.tree) {
+            self.add(Control::FolderName, rect);
+        }
         if let Some(divider) = folder.divider {
             self.add(Control::FolderDivider, divider);
         }
@@ -149,6 +158,77 @@ impl LayoutSnapshot {
         .or(Some(Control::FolderTree))
     }
 }
+
+/// Columns of the context menu: the longest label, a space either side,
+/// and the border.
+const MENU_WIDTH: u16 = 14;
+/// Rows of the context menu: four items and the border.
+const MENU_HEIGHT: u16 = 6;
+
+/// Where the context menu goes: its corner at the anchor, shifted left or up
+/// so it fits inside `area`.
+pub(crate) fn menu_rect(area: Rect, menu: &Menu) -> Rect {
+    let width = MENU_WIDTH.min(area.width);
+    let height = MENU_HEIGHT.min(area.height);
+    let (x, y) = menu.anchor;
+    let x = x.clamp(area.x, area.right() - width);
+    let y = if y + height > area.bottom() {
+        // Open upward from the anchor when there is no room below.
+        y.saturating_sub(height).max(area.y)
+    } else {
+        y.max(area.y)
+    };
+    Rect::new(x, y, width, height)
+}
+
+/// The cells of the inline name field, when its row is visible.
+fn name_field(panel: &Panel, tree: Rect) -> Option<Rect> {
+    panel.edit.as_ref()?;
+    let index = panel.tree.draft_index()?;
+    let offset = index.checked_sub(panel.top)?;
+    if offset >= usize::from(tree.height) {
+        return None;
+    }
+    let depth = panel.tree.rows()[index].depth;
+    let indent = (2 * depth + 2).min(usize::from(tree.width)) as u16;
+    (tree.width > indent).then(|| {
+        Rect::new(
+            tree.x + indent,
+            tree.y + offset as u16,
+            tree.width - indent,
+            1,
+        )
+    })
+}
+
+/// Draw the context menu items inside its bordered overlay.
+pub(super) fn render_menu(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    menu: &Menu,
+) {
+    for (index, label) in MENU_LABELS.iter().enumerate() {
+        let control = Control::FolderMenuItem(index as u8);
+        let Some(rect) = layout.target_area(control) else {
+            continue;
+        };
+        let mut style = Style::default().fg(MENU_COLORS[index]);
+        if !menu.enabled(index as u8) {
+            style = Style::default().add_modifier(Modifier::DIM);
+        } else if app.focus == Some(control) {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        frame.render_widget(
+            Paragraph::new(fit_cells(&format!(" {label}"), rect.width)).style(style),
+            rect,
+        );
+    }
+}
+
+/// Role colors of the context menu items and action buttons: create, create,
+/// change, destroy.
+const MENU_COLORS: [Color; 4] = [Color::Green, Color::Green, Color::Yellow, Color::Red];
 
 /// Draw the panel, its divider or the collapsed strip.
 pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
@@ -195,16 +275,19 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             );
         }
     }
-    // Disabled until stages 03 and 04: dim regardless of role.
+    // Role colors; Del stays dim until Delete arrives in a later stage.
     for (index, label) in ACTION_LABELS.iter().enumerate() {
         let control = Control::FolderAction(index as u8);
         if let Some(rect) = layout.target_area(control) {
             let focused = app.focus == Some(control);
-            frame.render_widget(
-                Paragraph::new(bracket(label, focused))
-                    .style(focus_style(focused).add_modifier(Modifier::DIM)),
-                rect,
-            );
+            let mut style = Style::default().fg(MENU_COLORS[index]);
+            if index == 3 {
+                style = Style::default().add_modifier(Modifier::DIM);
+            }
+            if focused {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            frame.render_widget(Paragraph::new(bracket(label, focused)).style(style), rect);
         }
     }
     let focused = app.focus == Some(Control::FolderTree);
@@ -252,6 +335,25 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     );
                 }
             }
+            RowKind::Draft(kind) => {
+                let (indicator, color) = match kind {
+                    Kind::Folder => (">", Color::Yellow),
+                    _ => ("-", Color::Magenta),
+                };
+                if cells > 0 {
+                    frame.render_widget(
+                        Paragraph::new(indicator).style(Style::default().fg(color)),
+                        Rect::new(x, y, 1, 1),
+                    );
+                }
+            }
+            RowKind::DraftError(message) => {
+                frame.render_widget(
+                    Paragraph::new(fit_cells(&safe(message), cells))
+                        .style(Style::default().fg(Color::Red)),
+                    Rect::new(x, y, cells, 1),
+                );
+            }
             _ => {
                 frame.render_widget(
                     Paragraph::new(fit_cells(&safe(&row.label()), cells))
@@ -260,7 +362,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 );
             }
         }
-        if selected {
+        if selected && panel.edit.is_none() {
             let mut style = Style::default().add_modifier(Modifier::REVERSED);
             if !focused {
                 style = style.add_modifier(Modifier::DIM);
@@ -268,6 +370,46 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             frame
                 .buffer_mut()
                 .set_style(Rect::new(area.x, y, area.width, 1), style);
+        }
+    }
+    render_name_field(frame, app, layout, panel);
+}
+
+/// Draw the inline name field: underlined text scrolled to keep the caret in
+/// view, the selection in reverse video, and the terminal cursor at the
+/// caret while it has focus. The field is dim while its request runs.
+fn render_name_field(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    panel: &Panel,
+) {
+    let (Some(edit), Some(rect)) = (&panel.edit, layout.target_area(Control::FolderName)) else {
+        return;
+    };
+    let field = &edit.field;
+    let width = usize::from(rect.width);
+    let start = field.scroll(width);
+    let selection = field.selection();
+    let mut base = Style::default().add_modifier(Modifier::UNDERLINED);
+    if !app.folder_naming() {
+        base = base.add_modifier(Modifier::DIM);
+    }
+    let part = |range: std::ops::Range<usize>| safe(&field.text[range]);
+    let spans = vec![
+        Span::styled(part(start..selection.start.max(start)), base),
+        Span::styled(
+            part(selection.start.max(start)..selection.end.max(start)),
+            base.add_modifier(Modifier::REVERSED),
+        ),
+        Span::styled(part(selection.end.max(start)..field.text.len()), base),
+    ];
+    frame.buffer_mut().set_style(rect, base);
+    frame.render_widget(Paragraph::new(Line::from(spans)), rect);
+    if app.folder_naming() {
+        let column = part(start..field.caret.max(start)).width() as u16;
+        if column < rect.width {
+            frame.set_cursor_position((rect.x + column, rect.y));
         }
     }
 }

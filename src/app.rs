@@ -178,6 +178,8 @@ pub(crate) enum Modal {
     Settings,
     /// The folder side panel's options.
     FolderOptions,
+    /// The folder side panel's context menu.
+    FolderMenu(folder::Menu),
 }
 /// Captured pointer target and its geometry; text capture never activates crossed controls.
 #[derive(Clone, Copy)]
@@ -693,6 +695,7 @@ impl AppState {
             self.modal,
             Some(Modal::GoTo(_) | Modal::OpenUrl(_) | Modal::Open(_) | Modal::SessionName { .. })
         ) || self.search_field_focused()
+            || self.folder_naming()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
                     .settings_ui
@@ -967,6 +970,7 @@ impl AppState {
             Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => self.sessions_reply(rows, next),
+            Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
@@ -1692,6 +1696,10 @@ impl AppState {
             Input::Key(key) => self.key(key, layout),
             Input::Command(command) => self.command(command, layout),
             Input::Text(text) => {
+                if self.folder_naming() {
+                    self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
+                    return None;
+                }
                 if text == " "
                     && layout.overlay.is_some()
                     && let Some(Modal::Tabs(Some(id))) = self.modal
@@ -1872,6 +1880,9 @@ impl AppState {
     }
 
     fn key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.folder_naming() {
+            return self.folder_name_key(key);
+        }
         let context = self.key_context();
         let map = &self.settings.applied.map;
         let command = if context == Context::Picker && self.focus == Some(Control::PathField) {
@@ -3349,6 +3360,11 @@ impl AppState {
                             if self.guard_request.is_none() {
                                 return self.close_tab(tab);
                             }
+                        } else if matches!(
+                            capture.control,
+                            Control::FolderMenuItem(_) | Control::FolderAction(_)
+                        ) {
+                            return self.command(Command::Activate, layout);
                         } else if let Some(command) = capture.control.command() {
                             return self.command(command, layout);
                         }
@@ -3410,7 +3426,8 @@ impl AppState {
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
                 | Modal::SettingsDiagnostic { .. }
-                | Modal::FolderOptions,
+                | Modal::FolderOptions
+                | Modal::FolderMenu(_),
             ) => layout.overlay,
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
@@ -3618,6 +3635,13 @@ impl AppState {
     fn apply_target_field_edit(&mut self, target: Option<u8>, edit: FieldEdit) -> bool {
         use unicode_segmentation::UnicodeSegmentation;
 
+        if target.is_none() && self.folder_naming() {
+            return self.folder_name_edit(match edit {
+                FieldEdit::Text(text) => picker::FieldEdit::Text(text),
+                FieldEdit::Backspace => picker::FieldEdit::Backspace,
+                FieldEdit::Picker(edit) => edit,
+            });
+        }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
         {
