@@ -63,6 +63,16 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         ],
     ),
     ("Sessions", &[Command::Sessions]),
+    (
+        "Folder",
+        &[
+            Command::ToggleFolderPanel,
+            Command::FocusFolderPanel,
+            Command::FolderOptions,
+            Command::WidenFolderPanel,
+            Command::NarrowFolderPanel,
+        ],
+    ),
     ("Help", &[Command::Help, Command::About, Command::Suspend]),
 ];
 

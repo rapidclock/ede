@@ -302,6 +302,8 @@ pub(crate) enum Action {
     /// Open a folder as a new folder session and switch to it.
     OpenFolder(PathBuf),
     RenameSession(crate::recovery::Id, Option<String>, String),
+    /// Save a folder session's side panel state (debounced by the shell).
+    SaveFolderPanel(crate::recovery::Id, crate::recovery::catalog::FolderPanel),
     OpenRetained {
         generation: u64,
         scratch: crate::recovery::Id,
@@ -1915,6 +1917,7 @@ impl Coordinator {
             Action::NewSession(name) => self.create_session(name)?,
             Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
+            Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
             Action::OpenRetained {
                 generation,
                 scratch,

@@ -1,9 +1,9 @@
 //! Serialized profile membership transactions and acknowledgement recovery.
 
 use super::{
-    Folder, Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit, folder,
-    invalid, lock_file, next_generation, open_registry, private_directory, private_open, publish,
-    synchronize, try_lock, unlock, upgrade_locked, valid_custom_name,
+    Folder, FolderPanel, Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit,
+    folder, invalid, lock_file, next_generation, open_registry, private_directory, private_open,
+    publish, synchronize, try_lock, unlock, upgrade_locked, valid_custom_name,
 };
 use crate::{document::Cancellation, recovery::PAGE_ENTRIES};
 use std::{
@@ -64,6 +64,11 @@ pub(crate) enum Change {
         id: Id,
         expected_name: Option<String>,
         name: String,
+    },
+    /// Replace a folder session's saved side panel state. The last write wins.
+    FolderPanel {
+        id: Id,
+        panel: FolderPanel,
     },
     Tab(TabChange),
     Move(MoveBatch),
@@ -358,6 +363,20 @@ struct TabUpdate {
 }
 
 fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<SessionUpdate> {
+    if let Change::FolderPanel { id, mut panel } = change {
+        let previous = tabs::require_session(path, id)?;
+        let Some(folder) = previous.folder else {
+            return Err(invalid("Not a folder session"));
+        };
+        panel.bound();
+        return Ok(SessionUpdate {
+            session: Session {
+                folder: Some(Folder { panel, ..folder }),
+                ..previous
+            },
+            replaces: Some(id),
+        });
+    }
     let (target, expected, name, folder) = match change {
         Change::Create { name, folder } => (None, None, name, folder),
         Change::Rename {
@@ -365,6 +384,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             expected_name,
             name,
         } => (Some(id), expected_name, name, None),
+        Change::FolderPanel { .. } => unreachable!("handled above"),
         Change::Tab(_) | Change::Move(_) | Change::Close(_) => {
             unreachable!("tab mutations have their own preparation")
         }
@@ -427,7 +447,10 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         let id = fresh_session_id(path)?;
         let folder = folder.map(|root| {
             if root.is_absolute() {
-                Ok(Folder { root })
+                Ok(Folder {
+                    root,
+                    panel: FolderPanel::default(),
+                })
             } else {
                 Err(invalid("A folder session needs an absolute folder path"))
             }

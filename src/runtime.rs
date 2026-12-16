@@ -353,6 +353,13 @@ fn event_loop_impl(
                 code: host.termination().map_or(1, |signal| 128 + signal),
             });
         }
+        // Follow the attached session's side panel: listings, and debounced
+        // saves of its state.
+        if let Some(intent) = app.folder_tick(host.now())
+            && effect(intent, host, app, editor.as_deref_mut(), picker)?
+        {
+            return Ok(Exit { code: 0 });
+        }
         reconcile_layout(area, app, &mut layout);
         if let Some(intent) = app.tick(host.now(), &layout) {
             drag_scroll = true;
@@ -543,6 +550,11 @@ fn effect(
         }
         Intent::Quit => {
             if let Some(editor) = editor {
+                // Save the side panel first; actions run in order. If the
+                // queue is full the save is dropped, never the Quit.
+                if let Some(save) = app.folder_flush() {
+                    editor.submit(save);
+                }
                 if editor.submit(Action::FinishQuit) {
                     app.expect_guard(editor.sequence());
                 }

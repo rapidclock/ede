@@ -113,6 +113,16 @@ pub(crate) enum Command {
     DiscardDraft,
     SettingsOptions,
     SettingsInfo,
+    /// Show or collapse a folder session's side panel.
+    ToggleFolderPanel,
+    /// Move focus to the side panel, or back to the document.
+    FocusFolderPanel,
+    /// Open the side panel's Folder Options.
+    FolderOptions,
+    /// Widen the side panel by two columns.
+    WidenFolderPanel,
+    /// Narrow the side panel by two columns.
+    NarrowFolderPanel,
 }
 /// Exact default chord before contextual routing.
 pub(crate) struct Binding {
@@ -295,6 +305,11 @@ impl Command {
             Self::DiscardDraft => "discard_draft",
             Self::SettingsOptions => "settings_options",
             Self::SettingsInfo => "settings_info",
+            Self::ToggleFolderPanel => "toggle_folder_panel",
+            Self::FocusFolderPanel => "focus_folder_panel",
+            Self::FolderOptions => "folder_options",
+            Self::WidenFolderPanel => "widen_folder_panel",
+            Self::NarrowFolderPanel => "narrow_folder_panel",
         }
     }
 
@@ -396,6 +411,11 @@ impl Command {
             Self::DiscardDraft => "Confirm discarding the draft",
             Self::SettingsOptions => "Open Settings Options",
             Self::SettingsInfo => "View configuration details",
+            Self::ToggleFolderPanel => "Show/Collapse Folder Panel",
+            Self::FocusFolderPanel => "Focus Folder Panel",
+            Self::FolderOptions => "Folder Options…",
+            Self::WidenFolderPanel => "Widen Folder Panel",
+            Self::NarrowFolderPanel => "Narrow Folder Panel",
         }
     }
     /// Only local, repeatable interactions accept enhanced-key repeat events.
@@ -412,6 +432,8 @@ impl Command {
                 | Self::FocusSearch
                 | Self::FocusEditor
                 | Self::FieldBackspace
+                | Self::WidenFolderPanel
+                | Self::NarrowFolderPanel
         )
     }
 }

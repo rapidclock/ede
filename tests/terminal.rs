@@ -2724,6 +2724,70 @@ fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
     reopened.assert_restored();
 }
 
+/// Folders stage 02: the side panel shows the tree, opens a file from the
+/// keyboard, and its expanded folders, width and open tab come back after
+/// Quit and relaunch.
+#[test]
+fn folder_panel_opens_files_and_restores_after_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "panel readme body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Right expands `src`.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    // End selects README.md and Enter opens it.
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect("panel readme body");
+    // Opening the first tab focused the document. Ctrl+E returns to the
+    // panel, where Alt+Right widens it by two columns: 20 -> 22.
+    process.send(b"\x05");
+    process.send(b"\x1b[1;3C");
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let divider = process
+            .parser
+            .screen()
+            .rows(0, 80)
+            .nth(5)
+            .and_then(|row| row.chars().nth(22));
+        if divider == Some('│') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    reopened.click_row("project");
+    reopened.send(b"\r");
+    reopened.expect("v src");
+    reopened.expect("  - main.rs");
+    reopened.expect("panel readme body");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {

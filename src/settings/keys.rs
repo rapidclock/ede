@@ -14,14 +14,17 @@ pub(crate) enum Context {
     Picker,
     Dialog,
     Settings,
+    /// A folder session's side panel has focus.
+    Folder,
 }
 
 impl Context {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Global,
         Self::Editor,
         Self::Controls,
         Self::Search,
+        Self::Folder,
         Self::Picker,
         Self::Dialog,
         Self::Settings,
@@ -37,12 +40,16 @@ impl Context {
             Self::Picker => "picker",
             Self::Dialog => "dialog",
             Self::Settings => "settings",
+            Self::Folder => "folder",
         }
     }
 
     /// Modals never dispatch to the covered workspace.
     pub const fn has_global(self) -> bool {
-        matches!(self, Self::Editor | Self::Controls | Self::Search)
+        matches!(
+            self,
+            Self::Editor | Self::Controls | Self::Search | Self::Folder
+        )
     }
 }
 
@@ -261,9 +268,30 @@ impl Default for Keymap {
             C::MouseCapture,
             C::Settings,
             C::ReloadSettings,
+            C::FolderOptions,
         ] {
             map.add(X::Global, command, None);
         }
+        map.add(
+            X::Global,
+            C::ToggleFolderPanel,
+            Some(Chord(K::Char('b'), M::CONTROL)),
+        );
+        map.add(
+            X::Global,
+            C::FocusFolderPanel,
+            Some(Chord(K::Char('e'), M::CONTROL)),
+        );
+        map.add(
+            X::Folder,
+            C::WidenFolderPanel,
+            Some(Chord(K::Right, M::ALT)),
+        );
+        map.add(
+            X::Folder,
+            C::NarrowFolderPanel,
+            Some(Chord(K::Left, M::ALT)),
+        );
         for context in X::ALL.into_iter().filter(|context| *context != X::Global) {
             map.add(context, C::Cancel, Some(Chord(K::Esc, M::NONE)));
             if context == X::Editor {
@@ -306,7 +334,7 @@ impl Default for Keymap {
                 C::Move(movement, true),
                 Some(Chord(code, modifiers | M::SHIFT)),
             );
-            for context in [X::Search, X::Dialog, X::Picker, X::Settings] {
+            for context in [X::Search, X::Dialog, X::Picker, X::Settings, X::Folder] {
                 map.add(
                     context,
                     C::Move(movement, false),
@@ -447,6 +475,7 @@ impl Keymap {
             settings.defaults.push(f5);
         }
         self.apply_picker_field_defaults();
+        self.apply_folder_defaults();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -547,6 +576,48 @@ impl Keymap {
                 .find(|row| row.context == X::Picker && row.command == command)
                 .expect("picker field command")
                 .defaults = available;
+        }
+    }
+
+    /// The folder panel's defaults (added in 0.3.0) yield to shortcuts a
+    /// configuration already assigned, so an existing `Ctrl+B` or `Ctrl+E`
+    /// binding keeps working instead of becoming a conflict.
+    fn apply_folder_defaults(&mut self) {
+        for (context, command, chord) in [
+            (
+                X::Global,
+                C::ToggleFolderPanel,
+                Chord(K::Char('b'), M::CONTROL),
+            ),
+            (
+                X::Global,
+                C::FocusFolderPanel,
+                Chord(K::Char('e'), M::CONTROL),
+            ),
+            (X::Folder, C::WidenFolderPanel, Chord(K::Right, M::ALT)),
+            (X::Folder, C::NarrowFolderPanel, Chord(K::Left, M::ALT)),
+        ] {
+            // A global default meets every context that also dispatches
+            // globals; a panel default meets the panel and globals.
+            let competes = |other: X| {
+                other == context
+                    || other == X::Global
+                    || (context == X::Global && other.has_global())
+            };
+            let taken = self.rows.iter().any(|row| {
+                competes(row.context)
+                    && !(row.context == context && row.command == command)
+                    && row
+                        .override_keys
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&chord))
+            });
+            let row = self
+                .rows
+                .iter_mut()
+                .find(|row| row.context == context && row.command == command)
+                .expect("folder command row");
+            row.defaults = if taken { Vec::new() } else { vec![chord] };
         }
     }
 
@@ -777,6 +848,31 @@ mod tests {
         assert_eq!(
             crate::input::text(KeyEvent::new(K::Char('界'), M::SHIFT)),
             Some('界')
+        );
+    }
+
+    /// Configurations written before 0.3.0 that use Ctrl+B or Ctrl+E keep
+    /// them; the folder panel default steps aside.
+    #[test]
+    fn folder_defaults_yield_to_existing_shortcuts() {
+        let mut map = Keymap::default();
+        map.set_override(X::Global, "quit", vec!["Ctrl+B".parse().unwrap()])
+            .unwrap();
+        map.set_override(X::Editor, "select_all", vec!["Ctrl+E".parse().unwrap()])
+            .unwrap();
+        map.revalidate().unwrap();
+        let ctrl = |ch| KeyEvent::new(K::Char(ch), M::CONTROL);
+        assert_eq!(map.command(X::Editor, ctrl('b')), Some(C::Quit));
+        assert_eq!(map.command(X::Editor, ctrl('e')), Some(C::SelectAll));
+        assert_eq!(map.shortcuts(X::Global, C::ToggleFolderPanel), "");
+        assert_eq!(map.shortcuts(X::Global, C::FocusFolderPanel), "");
+        // Removing the competing override restores the default.
+        map.set_override(X::Global, "quit", vec!["Ctrl+Q".parse().unwrap()])
+            .unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(
+            map.command(X::Folder, ctrl('b')),
+            Some(C::ToggleFolderPanel)
         );
     }
 

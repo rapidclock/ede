@@ -56,6 +56,22 @@ folder after its name. If the folder is missing or unreadable, the row shows
 why in red and the session can be renamed or closed but not opened until the
 folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
 
+A folder session shows the folder's tree in a panel on the left. Folders show a
+yellow `>` (collapsed) or `v` (expanded) and a cyan name; files show a magenta
+`-`. Folders list their contents when first expanded; a large folder shows its
+first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
+double-click it to expand or collapse it, and double-click a file to open it
+(or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
+the panel, or press Alt+Left / Alt+Right in the panel. **‹** (Ctrl+B) collapses
+the panel to a `›` strip that reopens it. Ctrl+E moves focus to the panel and
+back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
+Right and Left expand, collapse or move to a child or parent, Enter opens, and
+Escape returns to the document. **⚙** opens Folder Options: **Show hidden
+files** and **Show action buttons**. The **+File**, **+Dir**, **Ren** and
+**Del** buttons are shown but not yet available. Each window keeps its own
+panel; its width, collapsed state, options and expanded folders are saved with
+the session and restored after Quit. Closing the session discards them.
+
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
 highlighting overrides and query files and disables Reload Highlighting. Press
@@ -606,6 +622,8 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
 | `global` | `find_previous` | — |
+| `global` | `focus_folder_panel` | Ctrl+E |
+| `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
 | `global` | `go_to` | Ctrl+G |
 | `global` | `help` | F1 |
@@ -635,6 +653,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `syntax_theme` | — |
 | `global` | `tab_details` | — |
 | `global` | `tabs` | — |
+| `global` | `toggle_folder_panel` | Ctrl+B |
 | `global` | `toggle_follow` | — |
 | `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
@@ -699,6 +718,22 @@ that a command starts unbound and is available when its surface permits it.
 | `search` | `toggle_match_case` | — |
 | `search` | `toggle_search_scope` | — |
 | `search` | `toggle_whole_word` | — |
+| `folder` | `activate` | Enter |
+| `folder` | `cancel` | Escape |
+| `folder` | `focus_next` | Tab / F6 |
+| `folder` | `focus_previous` | Shift+Tab / Shift+F6 |
+| `folder` | `move_document_end` | Ctrl+End / Ctrl+Shift+End |
+| `folder` | `move_document_start` | Ctrl+Home / Ctrl+Shift+Home |
+| `folder` | `move_down` | Down / Shift+Down |
+| `folder` | `move_end` | End / Shift+End |
+| `folder` | `move_home` | Home / Shift+Home |
+| `folder` | `move_left` | Left / Shift+Left |
+| `folder` | `move_page_down` | PageDown / Shift+PageDown |
+| `folder` | `move_page_up` | PageUp / Shift+PageUp |
+| `folder` | `move_right` | Right / Shift+Right |
+| `folder` | `move_up` | Up / Shift+Up |
+| `folder` | `narrow_folder_panel` | Alt+Left |
+| `folder` | `widen_folder_panel` | Alt+Right |
 | `picker` | `activate` | Enter |
 | `picker` | `cancel` | Escape |
 | `picker` | `delete` | Delete |

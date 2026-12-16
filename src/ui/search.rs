@@ -46,9 +46,20 @@ impl Signature {
 }
 
 impl LayoutSnapshot {
+    /// The Find window's width. It stays inside the document columns, right
+    /// of a folder session's side panel, unless they are fewer than the 40
+    /// its controls need; then it extends over the panel.
+    fn search_width(&self) -> u16 {
+        self.content()
+            .width
+            .max(40)
+            .min(self.area.width)
+            .min(MAX_WINDOW_WIDTH)
+    }
+
     /// Add hit regions above the ordinary editor without resizing its document view.
     pub(super) fn add_search_window(&mut self, app: &AppState) {
-        let width = self.area.width.min(MAX_WINDOW_WIDTH);
+        let width = self.search_width();
         let groups = app.search.groups(app.screen.search.busy);
         let form_rows = groups.len() as u16;
         let rows = app.search.current_rows(&app.screen.search.rows);
@@ -132,9 +143,10 @@ impl LayoutSnapshot {
 
     /// Keep the expanded window's width and reserve one editor row for its title.
     pub(super) fn add_search_bar(&mut self, app: &AppState) {
-        let width = self.area.width.min(MAX_WINDOW_WIDTH);
+        let content = self.content();
+        let width = self.search_width();
         let bar = Rect::new(
-            self.area.right() - width,
+            content.right() - width,
             self.content().bottom() - 1,
             width,
             1,
