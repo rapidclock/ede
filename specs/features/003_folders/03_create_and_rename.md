@@ -156,7 +156,8 @@ new entry is still selected and shown until the folder is collapsed.
 
 ## Validation record
 
-Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage3.dev.1`.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage3.dev.1`; the
+finalized build reports `ede 0.3.0-stage3`. Draft CI on macOS passed.
 
 | Check | Evidence | Result |
 | --- | --- | --- |
