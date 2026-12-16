@@ -24,10 +24,12 @@ use crate::{
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    fs::File,
     io::Read,
     ops::Range,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -203,7 +205,7 @@ impl Scan {
                         progress: progress.clone(),
                         rows: 0,
                     }
-                    .run();
+                    .run(&mut Searched::new());
                     let mut progress = lock(&progress);
                     progress.cancelled = cancel.is_cancelled() && !progress.complete;
                     progress.done = true;
@@ -295,6 +297,10 @@ struct Walk {
     rows: usize,
 }
 
+/// Files already searched, by device and inode: a file reached again
+/// through a link is not searched (or replaced) twice.
+type Searched = HashSet<Identity>;
+
 /// What reading one file found.
 enum Outcome {
     Searched(Option<FileMatches>),
@@ -305,7 +311,7 @@ enum Outcome {
 }
 
 impl Walk {
-    fn run(&mut self) {
+    fn run(&mut self, searched: &mut Searched) {
         let root = match tree::list_contents(&self.scope.root) {
             Ok(contents) => contents,
             Err(error) => {
@@ -390,7 +396,7 @@ impl Walk {
                         }
                         (Kind::Special, _) => Outcome::Skipped(|s| &mut s.special),
                         _ if open_paths.contains(path.as_path()) => Outcome::Open,
-                        _ => self.search(&path, &relative, &open_files),
+                        _ => self.search(&path, &relative, &open_files, searched),
                     };
                     let mut progress = lock(&self.progress);
                     match outcome {
@@ -412,8 +418,20 @@ impl Walk {
     }
 
     /// Read and search one file.
-    fn search(&mut self, path: &Path, relative: &Path, open: &HashSet<Identity>) -> Outcome {
-        let Ok(mut file) = File::open(path) else {
+    fn search(
+        &mut self,
+        path: &Path,
+        relative: &Path,
+        open: &HashSet<Identity>,
+        searched: &mut Searched,
+    ) -> Outcome {
+        // Non-blocking, so a FIFO that replaced a listed file cannot hang
+        // the walk (or shutdown, which waits for it).
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(path)
+        else {
             return Outcome::Skipped(|s| &mut s.unreadable);
         };
         let Ok(metadata) = file.metadata() else {
@@ -422,7 +440,8 @@ impl Walk {
         if !metadata.is_file() {
             return Outcome::Skipped(|s| &mut s.special);
         }
-        if open.contains(&(metadata.dev(), metadata.ino())) {
+        let identity = (metadata.dev(), metadata.ino());
+        if open.contains(&identity) || !searched.insert(identity) {
             return Outcome::Open;
         }
         if metadata.len() > self.limits.size {
@@ -671,11 +690,11 @@ mod tests {
         symlink(outside.path(), root.join("out")).unwrap();
         symlink("a/one.txt", root.join("link.txt")).unwrap();
         let progress = scan(root, true, Vec::new(), Limits::default());
-        assert_eq!(
-            labels(&progress),
-            [("a/one.txt", 1), ("out/out.txt", 1), ("link.txt", 1)]
-        );
+        // A file reached through a second path is searched once, at the
+        // first path in tree order.
+        assert_eq!(labels(&progress), [("a/one.txt", 1), ("out/out.txt", 1)]);
 
+        fs::remove_file(root.join("link.txt")).unwrap();
         for index in 0..5 {
             fs::write(root.join(format!("f{index}")), "needle").unwrap();
         }

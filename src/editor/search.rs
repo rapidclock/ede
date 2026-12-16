@@ -566,9 +566,24 @@ impl State {
         if let Some(search) = &self.folder {
             search.scan.stop();
         }
+    }
+
+    /// Whether a tab search (not a highlight pass) is running.
+    fn searching_tabs(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.request.operation != Operation::Decorate)
+    }
+
+    /// Drop a Replace All that is still opening its files. Files that
+    /// already opened stay open, unchanged.
+    fn drop_opening(&mut self) {
         if self.opening.take().is_some() {
-            self.status.busy = false;
-            self.status.replacing = false;
+            self.expect.clear();
+            if !self.searching_tabs() {
+                self.status.busy = false;
+                self.status.replacing = false;
+            }
             self.status.message = "Replace All cancelled; opened files are unchanged".into();
         }
     }
@@ -581,6 +596,10 @@ impl State {
         self.results.files.clear();
         self.status.folder = None;
         self.file_selection = None;
+        // Only the scan may have kept the window busy.
+        if !self.searching_tabs() && self.opening.is_none() {
+            self.status.busy = false;
+        }
     }
 
     /// Revoke a document-dependent search without creating idle status text.
@@ -597,7 +616,7 @@ impl State {
         }
         self.decorations_enabled = false;
         self.pending = None;
-        self.opening = None;
+        self.drop_opening();
         if let Some(work) = &self.maintaining {
             work.cancel.cancel();
         }
@@ -633,6 +652,18 @@ impl State {
     }
     /// Lifecycle decisions wait for every possible publication to be reconciled.
     pub(super) fn defer_lifecycle(&mut self, action: &Action, sequence: u64) -> bool {
+        // A Replace All still opening files has changed nothing yet: drop it
+        // and let the action go ahead now.
+        if self.opening.is_some()
+            && self.run.is_none()
+            && matches!(
+                action,
+                Action::Guard(_) | Action::RemoveTab(_) | Action::FinishQuit
+            )
+        {
+            self.drop_opening();
+            return false;
+        }
         if self.busy()
             && self.status.replacing
             && matches!(
@@ -1033,8 +1064,9 @@ impl State {
         }
         if !decorating {
             self.tab_message = Some(self.status.message.clone());
-            if !successful {
-                self.count = None;
+            if !successful && let Some(token) = self.count.take() {
+                // The confirmation says the count stopped.
+                self.status.counted = Some((token, Counts::default()));
             }
         }
         if run.request.operation == Operation::ReplaceAll {
@@ -2394,6 +2426,10 @@ impl State {
         let Some(opening) = &self.opening else {
             return Ok(false);
         };
+        // A run cancelled to make way is reaped by `poll_run` first.
+        if self.run.is_some() {
+            return Ok(false);
+        }
         let loading = opening.paths.iter().any(|path| {
             owner.session_tab_at(path).is_some_and(|tab| {
                 owner
@@ -2917,5 +2953,115 @@ mod tests {
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
         assert!(worker.search.status.folder.is_none());
+    }
+
+    /// Count, then confirm a folder Replace All without polling, so the
+    /// files it opens are still loading.
+    fn start_opening(root: &Path) -> (Coordinator, TabId) {
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        let other = worker.tab.screen.tab.unwrap();
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(1);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        assert!(worker.search.opening.is_some() && worker.search.status.busy);
+        (worker, other)
+    }
+
+    /// Cancel during the opening phase: nothing is replaced, the window is
+    /// idle again, and a later Replace All reports nothing stale.
+    #[test]
+    fn cancelling_replace_all_while_files_open_changes_nothing() {
+        let dir = sample();
+        let root = dir.path();
+        let (mut worker, _) = start_opening(root);
+        worker.action(Action::CancelSearch).unwrap();
+        assert!(!worker.search.status.busy && !worker.search.status.replacing);
+        assert_eq!(
+            worker.search.status.message,
+            "Replace All cancelled; opened files are unchanged"
+        );
+        settle(&mut worker);
+        assert_eq!(contents(&mut worker), "one");
+        for (name, text) in [("sub/b.txt", "x one one\n"), ("a.txt", "one\n")] {
+            worker.open_and_switch(&root.join(name)).unwrap();
+            assert_eq!(contents(&mut worker), text);
+        }
+        let mut current = find(root, Operation::ReplaceAll);
+        current.all = false;
+        worker.action(Action::Search(current)).unwrap();
+        settle(&mut worker);
+        assert!(
+            worker.search.status.notices.is_empty(),
+            "{:?}",
+            worker.search.status.notices
+        );
+    }
+
+    /// Closing a tab during the opening phase happens at once and drops the
+    /// Replace All, rather than waiting for a later search.
+    #[test]
+    fn closing_a_tab_while_files_open_is_not_deferred() {
+        let dir = sample();
+        let (mut worker, other) = start_opening(dir.path());
+        worker.action(Action::RemoveTab(other)).unwrap();
+        assert!(!worker.tabs.iter().any(|tab| tab.id == other));
+        assert!(worker.search.opening.is_none() && !worker.search.status.busy);
+        settle(&mut worker);
+        assert_eq!(contents(&mut worker), "one");
+    }
+
+    /// Editing the query while only the scan runs leaves the window idle.
+    #[test]
+    fn invalidating_during_a_scan_clears_busy() {
+        let dir = sample();
+        let (step, steps) = std::sync::mpsc::channel();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        worker
+            .action(Action::Search(find(dir.path(), Operation::First)))
+            .unwrap();
+        let deadline = crate::test_support::deadline();
+        while worker.search.run.is_some() || !worker.search.status.message.ends_with(" files…") {
+            assert!(Instant::now() < deadline, "scan progress was not shown");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        worker.action(Action::InvalidateSearch).unwrap();
+        drop(step);
+        worker.poll_background();
+        assert!(!worker.search.status.busy);
+        assert_eq!(
+            worker.search.status.message,
+            "Enter search text or press Find"
+        );
+    }
+
+    /// A count whose tab search is cancelled says so, so the confirmation
+    /// cannot wait forever.
+    #[test]
+    fn a_cancelled_count_is_reported_incomplete() {
+        let dir = sample();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        let mut count = find(dir.path(), Operation::List);
+        count.count = Some(3);
+        worker.action(Action::Search(count)).unwrap();
+        worker.action(Action::CancelSearch).unwrap();
+        settle(&mut worker);
+        let (token, counts) = worker.search.status.counted.unwrap();
+        assert_eq!(token, 3);
+        assert!(!counts.complete);
     }
 }

@@ -144,13 +144,21 @@ easy to change if the user prefers otherwise.
   the scan when it is replaced is listed in Search Details as
   `NAME changed since the search: replaced X of Y matches`; a file that could
   not be opened as `NAME was not changed: it could not be opened`.
-- **Cancelling** the Replace All opening phase (Cancel search) leaves the
-  files that already opened as unchanged tabs.
+- **Cancelling** the Replace All opening phase (Cancel search, editing the
+  Replace field) shows `Replace All cancelled; opened files are unchanged`
+  and leaves the files that already opened as unchanged tabs. Closing a tab
+  or quitting during that phase drops the Replace All and goes ahead at once.
+- **One file, two paths.** A file reached again through a link (same device
+  and inode) is searched once, at its first path in tree order, so counts and
+  Replace All never cover it twice.
+- Files are opened non-blocking, so a FIFO that replaced a listed file cannot
+  stall the scan or quitting.
 
 ## Validation record
 
-Status: implemented on `claude/project-thread-iudnp1` (draft PR), version
-`0.3.0-stage6.dev.1`. Live checks pending.
+Status: implemented in [PR 52](https://github.com/rapidclock/ede/pull/52)
+from `claude/project-thread-iudnp1`, finalized at `0.3.0-stage6`
+(`ede --version` reports `ede 0.3.0-stage6`). Live checks pending.
 
 | Check | Evidence |
 | --- | --- |
@@ -160,11 +168,39 @@ Status: implemented on `claude/project-thread-iudnp1` (draft PR), version
 | S4 open from results | `current_session_lists_tabs_then_unopened_files_and_opens_them`: opens at the match with ordinal, and a file changed on disk opens at its line with the notice. |
 | S5 Replace All | `replace_all_opens_unopened_files_with_unsaved_changes` (count, new tabs, unsaved, one Undo each, disk unchanged); `replace_all_reports_files_that_changed_since_the_search`; `replace_all_refuses_past_the_tab_limit`. Deliberate break: disabling the capacity check (`if false && files.len() > free`) fails `replace_all_refuses_past_the_tab_limit` at `no file was opened` (64 tabs instead of 63). |
 | S6 cancel and responsiveness | `cancelling_a_scan_keeps_its_results_and_input_stays_responsive` holds the walk after one file, edits while it waits, cancels, and checks the kept results and message. |
+| Review fixes | `cancelling_replace_all_while_files_open_changes_nothing`, `closing_a_tab_while_files_open_is_not_deferred`, `invalidating_during_a_scan_clears_busy`, `a_cancelled_count_is_reported_incomplete`; `links_loops_and_the_file_limit` checks a link alias is searched once. |
 | Ordinary sessions | `no_folder_scan_outside_current_session_of_a_folder`; all existing search tests pass with only the label change. |
 | Live (pending) | Search and Replace All in a folder session in macOS Terminal and Ubuntu Ptyxis at 40×8 and a normal size. |
 
 Linux container: `cargo fmt --check`, `cargo clippy --all-targets`, and
-`cargo test --no-fail-fast` with `ulimit -Sn 256` pass (570 unit tests, all
+`cargo test --no-fail-fast` with `ulimit -Sn 256` pass (574 unit tests, all
 integration suites). `app::folder::tests::polling_is_bounded_and_off_the_input_thread`
 (a 250 ms timing bound from stage 05) failed once under full parallel load
 and passed on every rerun.
+
+### Review
+
+One independent review pass per `REVIEW.md` found, and this stage fixed:
+cancelling or closing a tab during the Replace All opening phase left the
+window busy and deferred the close until a later search; editing the query
+while only the scan ran left the window busy; a file and a link to it were
+counted and replaced twice; a cancelled opening left stale Summary notices;
+the opening phase could start before a cancelled run was reaped; a cancelled
+count never reported itself; and a FIFO swapped in after listing could block
+the scan and quitting.
+
+### Handoff to stage 07
+
+- Live checks for this stage are listed in the PR and above; stage 07 should
+  repeat Search and Replace All in a folder session at 40×8 and a normal
+  size in macOS Terminal and Ubuntu Ptyxis.
+- The scan lives in `src/editor/search/folder.rs` (`Scan`, `Limits`); its
+  results join the list through `Results::files` in
+  `src/editor/search/results.rs`. File rows are appended without a new page
+  generation because they always follow the tab rows.
+- `SearchRequest::folder` is filled by `AppState::search_request` from the
+  side panel (root and **Show hidden files**). `SearchRequest::count` and
+  `Status::counted` carry the Replace All count token.
+- Previous and Next intentionally stay within open tabs; see the decisions
+  above if the user wants otherwise.
+
