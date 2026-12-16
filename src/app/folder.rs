@@ -296,10 +296,15 @@ impl Panel {
     /// screen. An inline name field whose folder (or renamed entry)
     /// vanished is cancelled with a [`Panel::notice`].
     pub(crate) fn poll(&mut self) -> bool {
+        // Nothing arrived: an idle tick does no work proportional to rows.
+        let Some(first) = self.lister.poll() else {
+            return false;
+        };
         let revision = self.tree.revision();
         let before = self.before();
         let mut listed = false;
-        while let Some(reply) = self.lister.poll() {
+        let mut next = Some(first);
+        while let Some(reply) = next.take().or_else(|| self.lister.poll()) {
             match reply {
                 Reply::Checked => self.checking = false,
                 Reply::Listed(folder, result) => {
@@ -355,6 +360,7 @@ impl Panel {
             && edit.request.is_none()
         {
             let lost = match &edit.draft {
+                _ if self.tree.root_error().is_some() => self.root_message(),
                 Draft::New { folder, .. } => (!self.tree.has_entry(folder, true)).then(|| {
                     format!(
                         "{} no longer exists.",
@@ -463,18 +469,24 @@ impl Panel {
         }
     }
 
-    /// The folders the next check reads: listed, expanded folders seen
+    /// The folders the next check reads: listed (or failed), expanded folders seen
     /// within [`SEEN_WINDOW`] of `now`, most recently seen first, at most
     /// [`POLL_LIMIT`], with the stamps of their listings. Forgets folders
     /// not seen for longer.
-    fn checks_due(&mut self, now: Duration) -> Vec<(PathBuf, tree::Stamp)> {
+    fn checks_due(&mut self, now: Duration) -> Vec<(PathBuf, Option<tree::Stamp>)> {
         self.seen
             .retain(|_, at| now.saturating_sub(*at) <= SEEN_WINDOW);
-        let mut due: Vec<(Duration, PathBuf, tree::Stamp)> = self
+        // A listed folder is checked by its stamp; one that failed (for
+        // example while unreadable) is simply listed again.
+        let mut due: Vec<(Duration, PathBuf, Option<tree::Stamp>)> = self
             .seen
             .iter()
             .filter(|(folder, _)| self.tree.is_expanded(folder))
-            .filter_map(|(folder, at)| Some((*at, folder.clone(), self.tree.stamp(folder)?)))
+            .filter_map(|(folder, at)| match self.tree.stamp(folder) {
+                Some(stamp) => Some((*at, folder.clone(), Some(stamp))),
+                None if self.tree.failed(folder) => Some((*at, folder.clone(), None)),
+                None => None,
+            })
             .collect();
         due.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         due.truncate(POLL_LIMIT);
@@ -1253,6 +1265,9 @@ impl AppState {
                 )
             }
         };
+        if let Sent::Rename { from } = &sent {
+            panel.tree.set_renaming(Some(from.clone()));
+        }
         panel.requests += 1;
         let id = panel.requests;
         edit.request = Some(id);
@@ -1301,6 +1316,7 @@ impl AppState {
                 return None;
             }
         };
+        panel.tree.set_renaming(None);
         let open = panel
             .edit
             .as_ref()
@@ -3993,5 +4009,85 @@ mod tests {
             )),
             "{details}"
         );
+    }
+
+    /// Review: a poll that lists the parent after the editor renamed an
+    /// expanded folder, but before its answer, keeps the folder's expanded
+    /// state for the rename to carry over.
+    #[test]
+    fn a_poll_during_a_folder_rename_keeps_it_expanded() {
+        let root = fixture();
+        let saved = FolderPanel {
+            expanded: vec!["src".into(), "src/lib".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let mut clock = Duration::ZERO;
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.folder_tick(clock);
+        select_entry(&mut app, "src");
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "code");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a rename request: {intent:?}");
+        };
+        fs::rename(root.path().join("src"), root.path().join("code")).unwrap();
+        poll_until(&mut app, &mut clock, |app| has(app, "code"));
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Ok(root.path().join("code")),
+        ));
+        settle(&mut app);
+        assert_eq!(
+            app.folder.as_ref().unwrap().state().expanded,
+            ["code", "code/lib"].map(PathBuf::from)
+        );
+        poll_until(&mut app, &mut clock, |app| has(app, "    mod.rs"));
+    }
+
+    /// Review: an open name field closes when the root goes missing.
+    #[test]
+    fn a_vanished_root_cancels_an_open_name_field() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("b.txt"), "").unwrap();
+        let mut app = folder_app(&root, None);
+        let mut clock = Duration::ZERO;
+        let (layout, _) = frame(&mut app, 80, 24);
+        select_entry(&mut app, "b.txt");
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(draft(&app).is_some());
+        fs::rename(&root, parent.path().join("moved")).unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            app.folder.as_ref().unwrap().root_message().is_some()
+        });
+        assert!(draft(&app).is_none());
+        assert!(app.status.text().starts_with("Folder not found: "));
+        assert_eq!(app.focus, Some(Control::FolderTree));
+    }
+
+    /// Review: a folder whose listing failed is listed again by polling.
+    #[test]
+    fn failed_folders_are_polled_again() {
+        let root = fixture();
+        let saved = FolderPanel {
+            expanded: vec!["docs".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let _ = frame(&mut app, 80, 24);
+        app.folder_tick(Duration::ZERO);
+        let panel = app.folder.as_mut().unwrap();
+        panel
+            .tree
+            .apply("docs".into(), Err("Permission denied".into()));
+        let due = panel.checks_due(Duration::ZERO);
+        assert!(due.contains(&(PathBuf::from("docs"), None)), "{due:?}");
+        fs::write(root.path().join("docs/back.md"), "").unwrap();
+        let mut clock = Duration::ZERO;
+        poll_until(&mut app, &mut clock, |app| has(app, "  back.md"));
     }
 }

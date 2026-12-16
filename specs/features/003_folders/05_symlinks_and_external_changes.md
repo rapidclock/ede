@@ -137,10 +137,55 @@ Posted to the user before implementation; none blocked the work.
   Rename, Delete and the context menu report the message instead.
 - **Tab Details** reads `fs::canonicalize` of the active tab's path when the
   dialog opens and shows `Resolved path: …` under the path when they differ.
+- **Renames in flight.** While an inline rename is with the editor,
+  `Tree::set_renaming` keeps a listing that already lacks the old name from
+  pruning its expanded state, so `Tree::renamed` can carry it to the new
+  name.
+- **Idle ticks.** `Panel::poll` returns before any per-row work when no
+  reply has arrived.
+- **Failed folders.** An expanded folder whose listing failed is part of
+  each check without a stamp and is listed again, so it recovers when it
+  becomes readable.
 - **Status line.** Selecting a `Problem` row with the panel focused reports
   the reason once; Enter on it repeats it. Enter on a loop reports
   `NAME leads back to a folder above it.`
 
 ## Validation record
 
-In progress on `0.3.0-stage5.dev.1`.
+Linux x86_64 container, Rust 1.100.0, developed as `0.3.0-stage5.dev.1`; the
+finalized build reports `ede 0.3.0-stage5`.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| L1 | `app::folder::tree::tests::links_resolve_within_three_hops` (file, folder inside and outside the root, broken, three- and four-link chains, marks, outside folder expands one level), `unreadable_link_targets_report_the_reason`, `app::folder::tests::links_display_explain_and_open_through_the_link` (italic name, dim `→`, folder colors kept, red indicator, `→ loop`, status line once, Enter, open through the link path, Tab Details `Resolved path`) | Pass |
+| L2 | `loops_are_marked_only_for_ancestors` (link to the root, to the holding folder, to the parent from a subfolder are loops; sibling and the root's parent are not; a saved expanded loop is never listed; loops refuse to expand) | Pass |
+| L3 | `outside_changes_are_followed_and_the_selection_stays` (scrolled tree; additions above keep the selected row's screen place; nearest survivor; vanished expanded folder leaves the saved state), `hidden_and_collapsed_folders_wait_for_expand_or_refresh`, `refresh_is_in_the_context_menu_and_folder_options`, `polls_and_inline_names_do_not_trip_each_other` (rename answer after a poll that shows it; open field kept; vanished entry and New folder cancel with a message), `a_poll_during_a_folder_rename_keeps_it_expanded`, `failed_folders_are_polled_again`, `relisting_forgets_vanished_folders`, `stamps_notice_changes_and_unsettled_folders`, `checks_list_only_changed_folders` | Pass |
+| L4 | `a_vanished_root_is_reported_and_recovers` (red message, **[Retry]**, commands refused, collapse works, expanded set kept, Retry and polling recover), `a_vanished_root_cancels_an_open_name_field`, `a_failing_root_keeps_and_restores_the_expanded_set` | Pass |
+| L5 | `polling_is_bounded_and_off_the_input_thread` (250 expanded folders: one tick well under 250 ms, a check of 200, one check outstanding at a time) | Pass |
+| PTY | `tests/terminal.rs::folder_panel_follows_links_and_outside_changes` (`- notes →`, a file added outside appears, root moved away shows `Folder not found:` and `[Retry]`, moved back recovers) | Pass |
+| Mutation | Disabling the loop guard fails `loops_are_marked_only_for_ancestors` and `links_display_explain_and_open_through_the_link`; following a fourth link fails `links_resolve_within_three_hops`; letting late listings through while the root fails fails `a_failing_root_keeps_and_restores_the_expanded_set` and `a_vanished_root_is_reported_and_recovers`; dropping the rename guard fails `a_poll_during_a_folder_rename_keeps_it_expanded` | Fails as intended |
+| Review | Independent review per `REVIEW.md`. Fixed: a poll during an expanded folder's rename dropped its expanded state; idle ticks copied every row path; an open name field survived a missing root; failed folders were never polled; future modification times caused a re-list every cycle. Accepted: Tab Details reads `canonicalize` once on the input thread when it opens, and shows the resolved path whenever any component is a link (for example macOS `/tmp`) | Addressed |
+| Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
+
+Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM, and tmux):
+italics and the `→` fallback; the link cases of L1 including saving through a
+link; L2 loops; outside changes from another terminal in visible, collapsed
+and hidden folders; moving the root away and back with a dirty tab; typing
+with a couple hundred expanded folders.
+
+Limitations: saving through a link uses the existing symlink-preserving save
+and has no new test here. A dirty tab when the root vanishes is untouched by
+the panel by construction; it is covered only by the live check.
+
+### Handoff to stage 06
+
+- Session search will scan unopened files of a folder session. Reuse
+  `tree::resolve` and `HOP_LIMIT` for links, and skip folders that would be
+  `Mark::Loop` (compare device and inode against the ancestors being
+  walked), so the scan cannot run forever.
+- The panel's lister worker (`Lister`) serves listings and checks for one
+  root. The search scan should use its own thread rather than queue behind
+  it.
+- `Tree::has_entry` and `Panel::root_message` tell whether a path is still
+  in the tree and whether the root is missing; search should refuse to scan
+  a missing root with the same message.

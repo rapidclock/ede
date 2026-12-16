@@ -59,7 +59,9 @@ impl Stamp {
             .modified()
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_none_or(|age| age < SETTLE);
+            // A modification time in the future (clock skew, archives)
+            // cannot tell; treat it as settled rather than re-list forever.
+            .is_some_and(|age| age < SETTLE);
         Ok(Self {
             identity: (metadata.dev(), metadata.ino()),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
@@ -274,6 +276,9 @@ pub(crate) struct Tree {
     revision: u64,
     /// Parents to list again (see [`Tree::take_relists`]).
     relist: Vec<PathBuf>,
+    /// An entry whose inline rename is with the editor: a listing that
+    /// already lacks it keeps its expanded state for [`Tree::renamed`].
+    renaming: Option<PathBuf>,
 }
 
 impl Tree {
@@ -291,9 +296,16 @@ impl Tree {
             rows: Vec::new(),
             revision: 0,
             relist: Vec::new(),
+            renaming: None,
         };
         tree.rebuild();
         tree
+    }
+
+    /// Mark `path` (root-relative) as being renamed until the answer
+    /// arrives, or clear the mark.
+    pub(crate) fn set_renaming(&mut self, path: Option<PathBuf>) {
+        self.renaming = path;
     }
 
     /// Folders to list again because a listed child vanished, for the
@@ -382,6 +394,7 @@ impl Tree {
                     .iter()
                     .filter(|path| {
                         path.parent() == Some(folder.as_path())
+                            && self.renaming.as_deref() != Some(path.as_path())
                             && !contents.entries.iter().any(|entry| {
                                 entry.kind == Kind::Folder
                                     && Some(entry.name.as_os_str()) == path.file_name()
@@ -441,6 +454,11 @@ impl Tree {
             Some(Listing::Failed(message)) => Some(message),
             _ => None,
         }
+    }
+
+    /// Whether `folder`'s last listing failed.
+    pub(crate) fn failed(&self, folder: &Path) -> bool {
+        matches!(self.listings.get(folder), Some(Listing::Failed(_)))
     }
 
     /// The stamp of `folder`'s finished listing, if it has one.
@@ -951,9 +969,10 @@ pub(crate) enum Request {
     /// List this folder (root-relative).
     List(PathBuf),
     /// Read each folder's stamp and list those that changed since the
-    /// given stamp, or that can no longer be read. Ends with
+    /// given stamp, or that can no longer be read; a folder without a stamp
+    /// (its last listing failed) is listed again. Ends with
     /// [`Reply::Checked`].
-    Check(Vec<(PathBuf, Stamp)>),
+    Check(Vec<(PathBuf, Option<Stamp>)>),
 }
 
 /// What the [`Lister`]'s worker sends back.
@@ -1011,7 +1030,7 @@ impl Lister {
 
     /// Ask for the given listed folders to be checked for outside changes.
     /// Returns whether the worker accepted it.
-    pub(crate) fn check(&self, folders: Vec<(PathBuf, Stamp)>) -> bool {
+    pub(crate) fn check(&self, folders: Vec<(PathBuf, Option<Stamp>)>) -> bool {
         self.requests.send(Request::Check(folders)).is_ok()
     }
 
@@ -1032,7 +1051,10 @@ fn work(root: &Path, request: Request, outbox: &Sender<Reply>) -> Result<(), ()>
         Request::Check(folders) => {
             for (folder, stamp) in folders {
                 let path = root.join(&folder);
-                let stale = Stamp::read(&path).ok().is_none_or(|now| stamp.stale(&now));
+                let stale = match stamp {
+                    Some(stamp) => Stamp::read(&path).ok().is_none_or(|now| stamp.stale(&now)),
+                    None => true,
+                };
                 if stale {
                     let listed = list_contents(&path);
                     outbox.send(Reply::Listed(folder, listed)).map_err(|_| ())?;
@@ -1518,7 +1540,7 @@ mod tests {
         let settled = |folder: &str| {
             let mut stamp = Stamp::read(&fixture.path().join(folder)).unwrap();
             stamp.unsettled = false;
-            (PathBuf::from(folder), stamp)
+            (PathBuf::from(folder), Some(stamp))
         };
         let check = vec![settled("same"), settled("changed"), settled("gone")];
         fs::write(fixture.path().join("changed/new"), "").unwrap();
