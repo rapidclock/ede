@@ -107,6 +107,101 @@ pass with only label changes.
 - **Live (pending).** Search and Replace All in a folder session in macOS
   Terminal and Ubuntu Ptyxis at 40×8 and a normal size.
 
+## Decisions made during implementation
+
+Where this spec was silent, the implementation chose the following. Each is
+easy to change if the user prefers otherwise.
+
+- **Previous and Next** move through matches in open tabs only, as before.
+  Matches in unopened files are reached from the results list, so stepping
+  through results never opens files by itself. Find (and the Replace All
+  count) scan the folder afresh; Previous and Next reuse the scan of the same
+  query and scope.
+- **Replace All count.** In a folder session with Current session, pressing
+  Replace All opens the confirmation at once and counts in the background
+  (`Counting matches… N so far`). **Replace All** in the dialog does nothing
+  until the count has finished; a cancelled or failed count shows
+  `Counting stopped; search again before replacing`. The confirmation's last
+  line reads `Unopened files open as tabs; one undo step each; no disk save.`
+  Ordinary sessions and Current tab keep the old confirmation, which now says
+  `Current session` or `Current tab`.
+- **Results list bound.** Previews are kept for the first 10,000 matches in
+  unopened files; counts stay exact beyond that and Search Details says
+  `The list shows the first 10,000 matches in unopened files`.
+- **Column** of an unopened file's row counts cells with tabs every four
+  columns, which matches the editor for ordinary text.
+- **Opened results.** A match is checked by its exact text at the scanned
+  position when its file opens. Selecting another row of a file that is now
+  open does the same check against the tab's text. The next Find, Previous or
+  Next lists that file from its tab and drops its folder rows.
+- **Skip reasons** in Search Details: binary, larger than 16 MiB, not UTF-8
+  text, not regular files (sockets, FIFOs, devices), and unreadable (files,
+  folders and links that cannot be read or followed). A NUL anywhere in a
+  file counts as binary, since ede cannot open such a file.
+- **Missing root.** The scan reports the side panel's message
+  (`Folder not found: PATH`) after the tab results and searches no files.
+- **Replace All and changed files.** A file whose match count differs from
+  the scan when it is replaced is listed in Search Details as
+  `NAME changed since the search: replaced X of Y matches`; a file that could
+  not be opened as `NAME was not changed: it could not be opened`.
+- **Cancelling** the Replace All opening phase (Cancel search, editing the
+  Replace field) shows `Replace All cancelled; opened files are unchanged`
+  and leaves the files that already opened as unchanged tabs. Closing a tab
+  or quitting during that phase drops the Replace All and goes ahead at once.
+- **One file, two paths.** A file reached again through a link (same device
+  and inode) is searched once, at its first path in tree order, so counts and
+  Replace All never cover it twice.
+- Files are opened non-blocking, so a FIFO that replaced a listed file cannot
+  stall the scan or quitting.
+
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented in [PR 52](https://github.com/rapidclock/ede/pull/52)
+from `claude/project-thread-iudnp1`, finalized at `0.3.0-stage6`
+(`ede --version` reports `ede 0.3.0-stage6`). Live checks pending.
+
+| Check | Evidence |
+| --- | --- |
+| S1 labels and binding | `Current session` in the scope option, Options summary, Replace All confirmation, README; command ID `toggle_search_scope` unchanged. PTY test `tests/terminal.rs` expects `>Current session<`; `app::folder::tests::replace_all_in_a_folder_session_counts_before_confirming` toggles the scope with `ToggleSearchScope`. |
+| S2 folder scan | `editor::search::folder::tests::walk_follows_tree_order_and_skips_by_reason` (tree order, hidden on/off, `.git` at any depth, binary, oversize, UTF-16 BOM, invalid UTF-8, FIFO, broken link, BOM offsets); `links_loops_and_the_file_limit` (links outside the root, loop guard, file limit); `missing_root_is_refused_with_the_panel_message`; `hits_describe_lines_columns_and_previews` (row budget). The in-memory matcher is checked against the paged scan on every input of `tests/search.rs`. |
+| S3 open tabs | `editor::search::tests::current_session_lists_tabs_then_unopened_files_and_opens_them` (unsaved text searched, file not listed twice); `open_hidden_git_and_large_files_are_searched_as_tabs` (hidden, `.git`, 16 MiB + 15 bytes, both scopes, replaced in tabs only); `folder::tests::open_files_are_not_searched_twice` (path and link alias). |
+| S4 open from results | `current_session_lists_tabs_then_unopened_files_and_opens_them`: opens at the match with ordinal, and a file changed on disk opens at its line with the notice. |
+| S5 Replace All | `replace_all_opens_unopened_files_with_unsaved_changes` (count, new tabs, unsaved, one Undo each, disk unchanged); `replace_all_reports_files_that_changed_since_the_search`; `replace_all_refuses_past_the_tab_limit`. Deliberate break: disabling the capacity check (`if false && files.len() > free`) fails `replace_all_refuses_past_the_tab_limit` at `no file was opened` (64 tabs instead of 63). |
+| S6 cancel and responsiveness | `cancelling_a_scan_keeps_its_results_and_input_stays_responsive` holds the walk after one file, edits while it waits, cancels, and checks the kept results and message. |
+| Review fixes | `cancelling_replace_all_while_files_open_changes_nothing`, `closing_a_tab_while_files_open_is_not_deferred`, `invalidating_during_a_scan_clears_busy`, `a_cancelled_count_is_reported_incomplete`; `links_loops_and_the_file_limit` checks a link alias is searched once. |
+| Ordinary sessions | `no_folder_scan_outside_current_session_of_a_folder`; all existing search tests pass with only the label change. |
+| Live (pending) | Search and Replace All in a folder session in macOS Terminal and Ubuntu Ptyxis at 40×8 and a normal size. |
+
+Linux container: `cargo fmt --check`, `cargo clippy --all-targets`, and
+`cargo test --no-fail-fast` with `ulimit -Sn 256` pass (574 unit tests, all
+integration suites). `app::folder::tests::polling_is_bounded_and_off_the_input_thread` (stage 05)
+failed once on macOS CI at `a check was sent`: the same tick that sends the
+check also polls the lister, which can already have answered and cleared
+`checking`. The test now asserts the check time instead.
+
+### Review
+
+One independent review pass per `REVIEW.md` found, and this stage fixed:
+cancelling or closing a tab during the Replace All opening phase left the
+window busy and deferred the close until a later search; editing the query
+while only the scan ran left the window busy; a file and a link to it were
+counted and replaced twice; a cancelled opening left stale Summary notices;
+the opening phase could start before a cancelled run was reaped; a cancelled
+count never reported itself; and a FIFO swapped in after listing could block
+the scan and quitting.
+
+### Handoff to stage 07
+
+- Live checks for this stage are listed in the PR and above; stage 07 should
+  repeat Search and Replace All in a folder session at 40×8 and a normal
+  size in macOS Terminal and Ubuntu Ptyxis.
+- The scan lives in `src/editor/search/folder.rs` (`Scan`, `Limits`); its
+  results join the list through `Results::files` in
+  `src/editor/search/results.rs`. File rows are appended without a new page
+  generation because they always follow the tab rows.
+- `SearchRequest::folder` is filled by `AppState::search_request` from the
+  side panel (root and **Show hidden files**). `SearchRequest::count` and
+  `Status::counted` carry the Replace All count token.
+- Previous and Next intentionally stay within open tabs; see the decisions
+  above if the user wants otherwise.
+

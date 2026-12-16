@@ -2777,16 +2777,17 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(request)) => format!(
-                "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\nOne undo step per changed document; no disk save.",
-                if request.all {
-                    "All open documents"
-                } else {
-                    "Current document"
-                },
+                "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
+                replace_all_scope(app, request),
                 crate::app::search::display(&request.query.literal),
                 crate::app::search::display(&request.replacement),
                 request.query.match_case,
-                request.query.whole_word
+                request.query.whole_word,
+                if request.count.is_some() {
+                    "Unopened files open as tabs; one undo step each; no disk save."
+                } else {
+                    "One undo step per changed document; no disk save."
+                }
             ),
             Some(
                 Modal::Menu(_)
@@ -4218,6 +4219,44 @@ fn paint_syntax(
         }
     }
 }
+/// The first line of the Replace All confirmation: its scope, or for
+/// Current session in a folder session, the count of what will change.
+fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
+    use crate::editor::search::folder::{grouped, plural};
+    let Some(token) = request.count else {
+        return if request.all {
+            "Current session"
+        } else {
+            "Current tab"
+        }
+        .into();
+    };
+    match app.screen.search.counted {
+        Some((counted, counts)) if counted == token => {
+            let matches = counts.tab_matches + counts.file_matches;
+            if !counts.complete {
+                "Counting stopped; search again before replacing".into()
+            } else if matches == 0 {
+                "No matches to replace".into()
+            } else {
+                format!(
+                    "Replace {} {} in {} {} and {} unopened {}?",
+                    grouped(matches),
+                    plural(matches, "match", "matches"),
+                    grouped(counts.tabs),
+                    plural(counts.tabs, "tab", "tabs"),
+                    grouped(counts.files),
+                    plural(counts.files, "file", "files")
+                )
+            }
+        }
+        _ => format!(
+            "Counting matches… {} so far",
+            grouped(app.screen.search.rows.live)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

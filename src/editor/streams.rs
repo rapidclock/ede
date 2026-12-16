@@ -1091,6 +1091,8 @@ mod tests {
                 operation: search::Operation::ReplaceAll,
                 browse: false,
                 expected: None,
+                folder: None,
+                count: None,
             }))
             .unwrap();
         while owner.search.status.busy {

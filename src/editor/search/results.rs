@@ -1,4 +1,5 @@
 //! Disk-backed occurrence ranges with bounded, cancellable UI pages.
+use super::folder::FileMatches;
 use super::*;
 use std::{
     fs::File,
@@ -19,8 +20,40 @@ pub(crate) struct Row {
     pub matched: String,
     pub after: String,
     pub change: Option<&'static str>,
-    found: Found,
-    caret: u64,
+    /// The root-relative path of an unopened folder file's row; tab rows
+    /// show their tab's label instead.
+    pub file: Option<Arc<str>>,
+    target: Target,
+}
+
+/// Where selecting a row goes.
+#[derive(Clone, Debug)]
+enum Target {
+    /// An exact match in an open tab's revision.
+    Tab { found: Found, caret: u64 },
+    /// A match found by the folder scan in a file that was not open.
+    File { file: Arc<FileMatches>, hit: usize },
+}
+
+impl Row {
+    /// The row for match `hit` of an unopened folder file.
+    fn file(file: &Arc<FileMatches>, hit: usize) -> Self {
+        let found = &file.hits[hit];
+        Self {
+            tab: TabId(0),
+            line: found.line,
+            column: found.column,
+            before: found.before.clone(),
+            matched: found.matched.clone(),
+            after: found.after.clone(),
+            change: None,
+            file: Some(file.label.clone()),
+            target: Target::File {
+                file: file.clone(),
+                hit,
+            },
+        }
+    }
 }
 
 /// Compact result metadata and the single page available to the UI.
@@ -234,14 +267,17 @@ impl Index {
                         }
                     ),
                     change: self.change,
-                    found: Found {
-                        tab: self.tab,
-                        document: snapshot.document(),
-                        revision: self.revision,
-                        range,
-                        extent: snapshot.len(),
+                    file: None,
+                    target: Target::Tab {
+                        found: Found {
+                            tab: self.tab,
+                            document: snapshot.document(),
+                            revision: self.revision,
+                            range,
+                            extent: snapshot.len(),
+                        },
+                        caret,
                     },
-                    caret,
                 })
             })
             .collect()
@@ -263,11 +299,18 @@ struct Page {
 
 /// A prepared and revalidated jump to an exact live match.
 pub(super) struct Jump {
-    pub(super) found: Found,
-    pub(super) caret: u64,
+    pub(super) to: JumpTo,
     pub(super) row: u64,
     pub(super) ordinal: Option<u64>,
     pub(super) navigation: u64,
+}
+
+/// The destination of a [`Jump`].
+pub(super) enum JumpTo {
+    /// A match in an open tab.
+    Tab { found: Found, caret: u64 },
+    /// Match `hit` of an unopened folder file, which is opened first.
+    File { file: Arc<FileMatches>, hit: usize },
 }
 
 /// Bounded resident metadata for the submitted search and latest replacement.
@@ -275,11 +318,18 @@ pub(super) struct Jump {
 pub(super) struct Results {
     pub(super) live: Vec<Index>,
     pub(super) changes: Vec<Index>,
+    /// Unopened folder files with matches, listed after every tab.
+    pub(super) files: Vec<Arc<FileMatches>>,
     request: Option<PageRequest>,
     pending: Option<Pending>,
 }
 
 impl Results {
+    /// Rows listed for unopened folder files.
+    pub(super) fn file_rows(&self) -> u64 {
+        self.files.iter().map(|file| file.hits.len() as u64).sum()
+    }
+
     pub(super) fn single_change_start(&self, tab: TabId) -> Option<u64> {
         self.changes
             .iter()
@@ -364,8 +414,9 @@ impl Results {
                 .iter()
                 .chain(&self.changes)
                 .map(|index| index.count)
-                .sum(),
-            live: self.live.iter().map(|index| index.count).sum(),
+                .sum::<u64>()
+                + self.file_rows(),
+            live: self.live.iter().map(|index| index.count).sum::<u64>() + self.file_rows(),
             error: rows.error.take(),
             feedback_incomplete: rows.feedback_incomplete,
             ..Rows::default()
@@ -434,11 +485,29 @@ impl Results {
                                 .checked_sub(request.start)
                                 .and_then(|local| status.rows.page.get(local as usize))
                             && row.change.is_none()
-                            && Self::valid(owner, row.tab, row.found.document, row.found.revision)
                         {
-                            jump = Some(Jump {
-                                found: row.found.clone(),
-                                caret: row.caret,
+                            let to = match &row.target {
+                                Target::Tab { found, caret }
+                                    if Self::valid(
+                                        owner,
+                                        row.tab,
+                                        found.document,
+                                        found.revision,
+                                    ) =>
+                                {
+                                    Some(JumpTo::Tab {
+                                        found: found.clone(),
+                                        caret: *caret,
+                                    })
+                                }
+                                Target::Tab { .. } => None,
+                                Target::File { file, hit } => Some(JumpTo::File {
+                                    file: file.clone(),
+                                    hit: *hit,
+                                }),
+                            };
+                            jump = to.map(|to| Jump {
+                                to,
                                 row: index,
                                 ordinal: page.jump_ordinal,
                                 navigation,
@@ -455,6 +524,7 @@ impl Results {
             && let Some(request) = self.request.take()
         {
             let ordered = self.ordered(owner);
+            let files = self.files.clone();
             let current = status.current.clone();
             let mut snapshots = Vec::new();
             let end = request.start.saturating_add(PAGE_SIZE as u64);
@@ -530,6 +600,22 @@ impl Results {
                         if index.change.is_none() {
                             live += index.count;
                         }
+                    }
+                    // Unopened folder files follow every tab, in tree order.
+                    for file in &files {
+                        let count = file.hits.len() as u64;
+                        if let Some(target) = request.jump
+                            && (offset..offset + count).contains(&target)
+                        {
+                            jump_ordinal = Some(live + target - offset + 1);
+                        }
+                        for hit in 0..count {
+                            if (request.start..end).contains(&(offset + hit)) {
+                                rows.push(Row::file(file, hit as usize));
+                            }
+                        }
+                        offset += count;
+                        live += count;
                     }
                     Ok(Page {
                         rows,

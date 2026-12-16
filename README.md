@@ -331,8 +331,15 @@ show fewer rows. In `config.toml`, set `find_match_rows` under `[editor]`.
 Enter the query and press Enter or click **Find** to select the first match and
 focus the results. Expand **Options** with a click, Enter, or Right to change
 **Match case**, **Match Whole Word**, or the search
-scope. **Current tab** searches the active tab. **All open tabs** also includes
-the unsaved text in other tabs. Queries are literal, with optional Unicode case
+scope. **Current tab** searches the active tab. **Current session** searches
+every tab in the session, on its unsaved text. In a folder session it also
+searches the folder's files that are not open, in tree order after the tabs:
+`.git` folders, binary files, files over 16 MiB, files that are not UTF-8 text
+and, while **Show hidden files** is off, hidden files are skipped, and the walk
+stops after 100,000 files. Results appear as they are found; the status shows
+`Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
+what it found. Selecting a result from an unopened file opens it in the session
+at the match. Queries are literal, with optional Unicode case
 folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
 uses DEL (`0x7f`).
@@ -343,8 +350,15 @@ to navigate the focused section, including every expanded option in the form.
 Click a result or use the arrow keys in the list to jump to its exact match.
 Page Up, Page Down, Home and End browse the list. The mouse wheel scrolls it
 without moving the caret. F6 returns to editor text. **Previous** and **Next**
-wrap through live matches. **Summary** opens Search Details with per-tab counts
-and outcomes.
+wrap through live matches in open tabs. **Summary** opens Search Details with
+per-tab and per-file counts, outcomes, and how many files were skipped and why.
+
+**Replace All** asks for confirmation first, with **Cancel** focused. Across the
+Current session of a folder session it counts first, for example `Replace 42
+matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
+tab with the change unsaved, one Undo step per file. Nothing is written to disk
+until you save. If the files would not fit in the session's 64 tabs, nothing is
+changed.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click

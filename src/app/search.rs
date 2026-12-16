@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     editor::search::{
         Operation, SearchRequest,
+        folder::Scope,
         results::{PAGE_SIZE, PageRequest, Rows},
     },
     search::Query,
@@ -41,6 +42,8 @@ pub(crate) struct Panel {
     pub(super) focus_after_find: Option<u64>,
     restore_focus: Option<Control>,
     cursor: [Option<usize>; 2],
+    /// The last Replace All count token handed to the editor.
+    count_token: u64,
 }
 
 impl Panel {
@@ -121,6 +124,8 @@ impl Panel {
             operation,
             browse: self.open,
             expected: self.expected,
+            folder: None,
+            count: None,
         }
     }
     pub(crate) fn label(&self, index: u8) -> String {
@@ -166,7 +171,7 @@ impl Panel {
 
     pub(crate) fn scope_label(&self) -> &'static str {
         if self.all {
-            "All open tabs"
+            "Current session"
         } else {
             "Current tab"
         }
@@ -186,6 +191,29 @@ pub(crate) fn display(text: &str) -> String {
 }
 
 impl AppState {
+    /// A search request for the window's fields. In a folder session it
+    /// carries the folder, so Current session also searches unopened files.
+    pub(crate) fn search_request(&self, operation: Operation) -> SearchRequest {
+        SearchRequest {
+            folder: self.folder.as_ref().map(|panel| Scope {
+                root: panel.root.clone(),
+                show_hidden: panel.tree.show_hidden(),
+            }),
+            ..self.search.request(operation)
+        }
+    }
+
+    /// Whether the Replace All confirmation may be accepted: a request
+    /// that needed a count has a complete one.
+    pub(crate) fn replace_all_ready(&self, request: &SearchRequest) -> bool {
+        request.count.is_none_or(|token| {
+            self.screen
+                .search
+                .counted
+                .is_some_and(|(counted, counts)| counted == token && counts.complete)
+        })
+    }
+
     /// Scroll the wrapped report by one row, one viewport, or to an endpoint.
     pub(super) fn move_search_details(&mut self, movement: Movement, layout: &LayoutSnapshot) {
         let page = layout
@@ -642,9 +670,16 @@ impl AppState {
                     if layout.area.width >= 40 && layout.area.height >= 8 =>
                 {
                     if self.focus == Some(Control::Search(15)) {
-                        let Some(Modal::ReplaceAll(request)) = self.modal.take() else {
+                        if let Some(Modal::ReplaceAll(request)) = &self.modal
+                            && !self.replace_all_ready(request)
+                        {
+                            self.dirty = true;
+                            return Some(None);
+                        }
+                        let Some(Modal::ReplaceAll(mut request)) = self.modal.take() else {
                             unreachable!()
                         };
+                        request.count = None;
                         self.focus = Some(Control::Search(8));
                         self.dirty = true;
                         Some(Intent::Editor(Action::Search(request)))
@@ -726,7 +761,7 @@ impl AppState {
                 self.search.expected = None;
             }
             self.field_error = None;
-            let request = self.search.request(operation);
+            let mut request = self.search_request(operation);
             if matches!(operation, Operation::ReplaceNext | Operation::ReplaceAll)
                 && !self.search.all
                 && !self.screen.can_replace
@@ -735,9 +770,20 @@ impl AppState {
                 return Some(None);
             }
             if operation == Operation::ReplaceAll {
-                self.modal = Some(Modal::ReplaceAll(request));
+                // Current session in a folder session counts first, so the
+                // confirmation can say how many tabs and files will change.
+                let counting = request.all && request.folder.is_some();
+                if counting {
+                    self.search.count_token = self.search.count_token.wrapping_add(1);
+                    request.count = Some(self.search.count_token);
+                }
+                self.modal = Some(Modal::ReplaceAll(request.clone()));
                 self.focus = Some(Control::Search(16));
                 self.dirty = true;
+                if counting {
+                    request.operation = Operation::List;
+                    return Some(Some(Intent::Editor(Action::Search(request))));
+                }
                 return Some(Some(Intent::Editor(Action::RevokeSearch)));
             }
             return Some(Some(Intent::Editor(Action::Search(request))));
@@ -870,7 +916,7 @@ impl AppState {
                 self.search.expected = None;
                 self.field_error = None;
                 Some(Intent::Editor(Action::Search(
-                    self.search.request(Operation::First),
+                    self.search_request(Operation::First),
                 )))
             }
             1 | 7 => self.search_command(Command::ReplaceNext, layout).flatten(),
