@@ -51,11 +51,17 @@ Requirements as given by the user, with the decisions agreed during review.
     usable again. A missing file in any session keeps today's behavior: the
     tab stays with an error and Retry refresh is available.
 
+11. **Search the session.** Find and Find & Replace offer **Current tab**
+    and **Current session**, replacing **All open tabs**. Current session
+    means every tab in the session, including scratches and files outside the
+    folder, and for a folder session also every file in the folder that is not
+    open. Searching across sessions is not supported.
+
 ### Out of scope
 
 - Preview tabs that open on a single click (a later improvement).
 - Moving items by drag and drop, copy and paste of files, and the system Trash.
-- Version control status, file-type icons, and searching across the folder.
+- Version control status, file-type icons, and searching across sessions.
 - A Settings default for new folder sessions' options.
 
 ## Interaction design
@@ -154,6 +160,7 @@ meaning where italics are not rendered.
 | [Picker](../../../src/picker.rs) and [dialogs](../../../src/app/dialogs.rs) | The picker has Open, Follow, Save, Export and SaveRemote modes and buttons laid out on its rule. Open Folder is a new control in Open mode. |
 | [Layout](../../../src/ui.rs) | One content rectangle drives rendering, caret, pointer and search geometry. The panel takes columns from that rectangle so these stay consistent. |
 | [Input](../../../src/ingress.rs) and [mouse routing](../../../src/app.rs) | Right-button events are parsed but not routed. Left drag is used for selection and can be reused to drag the divider. |
+| [Search](../../../src/editor/search.rs) and [search UI](../../../src/app/search.rs) | Search runs over the in-memory documents of the session's tabs. **All open tabs** already means tabs in the current session. Unopened folder files need a new background file scan that reports matches without opening tabs. |
 | [Tab lifecycle](../../../src/editor/session.rs) and [refresh](../../../src/editor/refresh.rs) | Opening an open path focuses its tab. Missing files keep their tab with an error and Retry refresh. Rename and delete reuse this: renaming retargets tabs, deleting leaves tabs in the missing state. |
 
 ### Persistence
@@ -183,7 +190,8 @@ separate final review and explicit approval, before merging into `main`.
 | [03 — Create and rename](03_create_and_rename.md) | `0.3.0-stage3` | Right-click and Shift+F10 open a context menu. New File, New Folder and Rename work inline with validation, and rename retargets open tabs. | [03 results](03_create_and_rename.md#validation-record) |
 | [04 — Delete](04_delete.md) | `0.3.0-stage4` | Delete files and folders after confirmation, with an extra confirmation for unsaved tabs. Affected tabs show the missing-file error. | [04 results](04_delete.md#validation-record) |
 | [05 — Symlinks and external changes](05_symlinks_and_external_changes.md) | `0.3.0-stage5` | Symlinks display and resolve within the three-hop limit, loops are stopped, and the tree follows outside changes and a disappearing root. | [05 results](05_symlinks_and_external_changes.md#validation-record) |
-| [06 — Integrated live acceptance](06_integrated_live_acceptance.md) | `0.3.0-stage6` | The complete feature passes live checks in macOS Terminal and Ubuntu Ptyxis (UTM) with native mouse and keyboard input. | [06 results](06_integrated_live_acceptance.md#validation-record) |
+| [06 — Session search](06_session_search.md) | `0.3.0-stage6` | Find and Find & Replace search the current session, including unopened files in a folder session. Replace All opens affected files as unsaved tabs. | [06 results](06_session_search.md#validation-record) |
+| [07 — Integrated live acceptance](07_integrated_live_acceptance.md) | `0.3.0-stage7` | The complete feature passes live checks in macOS Terminal and Ubuntu Ptyxis (UTM) with native mouse and keyboard input. | [07 results](07_integrated_live_acceptance.md#validation-record) |
 
 ### Implementer handoff
 
@@ -210,6 +218,11 @@ These follow the agreed direction but were not spelled out in review.
    not only the folder session, so no tab is left pointing at the old path.
 5. `0.2.x` binaries refuse a profile that contains a folder session. The user
    is expected not to downgrade after creating one.
+6. Session search skips the `.git` folder, binary files and files over 16 MiB,
+   and follows **Show hidden files**. Replace All on unopened files opens each
+   affected file as a tab with the change unsaved, so it can be reviewed,
+   undone and saved; it is refused if those tabs would exceed the session's
+   64-tab limit. See [stage 06](06_session_search.md).
 
 ## Validation record
 

@@ -1,6 +1,6 @@
-# 06 — Integrated live acceptance
+# 07 — Integrated live acceptance
 
-Final stage version `0.3.0-stage6`. Base `feat/folders` with stages 01–05
+Final stage version `0.3.0-stage7`. Base `feat/folders` with stages 01–06
 merged. Implementation branch `stage/folders_live_acceptance` when authorized.
 
 ## Outcome
@@ -33,6 +33,7 @@ found during acceptance are fixed in this stage and recorded below.
 | A5 | Delete a file and a folder, cancel each step, the unsaved-edits confirmation, tabs afterwards. |
 | A6 | Symlink display and following, loops, outside changes from another terminal, root removal and Retry. |
 | A7 | Scratches in a folder session; Save As outside the folder; outside file tabs. Quit and relaunch restores tabs, scratches, panel width, collapsed state, options and expanded folders. |
+| A9 | Find and Find & Replace with **Current session** in a folder session: matches in unopened files, opening a result, Replace All opening affected files as unsaved tabs, the tab-capacity refusal, skipped files in Summary. **Current session** in an ordinary session behaves as **All open tabs** did. |
 | A8 | Remove the folder between runs: Sessions mark, disabled Switch, Close with each scratch choice. Restore the folder and verify the mark clears. Close and reopen starts fresh. |
 
 ## Regression and handoff
