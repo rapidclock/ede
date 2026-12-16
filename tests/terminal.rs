@@ -2704,7 +2704,9 @@ fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
     reopened.expect("default");
     reopened.expect("No open tabs");
     reopened.open_sessions();
-    reopened.expect(&format!("project  {}", folder.display()));
+    // Long temporary paths (macOS) are clipped with `…`; check the start.
+    let shown: String = folder.display().to_string().chars().take(12).collect();
+    reopened.expect(&format!("project  {shown}"));
     reopened.send(b"\x1b");
     reopened.expect_absent("┌ Sessions");
     std::fs::remove_dir(&folder).unwrap();
