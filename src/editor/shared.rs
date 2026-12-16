@@ -4,7 +4,8 @@ use super::*;
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab, TabKind, folder,
+        Binding, FolderPanel, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab,
+        TabKind, folder,
         registry::{CatalogView, Change, NewTab, TabAuthority, TabChange, Work},
     },
     profile::{Profile, reap_streams, transact, transact_tab},
@@ -37,6 +38,8 @@ pub(crate) struct SessionRow {
     /// Why the folder cannot be used, as of the last listing. Such a row can
     /// be renamed or closed but not switched to.
     pub(crate) folder_error: Option<String>,
+    /// A folder session's saved side panel state, as of the last snapshot.
+    pub(crate) panel: Option<FolderPanel>,
 }
 
 /// Live state for one stable row. A dirty buffer keeps the revision it first edited.
@@ -365,6 +368,28 @@ impl Coordinator {
         shared.sessions_page = None;
         shared.refresh_after_publication();
         Ok(())
+    }
+
+    /// Save a folder session's side panel state for later attachments and
+    /// launches. The last write wins.
+    ///
+    /// A session that no longer exists (closed by this or another window)
+    /// is ignored: its state is discarded with it.
+    pub(super) fn save_folder_panel(&mut self, id: Id, panel: FolderPanel) -> Result<(), Error> {
+        let Some(shared) = self.shared.as_mut() else {
+            return Ok(());
+        };
+        match shared
+            .profile
+            .call(move |registry| transact(registry, Change::FolderPanel { id, panel }))
+        {
+            Ok(_) => {
+                shared.refresh_after_publication();
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn attach_session(&mut self, target: Option<Id>) -> Result<(), Error> {
@@ -1459,6 +1484,7 @@ fn session_row(session: &Session) -> SessionRow {
         default: session.ordinal == 0,
         folder: session.folder.as_ref().map(|folder| folder.root.clone()),
         folder_error: None,
+        panel: session.folder.as_ref().map(|folder| folder.panel.clone()),
     }
 }
 
@@ -1597,6 +1623,61 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         local.action(Action::SelectSession(first.id)).unwrap();
         assert_eq!(local.session_scope(), Some(first.id));
+    }
+
+    /// A folder session's panel state is saved by id and restored for a
+    /// later attachment and a later launch. The last write wins. (Close is
+    /// covered in `closing::tests`.)
+    #[test]
+    fn folder_panels_save_restore_and_start_fresh_after_close() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let mut first = window(&options);
+        let default = first.session_scope().unwrap();
+        first.action(Action::OpenFolder(folder.clone())).unwrap();
+        let row = first.session_row().unwrap();
+        assert_eq!(row.panel, Some(FolderPanel::default()));
+        first.attach_session(Some(default)).unwrap();
+
+        let saved = FolderPanel {
+            width: 33,
+            collapsed: true,
+            show_hidden: false,
+            show_buttons: false,
+            expanded: vec!["src".into(), "src/lib".into()],
+        };
+        first
+            .action(Action::SaveFolderPanel(row.id, saved.clone()))
+            .unwrap();
+        // Another window attaching starts from the saved state.
+        let mut second = window(&options);
+        second.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(second.session_row().unwrap().panel, Some(saved.clone()));
+        // The last write wins.
+        let later = FolderPanel {
+            width: 20,
+            ..saved.clone()
+        };
+        second
+            .action(Action::SaveFolderPanel(row.id, later.clone()))
+            .unwrap();
+        drop(second);
+        // A later launch (a fresh window) sees it too.
+        let mut third = window(&options);
+        third.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(third.session_row().unwrap().panel, Some(later));
+        drop(third);
+        // An ordinary session has no panel to save.
+        assert!(
+            first
+                .action(Action::SaveFolderPanel(default, FolderPanel::default()))
+                .is_err()
+        );
     }
 
     /// `ede DIR` starts in a new folder session for that folder.

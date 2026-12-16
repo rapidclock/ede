@@ -380,6 +380,7 @@ mod tests {
             default,
             folder: None,
             folder_error: None,
+            panel: None,
         }
     }
 
@@ -638,6 +639,7 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            panel: None,
         };
         let mut app = AppState::new();
         app.screen.session = Some(row("Source"));

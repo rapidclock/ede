@@ -147,6 +147,105 @@ Changes apply immediately. Escape or an outside click closes it.
 - **Live (pending).** Colors in a dark and a light theme, divider drag, wheel
   and double-click delivery in macOS Terminal and Ubuntu Ptyxis.
 
+## Implementation notes and amendments
+
+- **Catalog.** The folder session record (kind 4) moves to layout `2`: the
+  root, then width (0 = default), collapsed, Show hidden files, Show action
+  buttons and the expanded folders as root-relative native paths. Layout `1`
+  (stage 01) still reads, with default panel state. `FolderPanel::bound`
+  drops invalid and duplicate paths and then the deepest ones until the
+  expanded paths fit 48 KiB, so the record stays under the 64 KiB limit. A
+  new `Change::FolderPanel { id, panel }` replaces the state; a save for a
+  session that no longer exists is ignored.
+- **Where state lives.** Each window's `AppState.folder` holds a `Panel` for
+  the attached folder session, built from `SessionRow.panel` when the window
+  attaches. Listing runs on one worker thread per panel
+  (`app::folder::tree::Lister`); results are applied on the input thread.
+  Saves go through `Action::SaveFolderPanel` one second after the last
+  change, when the window leaves the session, and before `FinishQuit`.
+- **Restored folders.** An expanded folder that is no longer a folder in its
+  parent's listing (or fails as not found) is dropped silently, with its
+  restored descendants, and the smaller set is saved.
+- **Hidden for display.** With ede's 40-column minimum, the half-width rule
+  always leaves the document at least 20 columns, so the 20-column threshold
+  is reachable only below 40 columns. It is implemented and unit tested in
+  `app::folder::geometry`.
+- **Find.** The Find window and its minimized bar stay inside the document
+  columns. When those are fewer than the 40 the Find controls need (a 40- to
+  about 50-column terminal with the panel open), the window extends over the
+  panel rather than breaking its layout.
+- **Selection.** The selected row is reverse video; it is also dim while the
+  panel does not have focus. The action row's buttons are drawn dim and are
+  focusable but do nothing; **Del** is clipped at the default width of a
+  80-column terminal (20 columns).
+- **Keys.** The new `folder` shortcut context holds movement, Enter, Escape,
+  Tab/F6 and `widen_folder_panel` / `narrow_folder_panel`.
+  `toggle_folder_panel` (Ctrl+B), `focus_folder_panel` (Ctrl+E) and
+  `folder_options` are global. The new defaults step aside when a
+  configuration already assigns the same chord (for example `quit = ['Ctrl+B']`),
+  so older configurations stay valid. Global commands keep working while the
+  panel has focus. Space activates the focused panel control.
+- **Pointer.** Rows act on press: a press on a folder's indicator toggles it;
+  two presses on the same row within the double-click interval toggle a
+  folder or open a file. The header buttons and the `›` strip act on release
+  like other buttons.
+  A press that started outside the panel (a document selection drag) ends
+  through the ordinary handlers wherever it is released. While a save or
+  quit confirmation is pending, presses on the tree do nothing. The wheel
+  over the part of Find that covers the panel scrolls Find.
+- **Saving.** A save the busy editor queue refuses stays pending and is tried
+  again. At Quit the panel save is submitted only when Quit still fits in
+  the queue after it, so the save never displaces Quit. Tree rows arriving
+  or scrolling are treated as background layout changes, so they do not
+  cancel a press on an unmoved control.
+
 ## Validation record
 
-Pending. The stage is a design draft.
+Linux x86_64 container, Rust 1.100.0, version `0.3.0-stage2.dev.1`; the
+finalized build reports `ede 0.3.0-stage2`. A separate review agent read the
+diff against `REVIEW.md`; its findings (drag release over the panel, panel
+opens during a pending guard, Quit queue room, wheel over Find, retry of a
+refused save, background tree changes cancelling presses) were fixed and
+covered by `panel_respects_outside_drags_guards_and_find`.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| P1 | `app::folder::tests::layout_reserves_the_panel_columns_at_each_size` (40×8, 80×24, 200×50: widths, divider, header, Content target, Find inside the document, welcome actions, collapse strip, ordinary sessions unchanged), `pointer_presses_in_the_panel_never_move_the_caret`, `width_rules_follow_the_terminal` (default, minimum, half-width and 20-column rules) | Pass |
+| P2 | `app::folder::tree::tests::*` (order, case, byte tie break, non-UTF-8 names, special files, unreadable folders, 5,000 cap, hidden names, loading and error rows, restored folders), `app::folder::tests::tree_order_and_folder_options` | Pass |
+| P3 | `app::folder::tests::mouse_selects_toggles_opens_scrolls_and_resizes` (select, indicator toggle, double-click toggle and open, wheel, divider drag limits with no intent or capture, header buttons and strip), `panel_respects_outside_drags_guards_and_find` (document drag released over the panel, pending guard, wheel over Find at 44 columns, refused save retried) | Pass |
+| P4 | `keyboard_moves_expands_opens_and_returns_focus` (every key, Tab order, Escape, Ctrl+E, Ctrl+B, Alt+Left/Right, global commands in the panel), `folder_commands_are_rebindable_listed_and_refused_outside_folder_sessions` (Actions **Folder** category, rebinding, `Not a folder session.`), `settings::keys::tests::folder_defaults_yield_to_existing_shortcuts`, README catalog test | Pass |
+| P5 | `state_restores_saves_debounced_and_is_per_window` (restore, dropped folders, one-second debounce, session switch, Quit, two windows), `editor::shared::tests::folder_panels_save_restore_and_start_fresh_after_close` (later attachment and launch, last write wins), `editor::shared::closing::tests::closing_a_folder_session_discards_its_panel_state`, codec tests `folder_panels_round_trip_and_layout_1_records_still_decode`, `expanded_folders_are_bounded_deepest_first`, `invalid_folder_sessions_are_rejected` | Pass |
+| PTY | `tests/terminal.rs::folder_panel_opens_files_and_restores_after_relaunch` (keyboard open, Alt+Right, Quit, relaunch restores expanded folder and tab) | Pass |
+| Mutation | Disabling the expanded-list bound in `FolderPanel::bound` fails `expanded_folders_are_bounded_deepest_first` ("Session record exceeds storage limit") | Fails as intended |
+| Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256` | Pass |
+
+Pending live checks (macOS Terminal and Ubuntu Ptyxis in UTM): colors in a
+dark and a light theme, `⚙` drawn one cell wide, divider drag, wheel and
+double-click delivery. Planned for
+[stage 07](07_integrated_live_acceptance.md) unless run earlier.
+
+### Handoff to stage 03
+
+- Panel state: `app::folder::Panel` (one per window, on `AppState.folder`),
+  built from `SessionRow.panel`; tree model and listing in
+  `app/folder/tree.rs` (`Tree`, `Lister`, `RowKind`). Call `Panel::touch`
+  after any change that should be saved.
+- After creating or renaming an entry, re-list its parent: remove the
+  parent's listing from `Tree` (add a small `Tree::invalidate(folder)`
+  that drops the listing and rebuilds) and call `Panel::request_wanted`;
+  then select the new row by path with `Panel::select` and
+  `Tree::index_of`.
+- Layout and drawing: `ui/folder.rs` (`place`, `add_folder_targets`,
+  `render`). The action row buttons are `Control::FolderAction(0..=3)`,
+  drawn dim and ignored in `AppState::folder_command`; enable 0–2 there and
+  give them role colors in `render`. An inline name field can reuse the
+  tree row rectangle from `FolderLayout::tree`.
+- Right-click: `src/app.rs::pointer` passes events to
+  `AppState::folder_pointer` first while no modal is open; handle
+  `MouseEventKind::Down(MouseButton::Right)` there. Shift+F10, F2 and Delete
+  belong in the `folder` shortcut context (`settings/keys.rs`, next to
+  `widen_folder_panel`), and the README keymap table must be regenerated
+  (the `documented_default_catalog_matches_dispatch` test prints it).
+- Catalog: the folder record is layout 2 (`codec.rs`, `FOLDER_LAYOUT`);
+  `Change::FolderPanel` replaces the panel state.
+- Known flaky test outside this feature: issue #38.

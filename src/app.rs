@@ -25,6 +25,7 @@ use std::{
 };
 pub(crate) mod closing;
 mod dialogs;
+pub(crate) mod folder;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
@@ -175,6 +176,8 @@ pub(crate) enum Modal {
     Recovery(Box<recovery::Dialog>),
     DiscardRecovery(Box<recovery::Dialog>, crate::recovery::Id),
     Settings,
+    /// The folder side panel's options.
+    FolderOptions,
 }
 /// Captured pointer target and its geometry; text capture never activates crossed controls.
 #[derive(Clone, Copy)]
@@ -363,6 +366,8 @@ pub(crate) struct AppState {
     search_submit_field: Option<u8>,
     pub field_error: Option<String>,
     pub stream_confirmation: Option<String>,
+    /// The side panel of the attached folder session, if any.
+    pub(crate) folder: Option<folder::Panel>,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -434,6 +439,7 @@ impl AppState {
             search_submit_field: None,
             field_error: None,
             stream_confirmation: None,
+            folder: None,
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -696,6 +702,12 @@ impl AppState {
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
         self.settle_tab_strip(None);
+        if let Some(panel) = &mut self.folder
+            && let Some(geometry) = layout.folder
+            && !geometry.collapsed
+        {
+            panel.set_rows_shown(usize::from(geometry.tree.height));
+        }
         // Once every tab fits, a scroll position means nothing; keeping it
         // would hide the active tab again after the window narrows.
         if layout
@@ -1704,9 +1716,16 @@ impl AppState {
                                 | Control::TabClose(_)
                                 | Control::WelcomeOpen
                                 | Control::WelcomeNew
+                                | Control::FolderOptions
+                                | Control::FolderCollapse
+                                | Control::FolderAction(_)
+                                | Control::FolderTree
                         )
                     )
                 {
+                    return self.command(Command::Activate, layout);
+                }
+                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
@@ -1847,6 +1866,7 @@ impl AppState {
                 Context::Search
             }
             None if self.focus == Some(Control::Content) => Context::Editor,
+            None if self.folder_focused() => Context::Folder,
             None => Context::Controls,
         }
     }
@@ -2048,6 +2068,9 @@ impl AppState {
         }
         if matches!(self.modal, Some(Modal::Settings)) {
             return self.settings_command(command, layout);
+        }
+        if let Some(result) = self.folder_command(command, layout) {
+            return result;
         }
         if matches!(
             command,
@@ -2605,6 +2628,10 @@ impl AppState {
                 Some(Control::Content)
             };
             self.dirty = true;
+            // A folder command chosen in Actions runs like its shortcut.
+            if let Some(result) = self.folder_command(command, layout) {
+                return result;
+            }
         }
         if self.guard_request.is_some() {
             return None;
@@ -2959,6 +2986,12 @@ impl AppState {
                 | (MouseEventKind::Moved, _) => {}
                 _ => picker.reset_click(),
             }
+        }
+        if self.modal.is_none()
+            && !self.help
+            && let Some(result) = self.folder_pointer(mouse, hit, layout)
+        {
+            return result;
         }
         if matches!(self.modal, Some(Modal::Settings))
             && layout.overlay.is_some()
@@ -3376,7 +3409,8 @@ impl AppState {
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
-                | Modal::SettingsDiagnostic { .. },
+                | Modal::SettingsDiagnostic { .. }
+                | Modal::FolderOptions,
             ) => layout.overlay,
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>

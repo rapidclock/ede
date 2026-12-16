@@ -12,6 +12,7 @@ pub(crate) fn group_label(context: Context) -> &'static str {
         Context::Picker => "File picker",
         Context::Dialog => "Dialogs",
         Context::Settings => "While in Settings",
+        Context::Folder => "Folder panel",
     }
 }
 
@@ -63,6 +64,7 @@ impl Category {
                 | C::RefreshRemote
                 | C::RetryFinish
                 | C::ExportRetained => Self::Streams,
+                C::ToggleFolderPanel | C::FocusFolderPanel | C::FolderOptions => Self::PanelActions,
                 _ => Self::Other,
             },
             Context::Editor => match command {
@@ -72,15 +74,17 @@ impl Category {
                 }
                 _ => Self::Editing,
             },
-            Context::Picker | Context::Dialog | Context::Settings => match command {
-                C::Move(..)
-                | C::FocusNext
-                | C::FocusPrevious
-                | C::SelectRow
-                | C::Activate
-                | C::Cancel => Self::Navigation,
-                _ => Self::Other,
-            },
+            Context::Picker | Context::Dialog | Context::Settings | Context::Folder => {
+                match command {
+                    C::Move(..)
+                    | C::FocusNext
+                    | C::FocusPrevious
+                    | C::SelectRow
+                    | C::Activate
+                    | C::Cancel => Self::Navigation,
+                    _ => Self::Other,
+                }
+            }
             Context::Controls => match command {
                 C::FocusNext | C::FocusPrevious => Self::ButtonNavigation,
                 _ => Self::ButtonActions,

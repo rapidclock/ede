@@ -20,6 +20,8 @@ use ratatui::{
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+mod folder;
+pub(crate) use folder::FolderLayout;
 mod search;
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
@@ -176,6 +178,26 @@ pub(crate) enum Control {
     OpenSavedVersion,
     KeepSeparateScratch,
     DiscardScratchEdits,
+    /// The side panel header's **⚙** button: open Folder Options.
+    FolderOptions,
+    /// The side panel header's **‹** button: collapse the panel.
+    FolderCollapse,
+    /// The collapsed panel's `›` strip: reopen the panel.
+    FolderExpand,
+    /// An action row button: 0 **+File**, 1 **+Dir**, 2 **Ren**, 3 **Del**.
+    FolderAction(u8),
+    /// The tree area; the keyboard focus target of the panel.
+    FolderTree,
+    /// The visible tree row with this index into the panel's rows.
+    FolderRow(usize),
+    /// The column between the panel and the document; drag to resize.
+    FolderDivider,
+    /// Folder Options: **Show hidden files**.
+    FolderOptionHidden,
+    /// Folder Options: **Show action buttons**.
+    FolderOptionButtons,
+    /// Folder Options: **Close**.
+    FolderOptionsClose,
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -199,7 +221,13 @@ impl Control {
             | Self::TabClose(_)
             | Self::TabDivider
             | Self::TabStripPrev
-            | Self::TabStripNext => None,
+            | Self::TabStripNext
+            | Self::FolderAction(_)
+            | Self::FolderTree
+            | Self::FolderRow(_)
+            | Self::FolderDivider => None,
+            Self::FolderOptions => Some(Command::FolderOptions),
+            Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::UseDefaults => Some(Command::Cancel),
             Self::Search(0 | 1) => None,
             Self::Search(_) | Self::SearchList | Self::SearchResult(_) => Some(Command::Activate),
@@ -328,6 +356,14 @@ impl Control {
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
+            Self::FolderOptions => "⚙",
+            Self::FolderCollapse => "‹",
+            Self::FolderExpand => "›",
+            Self::FolderAction(index) => folder::ACTION_LABELS[usize::from(index) % 4],
+            Self::FolderTree | Self::FolderRow(_) | Self::FolderDivider => "",
+            Self::FolderOptionHidden => "Show hidden files",
+            Self::FolderOptionButtons => "Show action buttons",
+            Self::FolderOptionsClose => "Close",
         }
     }
 }
@@ -362,6 +398,10 @@ pub(crate) struct Signature {
     session: Option<String>,
     /// First tab of a scrolled tab strip; `None` follows the active tab.
     strip_first: Option<TabId>,
+    /// The side panel's session, chosen width, collapsed flag, action row,
+    /// tree revision and first row: everything that moves its targets or
+    /// the document.
+    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
 }
 
 /// The tab strip's visible window, kept for scrolling and arrow labels.
@@ -401,6 +441,8 @@ pub(crate) struct LayoutSnapshot {
     picker_rule: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
+    /// The folder side panel, when a folder session shows one.
+    pub(crate) folder: Option<FolderLayout>,
 }
 impl LayoutSnapshot {
     /// The non-modal window covers part of the editor's otherwise full viewport.
@@ -423,6 +465,13 @@ impl LayoutSnapshot {
         let mut before = self.signature.clone();
         before.welcome = next.signature.welcome;
         before.session.clone_from(&next.signature.session);
+        // Tree rows arriving or scrolling move only panel targets; the
+        // caller's exact target comparison still guards a press on them.
+        if let (Some(old), Some(new)) = (&mut before.folder, &next.signature.folder)
+            && (old.0, old.1, old.2, old.3) == (new.0, new.1, new.2, new.3)
+        {
+            (old.4, old.5) = (new.4, new.5);
+        }
         before == next.signature
     }
 
@@ -454,13 +503,16 @@ impl LayoutSnapshot {
     }
 
     /// Document viewport, including cells underneath an expanded search window.
+    ///
+    /// A folder session's side panel takes columns from its left.
     pub(crate) fn content(&self) -> Rect {
         let top = self.upper_rule().bottom();
         let bottom = self.lower_rule().y - u16::from(self.search_bar.is_some());
+        let left = self.folder.map_or(0, |folder| folder.left);
         Rect::new(
-            self.area.x,
+            self.area.x + left,
             top,
-            self.area.width,
+            self.area.width.saturating_sub(left),
             bottom.saturating_sub(top),
         )
     }
@@ -515,6 +567,7 @@ impl LayoutSnapshot {
             dialog_button_rows: 1,
             picker_rule: None,
             tab_scroll: None,
+            folder: None,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -551,6 +604,7 @@ impl LayoutSnapshot {
                     | u64::from(app.details_refresh_target().is_some()),
             ),
             Some(Modal::About { .. }) => (16, 0),
+            Some(Modal::FolderOptions) => (24, 0),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
             Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
@@ -628,6 +682,16 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
+            folder: app.folder.as_ref().map(|panel| {
+                (
+                    panel.session,
+                    panel.width,
+                    panel.collapsed,
+                    panel.show_buttons,
+                    panel.tree.revision(),
+                    panel.top,
+                )
+            }),
         }
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
@@ -648,6 +712,16 @@ impl LayoutSnapshot {
         if area.width < 40 || area.height < 8 {
             return result;
         }
+        // The panel keeps its columns under dialogs, so opening one never
+        // resizes the document behind it.
+        result.folder = app.folder.as_ref().and_then(|panel| {
+            folder::place(
+                area,
+                result.upper_rule().bottom(),
+                result.lower_rule().y,
+                panel,
+            )
+        });
         if app.modal.is_none() {
             if !app.help {
                 result.targets.retain(|target| {
@@ -666,18 +740,22 @@ impl LayoutSnapshot {
                         .into_iter()
                         .enumerate()
                     {
+                        let content = result.content();
                         result.add(
                             control,
                             Rect::new(
-                                area.x + 2,
-                                result.content().y + offset as u16,
-                                area.width - 4,
+                                content.x + 2,
+                                content.y + offset as u16,
+                                content.width.saturating_sub(4),
                                 1,
                             ),
                         );
                     }
                 } else {
                     result.add(Control::Content, result.content());
+                }
+                if let Some(panel) = &app.folder {
+                    result.add_folder_targets(panel);
                 }
                 if let Some(stream) = &app.screen.stream {
                     result.add_stream_controls(app, stream.remote.is_some());
@@ -708,6 +786,8 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
+        } else if matches!(app.modal, Some(Modal::FolderOptions)) {
+            result.overlay_rect(40, 8)
         } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
@@ -1312,6 +1392,21 @@ impl LayoutSnapshot {
                     ),
                 );
             }
+            Some(Modal::FolderOptions) => {
+                let inner = overlay.width.saturating_sub(4);
+                result.add(
+                    Control::FolderOptionHidden,
+                    Rect::new(overlay.x + 2, overlay.y + 1, inner, 1),
+                );
+                result.add(
+                    Control::FolderOptionButtons,
+                    Rect::new(overlay.x + 2, overlay.y + 2, inner, 1),
+                );
+                result.add(
+                    Control::FolderOptionsClose,
+                    Rect::new(overlay.x + 2, y, 7, 1),
+                );
+            }
             Some(Modal::PersistenceError(_)) => {
                 result.add(
                     Control::RecoveryErrorRetry,
@@ -1754,6 +1849,13 @@ impl LayoutSnapshot {
                     )
                     | Control::SearchResult(_)
                     | Control::TabDivider
+                    | Control::FolderOptions
+                    | Control::FolderCollapse
+                    | Control::FolderExpand
+                    | Control::FolderAction(_)
+                    | Control::FolderTree
+                    | Control::FolderRow(_)
+                    | Control::FolderDivider
             )
         })
     }
@@ -2477,6 +2579,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             frame.set_cursor_position(cursor);
         }
     }
+    folder::render(frame, app, layout);
     render_status_bar(frame, app, layout);
     if let Some(window) = layout.search_bounds() {
         search::render(frame, app, layout, window);
@@ -2549,6 +2652,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::SaveConflict(..)) => " Save conflict — work retained ",
             Some(Modal::ScratchConflict(..)) => " Scratch conflict — work retained ",
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
+            Some(Modal::FolderOptions) => " Folder Options ",
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
@@ -2569,6 +2673,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
             render_actions(frame, app, layout, overlay, menu);
+            return;
+        }
+        if matches!(app.modal, Some(Modal::FolderOptions)) {
+            folder::render_options(frame, app, layout);
             return;
         }
         let inner = Rect::new(
@@ -2608,7 +2716,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::OpenUrl(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
-                | Modal::Tabs(_),
+                | Modal::Tabs(_)
+                | Modal::FolderOptions,
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
                 if dialog.loading {
@@ -2851,6 +2960,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         }
         if target.control == Control::TabDivider {
             frame.render_widget(Paragraph::new("│"), target.area);
+            continue;
+        }
+        if AppState::folder_control(target.control) {
+            // Drawn by `folder::render`.
             continue;
         }
         if let (Control::TabStripPrev | Control::TabStripNext, Some(scroll)) =
@@ -3321,6 +3434,9 @@ fn render_actions(
             let mut keys = map.shortcuts(Context::Global, command);
             if keys.is_empty() {
                 keys = map.shortcuts(Context::Editor, command);
+            }
+            if keys.is_empty() {
+                keys = map.shortcuts(Context::Folder, command);
             }
             if keys.is_empty() {
                 command.label().into()
@@ -4065,6 +4181,7 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            panel: None,
         }
     }
 

@@ -1169,6 +1169,42 @@ pub(in crate::editor) mod tests {
         assert!(sessions(&local).iter().all(|session| session.id != target));
     }
 
+    /// Closing a folder session discards its saved panel state: a late save
+    /// for it is ignored and reopening the folder starts with defaults.
+    #[test]
+    fn closing_a_folder_session_discards_its_panel_state() {
+        use crate::recovery::catalog::FolderPanel;
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let target = local.session_scope().unwrap();
+        let saved = FolderPanel {
+            width: 25,
+            expanded: vec!["src".into()],
+            ..FolderPanel::default()
+        };
+        local
+            .action(Action::SaveFolderPanel(target, saved.clone()))
+            .unwrap();
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert!(sessions(&local).iter().all(|session| session.id != target));
+
+        local
+            .action(Action::SaveFolderPanel(target, saved))
+            .unwrap();
+        assert!(sessions(&local).iter().all(|session| session.id != target));
+        local.action(Action::OpenFolder(folder)).unwrap();
+        let reopened = local.session_row().unwrap();
+        assert_ne!(reopened.id, target);
+        assert_eq!(reopened.panel, Some(FolderPanel::default()));
+    }
+
     /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
     #[test]
     fn move_all_carries_unsaved_scratch_text_and_history() {
