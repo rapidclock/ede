@@ -409,6 +409,8 @@ mod tests {
             label: name.into(),
             name: (!default).then(|| name.into()),
             default,
+            folder: None,
+            folder_error: None,
         }
     }
 

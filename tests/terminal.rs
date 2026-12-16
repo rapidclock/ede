@@ -2682,6 +2682,46 @@ fn safe_config_stdin_becomes_recoverable_scratch() {
     reopened.assert_restored();
 }
 
+/// Folder stage 01 (F3, F4): `ede DIR` starts in a folder session named after
+/// the folder. After relaunch the Sessions list shows its folder, and once the
+/// folder is gone the row reports it and Switch is unavailable.
+#[test]
+fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    // The session button shows the name; it may hold the initial focus (`>project<`).
+    process.expect("project");
+    process.expect("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("default");
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    reopened.expect(&format!("project  {}", folder.display()));
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    std::fs::remove_dir(&folder).unwrap();
+    reopened.open_sessions();
+    reopened.expect("project  ! Folder not found");
+    reopened.click_row("project");
+    reopened.expect_absent("[Switch]");
+    reopened.expect("[Rename]");
+    reopened.send(b"\r");
+    reopened.expect("Restore the folder or close the session.");
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {

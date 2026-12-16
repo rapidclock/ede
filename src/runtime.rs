@@ -826,6 +826,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -866,6 +867,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -963,6 +965,7 @@ mod tests {
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
                 crate::stream::Startup {
+                    folder: None,
                     urls: Vec::new(),
                     paths: Vec::new(),
                     source: None,
@@ -1070,6 +1073,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -1739,6 +1743,7 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()

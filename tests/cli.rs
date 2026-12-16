@@ -36,6 +36,7 @@ fn informational_flags_and_argument_errors() {
             assert!(help.contains("--follow FILE"));
             assert!(help.contains("producer | ede"));
             assert!(help.contains("--safe-config"));
+            assert!(help.contains("[--] DIR"));
         }
     }
     for args in [
@@ -55,6 +56,49 @@ fn informational_flags_and_argument_errors() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert_plain(&output.stderr);
+    }
+}
+
+/// A folder argument must stand alone: no files, second folder, pipe or
+/// `--follow`. Each mistake is a usage error before any session is created.
+#[test]
+fn folder_arguments_must_stand_alone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().join("state");
+    let folder = fixture.path().join("folder");
+    let other = fixture.path().join("other");
+    let file = fixture.path().join("file.txt");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(&file, "text").unwrap();
+    let [folder, other, file] = [&folder, &other, &file].map(|path| path.to_str().unwrap());
+    for (args, message) in [
+        (vec![folder, file], "together with files"),
+        (vec![file, folder], "together with files"),
+        (vec![folder, other], "one folder at a time"),
+        (vec!["--follow", folder], "--follow"),
+        (vec![folder], "piped input"),
+    ] {
+        let (read, write_end) = pipe().unwrap();
+        write(&write_end, b"retain me").unwrap();
+        drop(write_end);
+        let output = command()
+            .args(&args)
+            .env("EDE_STATE_DIR", &state)
+            .stdin(Stdio::from(read.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert_plain(&output.stderr);
+        let mut retained = String::new();
+        std::fs::File::from(read)
+            .read_to_string(&mut retained)
+            .unwrap();
+        assert_eq!(retained, "retain me");
+        assert!(!state.exists(), "{args:?} touched the profile");
     }
 }
 

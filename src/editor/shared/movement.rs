@@ -224,7 +224,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         local.action(Action::Insert("kept".into())).unwrap();
         let id = local.tab.screen.tab.unwrap();
@@ -266,7 +266,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         let mut peer = Registry::open(options).unwrap();
         let dest = peer.page(None).unwrap()[0].id;
         let add = |r: &mut Registry, n| {
@@ -353,7 +353,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         let id = local.tab.screen.tab.unwrap();
         let mut peer = Registry::open(options).unwrap();
@@ -418,7 +418,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         let id = local.tab.screen.tab.unwrap();
         let (sender, events) = std::sync::mpsc::sync_channel(16);
@@ -484,7 +484,7 @@ mod tests {
             ..Default::default()
         });
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         let id = local.tab.screen.tab.unwrap();
         let named = root.path().join("named");
@@ -574,7 +574,7 @@ mod tests {
             ..Default::default()
         });
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         let id = local.tab.screen.tab.unwrap();
         let named = root.path().join("named");
@@ -639,7 +639,7 @@ mod tests {
             ..Default::default()
         });
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         local.action(Action::New).unwrap();
         let id = local.tab.screen.tab.unwrap();
         let named = root.path().join("named");
