@@ -1691,7 +1691,7 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
         assert!(screen.rows(0, width).last().unwrap().contains(&suffix));
         for x in 0..width {
             let cell = screen.cell(23, x).unwrap();
-            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15), "column {x}");
+            assert_eq!(cell.fgcolor(), vt100::Color::Idx(7), "column {x}");
             assert_eq!(cell.bgcolor(), vt100::Color::Idx(0), "column {x}");
         }
     };
@@ -1746,7 +1746,7 @@ fn workspace_dividers_reserve_their_rows() {
             );
             for x in 0..width {
                 let cell = screen.cell(row, x).unwrap();
-                assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
+                assert_eq!(cell.fgcolor(), vt100::Color::Idx(7));
                 assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
             }
         }

@@ -60,7 +60,7 @@ const MAX_ARROW: u16 = 3;
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
-const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
+const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Gray).bg(Color::Black);
 
 /// Stable visible control; text byte positions live in the prepared document view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5206,7 +5206,7 @@ mod tests {
                 }
                 if (0..width).any(|x| {
                     let cell = &buffer[(x, 23)];
-                    cell.fg != Color::White || cell.bg != Color::Black
+                    cell.fg != Color::Gray || cell.bg != Color::Black
                 }) {
                     failures.push(format!("{width} {state}: incomplete footer colors"));
                 }
