@@ -4235,8 +4235,6 @@ fn paint_syntax(
         }
     }
 }
-/// The first line of the Replace All confirmation: its scope, or for
-/// Current session in a folder session, the count of what will change.
 /// Body of the Replace All confirmation, shared by drawing and the scroll limit.
 fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     format!(
@@ -4254,6 +4252,8 @@ fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchReque
     )
 }
 
+/// The first line of the Replace All confirmation: its scope, or for
+/// Current session in a folder session, the count of what will change.
 fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     use crate::editor::search::folder::{grouped, plural};
     let Some(token) = request.count else {

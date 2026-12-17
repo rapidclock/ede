@@ -758,6 +758,10 @@ impl AppState {
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
         }
+        if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+            // A resize or a newly counted scope can shorten the text.
+            self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
+        }
         if let Some(Modal::Open(picker)) = &mut self.modal {
             picker.top = picker.list_start(layout.list_rows());
         }
@@ -1698,6 +1702,13 @@ impl AppState {
     }
 
     fn input_inner(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        if match &input {
+            Input::Key(key) => key.kind != KeyEventKind::Release,
+            Input::Pointer(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            _ => false,
+        } {
+            self.folder_drop_deferred_menu();
+        }
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {

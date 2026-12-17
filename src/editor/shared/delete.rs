@@ -860,6 +860,34 @@ mod tests {
         assert_eq!(local.tab.screen.message, "Ready");
     }
 
+    /// F7: the recovery reset leaves a newer, unrelated message alone.
+    #[test]
+    fn refresh_recovery_keeps_a_newer_message() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        let away = root.path().join("away");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("back.txt");
+        fs::write(&file, "x").unwrap();
+        let mut local = window(&options);
+        local.start_file_monitor().unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        fs::rename(&project, &away).unwrap();
+        settle(&mut local, |local| {
+            local
+                .tab
+                .screen
+                .message
+                .contains("File refresh unavailable")
+        });
+        local.tab.screen.message = "Copied 3 lines".into();
+        fs::rename(&away, &project).unwrap();
+        settle(&mut local, |local| local.tab.watch.warning.is_none());
+        assert_eq!(local.tab.screen.message, "Copied 3 lines");
+    }
+
     /// D2 and D5: unsaved edits in this window, another window and another
     /// session ask again; clean tabs do not. After the delete, tabs stay
     /// open: a dirty tab keeps its text and undo, Save does not recreate the

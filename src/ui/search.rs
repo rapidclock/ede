@@ -664,6 +664,23 @@ mod tests {
         }
     }
 
+    /// F8 (review): a scroll position past the end of a resized layout is
+    /// clamped, so the first line is shown again without a key press.
+    #[test]
+    fn replace_all_confirmation_scroll_clamps_after_resize() {
+        use crate::{command::Movement, input::Input};
+        let mut app = AppState::new();
+        app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
+        app.focus = Some(Control::Search(16));
+        let small = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
+        app.input(Input::Command(Command::Move(Movement::End, false)), &small);
+        assert!(app.help_scroll > 0);
+        let large = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 2);
+        assert_eq!(large.dialog_scroll_limit, 0);
+        app.sync_layout(&large);
+        assert_eq!(app.help_scroll, 0);
+    }
+
     /// F3: a footer message wider than the window ends with `…` inside the
     /// border instead of being cut mid-word, and keeps its leading facts.
     #[test]

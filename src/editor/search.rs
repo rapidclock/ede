@@ -2309,7 +2309,12 @@ impl State {
                     )
                 } else if base == "No matches" && status.error.is_none() && status.matches != 0 {
                     // Lead with what was found; “No matches” described only the tabs.
-                    format!("{}; none in open tabs", status.describe())
+                    let text = status.describe();
+                    let limit = format!("; {}", limit_notice());
+                    match text.strip_suffix(limit.as_str()).filter(|_| status.limited) {
+                        Some(head) => format!("{head}; none in open tabs{limit}"),
+                        None => format!("{text}; none in open tabs"),
+                    }
                 } else {
                     format!("{base}; {}", status.describe())
                 };

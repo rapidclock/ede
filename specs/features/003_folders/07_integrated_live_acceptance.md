@@ -296,12 +296,36 @@ search.`, and a search whose only matches are in unopened files reports
 
 | ID | Summary | Cases | Status | Fix | Regression test | Retest |
 | --- | --- | --- | --- | --- | --- | --- |
-| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Fixed (dev.9) | Cause: `folder_open_menu` silently ignored Shift+F10 while the rename reply was outstanding. The key is now deferred and the menu opens for the renamed entry on the next layout; a failed entry drops it | `context_menu_key_during_a_rename_opens_for_the_new_name` (unit, failed before the fix); `folder_panel_renames_and_creates_entries` (PTY, 8/8 on macOS) | Pending |
-| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Fixed (dev.8) | Layout drops Open File / New Scratch targets under the search window | `empty_session_prompt_stays_out_of_the_search_window` (unit, 80×24 and 40×8) | Pending |
-| F3 | Replace All capacity error truncated in footer | A9d | Fixed (dev.8) | Footer fits with `…` (full text in Summary); refusal reads `Too many files: N need tabs, M free. Close tabs or narrow the search.` | `long_footer_message_ends_with_an_ellipsis` (unit, 80×24 and 40×8); `replace_all_refuses_past_the_tab_limit` | Pending |
+| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Fixed (dev.9) | Cause: `folder_open_menu` silently ignored Shift+F10 while the rename reply was outstanding. The key is now deferred and the menu opens for the renamed entry on the next layout; a failed entry drops it | `context_menu_key_during_a_rename_opens_for_the_new_name` (unit, failed before the fix); `folder_panel_renames_and_creates_entries` (PTY, 8/8 on macOS) | Pass (dev.10, Chrome→ttyd→tmux 80×24): Ren, `notes`, Enter and Shift+F10 sent together opened the menu for notes.md |
+| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Fixed (dev.8) | Layout drops Open File / New Scratch targets under the search window | `empty_session_prompt_stays_out_of_the_search_window` (unit, 80×24 and 40×8) | Pass (dev.10, 40×8): title and controls readable, no prompt overlap |
+| F3 | Replace All capacity error truncated in footer | A9d | Fixed (dev.8) | Footer fits with `…` (full text in Summary); refusal reads `Too many files: N need tabs, M free. Close tabs or narrow the search.` | `long_footer_message_ends_with_an_ellipsis` (unit, 80×24 and 40×8); `replace_all_refuses_past_the_tab_limit` | Pass (dev.10, 80×24 and 40×8): footer `Too many files: 70 need tabs, 64 free. Close tabs or n…`; Summary shows the full text; disk unchanged |
 | F4 | Sessions New/Rename clicks dismissed the dialog (Terminal.app only) | A1a | Deferred: native phase | | | |
-| F5 | Find footer starts with “No matches” when unopened files match | A9a | Fixed (dev.8) | Reads `N matches in M unopened files; none in open tabs` | `unopened_matches_are_not_reported_as_no_matches` (unit) | Pending |
-| F6 | Folder-session Save As starts in launch directory | A7 | Fixed (dev.10) | Save and remote Save start at the window's folder root when it exists; Export and ordinary sessions keep the launch directory. Save Individually follows the window it runs in, so closing a missing or other session falls back to the launch directory. README updated | `save_destinations_start_at_the_folder_root` (unit); `picker_destinations_use_the_launch_directory` | Pending |
-| F7 | “File refresh unavailable” status persists after folder returns | A6b | Fixed (dev.8) | A recovered watch replaces its own warning with `Ready` | `refresh_warning_clears_when_the_file_returns` (unit) | Pending |
-| F8 | Home/End scroll the Replace All confirmation down | A9c | Fixed (dev.7) | Replace All Move clamps to `dialog_scroll_limit`; Home/Ctrl+Home top, End/Ctrl+End last line | `replace_all_confirmation_scroll_is_bounded` (unit, mutation-checked); `replace_all_confirmation_home_and_end_keep_fitting_text` (PTY) | Pending |
+| F5 | Find footer starts with “No matches” when unopened files match | A9a | Fixed (dev.8) | Reads `N matches in M unopened files; none in open tabs` | `unopened_matches_are_not_reported_as_no_matches` (unit) | Pass (dev.10, 80×24): `70 matches in 70 unopened files; none in open tabs` |
+| F6 | Folder-session Save As starts in launch directory | A7 | Fixed (dev.10) | Save and remote Save start at the window's folder root when it exists; Export and ordinary sessions keep the launch directory. Save Individually follows the window it runs in, so closing a missing or other session falls back to the launch directory. README updated | `save_destinations_start_at_the_folder_root` (unit); `picker_destinations_use_the_launch_directory` | Pass (dev.10, 80×24): scratch F4 opened at the src root while launched from the repository |
+| F7 | “File refresh unavailable” status persists after folder returns | A6b | Fixed (dev.8) | A recovered watch replaces its own warning with `Ready` | `refresh_warning_clears_when_the_file_returns` (unit) | Pass (dev.10, 80×24): after moving src away and back the status returned to `Ready` |
+| F8 | Home/End scroll the Replace All confirmation down | A9c | Fixed (dev.7) | Replace All Move clamps to `dialog_scroll_limit`; Home/Ctrl+Home top, End/Ctrl+End last line | `replace_all_confirmation_scroll_is_bounded` (unit, mutation-checked); `replace_all_confirmation_home_and_end_keep_fitting_text` (PTY) | Pass (dev.10, 80×24): End/Home kept the first line; overflow at 40×8 covered by unit tests |
 | F9 | Low-contrast accents in light palettes | Light | Deferred: native phase | | | |
+
+Independent review of `0093cf2..cebdebf` (REVIEW.md, fresh context) found
+no high-severity issues. Addressed in dev.11:
+
+- F1: a deferred Shift+F10 is dropped by any later key press or click, by a
+  failed or out-of-root answer, and by a dialog or Help opened meanwhile
+  (`deferred_context_menu_is_dropped_when_superseded_or_failed`, which fails
+  with the input reset removed).
+- F8: the confirmation's scroll is clamped on every layout, so a resize or a
+  shorter scope never hides its first line
+  (`replace_all_confirmation_scroll_clamps_after_resize`).
+- F7: the reset leaves a newer message alone
+  (`refresh_recovery_keeps_a_newer_message`, which fails with the guard removed).
+- F6: a missing folder falls back to the launch directory
+  (`save_destination_falls_back_when_the_folder_is_missing`).
+- F5: `none in open tabs` precedes the file-limit notice. `No further matches`
+  (Find Next without wrap) is unchanged by design.
+- Doc comment of `replace_all_scope` restored.
+
+At dev.11 on macOS 27.2.1 arm64: `cargo fmt --check`, `cargo clippy --locked
+--all-targets -- -D warnings` and `cargo test --locked` passed (unit 596
+passed, 3 ignored; terminal 138 passed, 13 ignored; other suites passed). The
+ttyd retest ran on dev.10; the dev.11 changes only narrow F1 and F8 and are
+covered by the unit tests above.

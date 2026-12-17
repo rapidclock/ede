@@ -1381,6 +1381,9 @@ impl AppState {
             }
         };
         panel.tree.set_renaming(None);
+        // A deferred Shift+F10 survives only a successful answer that arrives
+        // while nothing else has taken over; every other path drops it.
+        let deferred_menu = std::mem::take(&mut panel.menu_after_entry);
         let open = panel
             .edit
             .as_ref()
@@ -1391,8 +1394,6 @@ impl AppState {
             Err(error) => {
                 let naming = self.focus == Some(Control::FolderName) && self.modal.is_none();
                 let panel = self.folder.as_mut()?;
-                // The entry the key was meant for does not exist.
-                panel.menu_after_entry = false;
                 if open
                     && naming
                     && let Some(edit) = panel.edit.as_mut()
@@ -1447,6 +1448,10 @@ impl AppState {
                 }
             }
         }
+        if deferred_menu && self.modal.is_none() && !self.help {
+            // `sync_layout` opens it once the renamed or new row is laid out.
+            panel.menu_after_entry = true;
+        }
         None
     }
 
@@ -1469,15 +1474,27 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Any later key press or click supersedes a deferred Shift+F10.
+    pub(crate) fn folder_drop_deferred_menu(&mut self) {
+        if let Some(panel) = &mut self.folder {
+            panel.menu_after_entry = false;
+        }
+    }
+
     /// Open a Shift+F10 menu deferred by an outstanding rename or create,
     /// once its answer has arrived and the layout shows the result.
     pub(crate) fn folder_deferred_menu(&mut self, layout: &LayoutSnapshot) {
+        // Never open over something that appeared since the answer arrived.
+        if self.modal.is_some() || self.help {
+            if let Some(panel) = &mut self.folder {
+                panel.menu_after_entry = false;
+            }
+            return;
+        }
         if self
             .folder
             .as_ref()
             .is_some_and(|panel| panel.menu_after_entry && panel.sent.is_none())
-            && self.modal.is_none()
-            && !self.help
         {
             self.folder_menu_for_selection(layout);
         }
@@ -3295,6 +3312,77 @@ mod tests {
         assert!(answer(&mut app, intent).is_err());
         assert!(draft(&app).unwrap().2.is_some());
         assert_eq!(app.focus, Some(Control::FolderName));
+    }
+
+    /// F1 (review): a deferred Shift+F10 is dropped when the user moves on
+    /// before the answer arrives, or when the rename fails.
+    #[test]
+    fn deferred_context_menu_is_dropped_when_superseded_or_failed() {
+        let start_rename = |app: &mut AppState| {
+            let (layout, _) = frame(app, 80, 24);
+            let index = app
+                .folder
+                .as_ref()
+                .unwrap()
+                .tree
+                .index_of(Path::new("README.md"))
+                .unwrap();
+            press(app, &layout, 4, row_y(&layout, index));
+            key(app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+            let (layout, _) = frame(app, 80, 24);
+            type_text(app, &layout, "NOTES");
+            let intent = key(app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            let (layout, _) = frame(app, 80, 24);
+            key(app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+            (intent, layout)
+        };
+
+        // Another key after Shift+F10 supersedes it.
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (intent, layout) = start_rename(&mut app);
+        key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("NOTES.md")));
+        frame(&mut app, 80, 24);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+
+        // A dialog opened before the answer is not covered, nor reopened later.
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (intent, _) = start_rename(&mut app);
+        app.help = true;
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("NOTES.md")));
+        frame(&mut app, 80, 24);
+        app.help = false;
+        frame(&mut app, 80, 24);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+
+        // A failed rename drops it.
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (intent, _) = start_rename(&mut app);
+        fs::remove_file(root.path().join("README.md")).unwrap();
+        assert!(answer(&mut app, intent).is_err());
+        frame(&mut app, 80, 24);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// F6: a folder session whose folder is missing saves from the launch
+    /// directory.
+    #[test]
+    fn save_destination_falls_back_when_the_folder_is_missing() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        app.set_launch_directory("/tmp/launch".into());
+        let away = root.path().with_extension("away");
+        fs::rename(root.path(), &away).unwrap();
+        app.open_picker(crate::picker::Mode::Save, Some(TabId(1)), None);
+        let directory = match &app.modal {
+            Some(Modal::Open(dialog)) => dialog.directory.clone(),
+            other => panic!("picker did not open: {other:?}"),
+        };
+        fs::rename(&away, root.path()).unwrap();
+        assert_eq!(directory, Path::new("/tmp/launch"));
     }
 
     /// F6: in a folder session Save As (including a remote tab's Save) starts
