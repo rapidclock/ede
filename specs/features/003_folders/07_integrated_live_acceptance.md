@@ -289,14 +289,19 @@ Decision (human, 2026-12-17): in a folder session, Save As, Save
 Individually and remote-tab Save start at the folder root. Export
 Retained Copy and ordinary sessions keep the launch directory.
 
+Supersedes [stage 06](06_session_search.md) wording: the capacity refusal
+now reads `Too many files: N need tabs, M free. Close tabs or narrow the
+search.`, and a search whose only matches are in unopened files reports
+`N matches in M unopened files; none in open tabs`.
+
 | ID | Summary | Cases | Status | Fix | Regression test | Retest |
 | --- | --- | --- | --- | --- | --- | --- |
 | F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Open | | `folder_panel_renames_and_creates_entries` | |
-| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Open | | | |
-| F3 | Replace All capacity error truncated in footer | A9d | Open | | | |
+| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Fixed (dev.8) | Layout drops Open File / New Scratch targets under the search window | `empty_session_prompt_stays_out_of_the_search_window` (unit, 80×24 and 40×8) | Pending |
+| F3 | Replace All capacity error truncated in footer | A9d | Fixed (dev.8) | Footer fits with `…` (full text in Summary); refusal reads `Too many files: N need tabs, M free. Close tabs or narrow the search.` | `long_footer_message_ends_with_an_ellipsis` (unit, 80×24 and 40×8); `replace_all_refuses_past_the_tab_limit` | Pending |
 | F4 | Sessions New/Rename clicks dismissed the dialog (Terminal.app only) | A1a | Deferred: native phase | | | |
-| F5 | Find footer starts with “No matches” when unopened files match | A9a | Open | | | |
+| F5 | Find footer starts with “No matches” when unopened files match | A9a | Fixed (dev.8) | Reads `N matches in M unopened files; none in open tabs` | `unopened_matches_are_not_reported_as_no_matches` (unit) | Pending |
 | F6 | Folder-session Save As starts in launch directory | A7 | Open | | | |
-| F7 | “File refresh unavailable” status persists after folder returns | A6b | Open | | | |
+| F7 | “File refresh unavailable” status persists after folder returns | A6b | Fixed (dev.8) | A recovered watch replaces its own warning with `Ready` | `refresh_warning_clears_when_the_file_returns` (unit) | Pending |
 | F8 | Home/End scroll the Replace All confirmation down | A9c | Fixed (dev.7) | Replace All Move clamps to `dialog_scroll_limit`; Home/Ctrl+Home top, End/Ctrl+End last line | `replace_all_confirmation_scroll_is_bounded` (unit, mutation-checked); `replace_all_confirmation_home_and_end_keep_fitting_text` (PTY) | Pending |
 | F9 | Low-contrast accents in light palettes | Light | Deferred: native phase | | | |

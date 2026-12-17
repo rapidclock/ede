@@ -813,6 +813,14 @@ impl LayoutSnapshot {
                 }
                 if app.search.open {
                     result.add_search_window(app);
+                    // The empty-session prompt sits under the window: drop the rows it
+                    // covers so they neither draw over its title nor take its clicks.
+                    if let Some(window) = result.search_bounds() {
+                        result.targets.retain(|target| {
+                            !matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew)
+                                || target.area.intersection(window).is_empty()
+                        });
+                    }
                 } else if app.search.minimized {
                     result.add_search_bar(app);
                 }

@@ -826,6 +826,40 @@ mod tests {
         );
     }
 
+    /// F7: once a missing file is back unchanged, the status no longer says
+    /// that refresh is unavailable.
+    #[test]
+    fn refresh_warning_clears_when_the_file_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        let away = root.path().join("away");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("back.txt");
+        fs::write(&file, "x").unwrap();
+        let mut local = window(&options);
+        local.start_file_monitor().unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        fs::rename(&project, &away).unwrap();
+        settle(&mut local, |local| {
+            local
+                .tab
+                .screen
+                .message
+                .contains("File refresh unavailable")
+        });
+        fs::rename(&away, &project).unwrap();
+        settle(&mut local, |local| {
+            !local
+                .tab
+                .screen
+                .message
+                .contains("File refresh unavailable")
+        });
+        assert_eq!(local.tab.screen.message, "Ready");
+    }
+
     /// D2 and D5: unsaved edits in this window, another window and another
     /// session ask again; clean tabs do not. After the delete, tabs stay
     /// open: a dirty tab keeps its text and undo, Save does not recreate the

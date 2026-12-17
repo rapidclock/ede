@@ -382,7 +382,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     }
     if !message.is_empty() {
         frame.render_widget(
-            Paragraph::new(format!(" {message} ")),
+            // Keep one border cell on each side; the full text stays in Summary.
+            Paragraph::new(format!(
+                " {} ",
+                fit_cells(&message, window.width.saturating_sub(4))
+            )),
             Rect::new(window.x + 1, window.bottom() - 1, window.width - 2, 1),
         );
     }
@@ -619,6 +623,77 @@ mod tests {
             &layout,
         );
         assert!(screen(&mut terminal, &app).contains("24 matches"));
+    }
+
+    /// F2: in an empty session the Open File / New Scratch prompt never
+    /// draws over, or takes clicks from, the Find & Replace window.
+    #[test]
+    fn empty_session_prompt_stays_out_of_the_search_window() {
+        for (width, height) in [(80, 24), (40, 8)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = AppState::new();
+            app.search.open = true;
+            app.search.replace = true;
+            app.screen.loading = false;
+            app.screen.tab = None;
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            assert!(layout.signature.welcome, "fixture must be an empty session");
+            let window = layout.search_bounds().unwrap();
+            for target in &layout.targets {
+                if matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew) {
+                    assert!(
+                        target.area.intersection(window).is_empty(),
+                        "{width}×{height}: {:?} overlaps {window:?}",
+                        target.control
+                    );
+                }
+            }
+            terminal
+                .draw(|frame| super::super::render(frame, &app, &layout))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let title: String = (window.x..window.right())
+                .map(|x| buffer[(x, window.y)].symbol().to_owned())
+                .collect();
+            assert!(
+                title.contains("Find & Replace"),
+                "{width}×{height}: {title:?}"
+            );
+            assert!(!title.contains("Scratch"), "{width}×{height}: {title:?}");
+        }
+    }
+
+    /// F3: a footer message wider than the window ends with `…` inside the
+    /// border instead of being cut mid-word, and keeps its leading facts.
+    #[test]
+    fn long_footer_message_ends_with_an_ellipsis() {
+        for (width, height) in [(80, 24), (40, 8)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = AppState::new();
+            app.search.open = true;
+            app.search.replace = true;
+            app.field_error = Some(
+                "Too many files: 70 need tabs, 64 free. Close tabs or narrow the search. \
+                 Padding that can never fit in one footer row of any window."
+                    .into(),
+            );
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let window = layout.search_bounds().unwrap();
+            terminal
+                .draw(|frame| super::super::render(frame, &app, &layout))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (window.x..window.right())
+                .map(|x| buffer[(x, window.bottom() - 1)].symbol().to_owned())
+                .collect();
+            assert!(
+                row.contains("… ┘") || row.ends_with("…┘"),
+                "{width}×{height}: {row:?}"
+            );
+            assert!(row.contains("Too many"), "{width}×{height}: {row:?}");
+        }
     }
 
     /// F8: the Replace All confirmation scrolls only within its text: End

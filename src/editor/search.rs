@@ -2307,6 +2307,9 @@ impl State {
                         "{base}; Folder search cancelled; {} so far",
                         status.describe()
                     )
+                } else if base == "No matches" && status.error.is_none() && status.matches != 0 {
+                    // Lead with what was found; “No matches” described only the tabs.
+                    format!("{}; none in open tabs", status.describe())
                 } else {
                     format!("{base}; {}", status.describe())
                 };
@@ -2386,7 +2389,7 @@ impl State {
             return refuse(
                 self,
                 format!(
-                    "Replace All would open {} files, more than the {} free tabs. Narrow the search or close tabs.",
+                    "Too many files: {} need tabs, {} free. Close tabs or narrow the search.",
                     grouped(files.len() as u64),
                     grouped(free as u64)
                 ),
@@ -2901,6 +2904,24 @@ mod tests {
         assert_eq!(contents(&mut worker), "1\n");
     }
 
+    /// F5: when only unopened files match, the footer leads with those
+    /// matches instead of “No matches”, and says the open tabs had none.
+    #[test]
+    fn unopened_matches_are_not_reported_as_no_matches() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.open_and_switch(&root.join("c.txt")).unwrap();
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.message,
+            "3 matches in 2 unopened files; none in open tabs"
+        );
+    }
+
     /// S5: when the files would not fit in the free tabs, nothing is opened
     /// or changed.
     #[test]
@@ -2926,9 +2947,7 @@ mod tests {
         assert_eq!(worker.tabs.len(), tabs, "no file was opened");
         assert_eq!(
             worker.search.status.rows.error.as_deref(),
-            Some(
-                "Replace All would open 2 files, more than the 1 free tabs. Narrow the search or close tabs."
-            )
+            Some("Too many files: 2 need tabs, 1 free. Close tabs or narrow the search.")
         );
         worker.switch_tab(first).unwrap();
         assert_eq!(contents(&mut worker), "one", "open tabs are unchanged too");
