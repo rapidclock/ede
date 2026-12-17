@@ -2750,6 +2750,26 @@ fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
     reopened.assert_restored();
 }
 
+/// Folders stage 07 (A1): `--follow DIR` from a terminal is the same usage
+/// error as a folder with piped input. It exits with status 2 before any
+/// session is created, instead of opening an empty session whose follower
+/// reports that it cannot open the folder.
+#[test]
+fn follow_of_a_folder_is_a_usage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), folder.as_os_str()],
+        Some(&state),
+    );
+    process.expect_raw("a folder cannot be opened with piped input or --follow");
+    assert_eq!(process.wait().code(), Some(2));
+    assert!(!state.exists(), "the usage error touched the profile");
+}
+
 /// Folders stage 02: the side panel shows the tree, opens a file from the
 /// keyboard, and its expanded folders, width and open tab come back after
 /// Quit and relaunch.
