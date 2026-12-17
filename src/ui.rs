@@ -4412,6 +4412,31 @@ mod tests {
     /// U6. Headings show up to 30 cells and truncate with an ellipsis; when
     /// tabs do not fit, headings shrink toward 16 cells and counted arrows
     /// mark the hidden sides.
+    /// A1b: only Open offers Open Folder; Save, Export, Follow and a remote
+    /// tab's Save never do, at any size.
+    #[test]
+    fn only_the_open_picker_offers_open_folder() {
+        use crate::picker::{Dialog, Mode};
+        for (width, height) in [(80, 24), (40, 8)] {
+            for mode in [
+                Mode::Open,
+                Mode::Save,
+                Mode::Export,
+                Mode::Follow,
+                Mode::SaveRemote,
+            ] {
+                let mut app = AppState::new();
+                app.modal = Some(Modal::Open(Box::new(Dialog::new("/tmp".into(), mode))));
+                let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, height), &app, 1);
+                assert_eq!(
+                    layout.contains(Control::PickerOpenFolder),
+                    mode == Mode::Open,
+                    "{mode:?} at {width}×{height}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn tab_strip_truncates_and_marks_hidden_tabs() {
         let mut app = long_tabs();

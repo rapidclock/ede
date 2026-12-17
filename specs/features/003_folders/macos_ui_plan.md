@@ -197,24 +197,24 @@ and `cargo test --locked` at the same SHA. Record ignored tests separately.
 | Case | SHA / version | macOS / terminal | Size / theme | Input | Result | Evidence / issue |
 | --- | --- | --- | --- | --- | --- | --- |
 | A1a | 969f4e8 / 0.3.0-stage7.dev.6 | 27.2.1 / Chrome→ttyd→tmux | 80×24 / dark | Chrome mouse+keys | Pass | findings A1a, F4 |
-| A1b | 969f4e8 | Chrome→ttyd | 80×24 / dark | Chrome | Partial | Enter descend, Save/Export/Follow/remote omission pending |
-| A1c | 969f4e8 | non-TTY CLI | — | shell | Partial | `--follow DIR` from a terminal pending |
+| A1b | 8e72c78 / dev.13 | tmux 80×24 | 80×24 / dark | injected keys | Pass | Enter on docs/ descended; Save As showed no Open Folder; unit `only_the_open_picker_offers_open_folder` covers Save, Export, Follow and remote Save at 80×24 and 40×8 |
+| A1c | 8e72c78 / dev.13 | tmux 80×24 shell (TTY stdin) | — | shell | Pass | `--follow DIR` printed `ede: a folder cannot be opened with piped input or --follow`, exit 2, no state dir created |
 | A2 | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8, 252×57 / dark | Chrome + injected Alt | Pass | |
 | A3a | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
 | A3b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
-| A4a | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Fail (F1) | other checks pass |
+| A4a | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Pass | F1 fixed dev.9, retested dev.10 |
 | A4b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
 | A4c | 969f4e8 | Chrome→ttyd→tmux, two processes | 80×24 / dark | Chrome + injected | Partial | pending-save timing blocked |
 | A5a | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Pass | progress too fast to observe |
 | A5b | 969f4e8 | Chrome→ttyd→tmux, two processes | 80×24 / dark | Chrome | Pass | |
 | A5c | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
 | A6a | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | non-italic fallback needs native |
-| A6b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass with F7 | |
-| A7 | 969f4e8 | Chrome→ttyd | 80×24 / dark | Chrome | Fail (F6) | persistence passes |
+| A6b | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | F7 fixed dev.8, retested dev.10 |
+| A7 | 8e72c78 / dev.13 | Chrome→ttyd | 80×24 / dark | Chrome | Pass | F6 fixed dev.10, retested dev.10 |
 | A8 | 969f4e8 | Chrome→ttyd | 80×24 / dark | Chrome | Pass | |
-| A9a | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome + injected | Fail (F2, F5) | counts pass |
+| A9a | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome + injected | Pass | F2, F5 fixed dev.8, retested dev.10 |
 | A9b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome + injected Escape | Pass | |
-| A9c | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome + injected | Fail (F8) | |
-| A9d | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8, 252×57 / dark | Chrome + injected | Fail (F3) | refusal and undo pass |
+| A9c | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome + injected | Pass | F8 fixed dev.7/dev.11, F10 fixed and retested dev.13 |
+| A9d | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Pass | F3 fixed dev.8, retested dev.10 |
 | Light | 969f4e8 | Chrome→ttyd→tmux | 80×24 / light | Chrome | Partial (F9) | native light profiles pending |
 | Native | — | Terminal.app, iTerm2 | — | physical | Deferred | later phase |

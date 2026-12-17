@@ -335,3 +335,13 @@ Re-review of `cebdebf..31f51d4`: no material issues. Its two nits were
 addressed in dev.12: a paste also drops a deferred Shift+F10, and the F5
 limit ordering is tested (`unopened_only_summary_keeps_the_limit_notice_last`).
 `cargo fmt --check`, clippy and `cargo test --locked` passed at dev.12.
+
+Ubuntu 26.10 guest (arm64, Rust 1.100.0) at `8e72c78` (dev.13), over SSH:
+`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and
+`cargo test --locked` (`ulimit -Sn 256`) passed: unit 599 passed, 3 ignored;
+terminal 139 passed, 13 ignored; other suites passed. A live Ptyxis recheck of
+the fixes is left to the native-terminal phase.
+
+macOS at dev.13: A1b and A1c pass (see the [sign-off table](macos_ui_plan.md#sign-off));
+`only_the_open_picker_offers_open_folder` guards the Open Folder omission for
+Save, Export, Follow and remote Save.
