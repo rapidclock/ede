@@ -4599,8 +4599,8 @@ mod search_tests {
         assert_eq!(app.focus, Some(Control::SearchList));
         assert_eq!(
             app.screen.search.rows.current,
-            Some(1),
-            "first live row follows a receipt"
+            Some(0),
+            "a new Find lists live matches only (F10), so the first row is live"
         );
     }
 

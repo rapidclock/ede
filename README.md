@@ -373,7 +373,8 @@ closes the idle window.
 
 **Replace Next** reveals a match before changing it and advances without
 wrapping. **Replace All** confirms the scope with Cancel focused. **Replaced**
-and **Removed** mark the latest committed changes in the result list. Each
+and **Removed** mark the latest committed changes in the result list until
+the next **Find**, which lists only current matches. Each
 changed document gets one Undo step, and saving remains a separate action.
 Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement

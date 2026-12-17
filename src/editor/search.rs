@@ -902,7 +902,10 @@ impl State {
             );
             let same_search =
                 self.query.as_ref() == Some(&run.request.query) && self.result_scope == Some(scope);
-            if !same_search {
+            // Replace and Replace All keep their Replaced rows for the same
+            // search; pressing Find starts a new search with live matches only.
+            let fresh = !same_search || run.submission.is_some();
+            if fresh {
                 self.results.changes.clear();
             }
             self.result_scope = Some(scope);
@@ -911,7 +914,7 @@ impl State {
             }
             let mut rows = std::mem::take(&mut self.status.rows);
             rows.error = None;
-            rows.feedback_incomplete &= same_search;
+            rows.feedback_incomplete &= !fresh;
             self.results.reset_page(&mut rows);
             self.status = Status {
                 busy: !run.request.query.literal.is_empty(),
@@ -2931,6 +2934,44 @@ mod tests {
             worker.search.status.message,
             "3 matches in 2 unopened files; none in open tabs"
         );
+    }
+
+    /// F10: Replace All keeps its Replaced rows, but pressing Find again for
+    /// the same text is a new search that lists only live matches.
+    #[test]
+    fn find_after_replace_all_drops_the_replaced_rows() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one two one".into())).unwrap();
+        let tab_only = |operation| SearchRequest {
+            folder: None,
+            ..find(root, operation)
+        };
+        worker
+            .action(Action::Search(tab_only(Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert!(
+            !worker.search.results.changes.is_empty(),
+            "Replace All shows what it changed"
+        );
+        // Moving between results is not a new search.
+        worker
+            .action(Action::Search(tab_only(Operation::Next)))
+            .unwrap();
+        settle(&mut worker);
+        assert!(!worker.search.results.changes.is_empty(), "Next keeps them");
+        worker
+            .action(Action::Search(tab_only(Operation::First)))
+            .unwrap();
+        settle(&mut worker);
+        assert!(
+            worker.search.results.changes.is_empty(),
+            "a new Find lists only live matches"
+        );
+        assert_eq!(worker.search.status.rows.live, 0);
     }
 
     /// F5: with the file limit applied, the limit notice stays last.
