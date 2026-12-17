@@ -296,7 +296,7 @@ search.`, and a search whose only matches are in unopened files reports
 
 | ID | Summary | Cases | Status | Fix | Regression test | Retest |
 | --- | --- | --- | --- | --- | --- | --- |
-| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Open | | `folder_panel_renames_and_creates_entries` | |
+| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Fixed (dev.9) | Cause: `folder_open_menu` silently ignored Shift+F10 while the rename reply was outstanding. The key is now deferred and the menu opens for the renamed entry on the next layout; a failed entry drops it | `context_menu_key_during_a_rename_opens_for_the_new_name` (unit, failed before the fix); `folder_panel_renames_and_creates_entries` (PTY, 8/8 on macOS) | Pending |
 | F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Fixed (dev.8) | Layout drops Open File / New Scratch targets under the search window | `empty_session_prompt_stays_out_of_the_search_window` (unit, 80×24 and 40×8) | Pending |
 | F3 | Replace All capacity error truncated in footer | A9d | Fixed (dev.8) | Footer fits with `…` (full text in Summary); refusal reads `Too many files: N need tabs, M free. Close tabs or narrow the search.` | `long_footer_message_ends_with_an_ellipsis` (unit, 80×24 and 40×8); `replace_all_refuses_past_the_tab_limit` | Pending |
 | F4 | Sessions New/Rename clicks dismissed the dialog (Terminal.app only) | A1a | Deferred: native phase | | | |

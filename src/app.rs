@@ -744,6 +744,7 @@ impl AppState {
         {
             panel.set_rows_shown(usize::from(geometry.tree.height));
         }
+        self.folder_deferred_menu(layout);
         // Once every tab fits, a scroll position means nothing; keeping it
         // would hide the active tab again after the window narrows.
         if layout

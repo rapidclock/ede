@@ -214,6 +214,9 @@ pub(crate) struct Panel {
     /// The last request id used, and the outstanding request.
     requests: u64,
     sent: Option<(u64, Sent)>,
+    /// Shift+F10 arrived while `sent` was outstanding: open the menu for the
+    /// selection once the answer lands, instead of dropping the key.
+    menu_after_entry: bool,
     /// A right-button press on the tree: its target and layout generation.
     right_press: Option<(Control, u64)>,
     /// The survey behind an open Delete confirmation.
@@ -273,6 +276,7 @@ impl Panel {
             edit: None,
             requests: 0,
             sent: None,
+            menu_after_entry: false,
             right_press: None,
             counter: None,
             deleting: None,
@@ -1387,6 +1391,8 @@ impl AppState {
             Err(error) => {
                 let naming = self.focus == Some(Control::FolderName) && self.modal.is_none();
                 let panel = self.folder.as_mut()?;
+                // The entry the key was meant for does not exist.
+                panel.menu_after_entry = false;
                 if open
                     && naming
                     && let Some(edit) = panel.edit.as_mut()
@@ -1463,6 +1469,20 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Open a Shift+F10 menu deferred by an outstanding rename or create,
+    /// once its answer has arrived and the layout shows the result.
+    pub(crate) fn folder_deferred_menu(&mut self, layout: &LayoutSnapshot) {
+        if self
+            .folder
+            .as_ref()
+            .is_some_and(|panel| panel.menu_after_entry && panel.sent.is_none())
+            && self.modal.is_none()
+            && !self.help
+        {
+            self.folder_menu_for_selection(layout);
+        }
+    }
+
     /// Shift+F10: the menu for the selected row, just below it.
     fn folder_menu_for_selection(&mut self, layout: &LayoutSnapshot) {
         let Some(panel) = self.folder.as_mut() else {
@@ -1470,6 +1490,12 @@ impl AppState {
             return;
         };
         panel.set_collapsed(false);
+        if panel.sent.is_some() {
+            // Ordinary typing speed can beat the rename or create reply.
+            panel.menu_after_entry = true;
+            return;
+        }
+        panel.menu_after_entry = false;
         let target = panel.selected_entry().map(|(path, kind, _)| (path, kind));
         let (x, y) = layout
             .folder
@@ -3262,6 +3288,40 @@ mod tests {
         assert!(answer(&mut app, intent).is_err());
         assert!(draft(&app).unwrap().2.is_some());
         assert_eq!(app.focus, Some(Control::FolderName));
+    }
+
+    /// F1: Shift+F10 pressed while a rename is still being applied is not
+    /// lost: the menu opens for the renamed entry once the rename lands.
+    #[test]
+    fn context_menu_key_during_a_rename_opens_for_the_new_name() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("README.md"))
+            .unwrap();
+        press(&mut app, &layout, 4, row_y(&layout, index));
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "NOTES");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        // The key arrives before the editor answers the rename.
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT).is_none());
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("NOTES.md")));
+        // The runtime lays out the renamed tree before the next input.
+        frame(&mut app, 80, 24);
+        let Some(Modal::FolderMenu(menu)) = &app.modal else {
+            panic!("menu did not open: {:?}", app.modal);
+        };
+        assert_eq!(
+            menu.target.as_ref().map(|(path, _)| path.as_path()),
+            Some(Path::new("NOTES.md"))
+        );
     }
 
     /// C3, C4 (panel side). Rename starts with the stem selected, renames
