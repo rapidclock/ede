@@ -2446,7 +2446,21 @@ impl State {
         self.results
             .files
             .retain(|file| !opening.paths.contains(&file.path));
-        self.start(owner, opening.request, true)?;
+        let mut request = opening.request;
+        // A request bound to the tabs that existed at dispatch also covers
+        // the tabs this Replace All just opened.
+        if let Some(scope) = &mut request.replacement_scope {
+            for tab in opening
+                .paths
+                .iter()
+                .filter_map(|path| owner.session_tab_at(path))
+            {
+                if !scope.tabs.iter().any(|(id, _)| *id == tab) {
+                    scope.tabs.push((tab, false));
+                }
+            }
+        }
+        self.start(owner, request, true)?;
         Ok(true)
     }
 
@@ -2827,6 +2841,40 @@ mod tests {
         }
         assert!(worker.search.status.notices.is_empty());
         assert!(folder_files(&worker).is_empty());
+    }
+
+    /// Folders A9 (live): the app binds a Replace All to the tabs that exist
+    /// when it is dispatched. The files it opens are added to that scope, so
+    /// they are changed too instead of being reported as not opened.
+    #[test]
+    fn replace_all_changes_the_files_it_opens_when_its_scope_was_bound() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(3);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let mut replace = find(root, Operation::ReplaceAll);
+        replace.replacement_scope = Some(ReplacementScope {
+            current: worker.tab.screen.tab,
+            tabs: worker.tabs.iter().map(|tab| (tab.id, false)).collect(),
+        });
+        worker.action(Action::Search(replace)).unwrap();
+        settle(&mut worker);
+        assert!(
+            worker.search.status.notices.is_empty(),
+            "{:?}",
+            worker.search.status.notices
+        );
+        assert_eq!(contents(&mut worker), "1");
+        for (name, after) in [("sub/b.txt", "x 1 1\n"), ("a.txt", "1\n")] {
+            worker.open_and_switch(&root.join(name)).unwrap();
+            assert_eq!(contents(&mut worker), after, "{name}");
+            assert!(worker.tab.info.as_ref().unwrap().dirty);
+        }
     }
 
     /// S5: a file that changed between the count and Replace All is rescanned
