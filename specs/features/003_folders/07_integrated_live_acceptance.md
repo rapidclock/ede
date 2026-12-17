@@ -175,5 +175,68 @@ found two issues:
 
 ### Live acceptance
 
-Pending: macOS Terminal (run by the human) and Ubuntu 26.10 Ptyxis in UTM
-(run by a local session).
+Pending: macOS Terminal (run by the human).
+
+#### Ubuntu 26.10 Ptyxis (UTM) — 2026-12-16
+
+- Revision: started at `b8a03dc` (`0.3.0-stage7.dev.1`). Final checks ran on
+  `ddedf69` (`0.3.0-stage7.dev.5`), built with `cargo build --release --locked`.
+- Terminal: Ptyxis 50.1 (GTK 4.24.1), Noto Mono 22. Palette `Ubuntu`, dark and
+  light interface styles. Sizes 80×24, 40×8 and full screen. A6 was also run
+  in tmux 3.7b (`default-terminal tmux-256color`).
+- Run by a local Claude session with real keys, clicks, double-clicks,
+  right-clicks, wheel and divider drags, sent into the UTM window by macOS
+  computer use. Profile and config came from `fixtures.sh` (`EDE_STATE_DIR`,
+  `XDG_CONFIG_HOME` under `/tmp/ede-accept`).
+- Some fixture extras and "another terminal" changes were made over SSH:
+  `docs/caf\351 2.txt`, `binary.dat`, `bad.txt`, `many/m0`…`m69`, the external
+  file create, and the tmux root move. The two-window checks used two Ptyxis
+  tabs.
+
+| Check | Result |
+| --- | --- |
+| A1 | Pass after fix. `ede DIR FILE`, two folders, and piped stdin each exit 2 with their usage error. `ede --follow DIR` opened an empty session with "Cannot open this file type" and exited 0; fixed in dev.2, it now exits 2 with `a folder cannot be opened with piped input or --follow`. `ede src` twice gave `src (2)`. Open Folder by mouse gave `src (3)`; by keyboard (F6 to `>Open Folder<`, Enter) gave `proj (2)`. |
+| A2 | Pass for the panel; Fail for the status bar in the light palette. At 80×24, 40×8 and full screen, the `[‹]` button, strip click and Ctrl+B collapse and expand, divider drag widens, and Alt+Left/Right resize. In both palettes, panel colors (yellow `>`/`v`, cyan names, magenta `-`, red errors, green/yellow/red buttons, reverse selection) are readable. In the light palette the status bar is blank, see Open below. |
+| A3 | Pass. Click on `>` expands, double-click and Enter open, and Enter on an open file focuses its tab. `big` shows `… 200 more not shown`; Home, End and wheel work (the wheel direction is reversed by the host's natural scrolling). Folder Options toggles apply live. `caf�.txt` opens. |
+| A4 | Pass; Shift+F10 Blocked. Right-click menu at the pointer. New Folder and New File land in the clicked folder, and the new file opens focused. Inline errors: `Names cannot contain /.`, `todo already exists.` Ctrl+R renames. With `notes.md` dirty in tab B and renamed to `renamed.md` in tab A, B shows `* renamed.md` with edits kept, and Save writes the new path. Case-only rename `Readme_case.md` → `readme_case.md` works on ext4. The non-UTF-8 name renames to `latin.txt` and its tab follows. Shift+F10 is taken by Ptyxis for its own context menu, so it never reaches ede. |
+| A5 | Pass. Deleting `caf�2.txt`: Cancel is focused, Escape cancels, and Delete reports `Deleted caf�2.txt.` Deleting `docs`: `4 files and 1 folder`, then `renamed.md in docs`. Escape cancels each; Delete Anyway removes the folder. The tabs keep `!` and their edits. |
+| A6 | Pass after fix (Ptyxis and tmux). Links show in italics with a dim `→`, `self` and `up` as `→ loop`, and broken links in red. Changes from outside appear. Moving the root away shows `Folder not found: …` with **Retry**, and Retry restores the expanded tree. Rename and New on `dir_outside` used to show their warning, but the tab's `Ready` replaced it immediately. Fixed in dev.3: `Warning: Renaming outside proj: /tmp/ede-accept/outside/dir/sub` stays while the name is edited. Delete shows `It is outside proj, at …`. |
+| A7 | Pass. Scratch in the folder session; Save As to `outside/saved`. Quit asked only about the dirty `renamed.md`. Relaunch and switching to `proj (2)` restored the tabs, scratch, collapsed state, width, options and expanded folders (`links`, `dir_outside`, `sub`). |
+| A8 | Pass. With the folder moved away, Sessions shows `! Folder not found` and no Switch; Enter explains. Close Session: Cancel; Save Individually → Save As outside. After the folder is restored, the mark clears on the other session, and its Move All defaults to Move Here. Reopening the folder starts fresh. |
+| A9 | Pass after two fixes; one defect open. Current session finds matches in unopened files in tree order. Summary lists binary 1, not UTF-8 1, unreadable 2, and opening a result works. Unopened-file rows were missing when tab rows existed or results grew; fixed in dev.4. Replace All used to open the files but change nothing (`… was not changed: it could not be opened`); fixed in dev.5: `5 occurrences processed; 5 changed documents`, with unsaved tabs and disk unchanged. Capacity refusal: `Replace All would open 70 files, more than the 59 free t…`. In the `default` session, Current session found 4 matches across both scratches. |
+
+Defects fixed (each test failed before its fix):
+
+- dev.2 `9a48f67`: `--follow DIR` from a terminal is a usage error
+  (`follow_of_a_folder_is_a_usage_error`).
+- dev.3 `165151b`: the outside-folder warning stays in the status line while
+  the name is edited (`changes_outside_the_folder_name_the_real_path`,
+  extended).
+- dev.4 `b3e9ab5`: the result page is fetched again when session results grow
+  (`a_page_is_asked_for_again_when_the_result_count_grows`).
+- dev.5 `ddedf69`: Replace All changes the files it opens when its scope was
+  bound at dispatch
+  (`replace_all_changes_the_files_it_opens_when_its_scope_was_bound`).
+
+On each build, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D
+warnings` and `cargo test --locked` (`ulimit -Sn 256`) passed on the Ubuntu
+guest. `clipboard_settings_validate_save_and_reload` (#38) did not fail in
+any run.
+
+Open:
+
+- After a Replace All, a new Find in the same window shows the earlier
+  `Replaced · …` rows while its count reads `70 matches in 70 unopened files`.
+  Scrolling does not refresh the rows. The cause is in the result-row reset
+  after Replace All and is not yet isolated, so it is not fixed.
+- Light palette: the status bar (`STATUS_BAR_STYLE`, white on black, since
+  #26) is blank in Ptyxis `Ubuntu` light. That palette draws bright white
+  (SGR 97, index 15) almost black. A probe shows `37;40` is readable there
+  but `97;40` is not. Status messages, including the outside-folder warning,
+  cannot be read. This predates Folders, and the spec does not decide status
+  bar colors, so it is not fixed here.
+- Shift+F10 is Blocked in Ptyxis (see A4).
+- On the macOS host, `folder_panel_renames_and_creates_entries`
+  (tests/terminal.rs:2862, `missing New Folder` after Shift+F10) fails at
+  `b8a03dc` and on every later build, and passes on Linux. It also fails at
+  `732e956` and `384a6bb`, so it predates this run.
