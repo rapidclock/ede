@@ -345,3 +345,20 @@ the fixes is left to the native-terminal phase.
 macOS at dev.13: A1b and A1c pass (see the [sign-off table](macos_ui_plan.md#sign-off));
 `only_the_open_picker_offers_open_folder` guards the Open Folder omission for
 Save, Export, Follow and remote Save.
+
+Ubuntu 26.10 live recheck at `98eac7e` (dev.13), Ptyxis on the GNOME desktop,
+driven through UTM with real keyboard and mouse events (2026-12-17):
+
+| Case | Result |
+| --- | --- |
+| F6 Save As in a folder session | Pass: Path started at the folder root |
+| F7 refresh warning after the root returns | Pass: status went back to `Ready` |
+| F8 Replace All confirmation, End/PageDown/Home | Pass: `Current tab` stayed visible |
+| F10 Find after Replace All | Pass: `Replaced` row kept until Find, then `No matches` |
+| F5 Current session, matches only in unopened files | Pass: `3 matches in 3 unopened files; none in open tabs` |
+| Rename by mouse and typed keys; right-click menu | Pass |
+| F1 Shift+F10 after a rename | Blocked: Ptyxis takes Shift+F10 for its own context menu. Right-click works. The PTY test covers the ede side |
+| Light style | Same low-contrast accents as F9. The panel rules use the status bar's black background, so they draw as solid bars on a light palette. `main` (0.2.8) does the same |
+
+Pre-existing, not part of this feature: closing Find after a search leaves
+`Enter search text or press Find` in the status bar. `main` (0.2.8) does the same.
