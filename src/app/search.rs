@@ -37,7 +37,10 @@ pub(crate) struct Panel {
     pub result_focus: Option<u64>,
     visible_results: u16,
     hidden: Option<u64>,
-    requested: Option<(u64, u64)>,
+    /// The passive page last asked for: generation, first row, and the
+    /// result count then. Rows from unopened files follow the tabs' rows in
+    /// the same generation, so a larger count asks again.
+    requested: Option<(u64, u64, u64)>,
     expected: Option<(u64, u64)>,
     pub(super) focus_after_find: Option<u64>,
     restore_focus: Option<Control>,
@@ -402,12 +405,12 @@ impl AppState {
         let start = self.search.result_offset(rows, capacity);
         let end = (start + u64::from(capacity)).min(rows.count);
         if start >= rows.start && end <= rows.start + rows.page.len() as u64
-            || self.search.requested == Some((rows.generation, start))
+            || self.search.requested == Some((rows.generation, start, rows.count))
         {
             return None;
         }
         let generation = rows.generation;
-        self.search.requested = Some((generation, start));
+        self.search.requested = Some((generation, start, rows.count));
         Some(Intent::Editor(Action::SearchPage(PageRequest {
             generation,
             start,
@@ -419,7 +422,9 @@ impl AppState {
     /// Allow a passive page request to be retried if the editor queue rejected it.
     pub(crate) fn search_page_rejected(&mut self, request: PageRequest) {
         if request.jump.is_none()
-            && self.search.requested == Some((request.generation, request.start))
+            && self.search.requested.is_some_and(|(generation, start, _)| {
+                (generation, start) == (request.generation, request.start)
+            })
         {
             self.search.requested = None;
         }
@@ -508,7 +513,7 @@ impl AppState {
         self.dirty = true;
         let generation = rows.generation;
         let start = self.search.result_top.min(row);
-        self.search.requested = Some((generation, start));
+        self.search.requested = Some((generation, start, rows.count));
         self.search.expected = Some((generation, row));
         Some(Intent::Editor(Action::SearchPage(PageRequest {
             generation,
@@ -992,6 +997,35 @@ mod tests {
 
     fn layout(app: &AppState) -> LayoutSnapshot {
         LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), app, 1)
+    }
+
+    /// Folders A9 (live): in a session search the tabs' rows come first and
+    /// unopened files' rows follow in the same result generation. A page
+    /// asked for while only the tabs' rows existed is asked for again once
+    /// the count grows, and only once for each count.
+    #[test]
+    fn a_page_is_asked_for_again_when_the_result_count_grows() {
+        let mut app = AppState::new();
+        app.search.open = true;
+        let area = Rect::new(0, 0, 80, 24);
+        let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+        rows.generation = 7;
+        rows.count = 2;
+        rows.live = 2;
+        let geometry = LayoutSnapshot::for_app(area, &app, 1);
+        let asked = |intent: Option<Intent>| match intent {
+            Some(Intent::Editor(Action::SearchPage(request))) => Some(request.start),
+            _ => None,
+        };
+        assert_eq!(asked(app.search_fetch(&geometry)), Some(0));
+        assert_eq!(asked(app.search_fetch(&geometry)), None, "still pending");
+
+        let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+        rows.count = 5;
+        rows.live = 5;
+        let geometry = LayoutSnapshot::for_app(area, &app, 1);
+        assert_eq!(asked(app.search_fetch(&geometry)), Some(0));
+        assert_eq!(asked(app.search_fetch(&geometry)), None, "still pending");
     }
 
     #[test]
