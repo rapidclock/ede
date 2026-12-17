@@ -938,7 +938,15 @@ impl AppState {
             .map_or(screen.message.as_str(), |feedback| {
                 feedback.message.as_str()
             });
-        self.notify(StatusMessage::new(Severity::Info, message));
+        // A folder name edit outside the opened folder keeps its warning
+        // until the edit ends; otherwise the tab's message is shown.
+        let status = self
+            .folder
+            .as_ref()
+            .and_then(|panel| panel.edit.as_ref())
+            .and_then(|edit| edit.warning.clone())
+            .unwrap_or_else(|| StatusMessage::new(Severity::Info, message));
+        self.notify(status);
         self.sync_search_selection(&screen.search.rows);
         if !self
             .screen

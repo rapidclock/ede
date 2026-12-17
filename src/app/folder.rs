@@ -162,6 +162,9 @@ pub(crate) struct Edit {
     pub(crate) error: Option<String>,
     /// The request sent to the editor, while its answer is outstanding.
     request: Option<u64>,
+    /// The warning shown in the status line while the name is edited, when
+    /// the entry is reached through a link to a folder outside the root.
+    pub(crate) warning: Option<StatusMessage>,
 }
 
 /// What a sent create or rename request does to the tree when it succeeds.
@@ -950,6 +953,7 @@ impl AppState {
             field: NameField::new("", 0..0),
             error: None,
             request: None,
+            warning: outside.clone(),
         });
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
@@ -992,6 +996,7 @@ impl AppState {
             field: NameField::new(&shown, selected),
             error: None,
             request: None,
+            warning: outside.clone(),
         });
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
@@ -3527,11 +3532,17 @@ mod tests {
 
         select_entry(&mut app, "ext/docs");
         app.folder_begin_rename(None);
-        assert_eq!(
-            app.status.text(),
-            format!("Renaming outside proj: {}", real.join("docs").display())
-        );
+        let renaming = format!("Renaming outside proj: {}", real.join("docs").display());
+        assert_eq!(app.status.text(), renaming);
+        // The editor's next screen carries the tab's own message; the
+        // warning stays while the name is edited, then the tab's returns.
+        let mut screen = app.screen.clone();
+        screen.message = "Ready".into();
+        app.update(screen.clone(), false);
+        assert_eq!(app.status.text(), renaming);
         app.folder.as_mut().unwrap().edit = None;
+        app.update(screen, false);
+        assert_eq!(app.status.text(), "Ready");
         app.status = StatusMessage::new(Severity::Info, "");
         app.folder_begin_new(None, false);
         assert_eq!(
