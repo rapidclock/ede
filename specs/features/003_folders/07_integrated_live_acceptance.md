@@ -238,8 +238,10 @@ Open:
   #26) is blank in Ptyxis `Ubuntu` light. That palette draws bright white
   (SGR 97, index 15) almost black. A probe shows `37;40` is readable there
   but `97;40` is not. Status messages, including the outside-folder warning,
-  cannot be read. This predates Folders, and the spec does not decide status
-  bar colors, so it is not fixed here.
+  cannot be read. This predates Folders. *Fixed (human decision 2026-12-17):*
+  `STATUS_BAR_STYLE` is now ordinary white (`Color::Gray`, SGR 37, index 7)
+  on black, for the status bar and the rules; the unit and PTY color checks
+  follow it.
 - Shift+F10 is Blocked in Ptyxis (see A4).
 - On the macOS host, `folder_panel_renames_and_creates_entries`
   (tests/terminal.rs:2862, `missing New Folder` after Shift+F10) fails at
