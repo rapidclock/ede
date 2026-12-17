@@ -10,10 +10,13 @@
 //! lets those windows keep their edits and save them to the new path. Peers
 //! notice the new path when they next observe the catalog generation.
 
-use super::{Reader, Record, Registry, TabUpdate, Update, invalid, lock_file};
+use super::{Reader, Record, Registry, SessionUpdate, TabUpdate, Update, invalid, lock_file};
 use crate::{
     document::Cancellation,
-    recovery::{Id, catalog::TabKind},
+    recovery::{
+        Id,
+        catalog::{Folder, Session, TabKind},
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -104,9 +107,19 @@ impl Registry {
         self.verify(&path)?;
         let mut prefixes = vec![renamed.from.clone()];
         for row in Reader::open(&path)? {
-            if let Record::Tab(tab) = row?
-                && let TabKind::Named { path: current, .. } = &tab.kind
-                && let Some(prefix) = renamed.prefix(current)
+            let current = match row? {
+                Record::Tab(tab) => match tab.kind {
+                    TabKind::Named { path, .. } => path,
+                    _ => continue,
+                },
+                // A folder session opened at or inside the renamed folder.
+                Record::Session(Session {
+                    folder: Some(Folder { root, .. }),
+                    ..
+                }) => root,
+                _ => continue,
+            };
+            if let Some(prefix) = renamed.prefix(&current)
                 && !prefixes.contains(&prefix)
             {
                 prefixes.push(prefix);
@@ -132,8 +145,23 @@ impl Registry {
                 replacement: Some(tab),
             })
             .collect();
+        // Folder sessions opened at or inside the renamed folder follow it,
+        // keeping their panel state (stored relative to the root).
+        let mut sessions = Vec::new();
+        for row in Reader::open(path)? {
+            if let Record::Session(mut session) = row?
+                && let Some(folder) = &mut session.folder
+                && let Some(root) = from.iter().find_map(|from| rebase(&folder.root, from, to))
+            {
+                folder.root = root;
+                sessions.push(SessionUpdate {
+                    replaces: Some(session.id),
+                    session,
+                });
+            }
+        }
         Ok(Update {
-            sessions: Vec::new(),
+            sessions,
             tabs,
             removed: None,
         })
@@ -156,6 +184,9 @@ impl Registry {
         let mut moved = Vec::new();
         // Paths of the rows that stay where they are, per session.
         let mut staying: HashMap<Id, HashSet<OsString>> = HashMap::new();
+        // New paths of the moved rows, per session: two spellings of the
+        // entry in one session would otherwise become one path twice.
+        let mut arriving: HashMap<Id, HashSet<OsString>> = HashMap::new();
         for row in Reader::open(path)? {
             let Record::Tab(mut tab) = row? else {
                 continue;
@@ -167,6 +198,16 @@ impl Registry {
                 Some(rebased) => {
                     if rebased.as_os_str().len() > MAX_PATH_BYTES {
                         return Err(invalid("The new path is too long for an open tab"));
+                    }
+                    if !arriving
+                        .entry(tab.session)
+                        .or_default()
+                        .insert(rebased.clone().into_os_string())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "Two tabs open this file through different paths",
+                        ));
                     }
                     *current = rebased;
                     moved.push(tab);

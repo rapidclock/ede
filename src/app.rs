@@ -386,6 +386,8 @@ pub(crate) struct AppState {
     pub stream_confirmation: Option<String>,
     /// The side panel of the attached folder session, if any.
     pub(crate) folder: Option<folder::Panel>,
+    /// The session `folder` was last built for, folder session or not.
+    pub(crate) folder_attached: Option<crate::recovery::Id>,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -459,6 +461,7 @@ impl AppState {
             field_error: None,
             stream_confirmation: None,
             folder: None,
+            folder_attached: None,
         }
     }
     /// Keep relative picker paths independent of the process's later environment.

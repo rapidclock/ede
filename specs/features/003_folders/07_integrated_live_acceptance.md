@@ -173,6 +173,37 @@ found two issues:
   reached through a followed link. The human chose to allow it with a
   warning; see Decisions.
 
+### Second full review — 2026-12-17
+
+At the human's request, a second review of everything since `0.2.8`
+(`origin/main...7bec1ba`), on `0.3.0-stage7.dev.6`. Six findings, all fixed:
+
+- An ordinary session redrew the screen on every loop pass while idle:
+  `folder_tick` compared the session with a panel that only folder sessions
+  have. It now remembers the session it last attached
+  (`ordinary_sessions_do_not_redraw_every_tick`).
+- Renaming a folder left another folder session opened at or inside it
+  pointing at the old path (`Folder not found`) while its tabs moved.
+  `RetargetPaths` now moves such sessions' roots too, and a window rebuilds
+  its panel when its root moves
+  (`rename_moves_folder_sessions_opened_inside_it`; removing the root update
+  fails it).
+- Two tabs in one session reaching the entry by different spellings would
+  both take the new path. The check now refuses the rename before anything
+  moves (`rename_refuses_two_spellings_in_one_session`; the catalog's commit
+  check also refused it, but only after the rename on disk was rolled back).
+- Progress reports from a long delete cancelled any search every 250 ms; only
+  the finished delete invalidates search now (`delete_progress_keeps_the_search`;
+  invalidating on progress fails it).
+- Renaming a file whose name is not UTF-8 wrote U+FFFD bytes for the parts
+  shown lossily. The unchanged start and end of the edited name keep the
+  original bytes (`lossy_names_keep_their_bytes`).
+- Session search measured each match's line and column from the line's start,
+  so a long one-line file took time proportional to matches × line length.
+  Lines and columns are now measured incrementally
+  (`hits_on_one_line_are_measured_incrementally` checks they equal a fresh
+  measurement).
+
 ### Live acceptance
 
 Pending: macOS Terminal (run by the human).

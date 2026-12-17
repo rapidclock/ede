@@ -517,6 +517,80 @@ mod tests {
         assert!(!project.join("src").exists());
     }
 
+    /// A folder session opened at or inside a renamed folder follows it: its
+    /// root moves, so it can still be switched to, and its tabs move too.
+    #[test]
+    fn rename_moves_folder_sessions_opened_inside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("src/deep")).unwrap();
+        fs::write(project.join("src/deep/a.txt"), "a").unwrap();
+        let mut local = window(&options);
+        local
+            .action(Action::OpenFolder(project.join("src/deep")))
+            .unwrap();
+        let inner = local.session_row().unwrap();
+        local
+            .open_and_switch(&project.join("src/deep/a.txt"))
+            .unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::OpenFolder(project.clone())).unwrap();
+
+        assert_eq!(
+            local.rename_entry(&project.join("src"), OsStr::new("lib")),
+            Ok(project.join("lib"))
+        );
+        local.action(Action::SelectSession(inner.id)).unwrap();
+        let moved = local.session_row().unwrap();
+        assert_eq!(moved.id, inner.id);
+        assert_eq!(
+            moved.folder.as_deref(),
+            Some(project.join("lib/deep").as_path())
+        );
+        assert_eq!(moved.folder_error, None);
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(
+            local.tab.screen.path.as_deref(),
+            Some(project.join("lib/deep/a.txt").as_path())
+        );
+    }
+
+    /// Two tabs in one session that reach the entry through different
+    /// spellings would both become the new path: the rename is refused and
+    /// nothing moves.
+    #[test]
+    fn rename_refuses_two_spellings_in_one_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("a.txt"), "a").unwrap();
+        let link = root.path().join("link");
+        symlink(&real, &link).unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&real.join("a.txt")).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.open_and_switch(&link.join("a.txt")).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let paths: Vec<_> = local
+            .tabs
+            .iter()
+            .filter_map(|tab| local.tab_path(tab.id))
+            .collect();
+        assert!(paths.contains(&real.join("a.txt")), "{paths:?}");
+        assert!(paths.contains(&link.join("a.txt")), "{paths:?}");
+        assert_eq!(
+            local.rename_entry(&real, OsStr::new("moved")),
+            Err("A tab for moved is already open.".into())
+        );
+        assert!(real.exists());
+        assert_eq!(
+            local.tab.screen.path.as_deref(),
+            Some(link.join("a.txt").as_path())
+        );
+    }
+
     /// Renaming a symlink moves only tabs opened through the link itself;
     /// a tab on what it points to stays. A tab reached through another
     /// spelling still blocks the rename while it saves.

@@ -43,6 +43,56 @@ pub(crate) fn validate(text: &str) -> Result<OsString, &'static str> {
     Ok(name.into())
 }
 
+/// The name a Rename writes when the old name is not UTF-8: the field
+/// showed it with U+FFFD for each invalid sequence, so the unchanged start
+/// and end of the edited text keep the original bytes, and only the edited
+/// middle is new.
+pub(crate) fn splice_lossy(original: &std::ffi::OsStr, edited: &std::ffi::OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = original.as_bytes();
+    let Some(edited) = edited.to_str() else {
+        return edited.to_os_string();
+    };
+    // The original as shown: each character with the bytes it stands for.
+    let mut shown: Vec<(char, Range<usize>)> = Vec::new();
+    let mut at = 0;
+    for chunk in bytes.utf8_chunks() {
+        for (offset, ch) in chunk.valid().char_indices() {
+            shown.push((ch, at + offset..at + offset + ch.len_utf8()));
+        }
+        at += chunk.valid().len();
+        if !chunk.invalid().is_empty() {
+            shown.push(('\u{FFFD}', at..at + chunk.invalid().len()));
+            at += chunk.invalid().len();
+        }
+    }
+    let typed: Vec<char> = edited.chars().collect();
+    let prefix = shown
+        .iter()
+        .zip(&typed)
+        .take_while(|((shown, _), typed)| shown == *typed)
+        .count();
+    let suffix = shown[prefix..]
+        .iter()
+        .rev()
+        .zip(typed[prefix..].iter().rev())
+        .take_while(|((shown, _), typed)| shown == *typed)
+        .count();
+    let head = shown
+        .get(prefix)
+        .map_or(bytes.len(), |(_, range)| range.start);
+    let tail = shown
+        .len()
+        .checked_sub(suffix)
+        .and_then(|index| shown.get(index))
+        .map_or(bytes.len(), |(_, range)| range.start);
+    let middle: String = typed[prefix..typed.len() - suffix].iter().collect();
+    let mut name = bytes[..head].to_vec();
+    name.extend_from_slice(middle.as_bytes());
+    name.extend_from_slice(&bytes[tail..]);
+    OsString::from_vec(name)
+}
+
 /// The part of `name` Rename selects first: before the last `.`, or all of
 /// it for folders and dot-files.
 pub(crate) fn stem(name: &str, folder: bool) -> Range<usize> {
@@ -229,5 +279,23 @@ mod tests {
         assert_eq!(long.hit(0, 3), 3);
         long.edit(FieldEdit::Click(long.hit(21, 2))).unwrap();
         assert_eq!(long.caret, 23);
+    }
+
+    /// Editing a name that is not UTF-8 keeps its original bytes where the
+    /// text was not changed.
+    #[test]
+    fn lossy_names_keep_their_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let original = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        let spliced = |text: &str| splice_lossy(original, std::ffi::OsStr::new(text));
+        assert_eq!(spliced("caf\u{FFFD}.md").as_bytes(), b"caf\xe9.md");
+        assert_eq!(spliced("my caf\u{FFFD}.txt").as_bytes(), b"my caf\xe9.txt");
+        assert_eq!(spliced("latin.txt").as_bytes(), b"latin.txt");
+        assert_eq!(spliced("caf\u{FFFD}").as_bytes(), b"caf\xe9");
+        let two = std::ffi::OsStr::from_bytes(b"\xff-\xfe");
+        assert_eq!(
+            splice_lossy(two, std::ffi::OsStr::new("\u{FFFD}+\u{FFFD}")).as_bytes(),
+            b"\xff+\xfe"
+        );
     }
 }

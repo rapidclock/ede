@@ -792,7 +792,17 @@ impl AppState {
         let session = self.screen.session.as_ref();
         let current = self.folder.as_ref().map(|panel| panel.session);
         let mut saves = Vec::new();
-        if session.map(|row| row.id) != current {
+        // An ordinary session has no panel: compare with the session the
+        // panel was last built for, not the panel's, or every tick redraws.
+        // A rename elsewhere can also move this session's folder.
+        let moved = self.folder.as_ref().is_some_and(|panel| {
+            session.and_then(|row| row.folder.as_deref()) != Some(panel.root.as_path())
+        });
+        if session.map(|row| row.id) != self.folder_attached
+            || current.is_some_and(|current| Some(current) != self.folder_attached)
+            || moved
+        {
+            self.folder_attached = session.map(|row| row.id);
             if let Some(mut old) = self.folder.take()
                 && let Some(state) = old.flush()
             {
@@ -1300,6 +1310,12 @@ impl AppState {
                     self.folder_cancel_edit();
                     return None;
                 }
+                // A name that is not UTF-8 was shown lossily: keep its bytes
+                // wherever the text was left as it was.
+                let name = match path.file_name() {
+                    Some(old) if old.to_str().is_none() => name::splice_lossy(old, &name),
+                    _ => name,
+                };
                 (
                     EntryKind::Rename {
                         from: root.join(path),
@@ -2162,6 +2178,28 @@ mod tests {
             folder_error: None,
             panel: Some(panel.unwrap_or_default()),
         }
+    }
+
+    /// An idle window in an ordinary session is not redrawn on every tick;
+    /// attaching another session still rebuilds the panel once.
+    #[test]
+    fn ordinary_sessions_do_not_redraw_every_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        let mut plain = row(root.path(), None);
+        plain.folder = None;
+        plain.panel = None;
+        app.screen.session = Some(plain);
+        app.folder_tick(Duration::ZERO);
+        assert!(app.folder.is_none());
+        app.dirty = false;
+        app.folder_tick(Duration::ZERO);
+        assert!(!app.dirty, "an idle tick redrew the screen");
+
+        app.screen.session = Some(row(root.path(), None));
+        app.folder_tick(Duration::ZERO);
+        assert!(app.folder.is_some());
+        assert!(app.dirty);
     }
 
     /// A window attached to a folder session for `root`, with one open tab,

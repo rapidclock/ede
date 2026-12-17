@@ -502,29 +502,47 @@ impl Walk {
     }
 }
 
-/// The line of the last match, so line numbers are counted once per file.
+/// Where the last match was, so a file's lines and columns are each
+/// measured once: many matches on one long line (minified code) would
+/// otherwise each rescan it from its start.
 #[derive(Default)]
 struct Lines {
+    /// Byte offset of the last match.
     offset: usize,
+    /// Its line, counted from 0.
     line: u64,
+    /// Where its line starts and ends.
+    line_start: usize,
+    line_end: Option<usize>,
+    /// Its display column, counted from 0.
+    column: u64,
 }
 
 /// Describe the match at `range` in `text` as a results row would.
 fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
-    lines.line +=
-        memchr::memchr_iter(b'\n', &text.as_bytes()[lines.offset..range.start]).count() as u64;
+    let between = &text.as_bytes()[lines.offset..range.start];
+    let mut from = lines.offset;
+    if let Some(last) = memchr::memrchr(b'\n', between) {
+        lines.line += memchr::memchr_iter(b'\n', between).count() as u64;
+        lines.line_start = lines.offset + last + 1;
+        lines.line_end = None;
+        lines.column = 0;
+        from = lines.line_start;
+    }
     lines.offset = range.start;
-    let line_start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = text[range.start..]
-        .find('\n')
-        .map_or(text.len(), |at| range.start + at);
+    let line_start = lines.line_start;
+    let line_end = *lines.line_end.get_or_insert_with(|| {
+        text[range.start..]
+            .find('\n')
+            .map_or(text.len(), |at| range.start + at)
+    });
     let line_end = if text[..line_end].ends_with('\r') && line_end > range.end {
         line_end - 1
     } else {
         line_end
     };
-    let mut column = 0;
-    for grapheme in text[line_start..range.start].graphemes(true) {
+    let mut column = lines.column;
+    for grapheme in text[from..range.start].graphemes(true) {
         column += if grapheme == "\t" {
             4 - column % 4
         } else {
@@ -534,6 +552,7 @@ fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
             }
         };
     }
+    lines.column = column;
     let preview_start = text.floor_char_boundary(range.start.saturating_sub(24).max(line_start));
     let window_end = text.floor_char_boundary((preview_start + 112).min(text.len()));
     let match_end = text.floor_char_boundary(range.end.min(window_end));
@@ -738,6 +757,28 @@ mod tests {
     }
 
     /// Previews, positions and the row budget.
+    #[test]
+    fn hits_on_one_line_are_measured_incrementally() {
+        let text = "a\tb 界 x x\r\nzz x\n\nx 界x";
+        let starts: Vec<usize> = text.match_indices('x').map(|(at, _)| at).collect();
+        let mut lines = Lines::default();
+        for start in starts {
+            let range = start..start + 1;
+            let incremental = hit(text, range.clone(), &mut lines);
+            let fresh = hit(text, range, &mut Lines::default());
+            assert_eq!(
+                (
+                    incremental.line,
+                    incremental.column,
+                    &incremental.before,
+                    &incremental.after
+                ),
+                (fresh.line, fresh.column, &fresh.before, &fresh.after),
+                "match at {start}"
+            );
+        }
+    }
+
     #[test]
     fn hits_describe_lines_columns_and_previews() {
         let dir = tempfile::tempdir().unwrap();

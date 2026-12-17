@@ -565,6 +565,7 @@ impl Coordinator {
     /// changed.
     pub(in crate::editor) fn poll_deletions(&mut self) -> bool {
         let mut changed = false;
+        let mut finished = false;
         let mut index = 0;
         while index < self.deletions.len() {
             let deletion = &mut self.deletions[index];
@@ -582,6 +583,7 @@ impl Coordinator {
                         Ok(_) => format!("Deleted {}.", deletion.name),
                         Err(reason) => reason.clone(),
                     };
+                    finished = true;
                     (deletion.id, DeleteReply::Done(result))
                 }
                 None => {
@@ -603,7 +605,9 @@ impl Coordinator {
             self.event(Event::FolderDelete(id, reply));
             changed = true;
         }
-        if changed {
+        // Only a finished deletion changes what a search can find; progress
+        // reports must not cancel an unrelated search every interval.
+        if finished {
             self.search.invalidate_documents();
         }
         changed
@@ -1044,6 +1048,53 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.to_string(), "Wait for the delete to finish.");
         assert!(local.export.is_none());
+        local.deletions.clear();
+    }
+
+    /// Progress reports from a long deletion leave an unrelated search and
+    /// its results alone; only the finished deletion invalidates them.
+    #[test]
+    fn delete_progress_keeps_the_search() {
+        use crate::editor::search::{Operation, SearchRequest};
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let folder = root.path().join("f");
+        fs::create_dir(&folder).unwrap();
+        let file = root.path().join("a.txt");
+        fs::write(&file, "one one").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let find = SearchRequest {
+            replacement_scope: None,
+            navigation: None,
+            query: crate::search::Query {
+                literal: "one".into(),
+                ..Default::default()
+            },
+            replacement: String::new(),
+            all: false,
+            operation: Operation::First,
+            browse: true,
+            expected: None,
+            folder: None,
+            count: None,
+        };
+        local.action(Action::Search(find)).unwrap();
+        settle(&mut local, |local| {
+            !local.search.busy() && local.search.status.rows.count == 2
+        });
+        let identity = identify(&folder).unwrap();
+        local.deletions.push(Deletion {
+            id: 9,
+            target: Target::new(&folder, identity),
+            name: "f".into(),
+            running: Arc::new(Running::default()),
+            next: Instant::now(),
+        });
+        assert!(local.poll_deletions(), "progress is reported");
+        assert_eq!(local.search.status.rows.count, 2, "results kept");
+        assert!(!local.search.status.message.contains("Cancel"));
         local.deletions.clear();
     }
 
