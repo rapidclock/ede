@@ -3913,6 +3913,38 @@ fn replaced_scratch_is_restored_after_normal_quit() {
     second.assert_restored();
 }
 
+/// F8: Home and End in the Replace All confirmation go to its top and end;
+/// a confirmation that fits never scrolls its first line away.
+#[test]
+fn replace_all_confirmation_home_and_end_keep_fitting_text() {
+    let mut process = PtyChild::editor();
+    process.send(b"one two one\x08one\t1");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.expect("Current tab");
+    for key in [
+        &b"\x1b[F"[..],
+        b"\x1b[H",
+        b"\x1bOF",
+        b"\x1bOH",
+        b"\x1b[1;5F",
+    ] {
+        process.send(key);
+        thread::sleep(Duration::from_millis(150));
+        process.drain();
+        let screen = process.parser.screen().contents();
+        assert!(
+            screen.contains("Current tab"),
+            "{key:?} scrolled the confirmation: {screen}"
+        );
+    }
+    process.send(b"\x1b");
+    process.expect_absent("confirm scope");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// F01: An external named-file save refreshes the displayed text without terminal input.
 #[test]
 fn clean_named_file_refreshes_without_user_input() {

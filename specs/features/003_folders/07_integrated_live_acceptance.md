@@ -278,3 +278,25 @@ Open:
   (tests/terminal.rs:2862, `missing New Folder` after Shift+F10) fails at
   `b8a03dc` and on every later build, and passes on Linux. It also fails at
   `732e956` and `384a6bb`, so it predates this run.
+
+### macOS UI defects — 2026-12-17
+
+Found in the [macOS UI pass](macos_ui_plan.md); details and reproduction
+in [macOS UI findings](macos_ui_findings.md). Each fix lands test-first
+with its own commit and dev bump, and is retested through Chrome → ttyd.
+
+Decision (human, 2026-12-17): in a folder session, Save As, Save
+Individually and remote-tab Save start at the folder root. Export
+Retained Copy and ordinary sessions keep the launch directory.
+
+| ID | Summary | Cases | Status | Fix | Regression test | Retest |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Open | | `folder_panel_renames_and_creates_entries` | |
+| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Open | | | |
+| F3 | Replace All capacity error truncated in footer | A9d | Open | | | |
+| F4 | Sessions New/Rename clicks dismissed the dialog (Terminal.app only) | A1a | Deferred: native phase | | | |
+| F5 | Find footer starts with “No matches” when unopened files match | A9a | Open | | | |
+| F6 | Folder-session Save As starts in launch directory | A7 | Open | | | |
+| F7 | “File refresh unavailable” status persists after folder returns | A6b | Open | | | |
+| F8 | Home/End scroll the Replace All confirmation down | A9c | Fixed (dev.7) | Replace All Move clamps to `dialog_scroll_limit`; Home/Ctrl+Home top, End/Ctrl+End last line | `replace_all_confirmation_scroll_is_bounded` (unit, mutation-checked); `replace_all_confirmation_home_and_end_keep_fitting_text` (PTY) | Pending |
+| F9 | Low-contrast accents in light palettes | Light | Deferred: native phase | | | |

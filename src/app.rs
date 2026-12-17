@@ -3135,6 +3135,9 @@ impl AppState {
                 } else {
                     self.help_scroll.saturating_add(3)
                 };
+                if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+                    self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
+                }
             }
             self.dirty = true;
             return None;

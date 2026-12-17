@@ -621,6 +621,51 @@ mod tests {
         assert!(screen(&mut terminal, &app).contains("24 matches"));
     }
 
+    /// F8: the Replace All confirmation scrolls only within its text: End
+    /// reaches the last line, Down stops there, and Home returns to the top.
+    #[test]
+    fn replace_all_confirmation_scroll_is_bounded() {
+        use crate::{command::Movement, input::Input};
+        let mut app = AppState::new();
+        app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
+        app.focus = Some(Control::Search(16));
+        let area = Rect::new(0, 0, 40, 8);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let limit = layout.dialog_scroll_limit;
+        assert!(limit > 0, "the fixture must overflow at 40×8");
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        let mut screen = |app: &AppState| {
+            terminal
+                .draw(|frame| super::super::render(frame, app, &layout))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let move_by = |app: &mut AppState, movement| {
+            app.input(Input::Command(Command::Move(movement, false)), &layout);
+        };
+        move_by(&mut app, Movement::Home);
+        assert_eq!(app.help_scroll, 0, "Home at the top must not scroll");
+        move_by(&mut app, Movement::End);
+        assert_eq!(app.help_scroll, limit);
+        assert!(screen(&app).contains("disk save."));
+        for movement in [Movement::Down, Movement::PageDown, Movement::End] {
+            move_by(&mut app, movement);
+            assert_eq!(app.help_scroll, limit, "{movement:?} passed the end");
+        }
+        move_by(&mut app, Movement::Home);
+        assert_eq!(app.help_scroll, 0);
+        assert!(screen(&app).contains("Find:"));
+        move_by(&mut app, Movement::Finish);
+        move_by(&mut app, Movement::Start);
+        assert_eq!(app.help_scroll, 0);
+    }
+
     /// An empty-page refresh cannot cancel a press on an unchanged form control.
     #[test]
     fn only_result_pages_with_rows_change_the_hit_signature() {

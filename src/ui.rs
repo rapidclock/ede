@@ -468,6 +468,8 @@ pub(crate) struct LayoutSnapshot {
     search_bar: Option<Rect>,
     search_list: Option<Rect>,
     pub(crate) search_details_scroll_limit: u16,
+    /// Last scroll offset of a scrolling text dialog (Replace All); 0 when it fits.
+    pub(crate) dialog_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
     /// The file picker's separator row between its list and Path field, when
@@ -598,6 +600,7 @@ impl LayoutSnapshot {
             search_bar: None,
             search_list: None,
             search_details_scroll_limit: 0,
+            dialog_scroll_limit: 0,
             dialog_button_rows: 1,
             picker_rule: None,
             tab_scroll: None,
@@ -853,6 +856,16 @@ impl LayoutSnapshot {
             result.overlay_rect(76, 22)
         };
         result.overlay = Some(overlay);
+        if let Some(Modal::ReplaceAll(request)) = &app.modal {
+            // Home, End and paging stop at the text's ends; see `move_replace_all_text`.
+            let width = overlay.width.saturating_sub(2);
+            let lines = Paragraph::new(replace_all_text(app, request))
+                .wrap(Wrap { trim: false })
+                .line_count(width);
+            result.dialog_scroll_limit = lines
+                .saturating_sub(usize::from(overlay.height.saturating_sub(3)))
+                .min(usize::from(u16::MAX)) as u16;
+        }
         let y = overlay.bottom() - 2;
         match &app.modal {
             Some(Modal::Settings) => {
@@ -2783,19 +2796,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         );
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
-            Some(Modal::ReplaceAll(request)) => format!(
-                "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
-                replace_all_scope(app, request),
-                crate::app::search::display(&request.query.literal),
-                crate::app::search::display(&request.replacement),
-                request.query.match_case,
-                request.query.whole_word,
-                if request.count.is_some() {
-                    "Unopened files open as tabs; one undo step each; no disk save."
-                } else {
-                    "One undo step per changed document; no disk save."
-                }
-            ),
+            Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
             Some(
                 Modal::Menu(_)
                 | Modal::Language { .. }
@@ -4228,6 +4229,23 @@ fn paint_syntax(
 }
 /// The first line of the Replace All confirmation: its scope, or for
 /// Current session in a folder session, the count of what will change.
+/// Body of the Replace All confirmation, shared by drawing and the scroll limit.
+fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
+    format!(
+        "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
+        replace_all_scope(app, request),
+        crate::app::search::display(&request.query.literal),
+        crate::app::search::display(&request.replacement),
+        request.query.match_case,
+        request.query.whole_word,
+        if request.count.is_some() {
+            "Unopened files open as tabs; one undo step each; no disk save."
+        } else {
+            "One undo step per changed document; no disk save."
+        }
+    )
+}
+
 fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     use crate::editor::search::folder::{grouped, plural};
     let Some(token) = request.count else {

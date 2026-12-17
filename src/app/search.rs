@@ -242,6 +242,26 @@ impl AppState {
         self.scroll_search_details(step, layout);
     }
 
+    /// Scroll the Replace All confirmation text within `0..=dialog_scroll_limit`:
+    /// Home and Ctrl+Home go to the top, End and Ctrl+End to the last page.
+    fn move_replace_all_text(&mut self, movement: Movement, layout: &LayoutSnapshot) {
+        let limit = layout.dialog_scroll_limit;
+        let page = layout
+            .overlay
+            .map_or(1, |overlay| overlay.height.saturating_sub(3).max(1));
+        self.help_scroll = match movement {
+            Movement::Home | Movement::Start => 0,
+            Movement::End | Movement::Finish => limit,
+            Movement::Up => self.help_scroll.saturating_sub(1),
+            Movement::PageUp => self.help_scroll.saturating_sub(page),
+            Movement::Down => self.help_scroll.saturating_add(1),
+            Movement::PageDown => self.help_scroll.saturating_add(page),
+            Movement::Left | Movement::Right => self.help_scroll,
+        }
+        .min(limit);
+        self.dirty = true;
+    }
+
     pub(super) fn scroll_search_details(&mut self, delta: i16, layout: &LayoutSnapshot) {
         self.help_scroll = self
             .help_scroll
@@ -663,12 +683,7 @@ impl AppState {
                     None
                 }
                 Command::Move(movement, _) => {
-                    self.help_scroll = if matches!(movement, Movement::Up | Movement::PageUp) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
-                    self.dirty = true;
+                    self.move_replace_all_text(movement, layout);
                     None
                 }
                 Command::Activate | Command::Newline
