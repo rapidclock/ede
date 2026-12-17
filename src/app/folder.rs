@@ -1483,6 +1483,13 @@ impl AppState {
         }
     }
 
+    /// Where Save As starts in a folder session: the opened folder, unless
+    /// it is missing, when the caller falls back to the launch directory.
+    pub(crate) fn folder_save_root(&self) -> Option<PathBuf> {
+        let panel = self.folder.as_ref()?;
+        (panel.root_message().is_none() && panel.root.is_dir()).then(|| panel.root.clone())
+    }
+
     /// Shift+F10: the menu for the selected row, just below it.
     fn folder_menu_for_selection(&mut self, layout: &LayoutSnapshot) {
         let Some(panel) = self.folder.as_mut() else {
@@ -3288,6 +3295,27 @@ mod tests {
         assert!(answer(&mut app, intent).is_err());
         assert!(draft(&app).unwrap().2.is_some());
         assert_eq!(app.focus, Some(Control::FolderName));
+    }
+
+    /// F6: in a folder session Save As (including a remote tab's Save) starts
+    /// at the folder root; Export keeps the launch directory.
+    #[test]
+    fn save_destinations_start_at_the_folder_root() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        app.set_launch_directory("/tmp/launch".into());
+        for (mode, expected) in [
+            (crate::picker::Mode::Save, root.path()),
+            (crate::picker::Mode::SaveRemote, root.path()),
+            (crate::picker::Mode::Export, Path::new("/tmp/launch")),
+        ] {
+            app.modal = None;
+            app.open_picker(mode, Some(TabId(1)), None);
+            let Some(Modal::Open(dialog)) = &app.modal else {
+                panic!("{mode:?}: picker did not open");
+            };
+            assert_eq!(dialog.directory, expected, "{mode:?}");
+        }
     }
 
     /// F1: Shift+F10 pressed while a rename is still being applied is not

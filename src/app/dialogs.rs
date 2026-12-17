@@ -246,7 +246,12 @@ impl AppState {
         if self.modal.is_none() && self.guard_request.is_none() {
             self.opener = self.focus;
         }
-        let directory = if mode.destination() {
+        let directory = if matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote)
+            && let Some(root) = self.folder_save_root()
+        {
+            // A folder session saves into its folder; the picker can browse anywhere.
+            root
+        } else if mode.destination() {
             self.launch_directory.clone()
         } else {
             self.screen

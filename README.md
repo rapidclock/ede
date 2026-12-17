@@ -173,7 +173,7 @@ also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
 Now**).
 
 To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
-(F4) on a remote tab opens the file browser in the launch directory with no
+(F4) on a remote tab opens the file browser where Save As starts with no
 file name filled in. Like every Save As, it only creates a new file. The copy
 holds the downloaded bytes unchanged, and the tab, in the same place, becomes
 that editable local file: polling stops and the session restores the file.
@@ -382,7 +382,9 @@ range.
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
 in Path, else the highlighted folder, else the folder being browsed.
-Save As and Export Retained Copy start in the launch directory. Arrows, the
+Save As starts in the opened folder in a folder session (unless that folder
+is missing) and in the launch directory otherwise; Export Retained Copy
+starts in the launch directory. Arrows, the
 wheel, and clicks select a row and fill the Path field. Enter or double-click a
 directory to browse it. **Up** at the bottom left opens the parent directory,
 and the primary button and **Cancel** sit at the bottom right. A directory with
