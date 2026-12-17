@@ -227,8 +227,13 @@ Open:
 
 - After a Replace All, a new Find in the same window shows the earlier
   `Replaced · …` rows while its count reads `70 matches in 70 unopened files`.
-  Scrolling does not refresh the rows. The cause is in the result-row reset
-  after Replace All and is not yet isolated, so it is not fixed.
+  *Cloud follow-up:* reproduced on `e155f12` by replacing `needle`, adding 70
+  files containing `needle`, and pressing Find again. This is the existing
+  rule that a Find for the same query and scope keeps the replacement
+  receipts above the new matches (`find_completion_respects_newer_focus_and_submissions`
+  asserts it), and the count names only live matches. Scrolling showed the
+  file rows in the cloud run, and a different query clears the receipts. Not
+  changed; listed for the human.
 - Light palette: the status bar (`STATUS_BAR_STYLE`, white on black, since
   #26) is blank in Ptyxis `Ubuntu` light. That palette draws bright white
   (SGR 97, index 15) almost black. A probe shows `37;40` is readable there
