@@ -329,3 +329,8 @@ At dev.11 on macOS 27.2.1 arm64: `cargo fmt --check`, `cargo clippy --locked
 passed, 3 ignored; terminal 138 passed, 13 ignored; other suites passed). The
 ttyd retest ran on dev.10; the dev.11 changes only narrow F1 and F8 and are
 covered by the unit tests above.
+
+Re-review of `cebdebf..31f51d4`: no material issues. Its two nits were
+addressed in dev.12: a paste also drops a deferred Shift+F10, and the F5
+limit ordering is tested (`unopened_only_summary_keeps_the_limit_notice_last`).
+`cargo fmt --check`, clippy and `cargo test --locked` passed at dev.12.

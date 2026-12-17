@@ -1705,6 +1705,7 @@ impl AppState {
         if match &input {
             Input::Key(key) => key.kind != KeyEventKind::Release,
             Input::Pointer(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            Input::Paste(_) => true,
             _ => false,
         } {
             self.folder_drop_deferred_menu();

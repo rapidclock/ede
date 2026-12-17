@@ -119,6 +119,17 @@ pub(crate) struct FolderStatus {
 }
 
 impl FolderStatus {
+    /// The summary when only unopened files matched: their counts first,
+    /// then that the open tabs had none, then the file limit if it applied.
+    fn describe_unopened_only(&self) -> String {
+        let text = self.describe();
+        let limit = format!("; {}", limit_notice());
+        match text.strip_suffix(limit.as_str()).filter(|_| self.limited) {
+            Some(head) => format!("{head}; none in open tabs{limit}"),
+            None => format!("{text}; none in open tabs"),
+        }
+    }
+
     /// `N matches in M unopened files`, with the file limit when it applied.
     fn describe(&self) -> String {
         let mut text = if let Some(error) = &self.error {
@@ -2309,12 +2320,7 @@ impl State {
                     )
                 } else if base == "No matches" && status.error.is_none() && status.matches != 0 {
                     // Lead with what was found; “No matches” described only the tabs.
-                    let text = status.describe();
-                    let limit = format!("; {}", limit_notice());
-                    match text.strip_suffix(limit.as_str()).filter(|_| status.limited) {
-                        Some(head) => format!("{head}; none in open tabs{limit}"),
-                        None => format!("{text}; none in open tabs"),
-                    }
+                    status.describe_unopened_only()
                 } else {
                     format!("{base}; {}", status.describe())
                 };
@@ -2924,6 +2930,28 @@ mod tests {
         assert_eq!(
             worker.search.status.message,
             "3 matches in 2 unopened files; none in open tabs"
+        );
+    }
+
+    /// F5: with the file limit applied, the limit notice stays last.
+    #[test]
+    fn unopened_only_summary_keeps_the_limit_notice_last() {
+        let mut status = FolderStatus {
+            files: vec![(Arc::from("a.txt"), 2)],
+            matches: 2,
+            ..FolderStatus::default()
+        };
+        assert_eq!(
+            status.describe_unopened_only(),
+            "2 matches in 1 unopened file; none in open tabs"
+        );
+        status.limited = true;
+        assert_eq!(
+            status.describe_unopened_only(),
+            format!(
+                "2 matches in 1 unopened file; none in open tabs; {}",
+                limit_notice()
+            )
         );
     }
 
