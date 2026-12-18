@@ -108,7 +108,8 @@ to. A link chain is followed at most three links deep; a broken link, a longer
 chain or an unreadable target shows a red `-` and the reason in the status line
 when selected. A linked folder expands one level at a time like any other, and
 may lead outside the opened folder; one that leads back to the opened folder or
-a folder above it is marked `loop` and does not expand. Opening a file through
+a folder above it is marked `loop`, does not expand, and refuses New File and
+New Folder. Opening a file through
 a link keeps the link's path, and Tab Details also shows the resolved path. New
 File, New Folder, Rename and Delete work inside a linked folder outside the
 opened folder too; they warn with the real path, and Delete's confirmation

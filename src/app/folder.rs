@@ -1161,7 +1161,28 @@ impl AppState {
         }
         let folder = match panel.target_or_selected(target) {
             Some((path, Kind::Folder)) => {
-                panel.set_expanded(&path, true);
+                // A link that leads back above itself never expands, so no
+                // row could hold the field: refuse as Enter does. A folder
+                // that is no longer shown is not expanded either; the
+                // check below reports it.
+                let looped = panel.tree.index_of(&path).map(|index| {
+                    matches!(
+                        panel.tree.rows()[index].kind,
+                        RowKind::Entry {
+                            mark: Mark::Loop,
+                            ..
+                        }
+                    )
+                });
+                match looped {
+                    Some(true) => {
+                        let name = tree::display_name(path.file_name().unwrap_or_default());
+                        self.message(&format!("{name} leads back to a folder above it."));
+                        return;
+                    }
+                    Some(false) => panel.set_expanded(&path, true),
+                    None => {}
+                }
                 path
             }
             Some((path, _)) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -1182,12 +1203,44 @@ impl AppState {
             location,
         });
         panel.sync_draft();
+        if !self.folder_edit_shown() {
+            return;
+        }
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
         if let Some(warning) = outside {
             self.notify(warning);
         }
+    }
+
+    /// Whether the name field that was just opened has a row to show it.
+    ///
+    /// The context menu's entry, or the folder New would create in, may
+    /// have gone from the tree while the menu was open. A field without a
+    /// row could not be seen, would take the keyboard focus and then lose
+    /// it to the document: it is closed again and the status line says
+    /// what is gone.
+    fn folder_edit_shown(&mut self) -> bool {
+        let Some(panel) = self.folder.as_mut() else {
+            return false;
+        };
+        if panel.tree.draft_index().is_some() {
+            return true;
+        }
+        let gone = panel.edit.take().map(|edit| match edit.draft {
+            Draft::New { folder, .. } => folder,
+            Draft::Rename(path) => path,
+        });
+        panel.sync_draft();
+        let name = gone
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(tree::display_name)
+            .unwrap_or_default();
+        self.message(&format!("{name} no longer exists."));
+        self.dirty = true;
+        false
     }
 
     /// Start Rename for `target` (the menu's), or for the selected row. The
@@ -1233,6 +1286,9 @@ impl AppState {
             location,
         });
         panel.sync_draft();
+        if !self.folder_edit_shown() {
+            return;
+        }
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
@@ -5889,6 +5945,62 @@ mod tests {
             let _ = frame(&mut app, 80, 600);
             app.folder_tick(clock);
             settle(&mut app);
+        }
+    }
+
+    /// New File and New Folder on a `loop` link are refused with the reason
+    /// Enter gives: the link never expands, so no row could hold the name
+    /// field, and an invisible field would only take the keyboard focus and
+    /// then drop it into the document.
+    #[test]
+    fn new_on_a_loop_link_is_refused_with_the_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        let mut app = folder_app(root, None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        for command in [Command::NewFolderFile, Command::NewFolderDirectory] {
+            app.status = StatusMessage::new(Severity::Info, "");
+            select_entry(&mut app, "loop");
+            app.input(Input::Command(command), &layout);
+            assert!(draft(&app).is_none());
+            assert_eq!(app.status.text(), "loop leads back to a folder above it.");
+            let _ = frame(&mut app, 80, 24);
+            app.folder_tick(Duration::ZERO);
+            assert_eq!(app.focus, Some(Control::FolderTree));
+            assert!(app.folder.as_ref().unwrap().state().expanded.is_empty());
+        }
+    }
+
+    /// The context menu's entry vanished while the menu was open. New and
+    /// Rename then have no row for the name field: nothing opens, the
+    /// status line says why, and the vanished folder is not recorded as
+    /// expanded.
+    #[test]
+    fn a_menu_for_a_vanished_entry_opens_no_name_field() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let mut clock = Duration::ZERO;
+        let _ = frame(&mut app, 80, 24);
+        app.folder_tick(clock);
+        fs::remove_dir(root.path().join("docs")).unwrap();
+        for item in [0, 1, 2] {
+            // The menu's entry is the one that is gone.
+            app.modal = Some(Modal::FolderMenu(Menu {
+                target: Some(("docs".into(), Kind::Folder)),
+                anchor: (2, 6),
+            }));
+            app.focus = Some(Control::FolderMenuItem(item));
+            poll_until(&mut app, &mut clock, |app| !has(app, "docs"));
+            app.status = StatusMessage::new(Severity::Info, "");
+            let (layout, _) = frame(&mut app, 80, 24);
+            key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.modal.is_none());
+            assert!(draft(&app).is_none(), "item {item}");
+            assert_eq!(app.status.text(), "docs no longer exists.");
+            assert_eq!(app.focus, Some(Control::FolderTree));
+            assert!(app.folder.as_ref().unwrap().state().expanded.is_empty());
         }
     }
 
