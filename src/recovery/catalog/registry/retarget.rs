@@ -75,22 +75,30 @@ impl Renamed {
     }
 
     /// The spelling of the renamed entry that `path` starts with, if `path`
-    /// is the entry or lies inside it: `from` itself, or an alias of it.
+    /// is the entry or lies inside it: `from` itself, or an alias of it. An
+    /// alias is a leading part of `path` that itself resolves to the entry;
+    /// matching trailing names alone is not enough, since a link named like
+    /// what it points to (`app/shared -> ../lib/shared`) would make its
+    /// parent (`app`) look like an alias of `lib`.
     pub(crate) fn prefix(&self, path: &Path) -> Option<PathBuf> {
         if path.starts_with(&self.from) {
             return Some(self.from.clone());
         }
+        let resolved = self.resolved.as_ref()?;
         let rest = resolve_existing(path)?
-            .strip_prefix(self.resolved.as_ref()?)
+            .strip_prefix(resolved)
             .ok()?
             .to_path_buf();
         let components: Vec<_> = path.components().collect();
         let kept = components.len().checked_sub(rest.components().count())?;
         let (head, tail) = components.split_at(kept);
-        tail.iter()
+        let head: PathBuf = head.iter().collect();
+        (tail
+            .iter()
             .map(|part| part.as_os_str())
             .eq(rest.components().map(|part| part.as_os_str()))
-            .then(|| head.iter().collect())
+            && fs::canonicalize(&head).is_ok_and(|real| real == *resolved))
+        .then_some(head)
     }
 
     /// Whether `path` is the entry or lies inside it, under any spelling
@@ -292,5 +300,35 @@ mod tests {
         );
         assert_eq!(rebase(Path::new("/p/srcs/a.rs"), from, to), None);
         assert_eq!(rebase(Path::new("/p/a.rs"), from, to), None);
+    }
+
+    /// A link named like what it points to (`app/shared -> ../lib/shared`)
+    /// is not a spelling of its parent: only a head that resolves to the
+    /// renamed entry is an alias, and the link's own path is replaced by
+    /// where it now leads.
+    #[test]
+    fn a_same_named_link_does_not_make_its_parent_an_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir_all(base.join("lib/shared")).unwrap();
+        fs::create_dir_all(base.join("app")).unwrap();
+        fs::write(base.join("lib/shared/util.rs"), "util").unwrap();
+        fs::write(base.join("app/main.rs"), "main").unwrap();
+        std::os::unix::fs::symlink("../lib/shared", base.join("app/shared")).unwrap();
+        std::os::unix::fs::symlink("lib", base.join("alias")).unwrap();
+        let renamed = Renamed::new(&base.join("lib"));
+        let to = base.join("libs");
+        let util = base.join("app/shared/util.rs");
+        assert_eq!(renamed.prefix(&util), None);
+        assert_eq!(
+            renamed.spelling(&util, &to),
+            Some((util.clone(), to.join("shared/util.rs")))
+        );
+        assert_eq!(renamed.spelling(&base.join("app/main.rs"), &to), None);
+        // A real alias of the entry still keeps its spelling.
+        assert_eq!(
+            renamed.prefix(&base.join("alias/shared/util.rs")),
+            Some(base.join("alias"))
+        );
     }
 }

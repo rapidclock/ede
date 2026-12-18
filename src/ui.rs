@@ -653,7 +653,7 @@ impl LayoutSnapshot {
             Some(Modal::GoTo(_)) => (2, 0),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
-            Some(Modal::Details(_)) => (4, u64::from(app.details_refresh_target().is_some())),
+            Some(Modal::Details(..)) => (4, u64::from(app.details_refresh_target().is_some())),
             Some(Modal::SearchDetails(_)) => (18, 0),
             Some(Modal::TabDetails { tab, .. }) => (
                 13,
@@ -1547,7 +1547,7 @@ impl LayoutSnapshot {
                 );
             }
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
@@ -1559,23 +1559,40 @@ impl LayoutSnapshot {
                 // when the frame is too narrow for it and what follows.
                 let mut start = overlay.x + 13;
                 let refresh = app.details_refresh_target().is_some();
-                let following = if refresh { 17 } else { 0 };
+                let stream = if refresh {
+                    None
+                } else {
+                    app.details_stream()
+                        .filter(|_| matches!(app.modal, Some(Modal::TabDetails { .. })))
+                };
+                let controls: &[(Control, u16)] = match stream {
+                    Some(stream) if stream.remote.is_some() => {
+                        &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
+                    }
+                    Some(_) => &[(Control::DetailsFollow, 13)],
+                    None => &[],
+                };
+                // What follows Close Tab, packed: Retry refresh, or the live
+                // source's buttons. Close Tab is left out first when they
+                // would not all fit inside the frame.
+                let following: u16 = if refresh {
+                    17
+                } else {
+                    controls
+                        .iter()
+                        .map(|&(control, _)| stream_label(app, control).width() as u16 + 3)
+                        .sum::<u16>()
+                        .saturating_sub(1)
+                };
                 if app.details_close_tab_target().is_some()
-                    && start + 11 + 2 + following < overlay.right()
+                    && start + 13 + following < overlay.right()
                 {
                     result.add(Control::DetailsCloseTab, Rect::new(start, y, 11, 1));
                     start += 13;
                 }
                 if refresh {
                     result.add(Control::RetryRefresh, Rect::new(start, y, 17, 1));
-                } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
-                    && let Some(stream) = app.details_stream()
-                {
-                    let controls: &[(Control, u16)] = if stream.remote.is_some() {
-                        &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
-                    } else {
-                        &[(Control::DetailsFollow, 13)]
-                    };
+                } else if !controls.is_empty() {
                     // Fixed slots keep buttons still while labels change;
                     // a narrow dialog packs them instead, and a button that
                     // still does not fit inside the frame is left out.
@@ -2783,7 +2800,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
-            Some(Modal::Details(_)) => " Details ",
+            Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
             Some(Modal::About { .. }) => " About ",
@@ -2931,7 +2948,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::About { .. }) => app.about(),
             Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
             Some(
-                Modal::Details(text)
+                Modal::Details(text, _)
                 | Modal::SaveError(text)
                 | Modal::SaveConflict(_, text)
                 | Modal::ScratchConflict(_, text)
@@ -3062,7 +3079,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         || matches!(
                             app.modal,
                             Some(
-                                Modal::Details(_)
+                                Modal::Details(..)
                                     | Modal::SearchDetails(_)
                                     | Modal::TabDetails { .. }
                                     | Modal::About { .. }
@@ -3660,7 +3677,7 @@ fn button_label(app: &AppState, target: &Target) -> String {
 /// The details dialogs' close button: **Dismiss** on an alert (an open or
 /// close error), which leaves any tab it is about open, else **Close**.
 fn details_close_label(app: &AppState) -> &'static str {
-    if matches!(app.modal, Some(Modal::Details(_))) {
+    if matches!(app.modal, Some(Modal::Details(..))) {
         "Dismiss"
     } else {
         Control::DetailsClose.label()
@@ -6080,7 +6097,7 @@ mod tests {
         let mut app = AppState::new();
         for (modal, label) in [
             (
-                Modal::Details("x: Cannot open binary file".into()),
+                Modal::Details("x: Cannot open binary file".into(), None),
                 "Dismiss",
             ),
             (
@@ -6120,6 +6137,40 @@ mod tests {
         draw(app, Rect::new(0, 0, width, 24))
             .0
             .contains(Control::DetailsRefresh)
+    }
+
+    /// Close Tab never crowds a live tab's Poll and Refresh out of Tab
+    /// Details: it is left out first when they would not all fit, and shown
+    /// when there is room.
+    #[test]
+    fn close_tab_never_crowds_out_live_source_buttons() {
+        use crate::editor::polling::PollStatus;
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        let mut parked = TabSummary::sample(TabId(2), "data.json");
+        parked.attention = true;
+        parked.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 90,
+            ..Default::default()
+        }));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+            resolved: None,
+        });
+        for width in [40u16, 50, 60, 80] {
+            let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+            let poll = layout.contains(Control::DetailsPoll);
+            let refresh = layout.contains(Control::DetailsRefresh);
+            if layout.contains(Control::DetailsCloseTab) {
+                assert!(poll && refresh, "{width}: Close Tab crowded them out");
+            }
+            if width == 80 {
+                assert!(layout.contains(Control::DetailsCloseTab), "room at 80");
+            }
+        }
     }
 
     /// Tab Details shows a remote tab's polling state and offers Poll and

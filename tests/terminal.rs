@@ -3008,9 +3008,22 @@ fn folder_panel_menu_rename_edits_and_commits() {
     // Select the file with a click, then Ren: Enter renames it, and a
     // second Enter (now in the tree) is what opens it.
     process.click_label("a_b.txt", 1);
-    // Let the selection's redraw land: a press made on the layout before
-    // it is (rightly) ignored as stale.
-    thread::sleep(Duration::from_millis(200));
+    // Wait for the selection's redraw: a press made on the layout before it
+    // is (rightly) ignored as stale.
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let (row, column) = process.label_position("a_b.txt");
+        let screen = process.parser.screen();
+        if screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .is_some_and(|cell| cell.inverse())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the row was not selected");
+        thread::sleep(Duration::from_millis(5));
+    }
     process.click_label("[Ren]", 1);
     process.send(b"\x7fc");
     process.expect("- c.txt");
@@ -3156,10 +3169,11 @@ fn folder_root_loss_preserves_a_dirty_tab() {
         b"fn main() {}\n"
     );
 
-    // Escape leaves the panel if Retry focused it (and is harmless in the
-    // document); the pause lets it resolve as a lone Escape.
-    process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(150));
+    // Focus the document by clicking where the caret already is (after
+    // "ab"): a lone Escape would need a pause that a slow runner can lose.
+    let (row, column) = process.label_position("abfn main");
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 2, column + 2).as_bytes());
+    process.expect_status("Ln 1, Col 3");
     // Undo, Redo and Save act on the edit only.
     process.send(b"\x1a");
     process.expect_absent("abfn");

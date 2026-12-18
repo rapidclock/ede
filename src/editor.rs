@@ -452,6 +452,9 @@ pub(crate) enum Event {
     RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
+    /// A tab that stays open, marked `!`, failed to load: the message and
+    /// the tab, so the alert can offer to close it.
+    TabOpenFailed(TabId, String),
     Uncertain(u64, After, JobId),
     FieldPaste(u64, Result<String, String>),
     QuitReady(u64),

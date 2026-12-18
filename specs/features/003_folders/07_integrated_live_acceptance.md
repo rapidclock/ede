@@ -204,8 +204,10 @@ echo "# then: ede $P"
     cells after the text are underlined, so `_` stays visible.
   - *Right-click opens on the press*, as native menus do, so a terminal that
     reports the release late or after motion still opens the menu. When the
-    press ends a name edit by sending it, the menu waits for a release on
-    the same target.
+    press ends a name edit by sending it, it only sends it (dev.24): no
+    menu opens then or on the release, and a second right-click opens it
+    once the answer lands. (Waiting for the release never worked: the
+    answer changes the layout generation the release had to match.)
   - *Alerts say Dismiss (dev.21).* An error alert (`Modal::Details`, such as
     an open failure) labels its button **Dismiss**: it closes the alert and
     leaves the failed `!` tab, so Retry refresh can still reach it. About,
@@ -216,10 +218,16 @@ echo "# then: ede $P"
     marked `!` (it failed to open, or its file can no longer be read, as
     after an external delete) adds **Close Tab** after Dismiss or Close and
     before Retry refresh. It dismisses the dialog and closes that tab
-    through the normal unsaved-changes guard. An alert names the active
-    tab, as Retry refresh already assumes; Tab Details names its own tab.
-    In a frame too narrow for it and Retry refresh, Close Tab is left out
-    (the tab's × still closes it). A deleted file raises no alert by
+    through the normal unsaved-changes guard. Since dev.24 an alert carries
+    the tab it is about (`Modal::Details(text, Some(tab))`, from
+    `Event::TabOpenFailed`), so a queued alert closes its own tab, and an
+    alert about nothing in particular (recovery, session close) offers no
+    Close Tab; Retry refresh also uses the alert's tab when it names one.
+    Tab Details names its own tab; `!` there also covers failed saves,
+    which the guard keeps safe. Opened from Tabs, Close Tab closes as Tabs'
+    own Close does and returns to Tabs. Close Tab is left out first when
+    the frame is too narrow for it and what follows (Retry refresh, or a
+    live tab's Poll and Refresh); the tab's × still closes it. A deleted file raises no alert by
     itself: the tab shows `!` and the status line reports the refresh
     failure, and Tab Details offers Close Tab.
   - *Delete count wording.* A folder's confirmation says "N files and M
@@ -691,3 +699,43 @@ tab on the divider (open) or strip (collapsed).
 | (dev.23) PTY `an_open_failure_alert_is_dismissed` extended: `[Close Tab]` shown; on a second binary file it closes that tab and keeps `! blob.bin` | Passes |
 
 Pending: a hand check on iTerm2 and Terminal.app.
+
+### Full-PR review (dev.24) — 2026-12-18
+
+Four independent reviewers (REVIEW.md) covered the whole PR diff against
+`origin/feat/folders` at 36a665b: panel UI and app layer; create, rename
+and save; delete and the recovery catalog; search and terminal input.
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| A link named like its target (`app/shared -> ../lib/shared`, `mirror/a.txt -> ../foo/a.txt`) made its parent count as a spelling of the renamed entry: renaming `lib`/`foo` moved unrelated rows (including dirty ones) and re-rooted folder sessions. Found by two reviewers | High | `Renamed::prefix` accepts a head only if it resolves to the renamed entry; otherwise the link's own path is replaced by where it now leads | `a_same_named_link_does_not_make_its_parent_an_alias`, `a_same_named_link_does_not_retarget_its_folder`, `a_same_named_link_does_not_move_its_folder_session`: all failed before, pass |
+| Close Tab on an alert closed the active `!` tab, not the one the alert named (queued open failures), and appeared on unrelated alerts | Medium | Alerts carry their tab (`Event::TabOpenFailed`, `Modal::Details(_, Option<TabId>)`) | `close_tab_on_a_queued_alert_closes_the_tab_it_names`; `dialogs_about_a_failed_tab_offer_close_tab` extended (unrelated alert offers none); both fail with the old active-tab target |
+| Close Tab from Tabs → Details did not return to Tabs after a cancelled prompt | Low | One-tab Tabs close batch (`close_tab_from_tabs`) | `close_tab_from_tab_details_returns_to_tabs`: fails with plain `close_tab` |
+| Close Tab crowded a live tab's Poll and Refresh out of Tab Details | Low | Fit check counts what follows Close Tab | `close_tab_never_crowds_out_live_source_buttons`: fails with the old check |
+| A right-press that sent a pending name never opened the menu on release, contrary to the dev.20 text | Low | Behavior made explicit: the press only sends; a second right-click opens the menu | `a_right_press_that_sends_a_name_opens_no_menu` |
+| Delete opened the confirmed folder by name without checking the opened descriptor, so a folder renamed into its place between the check and the open could be emptied (pre-existing, narrow) | Low | `fstat` of the opened folder must match the confirmed identity | `emptying_refuses_a_folder_swapped_in_after_the_check`: failed before, passes |
+| A remote copy's pending load report outlived a failed load | Low | Cleared in `shared_open_failed` | `a_failed_load_drops_the_pending_load_report`: failed before, passes |
+| New File's take-back of its empty file when no tab can be admitted was untested | Test gap | — | `new_file_without_a_tab_takes_back_its_empty_file` (path reserved by a waiting Save As); removing the cleanup fails it |
+| An overlong unterminated terminal string being skipped swallowed a bracketed paste that followed it | Low | An Escape that does not start ST ends the skip and is decoded normally | `a_skipped_overlong_string_does_not_swallow_a_paste`: failed before, passes |
+| PTY timing: `folder_panel_menu_rename_edits_and_commits` slept 200 ms before clicking [Ren] (fails at 0 ms); `folder_root_loss_preserves_a_dirty_tab` relied on a 150 ms pause between Escape and Ctrl+Z | Flake risk | Wait for the selected row's redraw; focus the document by clicking at the caret instead of Escape | Both pass 3 of 3 |
+
+Deferred test gaps (code correct, no failure hook without test-only
+production seams): the dev/ino condition of that take-back (needs a file
+swapped between create and cleanup), and releasing the in-place save
+advertisement when `submit` fails after admission (needs a refused
+submit). Reviewers' mutation checks on every other changed data guard
+killed the mutant.
+
+Remaining limitations and open questions from the review:
+
+- A terminal string reply split by a pause of 40 ms or more (for example
+  over a jittery SSH link) is still replayed as typed keys, as the
+  terminal-string decision says. Before this PR every reply was typed.
+- Open question, older than this PR: a Replace All count stopped at the
+  100,000-file limit is reported complete, so its confirmation omits the
+  limit notice although files past the limit are neither counted nor
+  replaced. Needs a decision before changing.
+- `click_label_until` repeats its click after 500 ms; on a heavily loaded
+  runner a late redraw could make the repeat land on the new screen. It
+  passed six runs under a CPU hog on every core.
+

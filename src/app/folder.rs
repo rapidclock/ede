@@ -260,8 +260,6 @@ pub(crate) struct Panel {
     /// Shift+F10 arrived while `sent` was outstanding: open the menu for the
     /// selection once the answer lands, instead of dropping the key.
     menu_after_entry: bool,
-    /// A right-button press on the tree: its target and layout generation.
-    right_press: Option<(Control, u64)>,
     /// The survey behind an open Delete confirmation.
     counter: Option<delete::Counter>,
     /// A running deletion: its request id, root-relative path and name.
@@ -327,7 +325,6 @@ impl Panel {
             requests: 0,
             sent: None,
             menu_after_entry: false,
-            right_press: None,
             counter: None,
             deleting: None,
             seen: HashMap::new(),
@@ -2176,36 +2173,26 @@ impl AppState {
         );
         // Right-click: the press opens the context menu at the pointer, as
         // native menus do, so a terminal that reports the release late (after
-        // pointer motion) or not at all still gets it. If the press ends a
-        // name edit by sending it, the menu waits for the release on the same
-        // target instead. Elsewhere in the panel the right button does
-        // nothing; outside the panel the ordinary handlers ignore it.
+        // pointer motion) or not at all still gets it. A press that ends a
+        // name edit by sending it only does that: the menu would wait for the
+        // answer, so a second right-click opens it. The release does nothing.
+        // Elsewhere in the panel the right button does nothing; outside the
+        // panel the ordinary handlers ignore it.
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                let panel = self.folder.as_mut()?;
-                panel.right_press = None;
                 if !tree_hit || guarded {
                     return None;
                 }
                 let intent = self.folder_commit_or_cancel();
                 self.dirty = true;
                 if intent.is_some() {
-                    let panel = self.folder.as_mut()?;
-                    panel.right_press = hit.map(|control| (control, layout.generation));
                     return Some(intent);
                 }
                 self.folder_menu_at(hit, (mouse.column, mouse.row));
                 return Some(None);
             }
             MouseEventKind::Up(MouseButton::Right) => {
-                let panel = self.folder.as_mut()?;
-                let press = panel.right_press.take();
-                if !tree_hit || guarded || press != hit.map(|control| (control, layout.generation))
-                {
-                    return None;
-                }
-                self.folder_menu_at(hit, (mouse.column, mouse.row));
-                return Some(None);
+                return tree_hit.then_some(None);
             }
             MouseEventKind::Down(MouseButton::Left) if hit == Some(Control::FolderName) => {
                 let start = self
@@ -3908,6 +3895,50 @@ mod tests {
         type_text(&mut app, &layout, "c");
         let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(answer(&mut app, intent), Ok(root.path().join("c.txt")));
+    }
+
+    /// A right-press that sends a pending name only sends it: no menu opens
+    /// then or on the release, and once the answer lands a second
+    /// right-click opens the menu.
+    #[test]
+    fn a_right_press_that_sends_a_name_opens_no_menu() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("b.txt"))
+            .unwrap();
+        app.folder.as_mut().unwrap().select(index);
+        app.focus = Some(Control::FolderTree);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "c");
+        let (layout, _) = frame(&mut app, 80, 24);
+        let y = row_y(&layout, 0);
+        let intent = mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Down(MouseButton::Right),
+            6,
+            y,
+        );
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Right),
+            6,
+            y,
+        );
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert!(answer(&mut app, intent).is_ok());
+        let (layout, _) = frame(&mut app, 80, 24);
+        right_click(&mut app, &layout, 6, row_y(&layout, 0));
+        assert!(matches!(app.modal, Some(Modal::FolderMenu(_))));
     }
 
     /// The context menu opens on the right button's press, as native menus

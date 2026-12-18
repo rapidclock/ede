@@ -77,12 +77,13 @@ impl AppState {
         true
     }
 
-    /// The tab an alert or Tab Details offers to close: the active tab for
-    /// an alert, or the tab Tab Details describes, when that tab is marked
-    /// `!` (it failed to open, or its file can no longer be read).
+    /// The tab an alert or Tab Details offers to close, while it is open
+    /// and marked `!`: the tab an alert names (an alert that names none,
+    /// such as a recovery or session error, offers nothing), or the tab
+    /// Tab Details describes.
     pub(crate) fn details_close_tab_target(&self) -> Option<TabId> {
         let tab = match self.modal {
-            Some(Modal::Details(_)) => self.screen.tab?,
+            Some(Modal::Details(_, tab)) => tab?,
             Some(Modal::TabDetails { tab, .. }) => tab?,
             _ => return None,
         };
@@ -97,7 +98,8 @@ impl AppState {
     pub(crate) fn details_refresh_target(&self) -> Option<TabId> {
         let tab = match self.modal {
             Some(Modal::TabDetails { tab, .. }) => tab?,
-            Some(Modal::Details(_)) => self.screen.tab?,
+            // An alert's own tab, else (as before) the active tab.
+            Some(Modal::Details(_, tab)) => tab.or(self.screen.tab)?,
             _ => return None,
         };
         if self.screen.tab == Some(tab) {
@@ -703,6 +705,25 @@ impl AppState {
         Some(Intent::Editor(Action::Guard(After::Close(first))))
     }
 
+    /// Close `tab` as a one-tab Tabs batch: the Tabs pane comes back after
+    /// the close, or after a cancelled unsaved-changes prompt.
+    pub(super) fn close_tab_from_tabs(&mut self, tab: TabId) -> Option<Intent> {
+        if self.switching.is_some() || !self.screen.tabs.iter().any(|entry| entry.id == tab) {
+            return None;
+        }
+        self.modal = None;
+        self.tab_close = Some(super::TabCloseBatch {
+            remaining: Default::default(),
+            position: 1,
+            total: 1,
+            removing: None,
+        });
+        self.guard_return = Some(Modal::Tabs(Some(tab)));
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::Guard(After::Close(tab))))
+    }
+
     pub(super) fn tab_label_click(
         &mut self,
         id: TabId,
@@ -888,12 +909,21 @@ mod tests {
         app.screen.path = Some("/tmp/t1.txt".into());
         app.modal = Some(Modal::Details(
             "Open t1.txt: Cannot open binary file".into(),
+            Some(TabId(1)),
         ));
         app.focus = Some(Control::DetailsClose);
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         assert!(!layout.contains(Control::DetailsCloseTab));
 
+        // An alert not about a tab never offers it, even over a `!` tab.
         app.screen.tabs = marked([true, false]);
+        app.modal = Some(Modal::Details("Recovery: storage is full".into(), None));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+        app.modal = Some(Modal::Details(
+            "Open t1.txt: Cannot open binary file".into(),
+            Some(TabId(1)),
+        ));
         let layout = LayoutSnapshot::for_app(area, &app, 2);
         app.sync_layout(&layout);
         let xs: Vec<u16> = [
@@ -934,6 +964,73 @@ mod tests {
         });
         let layout = LayoutSnapshot::for_app(area, &app, 4);
         assert!(!layout.contains(Control::DetailsCloseTab));
+    }
+
+    /// Queued open failures each name their own tab: Close Tab on the alert
+    /// about t1 closes t1, though t2 is active.
+    #[test]
+    fn close_tab_on_a_queued_alert_closes_the_tab_it_names() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = AppState::new();
+        app.screen.tabs = (1..=2)
+            .map(|id| crate::editor::TabSummary {
+                attention: true,
+                ..crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.bin"))
+            })
+            .collect();
+        app.screen.tab = Some(TabId(2));
+        app.screen.path = Some("/tmp/t2.bin".into());
+        app.event(Event::TabOpenFailed(
+            TabId(1),
+            "t1.bin: Cannot open binary file".into(),
+        ));
+        app.event(Event::TabOpenFailed(
+            TabId(2),
+            "t2.bin: Cannot open binary file".into(),
+        ));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Details(text, Some(TabId(1)))) if text.starts_with("t1.bin")
+        ));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::DetailsCloseTab);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(1)))))
+        ));
+    }
+
+    /// Close Tab from Tabs → Details returns to Tabs if the unsaved-changes
+    /// prompt is cancelled, as Tabs' own Close does.
+    #[test]
+    fn close_tab_from_tab_details_returns_to_tabs() {
+        let (mut app, _) = tabs_app();
+        app.screen.tabs = app
+            .screen
+            .tabs
+            .iter()
+            .map(|tab| crate::editor::TabSummary {
+                attention: tab.id == TabId(2),
+                modified: tab.id == TabId(2),
+                ..tab.clone()
+            })
+            .collect();
+        app.open_tab_details(Some(TabId(2)), true);
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::DetailsCloseTab);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(50, After::Close(TabId(2)));
+        app.event(Event::Guard(50, After::Close(TabId(2)), true));
+        let layout = LayoutSnapshot::for_app(area, &app, 3);
+        app.sync_layout(&layout);
+        app.command(Command::Cancel, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(_))), "{:?}", app.modal);
     }
 
     /// Three clean tabs with the first one highlighted in Tabs.
@@ -1156,7 +1253,7 @@ mod tests {
         app.sync_layout(&layout);
         assert_eq!(app.help_scroll, 1);
 
-        app.modal = Some(Modal::Details("next".into()));
+        app.modal = Some(Modal::Details("next".into(), None));
         let layout = LayoutSnapshot::for_app(layout.area, &app, 4);
         app.sync_layout(&layout);
         assert_eq!(app.help_scroll, 0);
@@ -1224,7 +1321,7 @@ mod tests {
         assert!(app.modal.is_none());
         // A later, unrelated error does not reopen Tabs.
         app.event(Event::OpenFailed("missing.txt was removed".into()));
-        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        assert!(matches!(app.modal, Some(Modal::Details(..))));
         app.command(Command::Cancel, &layout);
         assert!(app.modal.is_none(), "{:?}", app.modal);
     }
@@ -1242,7 +1339,7 @@ mod tests {
         app.event(Event::Failure(
             "Busy: input rejected; retry when ready".into(),
         ));
-        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        assert!(matches!(app.modal, Some(Modal::Details(..))));
         app.command(Command::Cancel, &layout);
         assert_back_in_tabs(&app, TabId(2), &[TabId(1), TabId(2)]);
 

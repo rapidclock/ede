@@ -248,16 +248,31 @@ impl Remover<'_> {
         }
     }
 
-    /// Empty the folder `name` in `parent` depth-first. `shown` is its
-    /// path for messages.
-    fn empty(&mut self, parent: impl AsFd, name: &CString, shown: &Path) -> Result<(), Stopped> {
+    /// Empty the folder `name` in `parent` depth-first, never following a
+    /// link. `shown` is its path for messages. With `confirmed`, the opened
+    /// folder must still be that entry.
+    fn empty(
+        &mut self,
+        parent: impl AsFd,
+        name: &CString,
+        shown: &Path,
+        confirmed: Option<Identity>,
+    ) -> Result<(), Stopped> {
         let mut dir =
             open_folder(parent, name).map_err(|error| self.failed(shown.into(), error))?;
+        // The confirmed folder's identity was checked by name before this
+        // open; check the opened folder too, so a folder renamed into its
+        // place in between is never emptied.
+        if let Some(confirmed) = confirmed
+            && nix::sys::stat::fstat(&dir).map(|stat| Identity::of(&stat)) != Ok(confirmed)
+        {
+            return Err(Stopped::Changed);
+        }
         let entries = children(&mut dir).map_err(|error| self.failed(shown.into(), error))?;
         for (child, folder) in entries {
             let path = shown.join(OsStr::from_bytes(child.as_bytes()));
             if folder {
-                self.empty(&dir, &child, &path)?;
+                self.empty(&dir, &child, &path, None)?;
             }
             let flag = if folder {
                 UnlinkatFlags::RemoveDir
@@ -298,7 +313,7 @@ pub(crate) fn delete(
         return Err(Stopped::Changed);
     }
     if current.folder {
-        remover.empty(&parent, &name, &shown)?;
+        remover.empty(&parent, &name, &shown, Some(confirmed))?;
     }
     let flag = if current.folder {
         UnlinkatFlags::RemoveDir
@@ -695,6 +710,34 @@ mod tests {
         },
     };
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// The folder opened for emptying must be the confirmed one: if another
+    /// folder took its name after the identity check, nothing inside it is
+    /// removed.
+    #[test]
+    fn emptying_refuses_a_folder_swapped_in_after_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let other = root.path().join("other");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep.txt"), "keep").unwrap();
+        let confirmed = Identity::of(&nix::sys::stat::stat(&target).unwrap());
+        // `other` takes `target`'s place between the check and the open.
+        fs::remove_dir(&target).unwrap();
+        fs::rename(&other, &target).unwrap();
+        let (parent, name) = parent_of(&target).unwrap();
+        let mut progress = |_| {};
+        let mut remover = Remover {
+            deleted: 0,
+            progress: &mut progress,
+        };
+        assert!(matches!(
+            remover.empty(&parent, &name, Path::new("target"), Some(confirmed)),
+            Err(Stopped::Changed)
+        ));
+        assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+    }
 
     fn options(root: &Path) -> Options {
         Options {

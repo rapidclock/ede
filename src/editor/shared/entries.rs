@@ -1660,4 +1660,112 @@ pub(in crate::editor::shared) mod tests {
             .collect();
         assert_eq!(names, vec![OsString::from("README")]);
     }
+
+    /// When New File creates the file but cannot give it a tab (here the
+    /// path is reserved by a waiting Save As), it takes back the empty file
+    /// it made and reports why.
+    #[test]
+    fn new_file_without_a_tab_takes_back_its_empty_file() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let file = root.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        let target = root.path().join("new.txt");
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        let lock = crate::recovery::open_file_save_lock(&options.root).unwrap();
+        let guard = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+        local.queue_save(tab, Some(target.clone())).unwrap();
+        assert!(local.reserved(&target), "the Save As waits for the lock");
+        let result = local.create_entry(root.path(), OsStr::new("new.txt"), false);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Cannot open new.txt")),
+            "{result:?}"
+        );
+        assert!(!target.exists(), "the empty file was taken back");
+        drop(guard);
+    }
+
+    /// A file link named like its target (`mirror/a.txt -> ../foo/a.txt`)
+    /// does not make its folder a spelling of `foo`: renaming `foo` moves
+    /// only the link's tab, to `bar/a.txt`; a dirty `mirror/other.txt`
+    /// keeps its row, and survives a relaunch there.
+    #[test]
+    fn a_same_named_link_does_not_retarget_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("foo")).unwrap();
+        fs::create_dir_all(project.join("mirror")).unwrap();
+        fs::write(project.join("foo/a.txt"), "a").unwrap();
+        fs::write(project.join("mirror/other.txt"), "other").unwrap();
+        symlink("../foo/a.txt", project.join("mirror/a.txt")).unwrap();
+        let other = project.join("mirror/other.txt");
+        let mut local = window(&options);
+        local
+            .open_and_switch(&project.join("mirror/a.txt"))
+            .unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.open_and_switch(&other).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edit ".into())).unwrap();
+        assert_eq!(
+            local.rename_entry(&project.join("foo"), OsStr::new("bar")),
+            Ok(project.join("bar"))
+        );
+        let fresh = window(&options);
+        let rows: Vec<PathBuf> = fresh
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.shared.as_ref()?.row.kind {
+                TabKind::Named { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rows.contains(&other),
+            "the unrenamed file's row moved: {rows:?}"
+        );
+        assert!(
+            rows.contains(&project.join("bar/a.txt")),
+            "the link's tab follows its target: {rows:?}"
+        );
+    }
+
+    /// A folder session at `mirror` stays there when `foo` is renamed, even
+    /// though a tab in it opens `mirror/a.txt -> ../foo/a.txt`.
+    #[test]
+    fn a_same_named_link_does_not_move_its_folder_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("foo")).unwrap();
+        fs::create_dir_all(project.join("mirror")).unwrap();
+        fs::write(project.join("foo/a.txt"), "a").unwrap();
+        symlink("../foo/a.txt", project.join("mirror/a.txt")).unwrap();
+        let mut local = window(&options);
+        local
+            .action(Action::OpenFolder(project.join("mirror")))
+            .unwrap();
+        let mirror = local.session_row().unwrap();
+        local
+            .open_and_switch(&project.join("mirror/a.txt"))
+            .unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::OpenFolder(project.clone())).unwrap();
+        assert_eq!(
+            local.rename_entry(&project.join("foo"), OsStr::new("bar")),
+            Ok(project.join("bar"))
+        );
+        local.action(Action::SelectSession(mirror.id)).unwrap();
+        let after = local.session_row().unwrap();
+        assert_eq!(
+            after.folder.as_deref(),
+            Some(project.join("mirror").as_path())
+        );
+    }
 }

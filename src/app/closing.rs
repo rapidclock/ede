@@ -386,7 +386,7 @@ impl AppState {
                 self.abort_guard();
                 self.close_plan = None;
                 self.close_progress = None;
-                self.modal = Some(Modal::Details(error));
+                self.modal = Some(Modal::Details(error, None));
                 self.focus = Some(Control::DetailsClose);
                 self.help_scroll = 0;
             }

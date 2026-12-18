@@ -997,11 +997,7 @@ impl Coordinator {
     }
 
     pub(super) fn open_error(&self, path: &Path, error: &Error) {
-        self.event(Event::OpenFailed(format!(
-            "Open {}: {error} — {}",
-            path_label(path),
-            crate::text::safe(&path.to_string_lossy()),
-        )));
+        self.event(Event::OpenFailed(open_error_message(path, error)));
     }
 
     /// Recognize completion even if the originating tab was closed in the meantime.
@@ -2032,6 +2028,15 @@ impl TabState {
         // A tab whose document is in hand is no longer a failed open.
         self.open_failed = false;
     }
+}
+
+/// The alert text for a file that could not be opened.
+pub(super) fn open_error_message(path: &Path, error: &Error) -> String {
+    format!(
+        "Open {}: {error} — {}",
+        path_label(path),
+        crate::text::safe(&path.to_string_lossy()),
+    )
 }
 
 #[cfg(test)]

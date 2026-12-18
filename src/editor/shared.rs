@@ -832,6 +832,8 @@ impl Coordinator {
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
         let path = if let Some(state) = self.state_mut(id) {
             state.screen.loading = false;
+            // A report left for this load (a remote copy's) no longer applies.
+            state.loaded_message = None;
             // Only a tab that never loaded failed to open; a failed refresh
             // keeps the document it has.
             state.open_failed = state.info.is_none();
@@ -844,7 +846,11 @@ impl Coordinator {
         };
         if !matches!(error, Error::Cancelled) {
             if let Some(path) = path {
-                self.open_error(&path, error);
+                // The tab stays, marked `!`: name it so the alert can close it.
+                self.event(Event::TabOpenFailed(
+                    id,
+                    super::session::open_error_message(&path, error),
+                ));
             } else {
                 self.event(Event::OpenFailed(format!(
                     "Could not open shared tab: {error}"
@@ -1570,6 +1576,26 @@ pub(in crate::editor) mod tests {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A failed load drops the report a remote copy left for its load, so a
+    /// later successful load shows its own status instead of the old report.
+    #[test]
+    fn a_failed_load_drops_the_pending_load_report() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        local.state_mut(tab).unwrap().loaded_message = Some("Saved local copy as a.txt".into());
+        local.shared_open_failed(tab, &Error::Binary);
+        assert_eq!(local.state_mut(tab).unwrap().loaded_message, None);
     }
 
     /// A peer's Save As retargets this window's tab, and the path that Close

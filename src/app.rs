@@ -179,7 +179,9 @@ pub(crate) enum Modal {
         text: String,
         settings_focus: Control,
     },
-    Details(String),
+    /// An alert: its text, and the tab it is about when it names one (an
+    /// open failure that left a `!` tab), which **Close Tab** closes.
+    Details(String, Option<TabId>),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
     SaveConflict(NamedConflict, String),
@@ -347,7 +349,7 @@ pub(crate) struct AppState {
     paste: Option<(Cancellation, PasteTarget)>,
     launch_directory: PathBuf,
     picker_generation: u64,
-    open_errors: VecDeque<String>,
+    open_errors: VecDeque<(String, Option<TabId>)>,
     pub save_error_tab: Option<TabId>,
     persistence_retry: After,
     path_tab: Option<TabId>,
@@ -1107,7 +1109,7 @@ impl AppState {
                 self.guard_request = None;
                 self.save_dialog = None;
                 self.help = false;
-                self.modal = Some(Modal::Details(message));
+                self.modal = Some(Modal::Details(message, None));
                 self.help_scroll = 0;
                 self.capture = None;
                 self.dirty = true;
@@ -1117,7 +1119,13 @@ impl AppState {
             }
             Event::OpenFailed(message) => {
                 if self.open_errors.len() < crate::TAB_LIMIT {
-                    self.open_errors.push_back(message);
+                    self.open_errors.push_back((message, None));
+                }
+                self.show_open_error();
+            }
+            Event::TabOpenFailed(tab, message) => {
+                if self.open_errors.len() < crate::TAB_LIMIT {
+                    self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
             }
@@ -1536,7 +1544,7 @@ impl AppState {
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
                     if self.open_errors.len() < crate::TAB_LIMIT {
-                        self.open_errors.push_back(message);
+                        self.open_errors.push_back((message, None));
                     }
                 }
             }
@@ -1639,10 +1647,10 @@ impl AppState {
         if self.modal.is_none()
             && self.guard_request.is_none()
             && !self.help
-            && let Some(error) = self.open_errors.pop_front()
+            && let Some((error, tab)) = self.open_errors.pop_front()
         {
             self.opener = self.focus;
-            self.modal = Some(Modal::Details(error));
+            self.modal = Some(Modal::Details(error, tab));
             self.focus = Some(Control::DetailsClose);
             self.help_scroll = 0;
             self.capture = None;
@@ -2150,7 +2158,7 @@ impl AppState {
         ) || command == Command::RetryRefresh
             && matches!(
                 self.modal,
-                Some(Modal::Details(_) | Modal::TabDetails { .. })
+                Some(Modal::Details(..) | Modal::TabDetails { .. })
             )
         {
             let target = match (&self.modal, command) {
@@ -2162,7 +2170,7 @@ impl AppState {
                     Control::RecoveryErrorRetry
                 }
                 (
-                    Some(Modal::Details(_) | Modal::TabDetails { .. }),
+                    Some(Modal::Details(..) | Modal::TabDetails { .. }),
                     Command::DialogRetry | Command::RetryRefresh,
                 ) => Control::RetryRefresh,
                 (Some(Modal::ReplaceAll(_)), Command::ConfirmReplaceAll) => Control::Search(15),
@@ -2229,7 +2237,7 @@ impl AppState {
             );
             let error = matches!(
                 self.modal,
-                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(_))
+                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(..))
             );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
@@ -2547,7 +2555,7 @@ impl AppState {
         if matches!(
             self.modal,
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                     | Modal::SearchDetails(_)
                     | Modal::TabDetails { .. }
                     | Modal::About { .. }
@@ -2564,7 +2572,7 @@ impl AppState {
             }
             let details_tab = match self.modal {
                 Some(Modal::TabDetails { tab, .. }) => tab,
-                Some(Modal::Details(_)) => self.screen.tab,
+                Some(Modal::Details(..)) => self.screen.tab,
                 _ => None,
             };
             let activate = matches!(command, Command::Activate | Command::Newline);
@@ -2624,10 +2632,15 @@ impl AppState {
                 && layout.contains(Control::DetailsCloseTab)
             {
                 let tab = self.details_close_tab_target()?;
-                return match self.command(Command::Cancel, layout) {
-                    Some(intent) => Some(intent),
-                    None => self.close_tab(tab),
-                };
+                if let Some(intent) = self.command(Command::Cancel, layout) {
+                    return Some(intent);
+                }
+                if matches!(self.modal, Some(Modal::Tabs(_))) {
+                    // Opened from Tabs: close as Tabs' own Close does, so a
+                    // cancelled prompt or the finished close returns there.
+                    return self.close_tab_from_tabs(tab);
+                }
+                return self.close_tab(tab);
             }
             return None;
         }
@@ -3144,7 +3157,7 @@ impl AppState {
                 || matches!(
                     self.modal,
                     Some(
-                        Modal::Details(_)
+                        Modal::Details(..)
                             | Modal::TabDetails { .. }
                             | Modal::About { .. }
                             | Modal::SettingsDiagnostic { .. }
@@ -3483,7 +3496,7 @@ impl AppState {
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
                 | Modal::OpenUrl(_)
-                | Modal::Details(_)
+                | Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
@@ -4113,14 +4126,14 @@ mod tests {
         app.settings.starting = false;
         app.poll_settings(None);
         assert!(app.startup_urls.is_empty());
-        let Some(Modal::Details(first)) = &app.modal else {
+        let Some(Modal::Details(first, _)) = &app.modal else {
             panic!("expected an open error");
         };
         assert!(first.contains(crate::remote::Policy::DISABLED), "{first}");
         assert!(
             app.open_errors
                 .front()
-                .is_some_and(|error| error.contains("unsupported scheme")),
+                .is_some_and(|(error, _)| error.contains("unsupported scheme")),
             "{:?}",
             app.open_errors
         );
@@ -4381,7 +4394,7 @@ mod tests {
         screen.message = "Ready".into();
         app.update(screen, false);
         assert!(
-            matches!(&app.modal, Some(Modal::Details(message)) if message.contains("paste rejected"))
+            matches!(&app.modal, Some(Modal::Details(message, _)) if message.contains("paste rejected"))
         );
     }
     /// Cancel revokes asynchronous close/path replies, and a waiting Discard keeps editing modal.

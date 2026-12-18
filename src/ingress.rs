@@ -284,6 +284,14 @@ impl Parser {
         if let Some(escaped) = self.skipping {
             match (escaped, byte) {
                 (_, 0x07) | (true, b'\\') => self.skipping = None,
+                (true, _) => {
+                    // An Escape that does not start ST ends the skipped
+                    // string and starts the next sequence (a paste, a key).
+                    self.skipping = None;
+                    let mut events = self.push(0x1b);
+                    events.extend(self.push(byte));
+                    return Some(events);
+                }
                 (_, 0x1b) => self.skipping = Some(true),
                 (_, byte) if byte < 0x20 => {
                     self.skipping = None;
@@ -843,6 +851,21 @@ mod tests {
     /// DCS, APC) are consumed whole: their text is not typed and a BEL
     /// terminator is not Ctrl+G. A lone `ESC ]` that nothing follows is
     /// still Alt+], and a control key interrupts an unterminated reply.
+    /// An overlong, unterminated string being skipped ends at an Escape
+    /// that does not start ST: a paste right behind it still arrives.
+    #[test]
+    fn a_skipped_overlong_string_does_not_swallow_a_paste() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b]52;c;".to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', 2 * STRING_LIMIT));
+        bytes.extend(b"\x1b[200~hello\x1b[201~");
+        let events: Vec<Input> = bytes.iter().flat_map(|byte| parser.push(*byte)).collect();
+        assert!(
+            matches!(events.as_slice(), [Input::PasteStarted(_), Input::Paste(_)]),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn terminal_string_replies_are_not_typed() {
         let mut parser = Parser::default();
