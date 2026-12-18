@@ -289,6 +289,11 @@ pub(crate) struct Panel {
     notice: Option<String>,
     /// The selected entry whose link problem was last reported.
     announced: Option<PathBuf>,
+    /// Folders an entry was created or renamed in here, with the number of
+    /// the last listing request sent before that (see [`Lister::sent`]).
+    /// An answer numbered at or below it may have been read before the
+    /// change and is ignored; see [`Panel::relist_changed`].
+    stale: HashMap<PathBuf, u64>,
 }
 
 /// The rows before listings were applied, to keep the selection and the
@@ -340,6 +345,7 @@ impl Panel {
             root_listing: false,
             notice: None,
             announced: None,
+            stale: HashMap::new(),
         };
         panel.request_wanted();
         Some(panel)
@@ -393,9 +399,17 @@ impl Panel {
             };
             match reply {
                 Reply::Checked => self.checking = false,
-                Reply::Listed(folder, result) => {
+                Reply::Listed(request, folder, result) => {
                     if folder.as_os_str().is_empty() {
                         self.root_listing = false;
+                    }
+                    // Asked for before an entry was created or renamed in
+                    // this folder: the listing asked for since replaces it.
+                    if let Some(before) = self.stale.get(&folder) {
+                        if request <= *before {
+                            continue;
+                        }
+                        self.stale.remove(&folder);
                     }
                     // A restored or shown folder that vanished leaves the
                     // saved state.
@@ -747,6 +761,21 @@ impl Panel {
         } else {
             self.request_wanted();
         }
+    }
+
+    /// List `folder` (root-relative) again after an entry in it was created
+    /// or renamed here, and ignore the answer to anything asked for before
+    /// now. Such a listing (from a check or Refresh already on its way) may
+    /// have been read before the change: applied afterwards, it would show
+    /// the old name, drop the renamed folder's expanded state with
+    /// everything inside it, and save that.
+    ///
+    /// Nothing is ignored unless a new listing is on its way to replace it.
+    fn relist_changed(&mut self, folder: &Path) {
+        if self.tree.listed(folder) {
+            self.stale.insert(folder.to_path_buf(), self.lister.sent());
+        }
+        self.relist(folder);
     }
 
     /// Select the row for `path` as soon as it is shown.
@@ -1639,7 +1668,7 @@ impl AppState {
         match sent {
             Sent::New { directory, .. } => {
                 panel.tree.reveal(&relative);
-                panel.relist(&parent);
+                panel.relist_changed(&parent);
                 if directory {
                     panel.set_expanded(&relative, true);
                 }
@@ -1658,7 +1687,7 @@ impl AppState {
                 panel.tree.renamed(&from, &relative);
                 panel.tree.reveal(&relative);
                 panel.touch();
-                panel.relist(&parent);
+                panel.relist_changed(&parent);
                 // A folder still being listed under its old name is asked
                 // for again under the new one.
                 panel.request_wanted();
@@ -5244,6 +5273,59 @@ mod tests {
                 "README.md"
             ]
         );
+    }
+
+    /// A listing of the parent read before a rename, and applied after its
+    /// answer, still shows the old name. It must not make the renamed
+    /// folder look vanished: that would collapse it with everything inside
+    /// and save the loss. The listing the rename asks for replaces it.
+    #[test]
+    fn a_listing_read_before_a_rename_does_not_collapse_the_folder() {
+        let root = fixture();
+        let saved = FolderPanel {
+            expanded: vec!["src".into(), "src/lib".into()],
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let (layout, _) = frame(&mut app, 80, 24);
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        // The worker lists everything before the rename; the answers wait.
+        app.input(Input::Command(Command::RefreshFolderPanel), &layout);
+        answered(&app);
+        select_entry(&mut app, "src");
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "code");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a rename request: {intent:?}");
+        };
+        fs::rename(root.path().join("src"), root.path().join("code")).unwrap();
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Ok(root.path().join("code")),
+        ));
+        let tree = [
+            "code",
+            "  lib",
+            "    mod.rs",
+            "  main.rs",
+            "docs",
+            ".env",
+            "b.txt",
+            "README.md",
+        ];
+        let expanded = ["code", "code/lib"].map(PathBuf::from);
+        // The stale answers arrive first, then the listing the rename
+        // asked for.
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(labels(&app), tree, "after the stale listing");
+        assert_eq!(app.folder.as_ref().unwrap().state().expanded, expanded);
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(labels(&app), tree);
+        assert_eq!(app.folder.as_ref().unwrap().state().expanded, expanded);
     }
 
     /// L5: the input thread never waits for the file system and does a

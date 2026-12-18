@@ -1104,31 +1104,40 @@ pub(crate) struct Check {
 /// What the [`Lister`]'s worker sends back.
 #[derive(Clone, Debug)]
 pub(crate) enum Reply {
-    /// A finished listing: the folder (root-relative) and its contents or
+    /// A finished listing: the number of the request it answers (see
+    /// [`Lister::sent`]), the folder (root-relative) and its contents or
     /// error.
-    Listed(PathBuf, Result<Contents, String>),
+    Listed(u64, PathBuf, Result<Contents, String>),
     /// A [`Request::Check`] is complete; its listings came before this.
     Checked,
 }
 
 /// Lists folders of one root on a worker thread, in request order.
 ///
+/// Requests are numbered from 1 in the order they are sent, and every
+/// listing says which request it answers. A caller that changes a folder
+/// itself notes [`Lister::sent`] at that moment: a listing numbered at or
+/// below it was asked for earlier and may have been read before the change.
+///
 /// Dropping the lister stops the worker after its current request.
 pub(crate) struct Lister {
-    requests: Sender<Request>,
+    requests: Sender<(u64, Request)>,
     results: Receiver<Reply>,
+    /// The number of the last request sent.
+    sent: std::cell::Cell<u64>,
 }
 
 impl Lister {
     /// Start a worker for folders under `root`.
     pub(crate) fn new(root: PathBuf) -> Self {
-        let (requests, inbox) = mpsc::channel::<Request>();
+        let (requests, inbox) = mpsc::channel::<(u64, Request)>();
         let (outbox, results) = mpsc::channel();
+        let sent = std::cell::Cell::new(0);
         let spawned = thread::Builder::new()
             .name("ede-folder-list".into())
             .spawn(move || {
-                while let Ok(request) = inbox.recv() {
-                    if work(&root, request, &outbox).is_err() {
+                while let Ok((id, request)) = inbox.recv() {
+                    if work(&root, id, request, &outbox).is_err() {
                         break;
                     }
                 }
@@ -1136,19 +1145,39 @@ impl Lister {
         if spawned.is_err() {
             // Without a worker, every listing reports the failure.
             let (outbox, results) = mpsc::channel();
-            let (requests, inbox) = mpsc::channel::<Request>();
+            let (requests, inbox) = mpsc::channel();
             drop(inbox);
             drop(outbox);
-            return Self { requests, results };
+            return Self {
+                requests,
+                results,
+                sent,
+            };
         }
-        Self { requests, results }
+        Self {
+            requests,
+            results,
+            sent,
+        }
+    }
+
+    /// Number `request` and send it to the worker.
+    fn send(&self, request: Request) -> Result<(), Request> {
+        let id = self.sent.get() + 1;
+        self.sent.set(id);
+        self.requests.send((id, request)).map_err(|error| error.0.1)
+    }
+
+    /// The number of the last request sent, 0 before the first. A listing
+    /// numbered above it answers a request made after this call.
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent.get()
     }
 
     /// Ask for `folder` (root-relative) to be listed.
     pub(crate) fn request(&self, folder: PathBuf) -> Result<(), PathBuf> {
-        self.requests
-            .send(Request::List(folder))
-            .map_err(|error| match error.0 {
+        self.send(Request::List(folder))
+            .map_err(|request| match request {
                 Request::List(folder) => folder,
                 _ => unreachable!("sent a listing"),
             })
@@ -1157,7 +1186,7 @@ impl Lister {
     /// Ask for the given listed folders to be checked for outside changes.
     /// Returns whether the worker accepted it.
     pub(crate) fn check(&self, folders: Vec<Check>) -> bool {
-        self.requests.send(Request::Check(folders)).is_ok()
+        self.send(Request::Check(folders)).is_ok()
     }
 
     /// A finished request, if one is ready.
@@ -1173,20 +1202,21 @@ impl Lister {
     #[cfg(test)]
     pub(crate) fn pause(&self) -> std::sync::Arc<std::sync::Barrier> {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        self.requests
-            .send(Request::Pause(barrier.clone()))
+        self.send(Request::Pause(barrier.clone()))
             .expect("a running worker");
         barrier
     }
 }
 
-/// Carry out one request for folders under `root`. Fails when nobody is
-/// listening any more.
-fn work(root: &Path, request: Request, outbox: &Sender<Reply>) -> Result<(), ()> {
+/// Carry out request number `id` for folders under `root`. Fails when
+/// nobody is listening any more.
+fn work(root: &Path, id: u64, request: Request, outbox: &Sender<Reply>) -> Result<(), ()> {
     match request {
         Request::List(folder) => {
             let listed = list_contents(&root.join(&folder));
-            outbox.send(Reply::Listed(folder, listed)).map_err(|_| ())
+            outbox
+                .send(Reply::Listed(id, folder, listed))
+                .map_err(|_| ())
         }
         Request::Check(folders) => {
             for Check {
@@ -1205,7 +1235,9 @@ fn work(root: &Path, request: Request, outbox: &Sender<Reply>) -> Result<(), ()>
                 });
                 if stale {
                     let listed = list_contents(&path);
-                    outbox.send(Reply::Listed(folder, listed)).map_err(|_| ())?;
+                    outbox
+                        .send(Reply::Listed(id, folder, listed))
+                        .map_err(|_| ())?;
                 }
             }
             outbox.send(Reply::Checked).map_err(|_| ())
@@ -1428,7 +1460,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(std::time::Duration::from_millis(5));
         };
-        let Reply::Listed(folder, contents) = listed else {
+        let Reply::Listed(1, folder, contents) = listed else {
             panic!("expected a listing");
         };
         assert_eq!(folder, PathBuf::from("sub"));
@@ -1723,12 +1755,12 @@ mod tests {
         fs::remove_dir(fixture.path().join("gone")).unwrap();
         let lister = Lister::new(fixture.path().to_path_buf());
         assert!(lister.check(check));
-        let Reply::Listed(folder, Ok(contents)) = reply(&lister) else {
+        let Reply::Listed(1, folder, Ok(contents)) = reply(&lister) else {
             panic!("expected the changed listing");
         };
         assert_eq!(folder, PathBuf::from("changed"));
         assert_eq!(names(&contents.entries), ["new"]);
-        let Reply::Listed(folder, Err(error)) = reply(&lister) else {
+        let Reply::Listed(1, folder, Err(error)) = reply(&lister) else {
             panic!("expected the vanished folder");
         };
         assert_eq!(
