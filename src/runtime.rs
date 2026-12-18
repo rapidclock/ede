@@ -362,7 +362,7 @@ fn event_loop_impl(
             }
             // A save the busy queue refused is tried again later.
             if app.editor_rejections != rejections {
-                app.folder_retry();
+                app.folder_tick_refused();
             }
         }
         reconcile_layout(area, app, &mut layout);

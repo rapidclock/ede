@@ -390,6 +390,9 @@ pub(crate) struct AppState {
     pub(crate) folder: Option<folder::Panel>,
     /// The session `folder` was last built for, folder session or not.
     pub(crate) folder_attached: Option<crate::recovery::Id>,
+    /// Saves of panels this window has left that the editor has not
+    /// accepted yet.
+    pub(crate) folder_saves: folder::PartingSaves,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -464,6 +467,7 @@ impl AppState {
             stream_confirmation: None,
             folder: None,
             folder_attached: None,
+            folder_saves: folder::PartingSaves::default(),
         }
     }
     /// Keep relative picker paths independent of the process's later environment.

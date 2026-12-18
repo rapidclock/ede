@@ -1425,7 +1425,7 @@ pub(in crate::editor::shared) mod tests {
             sender.send(contents(&mut local)).unwrap();
             local
         });
-        let shown = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        let shown = receiver.recv_timeout(crate::test_support::timeout());
         assert_eq!(
             shown.as_deref(),
             Ok("pre-post-original"),

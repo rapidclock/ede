@@ -1782,7 +1782,7 @@ pub(in crate::editor) mod tests {
             let mut early = 0usize;
             let mut switches = 0usize;
             let mut scope = peer.session_scope();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = crate::test_support::deadline();
             while peer.session_scope() != Some(default) || switches == 0 {
                 assert!(Instant::now() < deadline, "peer did not switch");
                 let released = peer_gate.release.load(Ordering::Acquire);
@@ -1813,7 +1813,7 @@ pub(in crate::editor) mod tests {
         // Release the sync only after the peer has polled across the gate.
         let releaser_gate = gate.clone();
         let releaser = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = crate::test_support::deadline();
             while releaser_gate.failures.load(Ordering::Acquire) < 6 {
                 assert!(Instant::now() < deadline, "sync gate was never reached");
                 thread::sleep(Duration::from_millis(5));

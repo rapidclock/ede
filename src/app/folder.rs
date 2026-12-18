@@ -220,6 +220,26 @@ enum Sent {
     Rename { from: PathBuf },
 }
 
+/// Panel saves that outlive their panel.
+///
+/// A panel's unsaved state is saved when the window leaves its session, and
+/// by then the panel is gone. If the busy editor queue refuses that save,
+/// the state waits here and is offered again after [`SAVE_DELAY`], for the
+/// session it belongs to. The saves offered by the last tick are remembered
+/// so a refusal can put them back.
+#[derive(Default)]
+pub(crate) struct PartingSaves {
+    /// States of panels that were left, not yet accepted by the editor.
+    waiting: Vec<(crate::recovery::Id, FolderPanel)>,
+    /// When `waiting` is offered next.
+    due: Duration,
+    /// The parting saves the last tick offered, at `offered_at`.
+    offered: Vec<(crate::recovery::Id, FolderPanel)>,
+    offered_at: Duration,
+    /// Whether the last tick also offered the attached panel's own save.
+    offered_attached: bool,
+}
+
 /// One window's side panel for the folder session it is attached to.
 pub(crate) struct Panel {
     /// The folder session this panel belongs to.
@@ -1013,7 +1033,11 @@ impl AppState {
             if let Some(mut old) = self.folder.take()
                 && let Some(state) = old.flush()
             {
-                saves.push(Intent::Editor(Action::SaveFolderPanel(old.session, state)));
+                // Offered below; kept until the editor accepts it.
+                let parting = &mut self.folder_saves;
+                parting.waiting.retain(|(id, _)| *id != old.session);
+                parting.waiting.push((old.session, state));
+                parting.due = now;
             }
             self.folder = session.and_then(Panel::new);
             // Folder Options, the context menu and the Delete confirmation
@@ -1070,9 +1094,22 @@ impl AppState {
                 self.message(&message);
             }
         }
+        let parting = &mut self.folder_saves;
+        parting.offered.clear();
+        parting.offered_at = now;
+        parting.offered_attached = false;
+        if now >= parting.due {
+            for (id, state) in parting.waiting.drain(..) {
+                saves.push(Intent::Editor(Action::SaveFolderPanel(id, state.clone())));
+                parting.offered.push((id, state));
+            }
+        }
         if let Some(panel) = &mut self.folder
             && let Some(state) = panel.due(now)
         {
+            // This newer state replaces one still waiting for the session.
+            parting.waiting.retain(|(id, _)| *id != panel.session);
+            parting.offered_attached = true;
             saves.push(Intent::Editor(Action::SaveFolderPanel(
                 panel.session,
                 state,
@@ -1090,6 +1127,23 @@ impl AppState {
         let panel = self.folder.as_mut()?;
         let state = panel.flush()?;
         Some(Action::SaveFolderPanel(panel.session, state))
+    }
+
+    /// The editor refused the saves the last [`Self::folder_tick`] offered:
+    /// keep each for the session it belongs to. A parting save waits for
+    /// the save delay; the attached panel's state is marked unsaved again.
+    /// (A sequence stops at its first refusal, so a save before it may
+    /// have been accepted; saving that state once more is harmless.)
+    pub(crate) fn folder_tick_refused(&mut self) {
+        let parting = &mut self.folder_saves;
+        if !parting.offered.is_empty() {
+            let offered = std::mem::take(&mut parting.offered);
+            parting.waiting.splice(0..0, offered);
+            parting.due = parting.offered_at + SAVE_DELAY;
+        }
+        if std::mem::take(&mut parting.offered_attached) {
+            self.folder_retry();
+        }
     }
 
     /// A save was refused; keep the state unsaved so it is tried again.
@@ -2684,6 +2738,60 @@ mod tests {
         }
     }
 
+    /// The `(session, collapsed)` of each panel save in `intent`.
+    fn panel_saves(intent: Option<Intent>) -> Vec<(Id, bool)> {
+        let intents = match intent {
+            None => Vec::new(),
+            Some(Intent::Sequence(intents)) => intents,
+            Some(intent) => vec![intent],
+        };
+        intents
+            .into_iter()
+            .filter_map(|intent| match intent {
+                Intent::Editor(Action::SaveFolderPanel(id, state)) => Some((id, state.collapsed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A panel's unsaved state is saved as the window leaves its session.
+    /// When the busy editor queue refuses that save, it waits and is
+    /// offered again after the save delay, still for the session that was
+    /// left; the panel of the session now attached is not marked unsaved
+    /// in its place.
+    #[test]
+    fn a_refused_parting_save_is_offered_again_for_its_session() {
+        let root = fixture();
+        let other = fixture();
+        let mut app = folder_app(root.path(), None);
+        let left = app.folder.as_ref().unwrap().session;
+        app.folder.as_mut().unwrap().set_collapsed(true);
+        app.screen.session = Some(row(other.path(), None));
+        assert_eq!(panel_saves(app.folder_tick(Duration::ZERO)), [(left, true)]);
+        assert_ne!(app.folder.as_ref().unwrap().session, left);
+        // The queue refused it.
+        app.folder_tick_refused();
+        assert_eq!(panel_saves(app.folder_tick(Duration::ZERO)), []);
+        assert!(
+            app.folder_flush().is_none(),
+            "the new panel was marked unsaved"
+        );
+        assert_eq!(panel_saves(app.folder_tick(SAVE_DELAY)), [(left, true)]);
+        // Accepted this time: it is not offered again.
+        assert_eq!(panel_saves(app.folder_tick(SAVE_DELAY * 3)), []);
+
+        // A refused save of the attached panel still marks that panel.
+        let current = app.folder.as_ref().unwrap().session;
+        app.folder.as_mut().unwrap().set_collapsed(true);
+        assert_eq!(panel_saves(app.folder_tick(SAVE_DELAY * 3)), []);
+        assert_eq!(
+            panel_saves(app.folder_tick(SAVE_DELAY * 4)),
+            [(current, true)]
+        );
+        app.folder_tick_refused();
+        assert_eq!(app.folder_flush().map(|_| ()), Some(()));
+    }
+
     /// An idle window in an ordinary session is not redrawn on every tick;
     /// attaching another session still rebuilds the panel once.
     #[test]
@@ -2721,7 +2829,7 @@ mod tests {
 
     /// Run the panel until no listing is outstanding.
     fn settle(app: &mut AppState) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             app.folder_tick(Duration::ZERO);
             let loading = app.folder.as_ref().is_some_and(|panel| {
@@ -4034,7 +4142,7 @@ mod tests {
         // A folder that was already listed is listed again in the background.
         if let Ok(path) = &result {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = crate::test_support::deadline();
             while selected(app) != name {
                 assert!(
                     Instant::now() < deadline,
@@ -4849,7 +4957,7 @@ mod tests {
 
     /// Run the panel until the Delete confirmation has its survey.
     fn wait_ready(app: &mut AppState) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !delete_dialog(app).survey.done {
             assert!(Instant::now() < deadline, "survey did not finish");
             app.folder_tick(Duration::ZERO);
@@ -5320,7 +5428,7 @@ mod tests {
         assert_eq!(app.status.text(), reason);
         assert_eq!(app.status.severity, Severity::Warning);
         settle(&mut app);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !labels(&app).contains(&"  keep".to_owned()) {
             assert!(Instant::now() < deadline, "{:?}", labels(&app));
             app.folder_tick(Duration::ZERO);
@@ -5347,7 +5455,7 @@ mod tests {
 
     /// Tick with the clock moved past each poll interval until `done`.
     fn poll_until(app: &mut AppState, clock: &mut Duration, done: impl Fn(&AppState) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !done(app) {
             assert!(
                 Instant::now() < deadline,
@@ -5509,7 +5617,7 @@ mod tests {
         // Refresh lists every expanded folder at once.
         let (layout, _) = frame(&mut app, 80, 24);
         app.input(Input::Command(Command::RefreshFolderPanel), &layout);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !has(&app, "  late.rs") {
             assert!(Instant::now() < deadline, "{:?}", labels(&app));
             app.folder_tick(clock);
@@ -5538,7 +5646,7 @@ mod tests {
         assert_eq!(app.focus, Some(Control::FolderMenuItem(4)));
         key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
         let wait = |app: &mut AppState, name: &str| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = crate::test_support::deadline();
             while !has(app, name) {
                 assert!(Instant::now() < deadline, "{:?}", labels(app));
                 app.folder_tick(clock);
@@ -5670,7 +5778,7 @@ mod tests {
         let (layout, _) = frame(&mut app, 80, 24);
         let retry = layout.target_area(Control::FolderRetry).unwrap();
         press(&mut app, &layout, retry.x + 1, retry.y);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while labels(&app) != tree {
             assert!(Instant::now() < deadline, "{:?}", labels(&app));
             app.folder_tick(clock);
@@ -6018,7 +6126,7 @@ mod tests {
         app.folder_tick(clock);
         fs::write(root.path().join("d000/early-probe"), "x").unwrap();
         fs::write(root.path().join("d249/last-probe"), "x").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = crate::test_support::deadline();
         loop {
             let shown = labels(&app);
             if ["early-probe", "last-probe"]

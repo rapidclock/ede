@@ -1457,7 +1457,7 @@ mod tests {
         fs::write(fixture.path().join("sub/x"), "").unwrap();
         let lister = Lister::new(fixture.path().to_path_buf());
         lister.request("sub".into()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         let listed = loop {
             if let Some(listed) = lister.poll() {
                 break listed;
@@ -1741,7 +1741,7 @@ mod tests {
     }
 
     fn reply(lister: &Lister) -> Reply {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         loop {
             if let Some(reply) = lister.poll() {
                 return reply;

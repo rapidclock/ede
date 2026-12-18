@@ -355,7 +355,7 @@ mod tests {
         std::fs::write(outside.join("deep/z"), "").unwrap();
         std::os::unix::fs::symlink(&outside, target.join("link")).unwrap();
         let counter = Counter::start(1, target);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::test_support::deadline();
         while !counter.snapshot().done {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
