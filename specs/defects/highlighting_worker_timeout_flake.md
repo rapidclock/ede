@@ -1,7 +1,9 @@
 # Defect Spec: Highlighting tests fail when the syntax worker times out under load
 
-Branch `bug/highlighting_worker_timeout_flake`, target version 0.2.9.
-Test-only change.
+Branch `bug/highlighting_worker_timeout_flake`, merged into `feat/folders`
+(PR #54, retargeted from `main` at the human's request on 2026-12-18).
+Test-only change; it ships with the feature's version (`0.3.0-stage7` at
+the time) and has no version bump of its own.
 
 ## Observed behavior
 
@@ -46,7 +48,9 @@ fails every run with the identical `unexpected response [82, 82, 84]` panic.
 ## Validation record
 
 macOS 27.2 (Apple silicon), Rust stable, on `main` at `e095149` plus this
-change; version 0.2.9 in `Cargo.toml` and `Cargo.lock`.
+change. After the retarget, `feat/folders` (`fe61f20`) was merged into the
+branch, keeping its `Cargo.toml` and `Cargo.lock`; the checks below were
+rerun on the merge.
 
 - Reproduction before the fix: a scratch test sending the
   `markdown_resolves_adjacent_references_left_to_right` request shape over a
@@ -68,4 +72,7 @@ change; version 0.2.9 in `Cargo.toml` and `Cargo.lock`.
 - Review: self-review against `REVIEW.md` (test-only change of one helper).
 - Limitation: the CI flake itself is load-dependent and was not reproduced
   on a runner; the fix is judged by the deterministic reproduction above.
-- CI: pending.
+- CI against `main` (`59c0cd8`): green on Ubuntu and macOS after re-runs
+  (a runner that never started; an unrelated
+  `clipboard_backpressure_preserves_signal_exit_status` flake). CI on the
+  merge with `feat/folders`: pending.

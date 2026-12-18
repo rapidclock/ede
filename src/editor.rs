@@ -299,7 +299,17 @@ pub(crate) enum Action {
     CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
+    /// Open a folder as a new folder session and switch to it.
+    OpenFolder(PathBuf),
     RenameSession(crate::recovery::Id, Option<String>, String),
+    /// Create or rename an entry from a folder session's side panel; answered
+    /// by [`Event::FolderEntry`].
+    FolderEntry(shared::EntryRequest),
+    /// A confirmed delete from the folder side panel, answered by
+    /// [`Event::FolderDelete`].
+    FolderDelete(shared::DeleteRequest),
+    /// Save a folder session's side panel state (debounced by the shell).
+    SaveFolderPanel(crate::recovery::Id, crate::recovery::catalog::FolderPanel),
     OpenRetained {
         generation: u64,
         scratch: crate::recovery::Id,
@@ -442,6 +452,9 @@ pub(crate) enum Event {
     RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
+    /// A tab that stays open, marked `!`, failed to load: the message and
+    /// the tab, so the alert can offer to close it.
+    TabOpenFailed(TabId, String),
     Uncertain(u64, After, JobId),
     FieldPaste(u64, Result<String, String>),
     QuitReady(u64),
@@ -453,6 +466,15 @@ pub(crate) enum Event {
     ),
     ProfileUnavailable(String),
     ScratchConflict(NamedConflict, String),
+    /// The answer to [`Action::FolderEntry`] with its request id: the new
+    /// entry's absolute path, or why nothing changed.
+    FolderEntry(u64, Result<PathBuf, String>),
+    /// [`Action::SaveFolderPanel`] for this session failed in storage
+    /// after the window dispatched it: the window keeps the panel state
+    /// unsaved, so Quit or the next change saves it again.
+    FolderPanelUnsaved(crate::recovery::Id),
+    /// An answer to [`Action::FolderDelete`] with its request id.
+    FolderDelete(u64, shared::DeleteReply),
 }
 /// Save outcomes that require different handling while a discard is pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -744,6 +766,11 @@ impl Editor {
             .store(if full { 256 } else { 0 }, Ordering::Release);
     }
     /// Admit an ordered operation or visibly reject it without changing the document.
+    /// Whether `count` more small actions fit the queue's entry budget now.
+    pub(crate) fn has_room(&self, count: usize) -> bool {
+        self.used.entries.load(Ordering::Acquire) + count <= 256
+    }
+
     pub fn submit(&mut self, mut action: Action) -> bool {
         let charge = action.bytes();
         if self
@@ -1002,6 +1029,9 @@ struct Coordinator {
     opening: Option<OpenJob>,
     saving: Option<RunningSave>,
     saves: VecDeque<SaveIntent>,
+    /// The next save waits for the profile's file-save lock: when to try
+    /// admitting it again (see [`Coordinator::poll_save_retry`]).
+    save_retry: Option<Instant>,
     completed_open: Option<document::Completion>,
     completed_save: Option<document::Completion>,
     waiting_guard: Option<WaitingGuard>,
@@ -1012,6 +1042,8 @@ struct Coordinator {
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
+    /// Folder-panel deletions running on their own threads.
+    deletions: Vec<shared::Deletion>,
     clipboard: Option<Arc<Spool>>,
     cut_clipboard: Option<Arc<Spool>>,
     last_native_write: Option<(u64, bool)>,
@@ -1035,6 +1067,10 @@ struct Coordinator {
     /// Remote settings in force for checks of remote tabs.
     remote: polling::RemoteSettings,
     export: Option<streams::Export>,
+    /// Tests only: runs inside a rename after the entry moved on disk and
+    /// before the catalog follows, while the file-save lock is held.
+    #[cfg(test)]
+    after_disk_rename: Option<Box<dyn FnMut() + Send>>,
 }
 /// Text or staged bytes to insert in one replacement.
 enum Replacement<'a> {
@@ -1078,6 +1114,7 @@ impl Coordinator {
             opening: None,
             saving: None,
             saves: VecDeque::new(),
+            save_retry: None,
             completed_open: None,
             completed_save: None,
             waiting_guard: None,
@@ -1088,6 +1125,7 @@ impl Coordinator {
             retention: None,
             shared: None,
             monitor: None,
+            deletions: Vec::new(),
             clipboard: None,
             cut_clipboard: None,
             last_native_write: None,
@@ -1109,6 +1147,8 @@ impl Coordinator {
             clipboard_settings: crate::settings::Values::default(),
             remote: polling::RemoteSettings::default(),
             export: None,
+            #[cfg(test)]
+            after_disk_rename: None,
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
@@ -1116,6 +1156,7 @@ impl Coordinator {
         self.launch_directory = launch_directory.clone();
         if let Err(error) = self.attach_startup(
             startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
+            startup.folder.clone(),
         ) {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
@@ -1477,10 +1518,38 @@ impl Coordinator {
         self.tab.view_retry = None;
         Ok(())
     }
+    /// Move the active tab's caret to `column` cells into zero-based `line`.
+    fn go_to(&mut self, line: u64, column: u64) -> Result<(), Error> {
+        let cancel = self
+            .cancel
+            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+        if let Ok(mut active) = self.view_cancel.lock() {
+            *active = cancel.clone();
+        }
+        let snapshot = self.snapshot()?;
+        if line >= snapshot.line_count() {
+            return Err(Error::InvalidRange);
+        }
+        let caret = Text::new(&snapshot, &cancel).at_column(line, column, &mut self.cache)?;
+        if caret != self.tab.screen.position.caret {
+            self.tab.pause_follow();
+        }
+        self.tab.screen.position.move_to(caret, false);
+        self.tab.preferred = None;
+        self.layout(true)
+    }
+
+    /// Move the active tab to the start of zero-based `line`, or its last line.
+    pub(super) fn go_to_line(&mut self, line: u64) -> Result<(), Error> {
+        let last = self.snapshot()?.line_count().saturating_sub(1);
+        self.go_to(line.min(last), 0)
+    }
+
     /// Publish background changes and surface failures without blocking terminal input.
     fn poll_background(&mut self) -> bool {
         let result = (|| {
             let changed = self.settle_completions()?
+                | self.poll_save_retry()?
                 | self.receive()?
                 | self.poll_shared()?
                 | self.poll_streams()?
@@ -1489,6 +1558,7 @@ impl Coordinator {
                 | self.poll_opens()?
                 | self.poll_retention()?
                 | self.poll_refreshes()?
+                | self.poll_deletions()
                 | self.poll_search()?;
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
@@ -1791,6 +1861,14 @@ impl Coordinator {
             self.close_command(command);
             return Ok(());
         }
+        if let Action::FolderEntry(request) = action {
+            self.folder_entry(request);
+            return Ok(());
+        }
+        if let Action::FolderDelete(request) = action {
+            self.folder_delete(request);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -1865,9 +1943,11 @@ impl Coordinator {
         match action {
             Action::Search(request) => self.start_search(request)?,
             Action::SearchPage(request) => self.search.page(request),
-            Action::CancelSearch | Action::InvalidateSearch => self
-                .search
-                .cancel(matches!(action, Action::InvalidateSearch)),
+            Action::CancelSearch | Action::InvalidateSearch => {
+                self.search
+                    .cancel(matches!(action, Action::InvalidateSearch));
+                self.search.stop_folder();
+            }
             Action::InvalidateReplacement => {
                 if self.search.status.replacing {
                     self.search.cancel(false);
@@ -1908,9 +1988,14 @@ impl Coordinator {
             }
             Action::ListSessions(after) => self.list_sessions(after)?,
             Action::DismissSessions => self.dismiss_sessions(),
-            Action::SelectSession(id) => self.attach_session(Some(id))?,
+            Action::SelectSession(id) => self.select_session(id)?,
             Action::NewSession(name) => self.create_session(name)?,
+            Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
+            Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
+            Action::FolderEntry(_) | Action::FolderDelete(_) => {
+                unreachable!("handled before tab dispatch")
+            }
             Action::OpenRetained {
                 generation,
                 scratch,
@@ -2126,26 +2211,7 @@ impl Coordinator {
                 self.tab.left = left;
                 self.layout(false)?;
             }
-            Action::GoTo { line, column } => {
-                let cancel = self
-                    .cancel
-                    .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
-                if let Ok(mut active) = self.view_cancel.lock() {
-                    *active = cancel.clone();
-                }
-                let snapshot = self.snapshot()?;
-                if line >= snapshot.line_count() {
-                    return Err(Error::InvalidRange);
-                }
-                let caret =
-                    Text::new(&snapshot, &cancel).at_column(line, column, &mut self.cache)?;
-                if caret != self.tab.screen.position.caret {
-                    self.tab.pause_follow();
-                }
-                self.tab.screen.position.move_to(caret, false);
-                self.tab.preferred = None;
-                self.layout(true)?;
-            }
+            Action::GoTo { line, column } => self.go_to(line, column)?,
             Action::ClearSelection => {
                 if self.tab.screen.document.is_some() {
                     self.tab.screen.position.anchor = self.tab.screen.position.caret;
@@ -2299,11 +2365,26 @@ mod tests {
     use std::time::Instant;
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
+        coordinator_with_profile(options, None)
+    }
+
+    /// A coordinator whose saves publish under `profile`'s file-save lock,
+    /// as a window attached to that profile does in production.
+    pub(super) fn coordinator_with_profile(
+        options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
         crate::provide_descriptor_headroom();
         let (_, inbox) = mpsc::sync_channel(256);
         let (events, _) = mpsc::sync_channel(16);
+        let service = StorageService::with_stop_flag(
+            options,
+            Arc::new(AtomicBool::new(false)),
+            profile.map(Arc::from),
+        )
+        .unwrap();
         let mut worker = Coordinator::new(
-            StorageService::new(options).unwrap(),
+            service,
             inbox,
             events,
             Arc::new(Mutex::new(None)),
@@ -2791,6 +2872,21 @@ mod tests {
             })
         }
 
+        /// Pause a save at publication until the test releases it, then fail
+        /// it before anything is published.
+        pub(super) fn fail_publication() -> Arc<Self> {
+            Arc::new(Self::new(document::IoPoint::Publish, 1))
+        }
+
+        /// Pause a successful save after it has published, while it still
+        /// holds the profile's file-save lock, until the test releases it.
+        pub(super) fn pause_directory_sync() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::DirectorySync, 1)
+            })
+        }
+
         fn new(point: document::IoPoint, block_on: usize) -> Self {
             Self {
                 point,
@@ -2937,7 +3033,7 @@ mod tests {
             ..Default::default()
         });
         local.shared = Some(shared::Shared::new(options).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         let wait = |local: &mut Coordinator, until: fn(&Coordinator) -> bool| {
             let deadline = crate::test_support::deadline();
             while !until(local) {
@@ -3017,7 +3113,7 @@ mod tests {
         };
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(shared::Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local.action(Action::New).unwrap();
         let tab = local.tab.screen.tab.unwrap();
         local.action(Action::Guard(After::Close(tab))).unwrap();
@@ -3105,7 +3201,7 @@ mod tests {
                 ..Default::default()
             });
             worker.shared = Some(shared::Shared::new(options.clone()).unwrap());
-            worker.attach_startup(false).unwrap();
+            worker.attach_startup(false, None).unwrap();
             let original = directory.path().join("original.txt");
             if close_clean_tab {
                 std::fs::write(&original, b"kept").unwrap();
@@ -3188,6 +3284,7 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
+                    folder: None,
                     urls: Vec::new(),
                     paths: vec![path.clone()],
                     source: None,
@@ -4429,6 +4526,8 @@ mod search_tests {
             operation,
             browse: false,
             expected: None,
+            folder: None,
+            count: None,
         }
     }
 
@@ -4548,8 +4647,8 @@ mod search_tests {
         assert_eq!(app.focus, Some(Control::SearchList));
         assert_eq!(
             app.screen.search.rows.current,
-            Some(1),
-            "first live row follows a receipt"
+            Some(0),
+            "a new Find lists live matches only (F10), so the first row is live"
         );
     }
 
@@ -5296,6 +5395,8 @@ mod search_tests {
             operation: search::Operation::Next,
             browse: false,
             expected: None,
+            folder: None,
+            count: None,
         };
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);

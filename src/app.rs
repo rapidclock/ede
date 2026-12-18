@@ -25,11 +25,21 @@ use std::{
 };
 pub(crate) mod closing;
 mod dialogs;
+pub(crate) mod folder;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
+
+/// Scroll a text view one line, or to its top for Home and document start.
+fn scroll_text(scroll: u16, movement: Movement) -> u16 {
+    match movement {
+        Movement::Home | Movement::Start => 0,
+        Movement::Up | Movement::PageUp => scroll.saturating_sub(1),
+        _ => scroll.saturating_add(1),
+    }
+}
 
 /// Share the one-based display and unavailable state between footer and details.
 fn format_cursor_position(coordinates: Option<(u64, u64)>) -> String {
@@ -158,6 +168,9 @@ pub(crate) enum Modal {
     TabDetails {
         tab: Option<TabId>,
         from_tabs: bool,
+        /// The active file's path with links resolved, read when the dialog
+        /// opened, when it differs from the path the tab uses.
+        resolved: Option<String>,
     },
     About {
         settings_focus: Option<Control>,
@@ -166,7 +179,9 @@ pub(crate) enum Modal {
         text: String,
         settings_focus: Control,
     },
-    Details(String),
+    /// An alert: its text, and the tab it is about when it names one (an
+    /// open failure that left a `!` tab), which **Close Tab** closes.
+    Details(String, Option<TabId>),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
     SaveConflict(NamedConflict, String),
@@ -175,6 +190,12 @@ pub(crate) enum Modal {
     Recovery(Box<recovery::Dialog>),
     DiscardRecovery(Box<recovery::Dialog>, crate::recovery::Id),
     Settings,
+    /// The folder side panel's options.
+    FolderOptions,
+    /// The folder side panel's context menu.
+    FolderMenu(folder::Menu),
+    /// The folder side panel's Delete confirmation.
+    FolderDelete(Box<folder::delete::Dialog>),
 }
 /// Captured pointer target and its geometry; text capture never activates crossed controls.
 #[derive(Clone, Copy)]
@@ -291,6 +312,8 @@ pub(crate) struct AppState {
     pub search: search::Panel,
     pub help: bool,
     pub help_scroll: u16,
+    /// Help or dialog kind that `help_scroll` belongs to; a new one starts at the top.
+    scroll_view: (bool, u8),
     pub modal: Option<Modal>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
@@ -326,7 +349,7 @@ pub(crate) struct AppState {
     paste: Option<(Cancellation, PasteTarget)>,
     launch_directory: PathBuf,
     picker_generation: u64,
-    open_errors: VecDeque<String>,
+    open_errors: VecDeque<(String, Option<TabId>)>,
     pub save_error_tab: Option<TabId>,
     persistence_retry: After,
     path_tab: Option<TabId>,
@@ -363,6 +386,10 @@ pub(crate) struct AppState {
     search_submit_field: Option<u8>,
     pub field_error: Option<String>,
     pub stream_confirmation: Option<String>,
+    /// The side panel of the attached folder session, if any.
+    pub(crate) folder: Option<folder::Panel>,
+    /// The session `folder` was last built for, folder session or not.
+    pub(crate) folder_attached: Option<crate::recovery::Id>,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -371,6 +398,7 @@ impl AppState {
             search: search::Panel::default(),
             help: false,
             help_scroll: 0,
+            scroll_view: (false, 0),
             modal: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
@@ -434,6 +462,8 @@ impl AppState {
             search_submit_field: None,
             field_error: None,
             stream_confirmation: None,
+            folder: None,
+            folder_attached: None,
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -572,6 +602,13 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        if let Some(Modal::TabDetails {
+            resolved: Some(resolved),
+            ..
+        }) = &self.modal
+        {
+            label.push_str(&format!("\nResolved path: {resolved}"));
+        }
         let (language, auto) = self.details_language(active, summary);
         let fields = self.document_fields(active, summary, language);
         label.push('\n');
@@ -687,6 +724,7 @@ impl AppState {
             self.modal,
             Some(Modal::GoTo(_) | Modal::OpenUrl(_) | Modal::Open(_) | Modal::SessionName { .. })
         ) || self.search_field_focused()
+            || self.folder_naming()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
                     .settings_ui
@@ -695,7 +733,19 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        let view = layout.signature.scroll_view();
+        if view != self.scroll_view {
+            self.scroll_view = view;
+            self.help_scroll = 0;
+        }
         self.settle_tab_strip(None);
+        if let Some(panel) = &mut self.folder
+            && let Some(geometry) = layout.folder
+            && !geometry.collapsed
+        {
+            panel.set_rows_shown(usize::from(geometry.tree.height));
+        }
+        self.folder_deferred_menu(layout);
         // Once every tab fits, a scroll position means nothing; keeping it
         // would hide the active tab again after the window narrows.
         if layout
@@ -708,6 +758,10 @@ impl AppState {
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
+        }
+        if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+            // A resize or a newly counted scope can shorten the text.
+            self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
         }
         if let Some(Modal::Open(picker)) = &mut self.modal {
             picker.top = picker.list_start(layout.list_rows());
@@ -893,7 +947,15 @@ impl AppState {
             .map_or(screen.message.as_str(), |feedback| {
                 feedback.message.as_str()
             });
-        self.notify(StatusMessage::new(Severity::Info, message));
+        // A folder name edit outside the opened folder keeps its warning
+        // until the edit ends; otherwise the tab's message is shown.
+        let status = self
+            .folder
+            .as_ref()
+            .and_then(|panel| panel.edit.as_ref())
+            .and_then(|edit| edit.warning.clone())
+            .unwrap_or_else(|| StatusMessage::new(Severity::Info, message));
+        self.notify(status);
         self.sync_search_selection(&screen.search.rows);
         if !self
             .screen
@@ -954,7 +1016,10 @@ impl AppState {
             Event::CloseCommitting(plan) => self.close_committing(plan),
             Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
             Event::Closed(plan, result) => self.close_reply(plan, result),
-            Event::Sessions(rows, next) => self.sessions_reply(rows, next),
+            Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
+            Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
+            Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
@@ -1044,7 +1109,7 @@ impl AppState {
                 self.guard_request = None;
                 self.save_dialog = None;
                 self.help = false;
-                self.modal = Some(Modal::Details(message));
+                self.modal = Some(Modal::Details(message, None));
                 self.help_scroll = 0;
                 self.capture = None;
                 self.dirty = true;
@@ -1054,7 +1119,13 @@ impl AppState {
             }
             Event::OpenFailed(message) => {
                 if self.open_errors.len() < crate::TAB_LIMIT {
-                    self.open_errors.push_back(message);
+                    self.open_errors.push_back((message, None));
+                }
+                self.show_open_error();
+            }
+            Event::TabOpenFailed(tab, message) => {
+                if self.open_errors.len() < crate::TAB_LIMIT {
+                    self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
             }
@@ -1473,7 +1544,7 @@ impl AppState {
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
                     if self.open_errors.len() < crate::TAB_LIMIT {
-                        self.open_errors.push_back(message);
+                        self.open_errors.push_back((message, None));
                     }
                 }
             }
@@ -1576,10 +1647,10 @@ impl AppState {
         if self.modal.is_none()
             && self.guard_request.is_none()
             && !self.help
-            && let Some(error) = self.open_errors.pop_front()
+            && let Some((error, tab)) = self.open_errors.pop_front()
         {
             self.opener = self.focus;
-            self.modal = Some(Modal::Details(error));
+            self.modal = Some(Modal::Details(error, tab));
             self.focus = Some(Control::DetailsClose);
             self.help_scroll = 0;
             self.capture = None;
@@ -1639,6 +1710,14 @@ impl AppState {
     }
 
     fn input_inner(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        if match &input {
+            Input::Key(key) => key.kind != KeyEventKind::Release,
+            Input::Pointer(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            Input::Paste(_) => true,
+            _ => false,
+        } {
+            self.folder_drop_deferred_menu();
+        }
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
@@ -1680,6 +1759,10 @@ impl AppState {
             Input::Key(key) => self.key(key, layout),
             Input::Command(command) => self.command(command, layout),
             Input::Text(text) => {
+                if self.folder_naming() {
+                    self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
+                    return None;
+                }
                 if text == " "
                     && layout.overlay.is_some()
                     && let Some(Modal::Tabs(Some(id))) = self.modal
@@ -1704,9 +1787,17 @@ impl AppState {
                                 | Control::TabClose(_)
                                 | Control::WelcomeOpen
                                 | Control::WelcomeNew
+                                | Control::FolderOptions
+                                | Control::FolderCollapse
+                                | Control::FolderAction(_)
+                                | Control::FolderRetry
+                                | Control::FolderTree
                         )
                     )
                 {
+                    return self.command(Command::Activate, layout);
+                }
+                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
@@ -1847,11 +1938,17 @@ impl AppState {
                 Context::Search
             }
             None if self.focus == Some(Control::Content) => Context::Editor,
+            None if self.folder_focused() => Context::Folder,
             None => Context::Controls,
         }
     }
 
     fn key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.folder_naming()
+            && let Some(intent) = self.folder_name_key(key)
+        {
+            return intent;
+        }
         let context = self.key_context();
         let map = &self.settings.applied.map;
         let command = if context == Context::Picker && self.focus == Some(Control::PathField) {
@@ -2049,6 +2146,9 @@ impl AppState {
         if matches!(self.modal, Some(Modal::Settings)) {
             return self.settings_command(command, layout);
         }
+        if let Some(result) = self.folder_command(command, layout) {
+            return result;
+        }
         if matches!(
             command,
             Command::DialogSave
@@ -2058,7 +2158,7 @@ impl AppState {
         ) || command == Command::RetryRefresh
             && matches!(
                 self.modal,
-                Some(Modal::Details(_) | Modal::TabDetails { .. })
+                Some(Modal::Details(..) | Modal::TabDetails { .. })
             )
         {
             let target = match (&self.modal, command) {
@@ -2070,7 +2170,7 @@ impl AppState {
                     Control::RecoveryErrorRetry
                 }
                 (
-                    Some(Modal::Details(_) | Modal::TabDetails { .. }),
+                    Some(Modal::Details(..) | Modal::TabDetails { .. }),
                     Command::DialogRetry | Command::RetryRefresh,
                 ) => Control::RetryRefresh,
                 (Some(Modal::ReplaceAll(_)), Command::ConfirmReplaceAll) => Control::Search(15),
@@ -2137,7 +2237,7 @@ impl AppState {
             );
             let error = matches!(
                 self.modal,
-                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(_))
+                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(..))
             );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
@@ -2217,12 +2317,9 @@ impl AppState {
             return self.recovery_command(command, layout);
         }
         if self.help && matches!(command, Command::Move(..)) {
-            self.help_scroll =
-                if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                    self.help_scroll.saturating_sub(1)
-                } else {
-                    self.help_scroll.saturating_add(1).min(2048)
-                };
+            if let Command::Move(movement, _) = command {
+                self.help_scroll = scroll_text(self.help_scroll, movement).min(2048);
+            }
             self.dirty = true;
             return None;
         }
@@ -2422,12 +2519,9 @@ impl AppState {
         }
         if let Some(Modal::SaveError(_)) = self.modal {
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
                 return None;
             }
@@ -2461,7 +2555,7 @@ impl AppState {
         if matches!(
             self.modal,
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                     | Modal::SearchDetails(_)
                     | Modal::TabDetails { .. }
                     | Modal::About { .. }
@@ -2478,7 +2572,7 @@ impl AppState {
             }
             let details_tab = match self.modal {
                 Some(Modal::TabDetails { tab, .. }) => tab,
-                Some(Modal::Details(_)) => self.screen.tab,
+                Some(Modal::Details(..)) => self.screen.tab,
                 _ => None,
             };
             let activate = matches!(command, Command::Activate | Command::Newline);
@@ -2522,12 +2616,9 @@ impl AppState {
                 return None;
             }
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
             }
             if matches!(command, Command::Activate | Command::Newline)
@@ -2535,6 +2626,21 @@ impl AppState {
                 && layout.contains(Control::DetailsClose)
             {
                 return self.command(Command::Cancel, layout);
+            }
+            if matches!(command, Command::Activate | Command::Newline)
+                && self.focus == Some(Control::DetailsCloseTab)
+                && layout.contains(Control::DetailsCloseTab)
+            {
+                let tab = self.details_close_tab_target()?;
+                if let Some(intent) = self.command(Command::Cancel, layout) {
+                    return Some(intent);
+                }
+                if matches!(self.modal, Some(Modal::Tabs(_))) {
+                    // Opened from Tabs: close as Tabs' own Close does, so a
+                    // cancelled prompt or the finished close returns there.
+                    return self.close_tab_from_tabs(tab);
+                }
+                return self.close_tab(tab);
             }
             return None;
         }
@@ -2605,6 +2711,10 @@ impl AppState {
                 Some(Control::Content)
             };
             self.dirty = true;
+            // A folder command chosen in Actions runs like its shortcut.
+            if let Some(result) = self.folder_command(command, layout) {
+                return result;
+            }
         }
         if self.guard_request.is_some() {
             return None;
@@ -2960,6 +3070,12 @@ impl AppState {
                 _ => picker.reset_click(),
             }
         }
+        if self.modal.is_none()
+            && !self.help
+            && let Some(result) = self.folder_pointer(mouse, hit, layout)
+        {
+            return result;
+        }
         if matches!(self.modal, Some(Modal::Settings))
             && layout.overlay.is_some()
             && matches!(
@@ -3041,7 +3157,7 @@ impl AppState {
                 || matches!(
                     self.modal,
                     Some(
-                        Modal::Details(_)
+                        Modal::Details(..)
                             | Modal::TabDetails { .. }
                             | Modal::About { .. }
                             | Modal::SettingsDiagnostic { .. }
@@ -3055,6 +3171,9 @@ impl AppState {
                 } else {
                     self.help_scroll.saturating_add(3)
                 };
+                if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+                    self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
+                }
             }
             self.dirty = true;
             return None;
@@ -3316,6 +3435,11 @@ impl AppState {
                             if self.guard_request.is_none() {
                                 return self.close_tab(tab);
                             }
+                        } else if matches!(
+                            capture.control,
+                            Control::FolderMenuItem(_) | Control::FolderAction(_)
+                        ) {
+                            return self.command(Command::Activate, layout);
                         } else if let Some(command) = capture.control.command() {
                             return self.command(command, layout);
                         }
@@ -3372,12 +3496,20 @@ impl AppState {
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
                 | Modal::OpenUrl(_)
-                | Modal::Details(_)
+                | Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
-                | Modal::SettingsDiagnostic { .. },
+                | Modal::SettingsDiagnostic { .. }
+                | Modal::FolderOptions
+                | Modal::FolderMenu(_),
             ) => layout.overlay,
+            // A confirmed delete being checked waits for its answer.
+            Some(Modal::FolderDelete(dialog))
+                if dialog.stage != folder::delete::Stage::Checking =>
+            {
+                layout.overlay
+            }
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {
@@ -3584,6 +3716,13 @@ impl AppState {
     fn apply_target_field_edit(&mut self, target: Option<u8>, edit: FieldEdit) -> bool {
         use unicode_segmentation::UnicodeSegmentation;
 
+        if target.is_none() && self.folder_naming() {
+            return self.folder_name_edit(match edit {
+                FieldEdit::Text(text) => picker::FieldEdit::Text(text),
+                FieldEdit::Backspace => picker::FieldEdit::Backspace,
+                FieldEdit::Picker(edit) => edit,
+            });
+        }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
         {
@@ -3987,14 +4126,14 @@ mod tests {
         app.settings.starting = false;
         app.poll_settings(None);
         assert!(app.startup_urls.is_empty());
-        let Some(Modal::Details(first)) = &app.modal else {
+        let Some(Modal::Details(first, _)) = &app.modal else {
             panic!("expected an open error");
         };
         assert!(first.contains(crate::remote::Policy::DISABLED), "{first}");
         assert!(
             app.open_errors
                 .front()
-                .is_some_and(|error| error.contains("unsupported scheme")),
+                .is_some_and(|(error, _)| error.contains("unsupported scheme")),
             "{:?}",
             app.open_errors
         );
@@ -4200,6 +4339,7 @@ mod tests {
             id: selected,
             label: Arc::from("selected"),
             path_hint: None,
+            path: None,
             modified: false,
             waiting: false,
             loading: false,
@@ -4254,7 +4394,7 @@ mod tests {
         screen.message = "Ready".into();
         app.update(screen, false);
         assert!(
-            matches!(&app.modal, Some(Modal::Details(message)) if message.contains("paste rejected"))
+            matches!(&app.modal, Some(Modal::Details(message, _)) if message.contains("paste rejected"))
         );
     }
     /// Cancel revokes asynchronous close/path replies, and a waiting Discard keeps editing modal.

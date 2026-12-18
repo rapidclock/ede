@@ -238,6 +238,43 @@ impl Document {
         self.history = history;
         Ok(())
     }
+    /// Follow a rename of the save destination, or of a folder containing
+    /// it, from `from` to `to`.
+    ///
+    /// The supplied and resolved paths move to the new location. A rename
+    /// updates the file's change time, so when the file at the new path is
+    /// the same object with otherwise unchanged metadata the baseline version
+    /// is refreshed too, and the next Save passes its baseline check. If the
+    /// file changed in the meantime the old version is kept, and Save
+    /// reports the conflict as it would for any external change.
+    pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
+        let Some(baseline) = &mut self.baseline else {
+            return;
+        };
+        let Some(supplied) =
+            crate::recovery::catalog::registry::rebase(&baseline.supplied, from, to)
+        else {
+            return;
+        };
+        let observed = fs::canonicalize(&supplied).and_then(|resolved| {
+            let version = super::platform::Version::of(&fs::metadata(&resolved)?);
+            Ok((resolved, version))
+        });
+        match observed {
+            Ok((resolved, version)) if version.unchanged_after_rename(&baseline.version) => {
+                baseline.resolved = resolved;
+                baseline.version = version;
+            }
+            _ => {
+                if let Some(resolved) =
+                    crate::recovery::catalog::registry::rebase(&baseline.resolved, from, to)
+                {
+                    baseline.resolved = resolved;
+                }
+            }
+        }
+        baseline.supplied = supplied;
+    }
     /// Stable document identity.
     pub fn id(&self) -> DocumentId {
         self.id

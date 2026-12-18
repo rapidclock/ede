@@ -353,6 +353,18 @@ fn event_loop_impl(
                 code: host.termination().map_or(1, |signal| 128 + signal),
             });
         }
+        // Follow the attached session's side panel: listings, and debounced
+        // saves of its state.
+        if let Some(intent) = app.folder_tick(host.now()) {
+            let rejections = app.editor_rejections;
+            if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                return Ok(Exit { code: 0 });
+            }
+            // A save the busy queue refused is tried again later.
+            if app.editor_rejections != rejections {
+                app.folder_retry();
+            }
+        }
         reconcile_layout(area, app, &mut layout);
         if let Some(intent) = app.tick(host.now(), &layout) {
             drag_scroll = true;
@@ -543,6 +555,14 @@ fn effect(
         }
         Intent::Quit => {
             if let Some(editor) = editor {
+                // Save the side panel first; actions run in order. The save
+                // is skipped unless Quit still fits after it.
+                if editor.has_room(2)
+                    && let Some(save) = app.folder_flush()
+                    && !editor.submit(save)
+                {
+                    app.folder_retry();
+                }
                 if editor.submit(Action::FinishQuit) {
                     app.expect_guard(editor.sequence());
                 }
@@ -826,6 +846,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -866,6 +887,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -963,6 +985,7 @@ mod tests {
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
                 crate::stream::Startup {
+                    folder: None,
                     urls: Vec::new(),
                     paths: Vec::new(),
                     source: None,
@@ -1070,6 +1093,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -1335,6 +1359,7 @@ mod tests {
                 id: TabId(1),
                 label: Arc::from("Untitled 1"),
                 path_hint: None,
+                path: None,
                 modified: false,
                 waiting: false,
                 loading: false,
@@ -1739,6 +1764,7 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()

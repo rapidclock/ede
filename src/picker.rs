@@ -49,6 +49,17 @@ pub(crate) struct Page {
 }
 
 #[cfg(test)]
+impl Entry {
+    /// A directory row, for tests outside this module.
+    pub(crate) fn folder(name: &str) -> Self {
+        Self {
+            file: false,
+            name: name.into(),
+        }
+    }
+}
+
+#[cfg(test)]
 impl Page {
     /// A complete one-page listing of plain files, for tests outside this module.
     pub(crate) fn files(directory: PathBuf, names: &[&str]) -> Self {
@@ -128,6 +139,8 @@ pub(crate) enum Operation {
     },
     Activate(PathBuf, Mode),
     Parent(PathBuf),
+    /// Check that a path names a folder that can be opened as a folder session.
+    Folder(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +191,8 @@ pub(crate) enum Outcome {
         last: Option<Tint>,
     },
     File(PathBuf),
+    /// A listable folder chosen with Open Folder.
+    Folder(PathBuf),
 }
 
 /// A completed operation for the dialog's current generation.
@@ -229,9 +244,9 @@ impl Picker {
                         let path = match &request.operation {
                             Operation::Browse { directory, .. } => directory.to_string_lossy(),
                             Operation::Inspect { draft, .. } => draft.as_str().into(),
-                            Operation::Activate(path, _) | Operation::Parent(path) => {
-                                path.to_string_lossy()
-                            }
+                            Operation::Activate(path, _)
+                            | Operation::Parent(path)
+                            | Operation::Folder(path) => path.to_string_lossy(),
                         };
                         format!("{} — {}", safe(&error.to_string()), safe(&path))
                     });
@@ -300,7 +315,7 @@ impl Drop for Picker {
 }
 
 /// Dispatch filesystem operations on the picker thread.
-fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
+pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
     match &request.operation {
         Operation::Browse {
             directory,
@@ -323,6 +338,24 @@ fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
                 page: list(&parent, &Browse::First, None, cancel)?,
                 enter: true,
             })
+        }
+        Operation::Folder(path) => {
+            // Check the folder the session will store: `.` and `..` resolved
+            // lexically, as `open_folder` does, so a `link/..` that means
+            // another folder on disk cannot pass here and fail later.
+            let path = &crate::recovery::catalog::folder::normalize_root(path, Path::new("/"));
+            let not_folder = || {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                io::Error::other(format!("{} is not a folder", name.to_string_lossy()))
+            };
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Err(not_folder()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_folder()),
+                Err(error) => return Err(error),
+            }
+            fs::read_dir(path)?;
+            Ok(Outcome::Folder(path.clone()))
         }
         Operation::Activate(path, mode) => {
             let kind = fs::metadata(path)
@@ -616,6 +649,25 @@ impl Dialog {
 
     pub fn selected_path(&self) -> Option<PathBuf> {
         Some(self.directory.join(&self.row(self.highlight)?.name))
+    }
+
+    /// The folder Open Folder targets: a typed path when the Path field holds
+    /// the user's own text, else the highlighted folder, else the directory
+    /// being browsed. A typed relative path is resolved from the field's
+    /// base, as its preview was, not from the folder the preview lists. A
+    /// typed path is checked by the worker, which reports a path that is not
+    /// a folder.
+    pub fn folder_target(&self) -> PathBuf {
+        if self.field_target && !self.field.native_only && !self.field.text.is_empty() {
+            let text = &self.field.text;
+            if let Some(path) = path::resolve(&self.base, text, text.len()) {
+                return path;
+            }
+        }
+        match self.row(self.highlight) {
+            Some(row) if !row.file => self.directory.join(&row.name),
+            _ => self.directory.clone(),
+        }
     }
 
     /// Keep native identity even when the selected row cannot be edited as UTF-8.
@@ -932,5 +984,28 @@ mod tests {
             operation: Operation::Activate(dialog.selected_path().unwrap(), Mode::Open),
         };
         assert!(matches!(read(&request, &cancel), Ok(Outcome::File(selected)) if selected == path));
+    }
+    /// Open Folder accepts a listable folder and names anything else.
+    #[test]
+    fn folder_operation_accepts_only_folders() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().join("notes.txt");
+        fs::write(&file, "").unwrap();
+        let check = |path: PathBuf| {
+            read(
+                &Request {
+                    generation: 1,
+                    operation: Operation::Folder(path),
+                },
+                &Cancellation::default(),
+            )
+        };
+        assert!(
+            matches!(check(fixture.path().into()), Ok(Outcome::Folder(path)) if path == fixture.path())
+        );
+        for (path, name) in [(file, "notes.txt"), (fixture.path().join("gone"), "gone")] {
+            let error = check(path).unwrap_err().to_string();
+            assert_eq!(error, format!("{name} is not a folder"));
+        }
     }
 }

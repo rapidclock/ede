@@ -24,6 +24,9 @@ pub(crate) struct Dialog {
     pub(crate) closing: Option<Box<super::closing::Dialog>>,
     /// Move All was submitted and awaits the coordinator.
     pub(crate) close_busy: bool,
+    /// A row whose folder was missing was activated: the listing is being
+    /// read again, and the activation goes ahead if the folder is back.
+    pub(crate) recheck: Option<Id>,
 }
 
 impl Dialog {
@@ -129,10 +132,17 @@ impl AppState {
         Some(Intent::Editor(Action::ListSessions(None)))
     }
 
-    pub(super) fn sessions_reply(&mut self, rows: Arc<[SessionRow]>, next: Option<Cursor>) {
+    /// A listing arrived. Returns the activation of a row that was waiting
+    /// for it ([`Dialog::recheck`]) when its folder is back.
+    pub(super) fn sessions_reply(
+        &mut self,
+        rows: Arc<[SessionRow]>,
+        next: Option<Cursor>,
+    ) -> Option<Intent> {
         let Some(Modal::Sessions(dialog)) = &mut self.modal else {
-            return;
+            return None;
         };
+        let recheck = dialog.recheck.take();
         let excluded = match &dialog.closing {
             Some(parent) => Some(parent.session),
             None if dialog.moving.is_some() => self.screen.session.as_ref().map(|s| s.id),
@@ -146,36 +156,52 @@ impl AppState {
         } else {
             rows
         };
-        if !dialog.loading && dialog.rows == rows && dialog.next == next {
-            return;
+        if dialog.loading || dialog.rows != rows || dialog.next != next {
+            let selected = if dialog.loading {
+                dialog
+                    .current
+                    .is_none()
+                    .then(|| self.screen.session.as_ref().map(|row| row.id))
+                    .flatten()
+            } else {
+                dialog.rows.get(dialog.highlight).map(|row| row.id)
+            };
+            let position = rows.iter().position(|row| Some(row.id) == selected);
+            if dialog.choosing()
+                && !dialog.loading
+                && position.is_none()
+                && (selected.is_some() || dialog.error.is_some())
+            {
+                dialog.error = Some("Destination gone. Choose again.".into());
+                dialog.highlight = rows.len();
+            } else {
+                dialog.highlight = position.unwrap_or_default();
+            }
+            dialog.rows = rows;
+            dialog.next = next;
+            dialog.loading = false;
+            dialog.click = None;
+            dialog.revision = dialog.revision.wrapping_add(1);
+            self.capture = None;
+            self.dirty = true;
         }
-        let selected = if dialog.loading {
-            dialog
-                .current
-                .is_none()
-                .then(|| self.screen.session.as_ref().map(|row| row.id))
-                .flatten()
-        } else {
-            dialog.rows.get(dialog.highlight).map(|row| row.id)
-        };
-        let position = rows.iter().position(|row| Some(row.id) == selected);
-        if dialog.choosing()
-            && !dialog.loading
-            && position.is_none()
-            && (selected.is_some() || dialog.error.is_some())
-        {
-            dialog.error = Some("Destination gone. Choose again.".into());
-            dialog.highlight = rows.len();
-        } else {
-            dialog.highlight = position.unwrap_or_default();
+        let row = dialog.rows.iter().find(|row| Some(row.id) == recheck)?;
+        if let Some(error) = &row.folder_error {
+            let next_step = if dialog.choosing() {
+                "choose another session"
+            } else {
+                "close the session"
+            };
+            dialog.error = Some(format!(
+                "{}: {error}. Restore the folder or {next_step}.",
+                row.label
+            ));
+            dialog.click = None;
+            self.dirty = true;
+            return None;
         }
-        dialog.rows = rows;
-        dialog.next = next;
-        dialog.loading = false;
-        dialog.click = None;
-        dialog.revision = dialog.revision.wrapping_add(1);
-        self.capture = None;
-        self.dirty = true;
+        let id = row.id;
+        self.select_session(id)
     }
 
     pub(super) fn session_click(&mut self, id: Id, line: u16) -> Option<Intent> {
@@ -197,6 +223,20 @@ impl AppState {
     }
 
     fn select_session(&mut self, id: Id) -> Option<Intent> {
+        // A folder session whose folder was missing can be neither entered
+        // nor given tabs. The mark may be stale (the folder restored since
+        // the listing), so list again; the reply goes ahead or explains.
+        if let Some(Modal::Sessions(d)) = &mut self.modal
+            && d.rows
+                .iter()
+                .any(|row| row.id == id && row.folder_error.is_some())
+        {
+            d.recheck = Some(id);
+            d.error = None;
+            d.click = None;
+            self.dirty = true;
+            return Some(Intent::Editor(Action::ListSessions(d.current)));
+        }
         if let Some(Modal::Sessions(d)) = &self.modal
             && d.closing.is_some()
         {
@@ -365,6 +405,9 @@ mod tests {
             label: name.into(),
             name: (!default).then(|| name.into()),
             default,
+            folder: None,
+            folder_error: None,
+            panel: None,
         }
     }
 
@@ -415,8 +458,8 @@ mod tests {
             let mut places = Vec::new();
             for (control, width, color) in [
                 (Control::SessionNew, 5, Color::Green),
-                (Control::SessionRename, 8, Color::Yellow),
-                (Control::SessionSwitch, 8, Color::Cyan),
+                (Control::SessionRename, 8, crate::ui::ACCENT_ORANGE),
+                (Control::SessionSwitch, 8, crate::ui::ACCENT_BLUE),
                 (Control::SessionClose, close_width, Color::Red),
             ] {
                 assert_eq!(
@@ -434,7 +477,11 @@ mod tests {
                 .collect();
             assert_eq!(shown, format!("[{close}]"));
             assert!(layout.list_rows() >= 1, "a list row stays at {area:?}");
-            assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+            assert_eq!(
+                buffer[(overlay.x, overlay.y)].fg,
+                crate::ui::ACCENT_ORANGE,
+                "border"
+            );
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
@@ -493,6 +540,140 @@ mod tests {
         assert!(layout.contains(Control::SessionBack));
     }
 
+    /// F4. A folder session shows its folder after its name. One whose folder
+    /// is missing shows the reason in red, has no Switch, and Enter explains
+    /// instead of switching; Rename and Close stay available.
+    #[test]
+    fn folder_rows_show_their_folder_and_missing_folders_cannot_switch() {
+        use ratatui::style::{Color, Modifier};
+        let mut folder = session_row("src", false);
+        folder.folder = Some("/home/user/src".into());
+        let mut broken = session_row("gone", false);
+        broken.folder = Some("/home/user/gone".into());
+        broken.folder_error = Some("Folder not found".into());
+        let rows = vec![session_row("default", true), folder.clone(), broken.clone()];
+        let mut app = AppState::new();
+        app.screen.session = Some(rows[0].clone());
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.sessions_reply(rows.into(), None);
+        app.focus = Some(Control::SessionList);
+        let (layout, buffer) = render(&mut app, Rect::new(0, 0, 80, 24));
+        let line = |id| {
+            let area = layout.target_area(Control::SessionRow(id)).unwrap();
+            let text: String = (area.x..area.right())
+                .map(|x| buffer[(x, area.y)].symbol())
+                .collect();
+            (area, text)
+        };
+        let (area, text) = line(folder.id);
+        assert!(text.starts_with("  src  /home/user/src"), "{text:?}");
+        assert!(
+            buffer[(area.x + 7, area.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        let (area, text) = line(broken.id);
+        assert!(text.starts_with("  gone  ! Folder not found"), "{text:?}");
+        assert_eq!(buffer[(area.x + 8, area.y)].fg, Color::Red);
+
+        if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+            dialog.highlight = 2;
+        }
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(!layout.contains(Control::SessionSwitch));
+        assert!(layout.contains(Control::SessionRename));
+        assert!(layout.contains(Control::SessionClose));
+        // Enter checks the folder again (F08): a fresh listing that still
+        // marks it explains instead of switching.
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::ListSessions(None)))
+        ));
+        let rows = vec![session_row("default", true), folder.clone(), broken.clone()];
+        assert!(app.sessions_reply(rows.into(), None).is_none());
+        let Some(Modal::Sessions(dialog)) = &app.modal else {
+            panic!("the pane stays open");
+        };
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some("gone: Folder not found. Restore the folder or close the session.")
+        );
+    }
+
+    /// F08. A folder restored while Sessions is open: Enter on its marked
+    /// row lists again and, with the folder back, switches to it.
+    #[test]
+    fn enter_on_a_restored_folder_switches() {
+        let mut broken = session_row("gone", false);
+        broken.folder = Some("/home/user/gone".into());
+        broken.folder_error = Some("Folder not found".into());
+        let mut app = AppState::new();
+        app.screen.session = Some(session_row("default", true));
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.sessions_reply(
+            vec![session_row("default", true), broken.clone()].into(),
+            None,
+        );
+        if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+            dialog.highlight = 1;
+        }
+        app.focus = Some(Control::SessionList);
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::ListSessions(None)))
+        ));
+        let mut restored = broken.clone();
+        restored.folder_error = None;
+        let intent = app.sessions_reply(vec![session_row("default", true), restored].into(), None);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::SelectSession(id))) if id == broken.id),
+            "{intent:?}"
+        );
+        assert!(app.modal.is_none());
+    }
+
+    /// F13. Move Here is not offered for a session whose folder is missing,
+    /// and Enter on it checks again and refuses while it is still missing.
+    #[test]
+    fn missing_folders_are_not_move_destinations() {
+        let source = session_row("Source", false);
+        let mut broken = session_row("gone", false);
+        broken.folder = Some("/home/user/gone".into());
+        broken.folder_error = Some("Folder not found".into());
+        let tab = TabId(3);
+        let mut app = AppState::new();
+        app.screen.session = Some(source.clone());
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            loading: true,
+            ..Default::default()
+        })));
+        app.sessions_reply(vec![source.clone(), broken.clone()].into(), None);
+        app.focus = Some(Control::SessionList);
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(!layout.contains(Control::MoveHere));
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::ListSessions(None)))
+        ));
+        assert!(
+            app.sessions_reply(vec![source, broken].into(), None)
+                .is_none()
+        );
+        let Some(Modal::Sessions(dialog)) = &app.modal else {
+            panic!("the chooser stays open");
+        };
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some("gone: Folder not found. Restore the folder or choose another session.")
+        );
+        assert!(dialog.pending.is_none(), "nothing was moved");
+    }
+
     /// U3. The destination chooser and the name dialog put Back or Cancel at
     /// the left and the confirming button at the right.
     #[test]
@@ -525,7 +706,7 @@ mod tests {
             assert_eq!(buffer[(here.x + 1, bottom)].fg, Color::Green);
             assert_eq!(
                 buffer[(overlay.x, overlay.y)].fg,
-                Color::Blue,
+                crate::ui::ACCENT_ORANGE,
                 "chooser border"
             );
             let row = layout.target_area(Control::SessionList).unwrap();
@@ -556,7 +737,7 @@ mod tests {
         let ok = layout.target_area(Control::PathSubmit).unwrap();
         assert_eq!(ok, Rect::new(overlay.right() - 5, bottom, 4, 1));
         assert_eq!(buffer[(ok.x + 1, bottom)].fg, Color::Green);
-        assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue);
+        assert_eq!(buffer[(overlay.x, overlay.y)].fg, crate::ui::ACCENT_ORANGE);
     }
 
     /// A deleted destination and a replacement with the same name have different IDs.
@@ -568,6 +749,9 @@ mod tests {
             label: name.into(),
             name: Some(name.into()),
             default: false,
+            folder: None,
+            folder_error: None,
+            panel: None,
         };
         let mut app = AppState::new();
         app.screen.session = Some(row("Source"));

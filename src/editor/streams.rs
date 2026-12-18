@@ -93,9 +93,16 @@ pub(super) struct Export {
     /// the copy is published, with its reservations. `None` for Export
     /// Retained Copy.
     replace: Option<super::remote_copy::RemoteCopy>,
+    /// The file being written.
+    written: PathBuf,
 }
 
 impl Export {
+    /// The file this export is writing.
+    pub(super) fn written(&self) -> &Path {
+        &self.written
+    }
+
     /// The file a remote copy is writing, reserved until the copy settles.
     pub(super) fn destination(&self) -> Option<&Arc<Path>> {
         self.replace.as_ref().map(|copy| &copy.path)
@@ -140,6 +147,15 @@ impl Coordinator {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
+        // A copy into a folder that is being deleted could be removed right
+        // after it reports success.
+        if self.deleting(&path) {
+            if let Some(copy) = replace {
+                self.abandon_remote_copy(copy);
+            }
+            return Err(shared::wait_for_delete());
+        }
+        let written = path.clone();
         match self.spawn_export(tab, path) {
             Ok((worker, cancel)) => {
                 self.export = Some(Export {
@@ -148,6 +164,7 @@ impl Coordinator {
                     cancel,
                     deferred: None,
                     replace,
+                    written,
                 });
                 Ok(())
             }
@@ -1074,6 +1091,8 @@ mod tests {
                 operation: search::Operation::ReplaceAll,
                 browse: false,
                 expected: None,
+                folder: None,
+                count: None,
             }))
             .unwrap();
         while owner.search.status.busy {
