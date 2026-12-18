@@ -671,6 +671,10 @@ fn effect(
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
                 };
+                let folder_entry = match &action {
+                    Action::FolderEntry(request) => Some(request.id),
+                    _ => None,
+                };
                 let tab_switch = matches!(
                     action,
                     Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
@@ -706,6 +710,11 @@ fn effect(
                     // replaces the status row with its next ordinary completion.
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else if let Some(id) = folder_entry {
+                        // The side panel waits for the answer to its create
+                        // or rename: without one it would refuse every
+                        // later change.
+                        app.event(crate::editor::Event::FolderEntry(id, Err(message.into())));
                     } else {
                         app.event(crate::editor::Event::Failure(message.into()));
                     }
@@ -868,6 +877,81 @@ mod tests {
         assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
         assert!(app.tab_close.is_none());
         editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// A create or rename the busy editor refuses is answered to the panel
+    /// as a failed request. Without an answer the panel would wait for one
+    /// forever: the name field frozen, Escape ignored in it, and every
+    /// later New, Rename, Delete and context menu refused.
+    #[test]
+    fn a_refused_folder_entry_request_is_answered_to_the_panel() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                folder: None,
+                urls: Vec::new(),
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let folder = root.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = AppState::new();
+        app.screen.session = Some(crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: "project".into(),
+            name: Some("project".into()),
+            default: false,
+            folder: Some(folder),
+            folder_error: None,
+            panel: Some(Default::default()),
+        });
+        app.folder_tick(Duration::ZERO);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.sync_layout(&layout);
+        let key = |app: &mut AppState, code| {
+            app.input(Input::Key(KeyEvent::new(code, KeyModifiers::NONE)), &layout)
+        };
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        for ch in "new.txt".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        let request = key(&mut app, KeyCode::Enter).expect("a create request");
+        assert!(matches!(request, Intent::Editor(Action::FolderEntry(_))));
+
+        editor.set_queue_full(true);
+        assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1);
+        assert!(app.modal.is_none(), "no alert over the field");
+        let edit = app.folder.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(
+            edit.error.as_deref(),
+            Some("Busy: input rejected; retry when ready")
+        );
+        assert_eq!(app.status.severity, Severity::Warning);
+        // The field is the user's again: Enter asks once more.
+        editor.set_queue_full(false);
+        let again = key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            again,
+            Some(Intent::Editor(Action::FolderEntry(_)))
+        ));
         editor.shutdown().unwrap().join().unwrap();
     }
 
