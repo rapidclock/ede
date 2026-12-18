@@ -387,8 +387,9 @@ Approved 2026-12-17.
 | This window's save is writing a file inside the folder | `folder_rename_waits_for_a_save_in_flight_or_queued` | Removing `saving_for` fails the writing phase |
 | This window's save of that file is queued behind another file's | same test (other file outside the folder) | Removing `queued_for` fails the queued phase |
 | A peer window's Save As into the folder | `folder_rename_waits_for_a_peer_save_as_into_it` | Removing the reserved-destination check fails it |
-| A peer save that has published and still holds the file-save lock | `folder_rename_waits_for_a_peer_save_holding_the_lock` | Skipping the rename's lock fails it |
-| A peer's in-place save that has not reached the lock | `peer_save_racing_a_folder_rename_fails_safely` | — (documents current behavior) |
+| A peer's in-place save, from admission until it ends (F11) | `folder_rename_waits_for_a_peer_save_in_place`, `folder_rename_waits_for_a_peer_save_until_it_completes`, `a_peer_save_in_place_blocks_the_delete` | Skipping the advertisement fails all three; skipping its release fails the follow-up renames |
+| The advertisement outlives a released dirty claim | `in_place_save_claim_blocks_retarget_until_released` (registry), `a_clean_tab_keeps_its_save_advertised_until_the_save_ends` | Dropping the claim with the dirty flag fails the registry test |
+| The rename runs under the file-save lock | `folder_rename_waits_for_the_file_save_lock` | Skipping the rename's lock fails it |
 
 In every refused case nothing moves. After the saves land the rename goes
 ahead, the tabs follow, and the next Save writes the new path without
@@ -396,12 +397,16 @@ recreating the old folder. The gated test windows now publish under the
 profile's file-save lock, as production windows do; the previous test
 windows did not take that lock.
 
-**F11 (open, low): a peer's in-place save loses a race with a folder rename.**
-A peer save of a file in the folder does not reserve anything, so a rename
-that takes the lock first goes ahead. The peer's save then fails its parent
-check, and the user sees `Save failed: No such file or directory (os error 2).
-Use Save As (F4).` No data is lost: the edits stay in the tab, the tab follows
-the rename, the old folder is not recreated, and pressing Save again writes the
-new path. The message is misleading, because plain Save works. Options: make
-peer in-place saves block the rename the way a peer Save As does, or retry or
-reword the failed save once its tab has been retargeted. Decision pending.
+**F11 (fixed in dev.15): a peer's in-place save lost a race with a folder rename.**
+Before the fix, a peer's ordinary Save of a file in the folder reserved
+nothing, so a rename that took the lock first went ahead. The peer's save then
+failed with `Save failed: No such file or directory (os error 2). Use Save As
+(F4).` No data was lost, but the message was misleading. Decision (2026-12-17):
+make the save block the rename. A save in place now advertises its file path
+to peers from admission until it completes, using the same reserved-path field
+a Save As uses. It is not exclusive: peers can still edit and save the tab. A
+peer's rename or delete of that file or a folder above it answers `Wait for
+NAME to finish saving.` The work-state file format is unchanged; an older peer
+reads the advertisement as a reserved path. If the release fails, the save's
+status says so, and the advertisement lasts until the window exits or saves the
+tab again.

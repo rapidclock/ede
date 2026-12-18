@@ -153,6 +153,8 @@ pub(super) struct RunningSave {
     request: u64,
     pub(super) intent: SaveIntent,
     reservation: Option<SaveReservation>,
+    /// The tab's authority while peers see this save in place.
+    in_place: Option<TabAuthority>,
 }
 
 pub(super) struct WaitingGuard {
@@ -1358,9 +1360,10 @@ impl Coordinator {
                     SaveTarget::New(path.to_path_buf())
                 });
             let mut reservation = None;
+            let mut in_place = None;
             let result = self.snapshot_of(document).and_then(|snapshot| {
                 self.settle_pending_save(intent.tab, intent.destination.is_some())?;
-                reservation = self.admit_shared_save(
+                (reservation, in_place) = self.admit_shared_save(
                     intent.tab,
                     intent
                         .destination
@@ -1395,10 +1398,12 @@ impl Coordinator {
                         intent,
                         request: self.counter,
                         reservation,
+                        in_place,
                     });
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
+                    let pending = self.end_save_in_place(in_place).unwrap_or_default();
                     let release = reservation.and_then(|reservation| {
                         self.release_finished_save(intent.tab, reservation).err()
                     });
@@ -1407,13 +1412,22 @@ impl Coordinator {
                     self.report_save(
                         intent.tab,
                         SaveResult::Failed,
-                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
-                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
+                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4).{pending}"),
+                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}{pending}")),
                     );
                 }
             }
         }
         Ok(())
+    }
+
+    /// Stop advertising an in-place save to peers. Returns the status
+    /// suffix for a failed release, which leaves the advertisement until
+    /// this window exits or saves the tab again: a peer's rename or delete
+    /// above the file then waits, and nothing is lost.
+    fn end_save_in_place(&self, in_place: Option<TabAuthority>) -> Option<String> {
+        let error = self.release_save_in_place(in_place?).err()?;
+        Some(format!(". Save reservation release pending: {error}"))
     }
 
     /// Answer a guard even when the queue drained without starting its save.
@@ -1498,6 +1512,8 @@ impl Coordinator {
     fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
         let saving = self.saving.take().expect("matching save job");
         let id = saving.intent.tab;
+        // Published or not, the file no longer needs peers to wait.
+        let pending = self.end_save_in_place(saving.in_place);
         let current = self.state(id).and_then(|state| state.info.as_ref());
         let (mut result, mut message) = match completion.result {
             Ok(Response::Saved(report)) => match report.outcome {
@@ -1612,6 +1628,9 @@ impl Coordinator {
             && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
+        }
+        if let Some(pending) = pending {
+            message.push_str(&pending);
         }
         if result != SaveResult::Saved {
             self.saves.retain(|next| next.tab != id);

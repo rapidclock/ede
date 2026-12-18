@@ -1021,6 +1021,27 @@ mod tests {
         saved(&mut local);
     }
 
+    /// F11: a peer's in-place save of a file in the folder, paused before
+    /// it publishes, blocks the delete, and the saved text survives.
+    #[test]
+    fn a_peer_save_in_place_blocks_the_delete() {
+        use crate::editor::{shared::entries::tests::docs_open_in_two_windows, tests::SaveGate};
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_publication();
+        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let reply = local.start_delete(request(&docs, root.path(), None));
+        assert!(
+            matches!(&reply, DeleteReply::Refused(message) if message.contains("finish saving")),
+            "{reply:?}"
+        );
+        gate.release();
+        saved(&mut peer);
+        assert_eq!(fs::read_to_string(docs.join("a.txt")).unwrap(), "peer base");
+    }
+
     /// Counting a wide folder holds one descriptor per level, so it stays
     /// exact under a low descriptor limit (macOS defaults to 256).
     #[test]

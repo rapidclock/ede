@@ -21,19 +21,26 @@ pub(in crate::editor) enum SaveSettlement {
 }
 
 impl Coordinator {
+    /// Admit a save of `tab` against the catalog. A Save As (`rebind`)
+    /// returns its reservation. A save in place also advertises its path to
+    /// peers, so a peer's rename or delete above it waits; the returned
+    /// authority ends that with [`Coordinator::release_save_in_place`].
     pub(in crate::editor) fn admit_shared_save(
         &mut self,
         tab: TabId,
         rebind: Option<PathBuf>,
         copy: bool,
-    ) -> Result<Option<SaveReservation>, Error> {
+    ) -> Result<(Option<SaveReservation>, Option<TabAuthority>), Error> {
+        let in_place = (rebind.is_none() && !copy)
+            .then(|| self.tab_path(tab))
+            .flatten();
         let Some(attached) = self
             .tabs
             .iter()
             .find(|entry| entry.id == tab)
             .and_then(|entry| entry.shared.as_ref())
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
         if attached.loaded != Some(attached.authority()) || (attached.conflicted && !copy) {
             return Err(Error::StaleRevision);
@@ -44,12 +51,17 @@ impl Coordinator {
             .as_ref()
             .map(|_| Id::fresh().map(|request| SaveReservation { at, request }))
             .transpose()?;
+        let advertised = in_place.is_some();
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
         shared.profile.call(move |registry| {
             if let Some((reservation, destination)) = reservation.zip(rebind) {
                 registry.reserve_save_as(at, base, reservation.request, destination)
             } else {
-                registry.claim(at, base, Work::Dirty)
+                registry.claim(at, base, Work::Dirty)?;
+                if let Some(path) = in_place {
+                    registry.claim_save_in_place(at, path)?;
+                }
+                Ok(())
             }
         })?;
         if reservation.is_none()
@@ -61,7 +73,17 @@ impl Coordinator {
         {
             attached.claim = true;
         }
-        Ok(reservation)
+        Ok((reservation, advertised.then_some(at)))
+    }
+
+    /// End an in-place save's advertisement to peers.
+    pub(in crate::editor) fn release_save_in_place(&self, at: TabAuthority) -> Result<(), Error> {
+        self.shared
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .profile
+            .call(move |registry| registry.release_save_in_place(at))?;
+        Ok(())
     }
 
     pub(in crate::editor) fn release_shared_save(

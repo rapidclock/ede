@@ -228,6 +228,68 @@ impl Registry {
         Ok(())
     }
 
+    /// Advertise an in-place save of `path` for the tab at `at`, until
+    /// [`Registry::release_save_in_place`]. Peers read it as a reserved
+    /// path, so a rename or delete of `path` or of a folder above it waits
+    /// for the save, as it does for a Save As. It takes no exclusive
+    /// authority: peers may keep editing and saving the same tab.
+    pub(crate) fn claim_save_in_place(
+        &mut self,
+        at: TabAuthority,
+        path: PathBuf,
+    ) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let catalog = self.path();
+        self.verify(&catalog)?;
+        tabs::require_tab(&catalog, at)?;
+        if !path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(invalid("Save path exceeds the profile reservation limit"));
+        }
+        let mut state = self.state.clone();
+        if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
+            return Err(io::Error::other("Too many protected tabs in this window"));
+        }
+        let claim = state.claims.entry(at.id).or_insert(Claim {
+            at,
+            dirty: false,
+            transition: None,
+            destination: None,
+        });
+        if claim.at != at {
+            return Err(invalid(
+                "Existing work belongs to an earlier membership revision",
+            ));
+        }
+        if claim.transition.is_some() {
+            return Err(io::Error::other("A tab transition is already in progress"));
+        }
+        claim.destination = Some(path);
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// End the in-place save advertised by [`Registry::claim_save_in_place`],
+    /// keeping any dirty claim on the tab.
+    pub(crate) fn release_save_in_place(&mut self, at: TabAuthority) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let mut state = self.state.clone();
+        let Some(claim) = state
+            .claims
+            .get_mut(&at.id)
+            .filter(|claim| claim.at == at && claim.transition.is_none())
+        else {
+            return Ok(());
+        };
+        claim.destination = None;
+        if !claim.dirty {
+            state.claims.remove(&at.id);
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
     /// Release precisely the completed kind of work while retaining other claims.
     pub(crate) fn release(&mut self, at: TabAuthority, work: Work) -> io::Result<()> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
@@ -243,7 +305,8 @@ impl Registry {
             }
             Work::Transition(_) => return Ok(()),
         }
-        if !claim.dirty && claim.transition.is_none() {
+        // An in-place save's reserved path keeps the claim until it ends.
+        if !claim.dirty && claim.transition.is_none() && claim.destination.is_none() {
             state.claims.remove(&at.id);
         }
         self.write_state(&state)?;
@@ -266,7 +329,8 @@ impl Registry {
     }
 
     /// Refuse a rename while another window is saving one of the `tabs`
-    /// being retargeted, or has reserved a Save As path at or under `from`.
+    /// being retargeted, or has reserved a Save As or in-place save path at
+    /// or under `from`.
     pub(super) fn check_peer_retarget(&self, tabs: &[Id], from: &[PathBuf]) -> io::Result<()> {
         self.check_peer_claims(|claim| {
             let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
