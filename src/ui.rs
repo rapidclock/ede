@@ -1550,7 +1550,8 @@ impl LayoutSnapshot {
                 | Modal::About { .. }
                 | Modal::SettingsDiagnostic { .. },
             ) => {
-                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, 9, 1));
+                let close = details_close_label(app).width() as u16 + 2;
+                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, close, 1));
                 if app.details_refresh_target().is_some() {
                     result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
                 } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
@@ -3625,6 +3626,7 @@ pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
 fn button_label(app: &AppState, target: &Target) -> String {
     let cells = target.area.width.saturating_sub(2);
     match target.control {
+        Control::DetailsClose => details_close_label(app).to_owned(),
         Control::ToggleFollow
         | Control::TogglePoll
         | Control::RefreshRemote
@@ -3639,6 +3641,16 @@ fn button_label(app: &AppState, target: &Target) -> String {
             Some(short) if control.label().width() > usize::from(cells) => short.to_owned(),
             _ => control.label().to_owned(),
         },
+    }
+}
+
+/// The details dialogs' close button: **Dismiss** on an alert (an open or
+/// close error), which leaves any tab it is about open, else **Close**.
+fn details_close_label(app: &AppState) -> &'static str {
+    if matches!(app.modal, Some(Modal::Details(_))) {
+        "Dismiss"
+    } else {
+        Control::DetailsClose.label()
     }
 }
 
@@ -6044,6 +6056,41 @@ mod tests {
                 }
             }
             assert!(layout_has_refresh(&mut app, width));
+        }
+    }
+
+    /// An alert (an open or close error) offers **Dismiss**, since it
+    /// leaves the tab open; information dialogs keep **Close**. The focus
+    /// highlight covers exactly the bracketed label, no trailing cells.
+    #[test]
+    fn details_buttons_name_what_they_do_and_fit_their_label() {
+        let mut app = AppState::new();
+        for (modal, label) in [
+            (
+                Modal::Details("x: Cannot open binary file".into()),
+                "Dismiss",
+            ),
+            (
+                Modal::About {
+                    settings_focus: None,
+                },
+                "Close",
+            ),
+        ] {
+            app.modal = Some(modal);
+            app.focus = Some(Control::DetailsClose);
+            let (layout, buffer) = draw(&mut app, Rect::new(0, 0, 80, 24));
+            let rect = layout.target_area(Control::DetailsClose).unwrap();
+            assert_eq!(rect.width as usize, label.len() + 2, "{label}");
+            let text: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol().to_owned())
+                .collect();
+            assert_eq!(text, format!(">{label}<"));
+            let after = &buffer[(rect.right(), rect.y)];
+            assert!(
+                !after.modifier.contains(Modifier::REVERSED),
+                "{label}: highlight runs past the button"
+            );
         }
     }
 

@@ -121,8 +121,8 @@ struct Due {
 pub(crate) enum Geometry {
     /// The panel is `width` columns, followed by a one-column divider.
     Open(u16),
-    /// The one-column strip with its `›` reopen markers, then a blank
-    /// column before the document.
+    /// The one-column strip, then a blank column before the document; a
+    /// `›` tab across both at the middle row reopens the panel.
     Collapsed,
     /// The terminal is too narrow; the saved state is unchanged.
     Hidden,
@@ -2556,7 +2556,13 @@ mod tests {
         let (layout, buffer) = frame(&mut app, 80, 24);
         let divider = layout.folder.and_then(|folder| folder.divider).unwrap();
         let mut cells: Vec<(u16, u16)> = (0..80).flat_map(|x| [(x, 1), (x, 22), (x, 23)]).collect();
-        cells.extend((divider.y..divider.bottom()).map(|y| (divider.x, y)));
+        // The divider, apart from its orange collapse tab.
+        let tab = divider.y + divider.height / 2;
+        cells.extend(
+            (divider.y..divider.bottom())
+                .filter(|&y| y != tab)
+                .map(|y| (divider.x, y)),
+        );
         for (x, y) in cells {
             let cell = &buffer[(x, y)];
             assert_eq!(
@@ -2605,7 +2611,7 @@ mod tests {
                 let name = folder::base_name(root.path());
                 let header = line(&buffer, 2, width);
                 assert!(header.starts_with(&name), "{header}");
-                assert!(header.contains("[⚙] [‹]│"), "{header}");
+                assert!(header.contains("[⚙]│"), "{header}");
             }
             assert!(
                 line(&buffer, 3, width).starts_with("[+File] "),
@@ -2633,19 +2639,24 @@ mod tests {
             layout.target_area(Control::WelcomeOpen).unwrap().x,
             layout.content().x + 2
         );
-        // Collapsed: a one-column strip with bold `›` markers in orange
-        // cells at its top and middle, then a blank column.
+        // Collapsed: a one-column strip, then a blank column. A two-cell
+        // orange tab, `›` and a space, sits across both at the middle row;
+        // the strip and both tab cells reopen the panel.
         app.folder.as_mut().unwrap().set_collapsed(true);
         let (layout, buffer) = frame(&mut app, 80, 24);
         assert_eq!(layout.content().x, 2);
         let strip = layout.folder.unwrap().panel;
-        for y in [strip.y, strip.y + strip.height / 2] {
-            let marker = &buffer[(0, y)];
-            assert_eq!(marker.symbol(), "›");
-            assert_eq!(marker.bg, crate::ui::ACCENT_ORANGE);
-            assert!(marker.modifier.contains(Modifier::BOLD));
+        let middle = strip.y + strip.height / 2;
+        for (x, symbol) in [(0, "›"), (1, " ")] {
+            let cell = &buffer[(x, middle)];
+            assert_eq!(cell.symbol(), symbol);
+            assert_eq!(cell.bg, crate::ui::ACCENT_ORANGE);
+            assert!(cell.modifier.contains(Modifier::BOLD));
         }
+        assert_eq!(buffer[(0, strip.y)].symbol(), "│", "one tab only");
         assert_eq!(layout.hit(0, 10), Some(Control::FolderExpand));
+        assert_eq!(layout.hit(1, middle), Some(Control::FolderExpand));
+        assert_eq!(layout.hit(1, middle + 1), None, "the gutter");
         // Sessions without a folder are unchanged.
         let mut plain = AppState::new();
         plain.screen.session = Some(SessionRow {
@@ -2659,6 +2670,45 @@ mod tests {
         assert_eq!(layout.content().x, 0);
     }
 
+    /// The open panel's collapse control is a two-cell orange tab, `‹` and
+    /// a space, on the divider and the gutter at the panel's middle row;
+    /// the header keeps only Folder Options. The rest of the divider still
+    /// resizes, and a focused tab is reverse video.
+    #[test]
+    fn the_collapse_tab_peeks_out_of_the_divider() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let folder = layout.folder.unwrap();
+        let divider = folder.divider.unwrap();
+        let middle = divider.y + divider.height / 2;
+        assert_eq!(
+            layout.target_area(Control::FolderCollapse),
+            Some(Rect::new(divider.x, middle, 2, 1))
+        );
+        for (x, symbol) in [(divider.x, "‹"), (divider.x + 1, " ")] {
+            let cell = &buffer[(x, middle)];
+            assert_eq!(cell.symbol(), symbol);
+            assert_eq!(cell.bg, crate::ui::ACCENT_ORANGE);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+            assert_eq!(layout.hit(x, middle), Some(Control::FolderCollapse));
+        }
+        for y in [divider.y, middle - 1, middle + 1, divider.bottom() - 1] {
+            assert_eq!(layout.hit(divider.x, y), Some(Control::FolderDivider));
+            assert_eq!(buffer[(divider.x, y)].symbol(), "│");
+        }
+        assert!(!line(&buffer, folder.panel.y, 80).contains('‹'));
+        let options = layout.target_area(Control::FolderOptions).unwrap();
+        assert_eq!(options.right(), folder.panel.right());
+        app.focus = Some(Control::FolderCollapse);
+        let (_, buffer) = frame(&mut app, 80, 24);
+        assert!(
+            buffer[(divider.x, middle)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
     /// P1. A press in the panel never reaches the document; the editor
     /// gets a hit only inside the reduced rectangle.
     #[test]
@@ -2669,9 +2719,9 @@ mod tests {
         for x in [0, 5, 19] {
             assert!(press(&mut app, &layout, x, 12).is_none());
         }
-        assert_eq!(layout.hit(22, 12), Some(Control::Content));
-        assert_eq!(layout.hit(21, 12), None, "the gutter");
-        assert_eq!(layout.hit(20, 12), Some(Control::FolderDivider));
+        assert_eq!(layout.hit(22, 10), Some(Control::Content));
+        assert_eq!(layout.hit(21, 10), None, "the gutter");
+        assert_eq!(layout.hit(20, 10), Some(Control::FolderDivider));
     }
 
     /// P2. Order, hidden-file toggling through Folder Options, and the
@@ -2885,11 +2935,18 @@ mod tests {
         assert!(intents.iter().all(Option::is_none), "{intents:?}");
         assert!(app.capture.is_none());
         assert!(!app.folder.as_ref().unwrap().dragging);
-        // The header buttons collapse and the strip reopens.
-        let (layout, _) = frame(&mut app, 80, 24);
-        let collapse = layout.target_area(Control::FolderCollapse).unwrap();
-        press(&mut app, &layout, collapse.x, collapse.y);
-        assert!(app.folder.as_ref().unwrap().collapsed);
+        // Either cell of the divider's tab collapses, and either cell of the
+        // strip's tab reopens.
+        for offset in [0, 1] {
+            let (layout, _) = frame(&mut app, 80, 24);
+            let collapse = layout.target_area(Control::FolderCollapse).unwrap();
+            press(&mut app, &layout, collapse.x + offset, collapse.y);
+            assert!(app.folder.as_ref().unwrap().collapsed, "cell {offset}");
+            let (layout, _) = frame(&mut app, 80, 24);
+            let expand = layout.folder.unwrap().panel;
+            press(&mut app, &layout, offset, expand.y + expand.height / 2);
+            assert!(!app.folder.as_ref().unwrap().collapsed, "cell {offset}");
+        }
         let (layout, _) = frame(&mut app, 80, 24);
         press(&mut app, &layout, 0, 5);
         assert!(!app.folder.as_ref().unwrap().collapsed);

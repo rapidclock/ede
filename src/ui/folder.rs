@@ -1,8 +1,11 @@
 //! Geometry and drawing of the folder session side panel and Folder Options.
 //!
 //! The panel takes columns from the left of the content rectangle, between
-//! the two workspace rules: the panel itself, then a one-column divider. A
-//! collapsed panel leaves a one-column `›` strip. [`FolderLayout::left`] is
+//! the two workspace rules: the panel itself, then a one-column divider and
+//! a blank column. A collapsed panel leaves a one-column strip and the blank
+//! column. Either way a two-cell orange tab at the middle row, on the
+//! divider (or strip) and the blank column, collapses (`‹`) or reopens
+//! (`›`) the panel. [`FolderLayout::left`] is
 //! the number of columns taken, so [`LayoutSnapshot::content`] and
 //! everything derived from it (document size, caret, pointer hits, drag
 //! autoscroll, Find placement) use the reduced rectangle.
@@ -33,11 +36,27 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) const MENU_LABELS: [&str; 5] = ["New File", "New Folder", "Rename", "Delete", "Refresh"];
 /// Labels of the action row, in [`Control::FolderAction`] order.
 pub(crate) const ACTION_LABELS: [&str; 4] = ["+File", "+Dir", "Ren", "Del"];
-/// Header buttons, right-aligned: Folder Options, then collapse.
-const HEADER_BUTTONS: [(Control, &str); 2] = [
-    (Control::FolderOptions, "⚙"),
-    (Control::FolderCollapse, "‹"),
-];
+/// Header buttons, right-aligned. Collapse is the divider's tab instead.
+const HEADER_BUTTONS: [(Control, &str); 1] = [(Control::FolderOptions, "⚙")];
+
+/// The collapse or reopen tab: two cells at the middle row of `column` (the
+/// divider or the strip), the second in the blank column after it.
+fn tab_rect(column: Rect) -> Rect {
+    Rect::new(column.x, column.y + column.height / 2, 2, 1)
+}
+
+/// The tab's look: a bold arrow in orange cells, reverse video when focused.
+fn tab_style(focused: bool) -> Style {
+    let style = Style::default()
+        .fg(Color::Indexed(16))
+        .bg(ACCENT_ORANGE)
+        .add_modifier(Modifier::BOLD);
+    if focused {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style
+    }
+}
 
 /// The side panel's place in one frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +113,7 @@ impl LayoutSnapshot {
         };
         if folder.collapsed {
             self.add(Control::FolderExpand, folder.panel);
+            self.add(Control::FolderExpand, tab_rect(folder.panel));
             return;
         }
         let area = folder.panel;
@@ -111,6 +131,10 @@ impl LayoutSnapshot {
         }
         for (control, rect) in header.into_iter().rev() {
             self.add(control, rect);
+        }
+        // After Folder Options, so Tab visits it next.
+        if let Some(divider) = folder.divider {
+            self.add(Control::FolderCollapse, tab_rect(divider));
         }
         if panel.show_buttons && area.height > 1 {
             let mut x = area.x;
@@ -133,9 +157,7 @@ impl LayoutSnapshot {
             if folder.tree.height > 1 && folder.tree.width >= retry.width {
                 self.add(Control::FolderRetry, retry);
             }
-            if let Some(divider) = folder.divider {
-                self.add(Control::FolderDivider, divider);
-            }
+            self.add_divider(folder.divider);
             return;
         }
         let rows = panel.tree.rows().len();
@@ -152,8 +174,22 @@ impl LayoutSnapshot {
         if let Some(rect) = name_field(panel, folder.tree) {
             self.add(Control::FolderName, rect);
         }
-        if let Some(divider) = folder.divider {
-            self.add(Control::FolderDivider, divider);
+        self.add_divider(folder.divider);
+    }
+
+    /// The divider's resize targets: above and below its tab, so the tab's
+    /// cell is click-only.
+    fn add_divider(&mut self, divider: Option<Rect>) {
+        let Some(divider) = divider else {
+            return;
+        };
+        let tab = tab_rect(divider);
+        let above = Rect::new(divider.x, divider.y, 1, tab.y - divider.y);
+        let below = Rect::new(divider.x, tab.y + 1, 1, divider.bottom() - tab.y - 1);
+        for part in [above, below] {
+            if part.height > 0 {
+                self.add(Control::FolderDivider, part);
+            }
         }
     }
 
@@ -267,29 +303,21 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             folder.panel,
         );
-        // Bold `›` markers in an orange cell, at the top and the middle of
-        // the strip, so the way back is easy to see; the whole strip reopens
-        // the panel.
-        let marker = Style::default()
-            .fg(Color::Indexed(16))
-            .bg(ACCENT_ORANGE)
-            .add_modifier(Modifier::BOLD);
-        let strip = folder.panel;
-        let middle = strip.y + strip.height / 2;
-        for y in [strip.y, middle] {
-            if y < strip.bottom() {
-                frame.render_widget(
-                    Paragraph::new("›").style(marker),
-                    Rect::new(strip.x, y, 1, 1),
-                );
-            }
-        }
+        // The whole strip reopens the panel; the tab shows where.
+        frame.render_widget(
+            Paragraph::new("› ").style(tab_style(app.focus == Some(Control::FolderExpand))),
+            tab_rect(folder.panel),
+        );
         return;
     }
     if let Some(divider) = folder.divider {
         frame.render_widget(
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             divider,
+        );
+        frame.render_widget(
+            Paragraph::new("‹ ").style(tab_style(app.focus == Some(Control::FolderCollapse))),
+            tab_rect(divider),
         );
     }
     let area = folder.panel;

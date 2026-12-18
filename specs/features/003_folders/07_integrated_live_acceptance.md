@@ -182,8 +182,14 @@ echo "# then: ede $P"
   - *Unfocused selection.* The selected row keeps reverse video while the
     panel has focus; otherwise it is white on dark grey (231 on 240)
     instead of dim, which was low contrast on Terminal.app.
-  - *Collapsed strip.* Bold orange `›` markers at the strip's top and middle
-    replace the single plain arrow.
+  - *Collapse and reopen tabs (dev.21).* A two-cell orange tab at the
+    panel's middle row, on the divider and the blank column after it, holds
+    `‹` and collapses the panel; the header's `[‹]` button is gone and the
+    tab takes its place after Folder Options in Tab order. Collapsed, the
+    strip shows the same tab with `›`; the whole strip and both tab cells
+    reopen. The divider's tab cell is click-only; the rest of the divider
+    still resizes. Two cells on purpose: a font that draws the arrow wider
+    than one cell stays inside the tab.
   - *Gutter.* Two blank columns separate the panel's divider from the
     document (`GUTTER`); the panel's maximum width and the hide threshold
     account for them.
@@ -194,6 +200,12 @@ echo "# then: ede $P"
     reports the release late or after motion still opens the menu. When the
     press ends a name edit by sending it, the menu waits for a release on
     the same target.
+  - *Alerts say Dismiss (dev.21).* An error alert (`Modal::Details`, such as
+    an open failure) labels its button **Dismiss**: it closes the alert and
+    leaves the failed `!` tab, so Retry refresh can still reach it. About,
+    Tab Details, Search Details and the settings diagnostic keep **Close**.
+    The button's target is its label's width, so focus no longer highlights
+    two blank cells after `>Close<`.
   - *Delete count wording.* A folder's confirmation says "N files and M
     subfolders"; the counts include everything inside it.
 
@@ -640,3 +652,22 @@ Each new or changed test failed against the old code for the expected
 reason before the fix. macOS: `cargo fmt`, `cargo clippy --all-targets -D warnings`
 clean; `cargo test --locked --no-fail-fast` all passed (lib 643, terminal 141,
 13 ignored as before). Pending: a hand recheck on Terminal.app and iTerm2.
+
+### Collapse and reopen tabs, Dismiss alerts (dev.21) — 2026-12-18
+
+On iTerm2 the dev.20 collapsed strip showed two orange markers, and the
+top marker's arrow spilled into an orange-looking second cell that did not
+respond. dev.21 replaces the markers and the header `[‹]` with one two-cell
+tab on the divider (open) or strip (collapsed).
+
+| Check | Result |
+| --- | --- |
+| `the_collapse_tab_peeks_out_of_the_divider` (new): tab cells, colors, hits, divider above and below still resizes, header has no `‹`, focus is reverse | Failed before (Collapse was the header button), passes |
+| `layout_reserves_the_panel_columns_at_each_size`: collapsed tab is `› ` in orange across strip and gutter, only one tab, both cells reopen | Failed before (second cell not orange), passes |
+| `mouse_selects_toggles_opens_scrolls_and_resizes`: either tab cell collapses and reopens | Failed before (`cell 1`), passes |
+| PTY `folder_panel_tabs_collapse_and_reopen` (new): click the gutter cell of `‹ `, then `› ` | Passes |
+| Tab order: Folder Options, collapse tab, actions, tree | Unchanged test passes |
+| `details_buttons_name_what_they_do_and_fit_their_label` (new): alert shows `>Dismiss<`, About `>Close<`, no highlight past `<` | Failed before (`>Close<  `), passes |
+| PTY `an_open_failure_alert_is_dismissed` (new): double-click a binary file, `>Dismiss<` with no trailing highlight, Enter leaves `! blob.bin` | Passes |
+
+Pending: a hand check on iTerm2 and Terminal.app.

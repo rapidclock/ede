@@ -62,9 +62,9 @@ orange `>` (collapsed) or `v` (expanded) and a blue name; files show a magenta
 first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
 double-click it to expand or collapse it, and double-click a file to open it
 (or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
-the panel, or press Alt+Left / Alt+Right in the panel. **‹** (Ctrl+B) collapses
-the panel to a narrow strip with orange `›` markers; click the strip to reopen
-it. Ctrl+E moves focus to the panel and
+the panel, or press Alt+Left / Alt+Right in the panel. The orange **‹** tab
+on the middle of the divider (Ctrl+B) collapses the panel to a narrow strip
+with an orange **›** tab; click the strip to reopen it. Ctrl+E moves focus to the panel and
 back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
 Right and Left expand, collapse or move to a child or parent, Enter opens, and
 Escape returns to the document. **⚙** opens Folder Options: **Show hidden
@@ -238,7 +238,8 @@ regardless of total size. Lines do not wrap; horizontal scrolling follows the
 caret. Enter uses the document's first LF or CRLF, or the configured default if
 the document has no line endings. Tab inserts a
 literal tab, and existing bytes are not normalized. Unsupported encodings and
-binary data report errors.
+binary data report errors in an alert; **Dismiss** closes the alert and leaves
+the failed tab, marked `!`, which its × closes.
 
 ## Controls
 

@@ -2891,6 +2891,63 @@ fn folder_panel_renames_and_creates_entries() {
 /// A rename chosen from the right-click menu edits the field as typed:
 /// Backspace deletes the selected stem, the row shows only the new name,
 /// and Enter renames the file without opening it.
+/// A file that cannot open shows an alert whose button says **Dismiss**,
+/// highlighted over exactly its label; dismissing leaves the failed tab.
+#[test]
+fn an_open_failure_alert_is_dismissed() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("blob.bin"), b"\0\x01\x02binary\0").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- blob.bin");
+    process.click_label("blob.bin", 2);
+    process.expect("Cannot open binary file");
+    process.expect(">Dismiss<");
+    let (row, column) = process.label_position(">Dismiss<");
+    let after = process
+        .parser
+        .screen()
+        .cell(row as u16 - 1, (column + 8) as u16)
+        .unwrap()
+        .inverse();
+    assert!(!after, "highlight runs past the button");
+    process.send(b"\r");
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin");
+    process.send(b"\x11");
+}
+
+/// The orange tab on the divider collapses the panel, and the tab on the
+/// strip reopens it; either of a tab's two cells works.
+#[test]
+fn folder_panel_tabs_collapse_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("‹ ");
+    let cell = process
+        .parser
+        .screen()
+        .cell(row as u16 - 1, column as u16 - 1)
+        .unwrap()
+        .bgcolor();
+    assert_eq!(cell, vt100::Color::Idx(166));
+    // The tab's second cell, in the gutter.
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 1, column + 1).as_bytes());
+    process.expect_absent("abcdef.txt");
+    let (row, column) = process.label_position("› ");
+    assert_eq!(column, 1);
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    process.expect("- abcdef.txt");
+    process.send(b"\x11");
+}
+
 #[test]
 fn folder_panel_menu_rename_edits_and_commits() {
     let root = tempfile::tempdir().unwrap();
