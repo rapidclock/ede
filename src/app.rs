@@ -393,6 +393,8 @@ pub(crate) struct AppState {
     /// Saves of panels this window has left that the editor has not
     /// accepted yet.
     pub(crate) folder_saves: folder::PartingSaves,
+    /// The last panel request id used by a panel this window has left.
+    pub(crate) folder_requests: u64,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -468,6 +470,7 @@ impl AppState {
             folder: None,
             folder_attached: None,
             folder_saves: folder::PartingSaves::default(),
+            folder_requests: 0,
         }
     }
     /// Keep relative picker paths independent of the process's later environment.

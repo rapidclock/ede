@@ -1448,6 +1448,10 @@ impl Coordinator {
             state.cancel(false);
             // The folder scan goes on; a cancelled run is still to be reaped.
             state.refresh_busy();
+            if state.opening.is_none() {
+                // No Replace All is left to report on the files it opened.
+                state.expect.clear();
+            }
             state.status.replacing = false;
             self.view_cancel
                 .search_replacing
@@ -2482,6 +2486,9 @@ impl State {
         request: &SearchRequest,
     ) -> Result<bool, Error> {
         let refuse = |state: &mut Self, message: String| {
+            // A refusal after the files opened ends that Replace All: what
+            // it expected of them must not be reported by a later one.
+            state.expect.clear();
             state.refresh_busy();
             state.status.replacing = false;
             state.status.rows.error = Some(message.clone());

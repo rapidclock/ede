@@ -280,7 +280,10 @@ pub(crate) struct Panel {
     pub(crate) dragging: bool,
     /// The inline name field, while one is open.
     pub(crate) edit: Option<Edit>,
-    /// The last request id used, and the outstanding request.
+    /// The last request id used, and the outstanding request. Ids go on
+    /// from the window's previous panel (`AppState::folder_requests`), so
+    /// a late answer to that panel's request never matches one of this
+    /// panel's.
     requests: u64,
     sent: Option<(u64, Sent)>,
     /// Shift+F10 arrived while `sent` was outstanding: open the menu for the
@@ -1030,16 +1033,21 @@ impl AppState {
             || moved
         {
             self.folder_attached = session.map(|row| row.id);
-            if let Some(mut old) = self.folder.take()
-                && let Some(state) = old.flush()
-            {
-                // Offered below; kept until the editor accepts it.
-                let parting = &mut self.folder_saves;
-                parting.waiting.retain(|(id, _)| *id != old.session);
-                parting.waiting.push((old.session, state));
-                parting.due = now;
+            if let Some(mut old) = self.folder.take() {
+                // The editor may still answer the old panel's requests.
+                self.folder_requests = self.folder_requests.max(old.requests);
+                if let Some(state) = old.flush() {
+                    // Offered below; kept until the editor accepts it.
+                    let parting = &mut self.folder_saves;
+                    parting.waiting.retain(|(id, _)| *id != old.session);
+                    parting.waiting.push((old.session, state));
+                    parting.due = now;
+                }
             }
             self.folder = session.and_then(Panel::new);
+            if let Some(panel) = &mut self.folder {
+                panel.requests = self.folder_requests;
+            }
             // Folder Options, the context menu and the Delete confirmation
             // act on the panel that was just replaced: its rows and root.
             if matches!(
@@ -1069,12 +1077,14 @@ impl AppState {
             self.folder_end_drag();
         }
         let focused = self.folder_focused();
+        let mut revoke_paste = false;
         if let Some(panel) = &mut self.folder {
             panel.schedule(now);
             if panel.poll() {
                 self.dirty = true;
             }
             let notice = panel.notice.take();
+            revoke_paste = notice.is_some();
             // A link that cannot be followed explains itself in the status
             // line once when the user selects it.
             let selected = focused.then(|| panel.selected.clone()).flatten();
@@ -1093,6 +1103,11 @@ impl AppState {
             if let Some(message) = notice.or(problem) {
                 self.message(&message);
             }
+        }
+        if revoke_paste {
+            // The panel closed its name field itself (its place vanished):
+            // a paste still on its way to the field has nowhere to go.
+            self.folder_revoke_field_paste();
         }
         let parting = &mut self.folder_saves;
         parting.offered.clear();
@@ -2790,6 +2805,48 @@ mod tests {
         );
         app.folder_tick_refused();
         assert_eq!(app.folder_flush().map(|_| ()), Some(()));
+    }
+
+    /// Request ids are not reused when the window's panel is replaced: an
+    /// answer for a delete started in the panel that was left (the editor
+    /// goes on with it) must not be taken for the new panel's delete.
+    #[test]
+    fn request_ids_are_not_reused_across_panels() {
+        let root = fixture();
+        let other = fixture();
+        let confirm_delete = |app: &mut AppState, entry: &str| {
+            select_entry(app, entry);
+            let (layout, _) = frame(app, 120, 24);
+            key(app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+            wait_ready(app);
+            let (layout, _) = frame(app, 120, 24);
+            app.focus = Some(Control::FolderDeleteConfirm);
+            let request = sent_delete(key(app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+            app.event(crate::editor::Event::FolderDelete(
+                request.id,
+                DeleteReply::Started,
+            ));
+            request
+        };
+        let mut app = folder_app(root.path(), None);
+        let first = confirm_delete(&mut app, "src");
+        // An ordinary session in between has no panel to carry the count.
+        let mut plain = row(root.path(), None);
+        plain.folder = None;
+        plain.panel = None;
+        app.screen.session = Some(plain);
+        app.folder_tick(Duration::ZERO);
+        app.screen.session = Some(row(other.path(), None));
+        settle(&mut app);
+        let second = confirm_delete(&mut app, "b.txt");
+        assert_ne!(first.id, second.id, "two running deletes share an id");
+        // The first delete's result does not end the second.
+        app.event(crate::editor::Event::FolderDelete(
+            first.id,
+            DeleteReply::Done(Err("Could not delete src: Permission denied".into())),
+        ));
+        assert!(app.folder.as_ref().unwrap().deleting.is_some());
+        assert!(!app.status.text().contains("src"), "{}", app.status.text());
     }
 
     /// An idle window in an ordinary session is not redrawn on every tick;
