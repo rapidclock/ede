@@ -730,9 +730,10 @@ killed the mutant.
 A reviewer re-checked the rename, delete and Close Tab fixes at b06af95:
 real aliases (other root spelling, `..`, symlinked folders, missing
 tails) still match; dangling or missing heads return no alias without
-panicking; mutating each new guard fails its test. Note: a failed reopen
-in a window without a shared profile sends an alert naming no tab, so it
-offers no Close Tab (the tab's × still closes it).
+panicking; mutating each new guard fails its test. (The re-review also noted that
+a failed reopen in a window without a shared profile names no tab; every
+production window has one, since ede exits when its profile cannot open,
+so this arises only in legacy test fixtures.)
 
 Remaining limitations and open questions from the review:
 
