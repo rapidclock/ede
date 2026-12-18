@@ -2941,8 +2941,10 @@ fn folder_panel_tabs_collapse_and_reopen() {
     // The tab's second cell, in the gutter.
     process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 1, column + 1).as_bytes());
     process.expect_absent("abcdef.txt");
-    let (row, column) = process.label_position("› ");
-    assert_eq!(column, 1);
+    let (row, column) = process.label_position("›");
+    assert_eq!(column, 2, "the arrow is in the tab's outer cell");
+    // The tab's first cell, on the strip.
+    let column = column - 1;
     process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
     process.expect("- abcdef.txt");
     process.send(b"\x11");

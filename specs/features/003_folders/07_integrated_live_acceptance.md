@@ -186,8 +186,11 @@ echo "# then: ede $P"
     panel's middle row, on the divider and the blank column after it, holds
     `‹` and collapses the panel; the header's `[‹]` button is gone and the
     tab takes its place after Folder Options in Tab order. Collapsed, the
-    strip shows the same tab with `›`; the whole strip and both tab cells
-    reopen. The divider's tab cell is click-only; the rest of the divider
+    strip shows the same tab with `›` in its outer cell (an orange blank on
+    the strip, then the arrow); the whole strip and both tab cells reopen.
+    iTerm2 paints its left margin in column 0's background, so the blank
+    cell goes on the strip side and the tab reads the same as on other
+    terminals. The divider's tab cell is click-only; the rest of the divider
     still resizes. Two cells on purpose: a font that draws the arrow wider
     than one cell stays inside the tab.
   - *Gutter.* Two blank columns separate the panel's divider from the
@@ -667,6 +670,7 @@ tab on the divider (open) or strip (collapsed).
 | `mouse_selects_toggles_opens_scrolls_and_resizes`: either tab cell collapses and reopens | Failed before (`cell 1`), passes |
 | PTY `folder_panel_tabs_collapse_and_reopen` (new): click the gutter cell of `‹ `, then `› ` | Passes |
 | Tab order: Folder Options, collapse tab, actions, tree | Unchanged test passes |
+| (dev.22) Collapsed tab reordered to blank then `›` after an iTerm2 check showed the margin fill to the left of `› ` as a third orange cell; `layout_reserves_the_panel_columns_at_each_size` and PTY `folder_panel_tabs_collapse_and_reopen` updated | Layout test failed before the swap (`›` at column 0), both pass |
 | `details_buttons_name_what_they_do_and_fit_their_label` (new): alert shows `>Dismiss<`, About `>Close<`, no highlight past `<` | Failed before (`>Close<  `), passes |
 | PTY `an_open_failure_alert_is_dismissed` (new): double-click a binary file, `>Dismiss<` with no trailing highlight, Enter leaves `! blob.bin` | Passes |
 

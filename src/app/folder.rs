@@ -2640,14 +2640,14 @@ mod tests {
             layout.content().x + 2
         );
         // Collapsed: a one-column strip, then a blank column. A two-cell
-        // orange tab, `›` and a space, sits across both at the middle row;
+        // orange tab, a space then `›`, sits across both at the middle row;
         // the strip and both tab cells reopen the panel.
         app.folder.as_mut().unwrap().set_collapsed(true);
         let (layout, buffer) = frame(&mut app, 80, 24);
         assert_eq!(layout.content().x, 2);
         let strip = layout.folder.unwrap().panel;
         let middle = strip.y + strip.height / 2;
-        for (x, symbol) in [(0, "›"), (1, " ")] {
+        for (x, symbol) in [(0, " "), (1, "›")] {
             let cell = &buffer[(x, middle)];
             assert_eq!(cell.symbol(), symbol);
             assert_eq!(cell.bg, crate::ui::ACCENT_ORANGE);

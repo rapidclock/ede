@@ -4,9 +4,10 @@
 //! the two workspace rules: the panel itself, then a one-column divider and
 //! a blank column. A collapsed panel leaves a one-column strip and the blank
 //! column. Either way a two-cell orange tab at the middle row, on the
-//! divider (or strip) and the blank column, collapses (`‹`) or reopens
-//! (`›`) the panel. [`FolderLayout::left`] is
-//! the number of columns taken, so [`LayoutSnapshot::content`] and
+//! divider (or strip) and the blank column, collapses (`‹`, in the
+//! divider's cell) or reopens (`›`, in the blank column's cell) the panel.
+//! [`FolderLayout::left`] is the number of columns taken, so
+//! [`LayoutSnapshot::content`] and
 //! everything derived from it (document size, caret, pointer hits, drag
 //! autoscroll, Find placement) use the reduced rectangle.
 
@@ -303,9 +304,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             folder.panel,
         );
-        // The whole strip reopens the panel; the tab shows where.
+        // The whole strip reopens the panel; the tab shows where. The arrow
+        // is in the outer cell: iTerm2 paints the left margin in column 0's
+        // background, so an arrow on the strip would look off-centre there.
         frame.render_widget(
-            Paragraph::new("› ").style(tab_style(app.focus == Some(Control::FolderExpand))),
+            Paragraph::new(" ›").style(tab_style(app.focus == Some(Control::FolderExpand))),
             tab_rect(folder.panel),
         );
         return;
