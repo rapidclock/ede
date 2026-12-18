@@ -910,6 +910,32 @@ fn in_place_save_claim_blocks_retarget_until_released() {
     owner.release_save_in_place(at).unwrap();
     owner.release(at, Work::Dirty).unwrap();
 
+    // Opening the file in another session is not a Save As: it goes ahead.
+    let generation = crate::recovery::profile::transact(
+        &mut owner,
+        Change::Create {
+            name: String::new(),
+            folder: None,
+        },
+    )
+    .unwrap();
+    let other = owner.created_at(generation).unwrap();
+    transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: other,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(fixture.path().join("docs/a.txt")),
+        },
+    )
+    .unwrap();
+
     peer.release_save_in_place(at).unwrap();
     owner.check_retarget(&renamed, &to).unwrap();
+
+    // A save under a name the catalog no longer has is refused.
+    let error = peer
+        .claim_save_in_place(at, fixture.path().join("old/a.txt"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 }

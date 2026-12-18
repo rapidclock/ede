@@ -410,3 +410,18 @@ NAME to finish saving.` The work-state file format is unchanged; an older peer
 reads the advertisement as a reserved path. If the release fails, the save's
 status says so, and the advertisement lasts until the window exits or saves the
 tab again.
+
+**F11 review (dev.16).** A separate review of the dev.15 fix found these
+issues; all are fixed or accepted:
+
+| # | Finding | Resolution |
+| --- | --- | --- |
+| 1 | A peer's in-place save also refused opening or moving that file elsewhere (the reserved-path check matched it) | Only a Save As reservation blocks opening at its path. Test: `in_place_save_claim_blocks_retarget_until_released` opens the file in another session during the save |
+| 2 | The rename checked other windows before taking the file-save lock, and released the lock before the catalog update, so a save admitted in between could still lose the race | The rename now takes the lock first and holds it through the check, the disk rename and the catalog update (or its undo), the same order delete already uses. A save under a name the catalog no longer has is refused with `The file was renamed in another window; save again`. Tests: `a_rename_waiting_for_the_lock_rechecks_peer_saves` (it catches the old order about half the time, because which save gets the lock first cannot be controlled; the fixed code passes every run), `folder_rename_waits_for_a_peer_save_until_it_completes`, and the registry stale-path check |
+| 3 | A failure while advertising the save could leave a dirty claim the window did not track | The dirty claim is recorded and tracked before the advertisement is made |
+| 4 | A peer closing the session mid-save drops this window's advertisement (only after an undo back to clean during the save) | Accepted edge case: it needs a close, an undo and a third window's rename all within one save |
+| 5 | A conflict "save a copy" and a peer's queued save do not advertise | Accepted: a queued save is checked when it starts, and a renamed path is then refused as above. Copy saves keep the earlier behaviour |
+| 6 | Double period in a failure message | Fixed |
+
+Checks at dev.16: fmt, clippy, `cargo test --locked` pass on macOS. The new
+tests passed 10 repeated runs, and mutation checks confirmed each new guard.

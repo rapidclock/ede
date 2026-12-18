@@ -57,11 +57,7 @@ impl Coordinator {
             if let Some((reservation, destination)) = reservation.zip(rebind) {
                 registry.reserve_save_as(at, base, reservation.request, destination)
             } else {
-                registry.claim(at, base, Work::Dirty)?;
-                if let Some(path) = in_place {
-                    registry.claim_save_in_place(at, path)?;
-                }
-                Ok(())
+                registry.claim(at, base, Work::Dirty)
             }
         })?;
         if reservation.is_none()
@@ -72,6 +68,15 @@ impl Coordinator {
                 .and_then(|entry| entry.shared.as_mut())
         {
             attached.claim = true;
+        }
+        // After the dirty claim is recorded above, so a failure here leaves
+        // nothing the window does not know about.
+        if let Some(path) = in_place {
+            self.shared
+                .as_ref()
+                .ok_or(Error::Closed)?
+                .profile
+                .call(move |registry| registry.claim_save_in_place(at, path))?;
         }
         Ok((reservation, advertised.then_some(at)))
     }

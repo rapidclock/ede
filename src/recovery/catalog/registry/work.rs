@@ -241,7 +241,15 @@ impl Registry {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         let catalog = self.path();
         self.verify(&catalog)?;
-        tabs::require_tab(&catalog, at)?;
+        let tab = tabs::require_tab(&catalog, at)?;
+        // A peer may have renamed the file since this window last polled;
+        // its save must not publish under the old name.
+        if !matches!(&tab.kind, TabKind::Named { path: current, .. } if current == &path) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "The file was renamed in another window; save again",
+            ));
+        }
         if !path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES {
             return Err(invalid("Save path exceeds the profile reservation limit"));
         }
@@ -349,12 +357,16 @@ impl Registry {
         })
     }
 
+    /// Refuse a new tab or a Save As at `destination` while a peer's Save
+    /// As reserved it. A peer's save in place does not reserve its own path
+    /// against opening the file elsewhere.
     pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
         self.check_peer_claims(|claim| {
-            if claim
-                .destination
-                .as_ref()
-                .is_some_and(|path| path.as_os_str() == destination.as_os_str())
+            if claim.transition.is_some()
+                && claim
+                    .destination
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str() == destination.as_os_str())
             {
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,

@@ -1409,12 +1409,14 @@ impl Coordinator {
                     });
                     self.saves.retain(|next| next.tab != intent.tab);
                     self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
-                    self.report_save(
-                        intent.tab,
-                        SaveResult::Failed,
-                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4).{pending}"),
-                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}{pending}")),
-                    );
+                    let mut message = match release {
+                        None => format!("Save failed: {error}. Use Save As (F4)."),
+                        Some(release) => format!(
+                            "Save failed: {error}. Save As reservation release pending: {release}."
+                        ),
+                    };
+                    message.push_str(&pending);
+                    self.report_save(intent.tab, SaveResult::Failed, message);
                 }
             }
         }
@@ -1427,7 +1429,7 @@ impl Coordinator {
     /// above the file then waits, and nothing is lost.
     fn end_save_in_place(&self, in_place: Option<TabAuthority>) -> Option<String> {
         let error = self.release_save_in_place(in_place?).err()?;
-        Some(format!(". Save reservation release pending: {error}"))
+        Some(format!(" Save reservation release pending: {error}"))
     }
 
     /// Answer a guard even when the queue drained without starting its save.
@@ -1630,6 +1632,7 @@ impl Coordinator {
             message = "Saved captured revision; newer edits unsaved".into();
         }
         if let Some(pending) = pending {
+            message.push('.');
             message.push_str(&pending);
         }
         if result != SaveResult::Saved {

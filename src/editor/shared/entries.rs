@@ -247,37 +247,38 @@ impl Coordinator {
             }
             _ => error.to_string(),
         };
+        // Saves in every window publish under this lock. Holding it from the
+        // check of other windows through the catalog update (or the undo of
+        // the rename) means no save is part way through, and none that
+        // starts meanwhile can publish under the old name or the new one
+        // until the tabs agree with the disk.
+        let lock = self
+            .shared
+            .as_ref()
+            .map(|shared| crate::recovery::open_file_save_lock(&shared.root))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let guard = lock
+            .as_ref()
+            .map(|file| crate::recovery::lock_file(file, &Cancellation::default()))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         // Other windows: no affected save in progress, no duplicate tabs.
-        let (lock_root, mut prefixes) = if let Some(shared) = &self.shared {
+        let mut prefixes = if let Some(shared) = &self.shared {
             let (check, check_to) = (renamed.clone(), to.clone());
-            let prefixes = shared
+            shared
                 .profile
                 .call(move |registry| registry.check_retarget(&check, &check_to))
-                .map_err(busy)?;
-            (Some(shared.root.clone()), prefixes)
+                .map_err(busy)?
         } else {
-            (None, vec![renamed.from().to_path_buf()])
+            vec![renamed.from().to_path_buf()]
         };
         for (_, prefix) in &affected {
             if !prefixes.contains(prefix) {
                 prefixes.push(prefix.clone());
             }
         }
-        {
-            // Saves in every window publish under this lock, so none can
-            // write to the old name between the checks and the rename.
-            let lock = lock_root
-                .as_deref()
-                .map(crate::recovery::open_file_save_lock)
-                .transpose()
-                .map_err(|error| error.to_string())?;
-            let _guard = lock
-                .as_ref()
-                .map(|file| crate::recovery::lock_file(file, &Cancellation::default()))
-                .transpose()
-                .map_err(|error| error.to_string())?;
-            rename_entry(from, &to).map_err(|error| reason(&error, name))?;
-        }
+        rename_entry(from, &to).map_err(|error| reason(&error, name))?;
         if let Some(shared) = &mut self.shared {
             let change = Change::RetargetPaths {
                 from: prefixes,
@@ -298,6 +299,7 @@ impl Coordinator {
             }
             shared.refresh_after_publication();
         }
+        drop(guard);
         for (id, prefix) in affected {
             self.retarget_tab(id, &prefix, &to);
         }
@@ -858,22 +860,37 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(fs::read_to_string(&draft).unwrap(), "draft");
     }
 
-    /// A4c across windows: a peer's save is advertised until it completes,
-    /// so the rename is refused even after the file has been published.
+    /// A4c across windows: a rename waits for a peer save that has
+    /// published and still holds the file-save lock, then finds the save
+    /// still advertised until the peer sees it complete, and is refused.
+    /// After that the rename goes ahead and the peer's tab follows.
     #[test]
     fn folder_rename_waits_for_a_peer_save_until_it_completes() {
         let root = tempfile::tempdir().unwrap();
         let gate = SaveGate::pause_directory_sync();
-        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        let (mut peer, local, docs) = docs_open_in_two_windows(root.path(), &gate);
         peer.action(Action::Insert("peer ".into())).unwrap();
         peer.action(Action::Save(None)).unwrap();
         gate.wait_until_blocked();
         assert_eq!(fs::read_to_string(docs.join("a.txt")).unwrap(), "peer base");
-        assert_eq!(
-            local.rename_entry(&docs, OsStr::new("notes")),
-            Err("Wait for docs to finish saving.".into())
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let rename = {
+            let (docs, mut local) = (docs.clone(), local);
+            std::thread::spawn(move || {
+                let result = local.rename_entry(&docs, OsStr::new("notes"));
+                sender.send(()).unwrap();
+                (local, result)
+            })
+        };
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the rename went ahead while a save held the lock"
         );
         gate.release();
+        let (mut local, result) = rename.join().unwrap();
+        assert_eq!(result, Err("Wait for docs to finish saving.".into()));
         saved(&mut peer);
         let notes = root.path().join("notes");
         assert_eq!(
@@ -885,6 +902,7 @@ pub(in crate::editor::shared) mod tests {
             peer.tab.screen.path.as_deref() == Some(moved.as_path())
         });
         assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
     }
 
     /// The rename itself runs under the profile's file-save lock, so it
@@ -958,6 +976,40 @@ pub(in crate::editor::shared) mod tests {
         assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
         assert_eq!(fs::read_to_string(&moved).unwrap(), "peer again base");
         assert!(!docs.exists());
+    }
+
+    /// A rename checks other windows only once it holds the file-save lock,
+    /// and keeps the lock until the tabs follow. A peer save admitted while
+    /// the rename waited for the lock, and waiting for the lock itself,
+    /// therefore still publishes under the name it was saving, whichever of
+    /// the two gets the lock first, and the rename is refused.
+    #[test]
+    fn a_rename_waiting_for_the_lock_rechecks_peer_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_publication();
+        let (mut peer, local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        let profile = root.path().join("state");
+        let lock = crate::recovery::open_file_save_lock(&profile).unwrap();
+        let held = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+        let rename = {
+            let (docs, mut local) = (docs.clone(), local);
+            std::thread::spawn(move || local.rename_entry(&docs, OsStr::new("notes")))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        // The peer's save now waits for the lock too.
+        gate.release();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(held);
+        assert_eq!(
+            rename.join().unwrap(),
+            Err("Wait for docs to finish saving.".into())
+        );
+        saved(&mut peer);
+        assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert_eq!(fs::read_to_string(docs.join("a.txt")).unwrap(), "peer base");
     }
 
     /// Undoing back to the saved text while a peer's save is still writing
