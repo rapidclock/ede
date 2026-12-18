@@ -7,7 +7,7 @@
 //! everything derived from it (document size, caret, pointer hits, drag
 //! autoscroll, Find placement) use the reduced rectangle.
 
-use super::{Control, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells};
+use super::{Control, FOCUS_STYLE, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells};
 use crate::{
     app::{
         AppState,
@@ -298,10 +298,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         let control = Control::FolderAction(index as u8);
         if let Some(rect) = layout.target_area(control) {
             let focused = app.focus == Some(control);
-            let mut style = Style::default().fg(MENU_COLORS[index]);
-            if focused {
-                style = style.add_modifier(Modifier::BOLD);
-            }
+            let style = if focused {
+                FOCUS_STYLE
+            } else {
+                Style::default().fg(MENU_COLORS[index])
+            };
             frame.render_widget(Paragraph::new(bracket(label, focused)).style(style), rect);
         }
     }
@@ -533,12 +534,10 @@ fn bracket(label: &str, focused: bool) -> String {
     }
 }
 
-/// Neutral-role buttons: default foreground, bold and cyan when focused.
+/// Neutral-role buttons: default colors, [`FOCUS_STYLE`] when focused.
 fn focus_style(focused: bool) -> Style {
     if focused {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        FOCUS_STYLE
     } else {
         Style::default()
     }

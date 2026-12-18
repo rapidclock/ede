@@ -2368,6 +2368,44 @@ mod tests {
         panel.tree.rows()[panel.cursor].label()
     }
 
+    /// Light and dark terminal themes: the rules, the panel divider and the
+    /// status row keep the terminal's own colors, and a focused control shows
+    /// as bold reverse video instead of a fixed accent color, which can
+    /// vanish against a light background.
+    #[test]
+    fn chrome_and_focus_read_on_any_terminal_theme() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let divider = layout.folder.and_then(|folder| folder.divider).unwrap();
+        let mut cells: Vec<(u16, u16)> = (0..80).flat_map(|x| [(x, 1), (x, 22), (x, 23)]).collect();
+        cells.extend((divider.y..divider.bottom()).map(|y| (divider.x, y)));
+        for (x, y) in cells {
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Reset, Color::Reset),
+                "cell {x},{y}"
+            );
+        }
+        for control in [Control::FolderAction(2), Control::FolderOptions] {
+            app.focus = Some(control);
+            let (layout, buffer) = frame(&mut app, 80, 24);
+            let rect = layout.target_area(control).unwrap();
+            let cell = &buffer[(rect.x, rect.y)];
+            assert_eq!(cell.symbol(), ">", "{control:?}");
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{control:?}"
+            );
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Reset, Color::Reset),
+                "{control:?}"
+            );
+        }
+    }
+
     /// P1. The panel takes the left columns; the document, its pointer
     /// target, Find and the welcome actions use what is left.
     #[test]

@@ -1689,10 +1689,11 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
         process.expect_status(&suffix);
         let screen = process.parser.screen();
         assert!(screen.rows(0, width).last().unwrap().contains(&suffix));
+        // The terminal's own colors, so the footer reads on light themes.
         for x in 0..width {
             let cell = screen.cell(23, x).unwrap();
-            assert_eq!(cell.fgcolor(), vt100::Color::Idx(7), "column {x}");
-            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0), "column {x}");
+            assert_eq!(cell.fgcolor(), vt100::Color::Default, "column {x}");
+            assert_eq!(cell.bgcolor(), vt100::Color::Default, "column {x}");
         }
     };
 
@@ -1746,8 +1747,8 @@ fn workspace_dividers_reserve_their_rows() {
             );
             for x in 0..width {
                 let cell = screen.cell(row, x).unwrap();
-                assert_eq!(cell.fgcolor(), vt100::Color::Idx(7));
-                assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+                assert_eq!(cell.fgcolor(), vt100::Color::Default);
+                assert_eq!(cell.bgcolor(), vt100::Color::Default);
             }
         }
     };
@@ -3616,8 +3617,9 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
                 process.send(b"\x1b[17~"); // F6 moves focus from the editor to the session button.
                 process.expect(&focused);
                 let focus = process.parser.screen().cell(0, start).unwrap();
-                assert!(focus.bold());
-                assert_eq!(focus.fgcolor(), vt100::Color::Idx(4));
+                // Focus is bold reverse video in the terminal's own colors.
+                assert!(focus.bold() && focus.inverse());
+                assert_eq!(focus.fgcolor(), vt100::Color::Default);
                 process.send(b"\x1b[Z"); // Shift+Tab returns focus to the editor.
                 process.expect_absent(&focused);
             }

@@ -1,6 +1,6 @@
 [package]
 name = "ede"
-version = "0.3.0-stage7.dev.13"
+version = "0.3.0-stage7.dev.14"
 edition = "2024"
 rust-version = "1.100.0"
 description = "A terminal text editor for macOS and Linux"

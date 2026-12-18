@@ -60,7 +60,15 @@ const MAX_ARROW: u16 = 3;
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
-const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Gray).bg(Color::Black);
+/// Rules, the folder divider and the status row use the terminal's own
+/// foreground and background, so they read on light and dark themes alike.
+const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
+
+/// Every focused control: bold reverse video in the terminal's own colors.
+/// A fixed accent such as cyan can vanish against a light background;
+/// reversing the terminal's own colors always contrasts.
+pub(crate) const FOCUS_STYLE: Style =
+    Style::new().add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 
 /// Stable visible control; text byte positions live in the prepared document view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3251,9 +3259,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 ) {
                 HIGHLIGHT_STYLE
             } else if focused {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                FOCUS_STYLE
             } else {
                 Style::default()
             };
@@ -3312,7 +3318,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 } else {
                     format!("[{arrow}]")
                 };
-                (text, button_style(focused.then_some(Color::Cyan), focused))
+                (text, button_style(None, focused))
             };
             frame.render_widget(Paragraph::new(text).style(style), target.area);
             continue;
@@ -3325,13 +3331,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 format!("[{label}]")
             };
-            let color = if index == 15 {
-                Some(Color::Yellow)
-            } else if focused {
-                Some(Color::Cyan)
-            } else {
-                None
-            };
+            let color = (index == 15).then_some(Color::Yellow);
             frame.render_widget(
                 Paragraph::new(text).style(button_style(color, focused)),
                 target.area,
@@ -3345,7 +3345,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         } else {
             format!("[{title}]")
         };
-        let color = button_color(app, target.control).or(focused.then_some(Color::Cyan));
+        let color = button_color(app, target.control);
         let style = button_style(color, focused);
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
@@ -3489,9 +3489,7 @@ fn render_actions(
     for target in &layout.targets {
         let focused = app.focus == Some(target.control);
         let style = if focused {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            FOCUS_STYLE
         } else {
             Style::default()
         };
@@ -3644,16 +3642,14 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
     })
 }
 
-/// Preserve button meaning and a distinct focus indicator in any terminal palette.
+/// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
+/// meaning and a distinct focus indicator survive any terminal palette.
 fn button_style(color: Option<Color>, focused: bool) -> Style {
-    let mut style = Style::default();
-    if let Some(color) = color {
-        style = style.fg(color);
-    }
     if focused {
-        style = style.add_modifier(Modifier::BOLD);
+        FOCUS_STYLE
+    } else {
+        color.map_or_else(Style::default, |color| Style::default().fg(color))
     }
-    style
 }
 
 /// Display the right end of an editable field using the prepared hit geometry.
@@ -3729,13 +3725,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
     for target in &layout.targets {
         let focus = app.focus == Some(target.control);
-        let style = if focus {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
+        let style = if focus { FOCUS_STYLE } else { Style::default() };
         match target.control {
             Control::SettingsButton(button) => {
                 use settings_ui::Button as B;
@@ -4434,6 +4424,34 @@ mod tests {
                     "{mode:?} at {width}×{height}"
                 );
             }
+        }
+    }
+
+    /// Dialog buttons show focus as bold reverse video in the terminal's own
+    /// colors, whatever their role color, so focus reads on light themes.
+    #[test]
+    fn focused_dialog_buttons_use_reverse_video() {
+        use crate::picker::Mode;
+        for control in [
+            Control::PickerOpen,
+            Control::PickerOpenFolder,
+            Control::PathCancel,
+        ] {
+            let mut app = picker_app(Mode::Open, false, false);
+            app.focus = Some(control);
+            let (layout, buffer) = draw(&mut app, WIDE);
+            let rect = layout.target_area(control).unwrap();
+            let cell = &buffer[(rect.x, rect.y)];
+            assert_eq!(cell.symbol(), ">", "{control:?}");
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{control:?}"
+            );
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Reset, Color::Reset),
+                "{control:?}"
+            );
         }
     }
 
@@ -5257,7 +5275,7 @@ mod tests {
                 }
                 if (0..width).any(|x| {
                     let cell = &buffer[(x, 23)];
-                    cell.fg != Color::Gray || cell.bg != Color::Black
+                    cell.fg != Color::Reset || cell.bg != Color::Reset
                 }) {
                     failures.push(format!("{width} {state}: incomplete footer colors"));
                 }
@@ -6331,7 +6349,15 @@ mod tests {
             .target_area(Control::SettingsDomainRemove(0))
             .unwrap();
         assert_eq!(buffer[(plus.x + 2, plus.y)].symbol(), "+");
-        assert_eq!(buffer[(plus.x + 2, plus.y)].fg, Color::Green);
+        // Focused, `[ + ]` trades its green for the shared focus look.
+        assert_eq!(app.focus, Some(Control::SettingsDomainAdd));
+        let plus_cell = &buffer[(plus.x + 2, plus.y)];
+        assert_eq!(plus_cell.fg, Color::Reset);
+        assert!(plus_cell.modifier.contains(Modifier::REVERSED));
+        let focus = app.focus.replace(Control::SettingsDomainRemove(0));
+        let (_, unfocused) = draw(&mut app, area);
+        assert_eq!(unfocused[(plus.x + 2, plus.y)].fg, Color::Green);
+        app.focus = focus;
         assert_eq!(buffer[(minus.x + 2, minus.y)].symbol(), "-");
         assert_eq!(buffer[(minus.x + 2, minus.y)].fg, Color::Red);
         let row = line(&buffer, minus.y);

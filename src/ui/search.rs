@@ -422,9 +422,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     if focused { '>' } else { ' ' },
                     display(&text[cursor..])
                 );
-                let color = focused.then_some(Color::Cyan);
                 frame.render_widget(
-                    Paragraph::new(label).style(button_style(color, focused)),
+                    Paragraph::new(label).style(button_style(None, focused)),
                     target.area,
                 );
                 if focused {
@@ -478,15 +477,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     SUBMIT => Some(Color::Green),
                     7 => Some(Color::Cyan),
                     8 => Some(Color::Yellow),
-                    _ if focused => Some(Color::Cyan),
                     _ => None,
                 };
                 let mut style = button_style(color, focused);
                 if app.search.query.literal.is_empty() && matches!(index, 5..=8 | SUBMIT) {
                     style = style.add_modifier(Modifier::DIM);
-                }
-                if focused && matches!(index, 2 | 3) {
-                    style = style.add_modifier(Modifier::REVERSED);
                 }
                 frame.render_widget(Paragraph::new(text).style(style), target.area);
             }
@@ -887,5 +882,31 @@ mod tests {
             terminal.backend().buffer()[(confirm.x, confirm.y)].fg,
             Color::Yellow
         );
+
+        // Focus is bold reverse video in the terminal's own colors, so it
+        // reads on light and dark themes alike: Find, Replace Next, the
+        // focused Cancel in the confirmation, and the Find field.
+        let focused = |app: &AppState, control: Control| {
+            let layout = LayoutSnapshot::for_app(area, app, 3);
+            let rect = layout.target_area(control).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| super::super::render(frame, app, &layout))
+                .unwrap();
+            terminal.backend().buffer()[(rect.x, rect.y)].clone()
+        };
+        let cell = focused(&app, Control::Search(16));
+        assert!(cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        app.modal = None;
+        for index in [SUBMIT, 7, 0] {
+            app.focus = Some(Control::Search(index));
+            let cell = focused(&app, Control::Search(index));
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{index}"
+            );
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{index}");
+        }
     }
 }
