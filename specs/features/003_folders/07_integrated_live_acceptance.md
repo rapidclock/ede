@@ -375,3 +375,33 @@ clippy and `cargo test --locked` pass. Ptyxis on the Ubuntu guest at dev.14,
 light and dark styles: the rules draw as thin lines, and the focused `>Cancel<`
 in the Open picker shows as clear reverse video. Pass. Option 3 from the review (accent colors that read on light
 themes) remains with F9.
+
+### A4c: rename during a pending save
+
+A save finishes in about a millisecond, so this case cannot be timed live. The
+evidence is unit tests that pause a save at a fixed point (`SaveGate`).
+Approved 2026-12-17.
+
+| Guard | Test | Mutation check |
+| --- | --- | --- |
+| This window's save is writing a file inside the folder | `folder_rename_waits_for_a_save_in_flight_or_queued` | Removing `saving_for` fails the writing phase |
+| This window's save of that file is queued behind another file's | same test (other file outside the folder) | Removing `queued_for` fails the queued phase |
+| A peer window's Save As into the folder | `folder_rename_waits_for_a_peer_save_as_into_it` | Removing the reserved-destination check fails it |
+| A peer save that has published and still holds the file-save lock | `folder_rename_waits_for_a_peer_save_holding_the_lock` | Skipping the rename's lock fails it |
+| A peer's in-place save that has not reached the lock | `peer_save_racing_a_folder_rename_fails_safely` | — (documents current behavior) |
+
+In every refused case nothing moves. After the saves land the rename goes
+ahead, the tabs follow, and the next Save writes the new path without
+recreating the old folder. The gated test windows now publish under the
+profile's file-save lock, as production windows do; the previous test
+windows did not take that lock.
+
+**F11 (open, low): a peer's in-place save loses a race with a folder rename.**
+A peer save of a file in the folder does not reserve anything, so a rename
+that takes the lock first goes ahead. The peer's save then fails its parent
+check, and the user sees `Save failed: No such file or directory (os error 2).
+Use Save As (F4).` No data is lost: the edits stay in the tab, the tab follows
+the rename, the old folder is not recreated, and pressing Save again writes the
+new path. The message is misleading, because plain Save works. Options: make
+peer in-place saves block the rename the way a peer Save As does, or retry or
+reword the failed save once its tab has been retargeted. Decision pending.

@@ -361,7 +361,7 @@ mod tests {
         editor::{
             Action,
             shared::tests::{settle, window},
-            tests::{contents, saved},
+            tests::{SaveGate, contents, coordinator_with_profile, saved},
         },
     };
 
@@ -704,6 +704,235 @@ mod tests {
         );
         assert!(a.exists());
         saved(&mut local);
+    }
+
+    /// A window whose saves pause at `gate`, attached to the shared state
+    /// at `options` and publishing under its file-save lock.
+    fn gated_window(options: &Options, gate: &std::sync::Arc<SaveGate>) -> Coordinator {
+        let mut local = coordinator_with_profile(
+            crate::editor::OpenOptions {
+                faults: Some(gate.clone()),
+                ..Default::default()
+            },
+            Some(&options.root),
+        );
+        local.shared = Some(super::super::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
+        local
+    }
+
+    /// A folder `docs` holding `a.txt`, open in a peer window whose saves
+    /// pause at `gate` and in a plain local window.
+    fn docs_open_in_two_windows(
+        root: &Path,
+        gate: &std::sync::Arc<SaveGate>,
+    ) -> (Coordinator, Coordinator, PathBuf) {
+        let options = options(root);
+        let docs = root.join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let mut peer = gated_window(&options, gate);
+        peer.open_and_switch(&file).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        let mut local = window(&options);
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(file.as_path()) && !local.tab.screen.loading
+        });
+        (peer, local, docs)
+    }
+
+    /// A4c: renaming the folder above a file whose save is still writing,
+    /// or whose save is queued behind another file's, is refused and
+    /// nothing moves. Once the saves land the rename goes ahead, the tab
+    /// follows, and the next Save writes the new path without recreating
+    /// the old folder.
+    #[test]
+    fn folder_rename_waits_for_a_save_in_flight_or_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let other = root.path().join("other.txt");
+        fs::write(&other, "other").unwrap();
+        let gate = SaveGate::pause_publication();
+        let mut local = gated_window(&options, &gate);
+        local.open_and_switch(&other).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let id = local.tab.screen.tab.unwrap();
+        let refused = Err("Wait for a.txt to finish saving.".to_owned());
+
+        // Writing.
+        local.action(Action::Insert("one ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        assert!(local.saving_for(id));
+        assert_eq!(local.rename_entry(&docs, OsStr::new("notes")), refused);
+        gate.release();
+        saved(&mut local);
+
+        // Queued behind a save of a file outside the folder. The gate pauses
+        // one publication, so a fresh window takes over the same tabs.
+        let gate = SaveGate::pause_publication();
+        drop(local);
+        let mut local = gated_window(&options, &gate);
+        let tab_for = |local: &Coordinator, path: &Path| {
+            local
+                .tabs
+                .iter()
+                .map(|tab| tab.id)
+                .find(|&tab| local.tab_path(tab).as_deref() == Some(path))
+        };
+        settle(&mut local, |local| {
+            tab_for(local, &file).is_some() && tab_for(local, &other).is_some()
+        });
+        let (id, other_id) = (
+            tab_for(&local, &file).unwrap(),
+            tab_for(&local, &other).unwrap(),
+        );
+        local.action(Action::Switch(other_id)).unwrap();
+        settle(&mut local, |local| {
+            local.tab.screen.tab == Some(other_id) && !local.tab.screen.loading
+        });
+        local.action(Action::Insert("more ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        local.action(Action::Switch(id)).unwrap();
+        settle(&mut local, |local| {
+            local.tab.screen.tab == Some(id) && !local.tab.screen.loading
+        });
+        local.action(Action::Insert("two ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        assert!(local.queued_for(id) && !local.saving_for(id));
+        assert_eq!(local.rename_entry(&docs, OsStr::new("notes")), refused);
+        assert!(file.exists() && !root.path().join("notes").exists());
+
+        gate.release();
+        saved(&mut local);
+        settle(&mut local, |local| !local.queued_for(id));
+        saved(&mut local);
+        // The fresh window's caret starts at the top: "two " lands first.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two one base");
+
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        let moved = notes.join("a.txt");
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        local.action(Action::Insert("three ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert!(!local.tab.screen.modified, "{}", local.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "two three one base");
+        assert!(!docs.exists(), "the save recreated the old folder");
+    }
+
+    /// A4c across windows: a peer's Save As reserved inside the folder
+    /// refuses the rename, and nothing moves.
+    #[test]
+    fn folder_rename_waits_for_a_peer_save_as_into_it() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_publication();
+        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        peer.action(Action::New).unwrap();
+        peer.action(Action::Insert("draft".into())).unwrap();
+        let draft = docs.join("draft.txt");
+        peer.action(Action::Save(Some(draft.clone()))).unwrap();
+        gate.wait_until_blocked();
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Err("Wait for docs to finish saving.".into())
+        );
+        assert!(docs.exists() && !root.path().join("notes").exists());
+        gate.release();
+        saved(&mut peer);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft");
+    }
+
+    /// A4c across windows: a peer's save that has published and still holds
+    /// the file-save lock makes the rename wait for it; the saved text then
+    /// moves with the folder and the peer's tab follows.
+    #[test]
+    fn folder_rename_waits_for_a_peer_save_holding_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_directory_sync();
+        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+
+        let notes = root.path().join("notes");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let rename = {
+            let docs = docs.clone();
+            std::thread::spawn(move || {
+                let result = local.rename_entry(&docs, OsStr::new("notes"));
+                sender.send(()).unwrap();
+                (local, result)
+            })
+        };
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the rename went ahead while a save held the lock"
+        );
+        assert!(docs.exists() && !notes.exists());
+        gate.release();
+        let (_local, result) = rename.join().unwrap();
+        assert_eq!(result, Ok(notes.clone()));
+        saved(&mut peer);
+        let moved = notes.join("a.txt");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert!(!docs.exists());
+    }
+
+    /// A4c across windows: a peer's in-place save is not a reservation, so a
+    /// rename that takes the file-save lock first goes ahead. The peer's
+    /// save then fails its parent check under the lock instead of writing
+    /// the old name: the old folder is not recreated, the edits stay in the
+    /// tab, the tab follows the rename, and the next Save writes the new
+    /// path.
+    #[test]
+    fn peer_save_racing_a_folder_rename_fails_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_publication();
+        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+
+        gate.release();
+        saved(&mut peer);
+        let moved = notes.join("a.txt");
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        assert!(!docs.exists(), "the save recreated the old folder");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "base");
+        assert!(peer.tab.screen.modified, "the edits stay in the tab");
+        assert_eq!(contents(&mut peer), "peer base");
+
+        peer.action(Action::Save(None)).unwrap();
+        saved(&mut peer);
+        assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
+        assert!(!docs.exists());
     }
 
     #[test]

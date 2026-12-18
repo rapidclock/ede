@@ -204,7 +204,7 @@ and `cargo test --locked` at the same SHA. Record ignored tests separately.
 | A3b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
 | A4a | 8e72c78 / dev.13 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Pass | F1 fixed dev.9, retested dev.10 |
 | A4b | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |
-| A4c | 969f4e8 | Chrome→ttyd→tmux, two processes | 80×24 / dark | Chrome + injected | Partial | pending-save timing blocked |
+| A4c | 969f4e8; tests at dev.14 | Chrome→ttyd→tmux, two processes; unit tests | 80×24 / dark | Chrome + injected; save gates | Pass (tests for pending save) | Live: retarget, peer Save, alias and link cases pass. Pending save cannot be timed live; covered by gated-save tests in `entries.rs`, each guard mutation-checked |
 | A5a | 969f4e8 | Chrome→ttyd→tmux | 80×24, 40×8 / dark | Chrome | Pass | progress too fast to observe |
 | A5b | 969f4e8 | Chrome→ttyd→tmux, two processes | 80×24 / dark | Chrome | Pass | |
 | A5c | 969f4e8 | Chrome→ttyd→tmux | 80×24 / dark | Chrome | Pass | |

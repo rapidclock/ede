@@ -2347,11 +2347,26 @@ mod tests {
     use std::time::Instant;
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
+        coordinator_with_profile(options, None)
+    }
+
+    /// A coordinator whose saves publish under `profile`'s file-save lock,
+    /// as a window attached to that profile does in production.
+    pub(super) fn coordinator_with_profile(
+        options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
         crate::provide_descriptor_headroom();
         let (_, inbox) = mpsc::sync_channel(256);
         let (events, _) = mpsc::sync_channel(16);
+        let service = StorageService::with_stop_flag(
+            options,
+            Arc::new(AtomicBool::new(false)),
+            profile.map(Arc::from),
+        )
+        .unwrap();
         let mut worker = Coordinator::new(
-            StorageService::new(options).unwrap(),
+            service,
             inbox,
             events,
             Arc::new(Mutex::new(None)),
@@ -2836,6 +2851,15 @@ mod tests {
             Arc::new(Self {
                 fail: false,
                 ..Self::new(document::IoPoint::Publish, 1)
+            })
+        }
+
+        /// Pause a successful save after it has published, while it still
+        /// holds the profile's file-save lock, until the test releases it.
+        pub(super) fn pause_directory_sync() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::DirectorySync, 1)
             })
         }
 
