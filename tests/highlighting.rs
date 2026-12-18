@@ -75,8 +75,33 @@ fn push(packet: &mut Vec<u8>, number: u32) {
 }
 
 /// Exercise the production CLI before any terminal modes or configuration paths are opened.
+///
+/// A reply that only timed out is retried (see [`retry_timeouts`]).
 fn run_worker(packet: Vec<u8>) -> Output {
-    run_command(Command::new(env!("CARGO_BIN_EXE_ede")), packet)
+    retry_timeouts(|| run_command(Command::new(env!("CARGO_BIN_EXE_ede")), packet.clone()))
+}
+
+/// How many times a request that timed out is tried in all.
+const TIMEOUT_ATTEMPTS: usize = 5;
+
+/// Run a worker request, again in a fresh worker while it answers TIMEOUT.
+///
+/// Every request asks for the production maximum budget (250 ms). On a
+/// loaded test machine a correct worker can exceed it and answer `RRT`
+/// (READY, READY, TIMEOUT), the intended fallback, which says nothing about
+/// highlighting. Only that exact reply from a cleanly exiting worker is
+/// retried, at most [`TIMEOUT_ATTEMPTS`] times in all; any other reply, or
+/// the last timeout, is returned for the caller to judge.
+fn retry_timeouts(mut run: impl FnMut() -> Output) -> Output {
+    let mut output = run();
+    for _ in 1..TIMEOUT_ATTEMPTS {
+        if !(output.status.success() && output.stdout == b"RRT") {
+            break;
+        }
+        eprintln!("syntax worker timed out under load; retrying");
+        output = run();
+    }
+    output
 }
 
 fn run_command(mut command: Command, packet: Vec<u8>) -> Output {
@@ -139,6 +164,42 @@ impl Reply {
             .find(|&&(start, end, _)| start <= at && at < end)
             .map(|&(_, _, category)| category)
     }
+}
+
+/// A worker that times out is asked again; any other reply is final, and a
+/// worker that times out every time is judged on its last reply.
+#[test]
+fn timed_out_requests_are_retried_a_bounded_number_of_times() {
+    use std::os::unix::process::ExitStatusExt;
+    let reply = |stdout: &[u8]| Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: stdout.to_vec(),
+        stderr: Vec::new(),
+    };
+    let mut answers = vec![reply(b"RRT"), reply(b"RRT"), reply(b"RRD")].into_iter();
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        answers.next().unwrap_or_else(|| reply(b"RRD"))
+    });
+    assert_eq!((runs, output.stdout.as_slice()), (3, &b"RRD"[..]));
+
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        reply(b"RRI")
+    });
+    assert_eq!((runs, output.stdout.as_slice()), (1, &b"RRI"[..]));
+
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        reply(b"RRT")
+    });
+    assert_eq!(
+        (runs, output.stdout.as_slice()),
+        (TIMEOUT_ATTEMPTS, &b"RRT"[..])
+    );
 }
 
 /// H01: semantics and real native allocation routing with the bundled runtime on each platform.
