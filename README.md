@@ -612,6 +612,10 @@ than 64 KiB are rejected together. Workspace contexts are `editor`, `controls`,
 bindings. The `picker`, `dialog` and `settings` contexts own input while they
 are on top. Keep portable routes
 to Actions and Quit, and through each surface's focus, Activate and Cancel.
+A `folder` default steps aside for a chord the file gives a `global` command,
+so a file written before the panel existed still loads; if that takes the
+panel's Cancel, focus or Activate keys, it uses the `controls` keys for them.
+A chord the file gives a `folder` command itself must not conflict.
 
 Modifiers are Ctrl, Alt, Shift and Cmd in canonical display order. Modifier and
 key names are ASCII case-insensitive. `Super` is accepted as `Cmd`. Supported
