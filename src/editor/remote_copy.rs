@@ -166,6 +166,13 @@ impl Coordinator {
         {
             text.push_str(&format!("; Save As reservation release pending: {error}"));
         }
+        // The local copy may still be loading; when it finishes, its status
+        // repeats this report instead of replacing it with "Ready".
+        if let Some(state) = self.state_mut(tab)
+            && state.info.is_none()
+        {
+            state.loaded_message = Some(text.clone());
+        }
         text
     }
 
@@ -394,6 +401,9 @@ mod tests {
                     .is_some_and(|state| !state.screen.loading && state.screen.document.is_some())
         });
         assert_eq!(exported(&inbox), ["Saved local copy as copy.txt"]);
+        // The local copy finishes loading after the copy is reported; its
+        // status keeps the report rather than a bare "Ready".
+        assert_eq!(owner.tab.screen.message, "Saved local copy as copy.txt");
         assert_eq!(std::fs::read(&target).unwrap(), BODY);
         assert_eq!(owner.tabs[index].id, tab, "the tab keeps its place");
         assert_eq!(&*owner.tabs[index].label, "copy.txt");

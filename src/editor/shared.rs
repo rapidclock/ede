@@ -1000,12 +1000,11 @@ impl Coordinator {
         state.undo_views.clear();
         state.redo_views.clear();
         state.apply_info(info);
-        state.screen.message = if old.is_some() {
-            "Refreshed from session"
-        } else {
-            "Ready"
-        }
-        .into();
+        state.screen.message = match state.loaded_message.take() {
+            Some(message) => message,
+            None if old.is_some() => "Refreshed from session".into(),
+            None => "Ready".into(),
+        };
         self.acknowledge_shared_open(id);
         if old.is_some() {
             self.search.invalidate_documents();

@@ -122,6 +122,10 @@ pub(super) struct TabState {
     /// so work waiting for it to load (a Replace All opening its files)
     /// stops waiting. Cleared when document info arrives.
     pub(super) open_failed: bool,
+    /// The status to show when the pending load finishes, instead of
+    /// "Ready": the report of what replaced the tab, such as a remote
+    /// tab's saved local copy, which can arrive before its load ends.
+    pub(super) loaded_message: Option<String>,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
@@ -1050,7 +1054,10 @@ impl Coordinator {
                 state.screen.document = Some(document);
                 state.screen.loading = false;
                 state.screen.preview = None;
-                state.screen.message = "Ready".into();
+                state.screen.message = state
+                    .loaded_message
+                    .take()
+                    .unwrap_or_else(|| "Ready".into());
                 state.info = Some(info);
                 state.open_failed = false;
                 state.parked_cursor = Some((0, 0));

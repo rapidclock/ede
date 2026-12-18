@@ -1004,8 +1004,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.expect_status("Settings error");
     process.resize(40, 8);
     process.send(b"\x1b[15~");
-    process.click_label("[Details]", 1);
-    process.expect("Settings Details");
+    // The resize can still be redrawing: repeat the click on the new layout.
+    process.click_label_until("[Details]", "Settings Details");
     process.send(b"\x1b[B\x1b[B\x1b[B");
     process.expect("3600");
     process.send(b"\x1b");
@@ -2387,19 +2387,35 @@ impl PtyChild {
 
     /// Locate a visible label in one-based terminal coordinates.
     #[track_caller]
+    ///
+    /// Waits for the label within one row: the screen's text can also match
+    /// across a soft-wrapped row, for example in a frame drawn for the old
+    /// width while a resize is still reaching the editor.
     fn label_position(&mut self, label: &str) -> (usize, usize) {
-        self.expect(label);
-        self.parser
-            .screen()
-            .rows(0, 80)
-            .enumerate()
-            .find_map(|(row, text)| {
-                text.find(label).map(|start| {
-                    let column = unicode_width::UnicodeWidthStr::width(&text[..start]);
-                    (row + 1, column + 1)
-                })
-            })
-            .unwrap()
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let found = self
+                .parser
+                .screen()
+                .rows(0, 80)
+                .enumerate()
+                .find_map(|(row, text)| {
+                    text.find(label).map(|start| {
+                        let column = unicode_width::UnicodeWidthStr::width(&text[..start]);
+                        (row + 1, column + 1)
+                    })
+                });
+            if let Some(position) = found {
+                return position;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing label {label:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Open Sessions with the header's session button, whatever name it shows.

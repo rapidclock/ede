@@ -577,3 +577,22 @@ On the Ubuntu guest (Ubuntu 26.10, Linux 7.3 aarch64, Rust 1.100.0,
 on a full guest disk; `cargo clean` freed 20 GB of stale build output.)
 Not rerun at dev.18: the full Ubuntu Ptyxis live pass beyond F4, and
 physical input in Terminal.app and iTerm2.
+
+### CI flakes (dev.19) — 2026-12-18
+
+The macOS CI job failed intermittently on two terminal tests, at dev.17 as
+well as dev.18 (runs 50199636656, 50211011252, 50214090032, 50219785768,
+50235336794); both passed locally.
+
+- `saving_a_remote_tab_switches_it_to_the_local_copy` expected `Saved local
+  copy as copy.rs` but saw `Ready`. Cause: the copy's report reached the
+  status line before the local copy finished loading, and the load's
+  `Ready` replaced it. Fix: the report is kept for the tab
+  (`TabState::loaded_message`) and shown when its load completes.
+  `saving_a_remote_tab_replaces_it_with_the_local_copy` now checks the tab's
+  status after the load and fails without the fix.
+- `settings_diagnostic_opens_and_returns_to_settings` panicked locating
+  `[Details]` right after a resize to 40×8. The screen text matched across a
+  soft-wrapped row from a frame drawn at the old width, so no single row
+  held the label. Fix (test harness): `label_position` waits for the label
+  in one row, and the test repeats its click until Settings Details opens.
