@@ -392,11 +392,18 @@ impl Tree {
     /// cannot be listed, every listing is dropped and the expanded folders
     /// are kept to be restored when it lists again.
     ///
+    /// A listing for a folder the tree holds nothing for is ignored: it was
+    /// asked for before the folder was deleted, forgotten or renamed (see
+    /// [`Tree::renamed`]), and keeping it would show stale contents under a
+    /// later folder of the same name.
+    ///
     /// Returns whether the expanded set changed.
     pub(crate) fn install(&mut self, folder: PathBuf, result: Result<Contents, String>) -> bool {
         // While the root fails, listings below it (asked for before it
         // failed) are stale and must not prune the saved expanded set.
-        if !folder.as_os_str().is_empty() && self.root_error().is_some() {
+        if !folder.as_os_str().is_empty()
+            && (self.root_error().is_some() || !self.listings.contains_key(&folder))
+        {
             return false;
         }
         let restored = self.restoring.remove(&folder);
@@ -701,6 +708,12 @@ impl Tree {
     /// Follow a rename of the entry at `from` to `to` (root-relative): its
     /// name in the parent's listing, its expanded state, listings and
     /// revealed state move with it, so nothing collapses or flickers.
+    ///
+    /// A folder at or below `from` that is still being listed was asked for
+    /// under its old name, and the answer to that request is ignored (see
+    /// [`Tree::install`]). Such a folder is left without a listing so that
+    /// [`Tree::wanted`] asks for it again under its new name; the caller
+    /// requests what it returns.
     pub(crate) fn renamed(&mut self, from: &Path, to: &Path) {
         let rebase = |path: &PathBuf| {
             path.strip_prefix(from).ok().map(|rest| {
@@ -730,6 +743,12 @@ impl Tree {
             .collect();
         self.listings = std::mem::take(&mut self.listings)
             .into_iter()
+            // Nothing was at the new name: a listing kept from an earlier
+            // folder there is stale and must not replace the one moving in.
+            .filter(|(path, listing)| {
+                !path.starts_with(to)
+                    && !(matches!(listing, Listing::Loading) && path.starts_with(from))
+            })
             .map(|(path, listing)| (rebase(&path).unwrap_or(path), listing))
             .collect();
         let parent = from.parent().unwrap_or(Path::new(""));
@@ -1717,5 +1736,70 @@ mod tests {
             (PathBuf::from("gone"), NOT_FOUND.to_string())
         );
         assert!(matches!(reply(&lister), Reply::Checked));
+    }
+
+    /// A listing asked for under a folder's old name must not leave the
+    /// renamed folder (or a folder inside it) loading forever: it is asked
+    /// for again under the new name, and the answer to the old request,
+    /// which names a folder the tree no longer has, is ignored.
+    #[test]
+    fn a_rename_while_listing_asks_for_the_folder_again() {
+        let mut tree = Tree::new(&[], true);
+        tree.wanted();
+        tree.apply(
+            PathBuf::new(),
+            Ok(entries(&[("a", Kind::Folder), ("c", Kind::Folder)])),
+        );
+        assert!(tree.set_expanded(Path::new("a"), true));
+        assert_eq!(tree.wanted(), [PathBuf::from("a")]);
+        tree.renamed(Path::new("a"), Path::new("b"));
+        // The worker answers the request it was given, under the old name.
+        tree.apply("a".into(), Err(NOT_FOUND.into()));
+        assert!(!tree.failed(Path::new("a")), "no listing is kept for it");
+        assert_eq!(
+            tree.wanted(),
+            [PathBuf::from("b")],
+            "the renamed folder is asked for again"
+        );
+        tree.apply("b".into(), Ok(entries(&[("deep", Kind::Folder)])));
+        assert_eq!(labels(&tree), ["b", "  deep", "c"]);
+
+        // The same for a folder inside the renamed one.
+        assert!(tree.set_expanded(Path::new("b/deep"), true));
+        assert_eq!(tree.wanted(), [PathBuf::from("b/deep")]);
+        tree.renamed(Path::new("b"), Path::new("d"));
+        tree.apply("b/deep".into(), Ok(entries(&[("stale", Kind::File)])));
+        assert_eq!(labels(&tree), ["c", "d", "  deep", "    loading…"]);
+        assert_eq!(tree.wanted(), [PathBuf::from("d/deep")]);
+        tree.apply("d/deep".into(), Ok(entries(&[("x", Kind::File)])));
+        assert_eq!(labels(&tree), ["c", "d", "  deep", "    x"]);
+
+        // An answer for a folder that was deleted meanwhile is ignored too.
+        tree.removed(Path::new("d"));
+        tree.apply("d".into(), Ok(entries(&[("late", Kind::File)])));
+        assert!(!tree.listed(Path::new("d")));
+        assert_eq!(labels(&tree), ["c"]);
+    }
+
+    /// A collapsed folder that vanished outside keeps its listing. A folder
+    /// renamed to that name later brings its own listing with it.
+    #[test]
+    fn a_rename_replaces_a_stale_listing_at_the_new_name() {
+        let mut tree = Tree::new(&[], true);
+        tree.wanted();
+        tree.apply(
+            PathBuf::new(),
+            Ok(entries(&[("a", Kind::Folder), ("c", Kind::Folder)])),
+        );
+        for (folder, file) in [("a", "x"), ("c", "old")] {
+            tree.set_expanded(Path::new(folder), true);
+            tree.wanted();
+            tree.apply(folder.into(), Ok(entries(&[(file, Kind::File)])));
+        }
+        tree.set_expanded(Path::new("c"), false);
+        tree.apply(PathBuf::new(), Ok(entries(&[("a", Kind::Folder)])));
+        assert!(tree.listed(Path::new("c")), "kept while collapsed");
+        tree.renamed(Path::new("a"), Path::new("c"));
+        assert_eq!(labels(&tree), ["c", "  x"]);
     }
 }

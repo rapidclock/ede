@@ -1659,6 +1659,9 @@ impl AppState {
                 panel.tree.reveal(&relative);
                 panel.touch();
                 panel.relist(&parent);
+                // A folder still being listed under its old name is asked
+                // for again under the new one.
+                panel.request_wanted();
                 panel.select_path(&relative);
                 if open {
                     self.focus = Some(Control::FolderTree);
@@ -5191,6 +5194,58 @@ mod tests {
         poll_until(&mut app, &mut clock, |app| labels(app) == tree);
     }
 
+    /// Block until the lister has answered everything asked so far. The
+    /// answers wait for the next tick to apply them.
+    fn answered(app: &AppState) {
+        app.folder.as_ref().unwrap().lister.pause().wait();
+    }
+
+    /// A folder renamed in the panel while its listing is still with the
+    /// worker finishes listing under its new name, instead of showing
+    /// `loading…` until the session is attached again. The worker is held
+    /// so the listing is answered only after the rename.
+    #[test]
+    fn a_rename_while_a_listing_is_outstanding_still_lists_the_folder() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        let held = app.folder.as_ref().unwrap().lister.pause();
+        select_entry(&mut app, "src");
+        key(&mut app, &layout, KeyCode::Right, KeyModifiers::NONE);
+        assert!(has(&app, "  loading…"), "{:?}", labels(&app));
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        type_text(&mut app, &layout, "code");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a rename request: {intent:?}");
+        };
+        fs::rename(root.path().join("src"), root.path().join("code")).unwrap();
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Ok(root.path().join("code")),
+        ));
+        // The worker answers the listing asked for under the old name, then
+        // what the rename asked for.
+        held.wait();
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(
+            labels(&app),
+            [
+                "code",
+                "  lib",
+                "  main.rs",
+                "docs",
+                ".env",
+                "b.txt",
+                "README.md"
+            ]
+        );
+    }
+
     /// L5: the input thread never waits for the file system and does a
     /// bounded amount of work per tick. Listings are answered on the worker,
     /// a tick applies at most [`REPLY_LIMIT`] of those that arrived and
@@ -5217,11 +5272,6 @@ mod tests {
                 .filter(|row| row.kind == RowKind::Loading)
                 .count()
         };
-        // Everything asked so far has been answered and is waiting.
-        let answered = |app: &AppState| {
-            app.folder.as_ref().unwrap().lister.pause().wait();
-        };
-
         // Nothing from attaching is still on its way.
         answered(&app);
         app.folder_tick(Duration::ZERO);
