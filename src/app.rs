@@ -3616,6 +3616,9 @@ impl AppState {
                 self.finish_settings_field(layout);
                 return None;
             }
+            if self.folder_naming() {
+                return self.folder_commit();
+            }
             self.focus = self
                 .search_submit_field
                 .take()

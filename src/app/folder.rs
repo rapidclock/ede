@@ -1181,6 +1181,7 @@ impl AppState {
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
         self.dirty = true;
+        self.folder_revoke_field_paste();
         if let Some(warning) = outside {
             self.notify(warning);
         }
@@ -1231,6 +1232,7 @@ impl AppState {
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
         self.dirty = true;
+        self.folder_revoke_field_paste();
         if let Some(warning) = outside {
             self.notify(warning);
         }
@@ -1489,6 +1491,21 @@ impl AppState {
         }
     }
 
+    /// A name field opened, closed or was sent: a paste begun for the field
+    /// before, or whose text is still on its way to it, must not reach the
+    /// next field. A paste into a Find field is not the panel's to drop.
+    fn folder_revoke_field_paste(&mut self) {
+        self.field_generation = self.field_generation.wrapping_add(1);
+        if self
+            .field_paste
+            .as_ref()
+            .is_some_and(|pending| pending.search_field.is_none())
+        {
+            self.field_paste = None;
+            self.field_submit = None;
+        }
+    }
+
     /// Close the name field without changing anything.
     pub(crate) fn folder_cancel_edit(&mut self) {
         let Some(panel) = self.folder.as_mut() else {
@@ -1500,11 +1517,12 @@ impl AppState {
                 self.focus = Some(Control::FolderTree);
             }
             self.dirty = true;
+            self.folder_revoke_field_paste();
         }
     }
 
     /// Enter: validate the name and send the request, or show why not.
-    fn folder_commit(&mut self) -> Option<Intent> {
+    pub(super) fn folder_commit(&mut self) -> Option<Intent> {
         let panel = self.folder.as_mut()?;
         let root = panel.root.clone();
         let edit = panel.edit.as_mut()?;
@@ -1614,6 +1632,7 @@ impl AppState {
         panel.sent = Some((id, sent));
         panel.sync_draft();
         self.dirty = true;
+        self.folder_revoke_field_paste();
         Some(Intent::Editor(Action::FolderEntry(EntryRequest {
             id,
             kind,
@@ -1927,6 +1946,8 @@ impl AppState {
 
     /// Keys while the name field has focus. Editing keys use the Open
     /// picker's path field bindings; Enter commits and Escape cancels.
+    /// Edits and Enter that follow a paste whose text has not come back
+    /// from the editor yet are applied after it, in the order typed.
     ///
     /// Returns `None` when the key is not the field's: the caller dispatches
     /// it as usual, so global commands such as Quit still work while naming.
@@ -1937,7 +1958,16 @@ impl AppState {
         use crate::picker::FieldEdit as Edit;
         let command = self.settings.applied.map.picker_field_command(key);
         let edit = match command {
-            Some(Command::Activate | Command::Newline) => return Some(self.folder_commit()),
+            Some(Command::Activate | Command::Newline) => {
+                // Pasted text is still on its way: commit once it is in.
+                if let Some(pending) = &mut self.field_paste
+                    && pending.search_field.is_none()
+                {
+                    pending.submit = true;
+                    return Some(None);
+                }
+                return Some(self.folder_commit());
+            }
             Some(Command::Cancel) => {
                 if self
                     .folder
@@ -1973,7 +2003,8 @@ impl AppState {
             }
             None => Edit::Text(crate::input::text(key)?.to_string()),
         };
-        self.folder_name_edit(edit);
+        // Behind a paste that has not arrived yet, the edit waits its turn.
+        self.edit_field(super::FieldEdit::Picker(edit));
         Some(None)
     }
 
@@ -3198,6 +3229,71 @@ mod tests {
         app.folder_tick(Duration::ZERO);
         assert!(layout.contains(Control::FolderName));
         assert_eq!(typed(&app).as_deref(), Some("x.txt"));
+    }
+
+    /// Paste `text` into the focused field; the editor has not answered yet.
+    fn paste(app: &mut AppState, layout: &LayoutSnapshot, text: &str) -> u64 {
+        let mut spool = crate::spool::Spool::new().unwrap();
+        spool.append(text.as_bytes()).unwrap();
+        let intent = app.input(Input::Paste(std::sync::Arc::new(spool)), layout);
+        let Some(Intent::Editor(Action::FieldPaste(_, generation))) = intent else {
+            panic!("no field paste: {intent:?}");
+        };
+        generation
+    }
+
+    /// The pasted text comes back from the editor a moment after the paste.
+    /// Keys and Enter typed in between wait for it, as in the other fields:
+    /// they follow the pasted text, and Enter then renames with all of it
+    /// instead of seeing an unchanged name and closing the field. A paste
+    /// still on its way when the field closes does not land in the next one.
+    #[test]
+    fn keys_and_enter_behind_a_paste_wait_for_the_pasted_name() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let generation = paste(&mut app, &layout, "pasted");
+        type_text(&mut app, &layout, "-x");
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        let text = |app: &AppState| draft(app).map(|(_, text, _)| text);
+        assert_eq!(text(&app).as_deref(), Some("b.txt"), "still waiting");
+        app.event(crate::editor::Event::FieldPaste(
+            generation,
+            Ok("pasted".into()),
+        ));
+        assert_eq!(text(&app).as_deref(), Some("pasted-x.txt"));
+        let sent = app.tick(Duration::ZERO, &layout);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = sent else {
+            panic!("the rename was not sent: {sent:?}");
+        };
+        assert!(
+            matches!(&request.kind, EntryKind::Rename { name, .. } if name == "pasted-x.txt"),
+            "{request:?}"
+        );
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Err("refused".into()),
+        ));
+
+        // Escape closes the field with a paste on its way; the next field
+        // does not receive it.
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(draft(&app).is_none());
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let generation = paste(&mut app, &layout, "late");
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.event(crate::editor::Event::FieldPaste(
+            generation,
+            Ok("late".into()),
+        ));
+        assert_eq!(text(&app).as_deref(), Some(""));
+        assert!(app.tick(Duration::ZERO, &layout).is_none());
     }
 
     /// P1. A press in the panel never reaches the document; the editor
