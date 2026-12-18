@@ -917,12 +917,15 @@ impl Panel {
         }
     }
 
-    /// Set the chosen width, clamped as the layout would for `columns`.
+    /// Set the chosen width, clamped as the layout would for `columns`. A
+    /// request that leaves the panel as wide as it is shown changes
+    /// nothing: a wider width chosen in a wider terminal, shown capped
+    /// here, stays the saved one.
     pub(crate) fn set_width(&mut self, width: u16, columns: u16) {
         let Geometry::Open(effective) = geometry(columns, width.max(MIN_WIDTH), false) else {
             return;
         };
-        if self.width != effective {
+        if self.effective_width(columns) != Some(effective) {
             self.width = effective;
             self.touch();
         }
@@ -3294,6 +3297,27 @@ mod tests {
         ));
         assert_eq!(text(&app).as_deref(), Some(""));
         assert!(app.tick(Duration::ZERO, &layout).is_none());
+    }
+
+    /// A width saved in a wide terminal is shown capped in a narrower one.
+    /// Widening there changes nothing on screen and must not replace the
+    /// saved width with the capped one; narrowing does choose a new width.
+    #[test]
+    fn widening_at_the_cap_keeps_the_saved_width() {
+        let root = fixture();
+        let saved = FolderPanel {
+            width: 60,
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.focus = Some(Control::FolderTree);
+        assert_eq!(app.folder.as_ref().unwrap().effective_width(80), Some(38));
+        key(&mut app, &layout, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.folder.as_ref().unwrap().width, 60);
+        assert!(app.folder_flush().is_none(), "nothing to save");
+        key(&mut app, &layout, KeyCode::Left, KeyModifiers::ALT);
+        assert_eq!(app.folder.as_ref().unwrap().width, 36);
     }
 
     /// P1. A press in the panel never reaches the document; the editor
