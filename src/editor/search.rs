@@ -290,6 +290,12 @@ pub(super) struct State {
     tab_message: Option<String>,
     /// A Replace All count waiting for both searches to finish.
     count: Option<u64>,
+    /// Tabs the last Replace All count left out because Replace All could
+    /// not change them then (read-only, or their load failed). When one of
+    /// them can be changed by the time the confirmed Replace All arrives
+    /// (a stream reached its end and became editable), its matches were
+    /// never counted and the request is refused.
+    uncounted: Vec<TabId>,
     /// Unopened files a Replace All opened: path, label and matches found
     /// by the scan, compared with what was replaced.
     expect: Vec<(PathBuf, Arc<str>, u64)>,
@@ -681,6 +687,7 @@ impl State {
             self.reveal = None;
             self.tab_message = None;
             self.count = None;
+            self.uncounted.clear();
             self.expect.clear();
             self.notices.clear();
             self.status.counted = None;
@@ -924,6 +931,7 @@ impl State {
             }
             self.count = run.request.count;
             self.status.counted = None;
+            self.uncounted.clear();
             let scope = (
                 run.request.all,
                 (!run.request.all)
@@ -2288,7 +2296,7 @@ impl State {
             if self.run.is_none()
                 && let Some(token) = self.count.take()
             {
-                self.status.counted = Some((token, self.counts(owner, true)));
+                self.publish_count(owner, token, true);
                 return true;
             }
             return false;
@@ -2407,9 +2415,22 @@ impl State {
                 .folder
                 .as_ref()
                 .is_some_and(|folder| folder.error.is_some());
-            self.status.counted = Some((token, self.counts(owner, !cancelled && !failed)));
+            self.publish_count(owner, token, !cancelled && !failed);
         }
         true
+    }
+
+    /// Publish a finished Replace All count for the confirmation, and
+    /// remember the tabs it left out as unchangeable.
+    fn publish_count(&mut self, owner: &Coordinator, token: u64, complete: bool) {
+        self.status.counted = Some((token, self.counts(owner, complete)));
+        self.uncounted = self
+            .status
+            .outcomes
+            .iter()
+            .map(|outcome| outcome.tab)
+            .filter(|tab| owner.state(*tab).is_some() && !owner.replaceable(*tab))
+            .collect();
     }
 
     /// What a Replace All of the current results would change.
@@ -2422,27 +2443,20 @@ impl State {
     /// that keeps growing, would otherwise block every Replace All of the
     /// session. A tab that is still loading does: it may hold matches.
     fn counts(&self, owner: &Coordinator, complete: bool) -> Counts {
-        let replaceable = |tab| {
-            owner.state(tab).is_some_and(|state| {
-                !state.open_failed && state.capability != crate::search::Capability::ReadOnly
-            })
-        };
         let tabs = self
             .status
             .outcomes
             .iter()
-            .filter(|outcome| outcome.count != 0 && replaceable(outcome.tab));
+            .filter(|outcome| outcome.count != 0 && owner.replaceable(outcome.tab));
         Counts {
             tabs: tabs.clone().count() as u64,
             tab_matches: tabs.map(|outcome| outcome.count).sum(),
             files: self.results.files.len() as u64,
             file_matches: self.results.files.iter().map(|file| file.count).sum(),
             complete: complete
-                && self
-                    .status
-                    .outcomes
-                    .iter()
-                    .all(|outcome| outcome.message == "Complete" || !replaceable(outcome.tab)),
+                && self.status.outcomes.iter().all(|outcome| {
+                    outcome.message == "Complete" || !owner.replaceable(outcome.tab)
+                }),
             limited: self
                 .status
                 .folder
@@ -2458,8 +2472,10 @@ impl State {
     /// The request must match the folder search whose count was confirmed:
     /// when that search is gone (invalidated since) or is for another query
     /// or folder, the request is refused rather than run on the open tabs
-    /// alone. The new tabs must fit in the session's free tabs, or nothing
-    /// is opened or changed.
+    /// alone. It is also refused when a tab the count left out as
+    /// unchangeable can be changed now, since its matches were not counted.
+    /// The new tabs must fit in the session's free tabs, or nothing is
+    /// opened or changed.
     fn open_for_replace(
         &mut self,
         owner: &mut Coordinator,
@@ -2482,6 +2498,9 @@ impl State {
         }
         if !search.scan.read(|progress| progress.done) {
             return refuse(self, "Wait for the search to finish".into());
+        }
+        if self.uncounted.iter().any(|tab| owner.replaceable(*tab)) {
+            return refuse(self, "Results changed; press Replace All again".into());
         }
         // A file open in a tab, under any path, is replaced there.
         let open = owner.session_identities();
@@ -2695,6 +2714,15 @@ impl State {
 }
 
 impl Coordinator {
+    /// Whether Replace All can change `tab`: it is open and editable and
+    /// its load did not fail. A tab that is still loading counts, since it
+    /// will be editable once loaded.
+    fn replaceable(&self, tab: TabId) -> bool {
+        self.state(tab).is_some_and(|state| {
+            !state.open_failed && state.capability != crate::search::Capability::ReadOnly
+        })
+    }
+
     /// The tab of this session that has `path` open as an ordinary file.
     pub(super) fn session_tab_at(&self, path: &Path) -> Option<TabId> {
         let scope = self.session_scope();
@@ -3296,6 +3324,21 @@ mod tests {
             "Replace All cancelled; opened files are unchanged"
         );
         settle(&mut worker);
+        // The opened files finish loading through the normal polling. A
+        // load that completes inside a foreground call below is only applied
+        // by that polling, which `open_and_switch` does not run.
+        let deadline = crate::test_support::deadline();
+        while worker.opening.is_some()
+            || worker.tabs.iter().any(|tab| {
+                worker
+                    .state(tab.id)
+                    .is_some_and(|state| state.screen.loading)
+            })
+        {
+            assert!(Instant::now() < deadline, "opened files did not load");
+            worker.poll_background();
+            thread::yield_now();
+        }
         assert_eq!(contents(&mut worker), "one");
         for (name, text) in [("sub/b.txt", "x one one\n"), ("a.txt", "one\n")] {
             worker.open_and_switch(&root.join(name)).unwrap();
@@ -3773,6 +3816,94 @@ mod tests {
             )),
             "{outcomes:?}"
         );
+    }
+
+    /// E-1: a tab the count left out because Replace All could not change
+    /// it (a stream) may become editable before the confirmation is
+    /// accepted (stdin reached its end). Its matches were not counted, so
+    /// the Replace All is refused rather than change more than was shown.
+    #[test]
+    fn a_tab_that_became_editable_after_the_count_is_not_replaced_uncounted() {
+        use std::io::Write;
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.action(Action::Insert("one".into())).unwrap();
+        let scratch = worker.tab.screen.tab.unwrap();
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = fs::File::from(write);
+        worker
+            .add_stream(crate::stream::Source::Stdin(fs::File::from(read)), false)
+            .unwrap();
+        let stream = worker.tabs.last().unwrap().id;
+        writer.write_all(b"one log\n").unwrap();
+        let editable = |worker: &Coordinator| {
+            worker.state(stream).is_some_and(|state| {
+                state.info.is_some() && state.capability == crate::search::Capability::Editable
+            })
+        };
+        let deadline = crate::test_support::deadline();
+        while worker
+            .state(stream)
+            .and_then(|state| state.info.as_ref())
+            .is_none_or(|info| info.len != 8)
+        {
+            assert!(Instant::now() < deadline, "the stream was not read");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        assert!(!editable(&worker), "fixture: a live stream is read-only");
+        let mut count = find(root, Operation::List);
+        count.count = Some(1);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let (_, counts) = worker.search.status.counted.unwrap();
+        assert_eq!(
+            (counts.tabs, counts.tab_matches, counts.complete),
+            (1, 1, true)
+        );
+        // Standard input ends: the stream becomes an editable scratch.
+        drop(writer);
+        let deadline = crate::test_support::deadline();
+        while !editable(&worker) {
+            assert!(
+                Instant::now() < deadline,
+                "the stream did not become editable"
+            );
+            worker.poll_background();
+            thread::yield_now();
+        }
+        let tabs = worker.tabs.len();
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.rows.error.as_deref(),
+            Some("Results changed; press Replace All again")
+        );
+        assert_eq!(worker.tabs.len(), tabs, "no file was opened");
+        worker.switch_tab(stream).unwrap();
+        assert_eq!(contents(&mut worker), "one log\n", "replaced uncounted");
+        worker.switch_tab(scratch).unwrap();
+        assert_eq!(contents(&mut worker), "one");
+        // Counting again includes the tab, and Replace All then changes it.
+        let mut count = find(root, Operation::List);
+        count.count = Some(2);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let (_, counts) = worker.search.status.counted.unwrap();
+        assert_eq!(
+            (counts.tabs, counts.tab_matches, counts.complete),
+            (2, 2, true)
+        );
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(contents(&mut worker), "1");
+        worker.switch_tab(stream).unwrap();
+        assert_eq!(contents(&mut worker), "1 log\n");
     }
 
     /// E-1: a tab whose load failed (`!`) holds nothing Replace All could
