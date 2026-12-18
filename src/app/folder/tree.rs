@@ -1714,13 +1714,25 @@ mod tests {
     #[test]
     fn stamps_notice_changes_and_unsettled_folders() {
         let fixture = tempfile::tempdir().unwrap();
-        let mut stamp = Stamp::read(fixture.path()).unwrap();
+        let stamp = Stamp::read(fixture.path()).unwrap();
         assert!(stamp.unsettled, "just created");
         assert!(stamp.stale(&Stamp::read(fixture.path()).unwrap()));
-        stamp.unsettled = false;
+        // An aged folder is settled, and its next change moves its times
+        // whatever the file system's timestamp granularity.
+        age(fixture.path());
+        let stamp = Stamp::read(fixture.path()).unwrap();
+        assert!(!stamp.unsettled);
         assert!(!stamp.stale(&Stamp::read(fixture.path()).unwrap()));
         fs::write(fixture.path().join("new"), "").unwrap();
         assert!(stamp.stale(&Stamp::read(fixture.path()).unwrap()));
+    }
+
+    /// Set `folder`'s modification time an hour back, so its stamp is
+    /// settled and a later change differs from it by far more than one
+    /// timestamp tick (coarse on older kernels and some file systems).
+    fn age(folder: &Path) {
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(folder).unwrap().set_modified(old).unwrap();
     }
 
     fn reply(lister: &Lister) -> Reply {
@@ -1742,8 +1754,9 @@ mod tests {
             fs::create_dir(fixture.path().join(folder)).unwrap();
         }
         let settled = |folder: &str| {
-            let mut stamp = Stamp::read(&fixture.path().join(folder)).unwrap();
-            stamp.unsettled = false;
+            age(&fixture.path().join(folder));
+            let stamp = Stamp::read(&fixture.path().join(folder)).unwrap();
+            assert!(!stamp.unsettled);
             Check {
                 folder: PathBuf::from(folder),
                 stamp: Some(stamp),
