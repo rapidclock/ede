@@ -62,6 +62,15 @@ const MIN_ARROWED_HEADING: u16 = 3;
 const STRIP_DIVIDER: u16 = 2;
 /// Rules, the folder divider and the status row use the terminal's own
 /// foreground and background, so they read on light and dark themes alike.
+/// Blue for folders and for switching (Tabs, Switch): a fixed shade from
+/// xterm's 256-colour cube (#0087d7), so a theme cannot fade it the way
+/// light themes fade cyan.
+pub(crate) const ACCENT_BLUE: Color = Color::Indexed(32);
+/// Orange for actions that change a name or place (Rename, Move, Replace
+/// All) and for path separators and folder markers: a fixed shade (#d75f00)
+/// that stays legible on light themes, unlike yellow.
+pub(crate) const ACCENT_ORANGE: Color = Color::Indexed(166);
+
 const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
 
 /// Every focused control: bold reverse video in the terminal's own colors.
@@ -2776,7 +2785,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     app.marked_tabs.len(),
                     app.screen.tabs.len()
                 ))
-                .border_style(Style::default().fg(Color::Cyan));
+                .border_style(Style::default().fg(ACCENT_BLUE));
         } else if matches!(
             app.modal,
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
@@ -3331,7 +3340,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 format!("[{label}]")
             };
-            let color = (index == 15).then_some(Color::Yellow);
+            let color = (index == 15).then_some(ACCENT_ORANGE);
             frame.render_widget(
                 Paragraph::new(text).style(button_style(color, focused)),
                 target.area,
@@ -3626,7 +3635,7 @@ fn button_label(app: &AppState, target: &Target) -> String {
 fn button_color(app: &AppState, control: Control) -> Option<Color> {
     Some(match control {
         Control::Sessions => Color::Blue,
-        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => Color::Cyan,
+        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => ACCENT_BLUE,
         Control::Menu => Color::Magenta,
         Control::Quit
         | Control::SessionClose
@@ -3637,7 +3646,7 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::FolderDeleteAnyway => Color::Red,
         Control::SessionNew | Control::MoveHere => Color::Green,
         Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
-        Control::SessionRename | Control::TabMove => Color::Yellow,
+        Control::SessionRename | Control::TabMove => ACCENT_ORANGE,
         _ => return None,
     })
 }
@@ -4007,14 +4016,14 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
         let at = start + offset;
         let mut style = Style::default();
         if part == "/" {
-            style = style.fg(Color::Yellow);
+            style = style.fg(ACCENT_ORANGE);
         } else if let Some(segment) = dialog
             .paint
             .iter()
             .find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
         {
             style = style.fg(match segment.tint {
-                picker::Tint::Directory => Color::Cyan,
+                picker::Tint::Directory => ACCENT_BLUE,
                 picker::Tint::File => Color::Green,
                 picker::Tint::Invalid => Color::Red,
             });
@@ -4423,6 +4432,43 @@ mod tests {
                     mode == Mode::Open,
                     "{mode:?} at {width}×{height}"
                 );
+            }
+        }
+    }
+
+    /// The accents come from xterm's fixed 256-colour cube, which themes do
+    /// not repaint, and each keeps at least 3:1 contrast (WCAG's floor for
+    /// non-text and large text) on black, white, and common near-black and
+    /// near-white backgrounds.
+    #[test]
+    fn accents_are_fixed_shades_that_read_on_light_and_dark() {
+        fn rgb(index: u8) -> [f64; 3] {
+            const LEVELS: [f64; 6] = [0.0, 95.0, 135.0, 175.0, 215.0, 255.0];
+            let cube = usize::from(index - 16);
+            [LEVELS[cube / 36], LEVELS[cube / 6 % 6], LEVELS[cube % 6]]
+        }
+        fn luminance([r, g, b]: [f64; 3]) -> f64 {
+            let linear = |c: f64| {
+                let c = c / 255.0;
+                if c <= 0.039_28 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for accent in [ACCENT_BLUE, ACCENT_ORANGE] {
+            let Color::Indexed(index) = accent else {
+                panic!("{accent:?} is a themed color");
+            };
+            assert!((16..=231).contains(&index), "{index} is outside the cube");
+            let accent = luminance(rgb(index));
+            for background in [0.0, 30.0, 245.0, 255.0] {
+                let background = luminance([background; 3]);
+                let (high, low) = (accent.max(background), accent.min(background));
+                let ratio = (high + 0.05) / (low + 0.05);
+                assert!(ratio >= 3.0, "{index} on {background}: {ratio:.2}");
             }
         }
     }
@@ -4995,7 +5041,7 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         for (control, color) in [
             (Control::Sessions, Color::Blue),
-            (Control::Tabs, Color::Cyan),
+            (Control::Tabs, ACCENT_BLUE),
             (Control::Menu, Color::Magenta),
             (Control::Quit, Color::Red),
         ] {
@@ -5011,12 +5057,12 @@ mod tests {
         let overlay = layout.overlay.unwrap();
         assert_eq!(
             buffer[(overlay.x, overlay.y)].fg,
-            Color::Cyan,
+            ACCENT_BLUE,
             "Tabs border"
         );
         for (control, color) in [
-            (Control::TabListSwitch, Some(Color::Cyan)),
-            (Control::TabMove, Some(Color::Yellow)),
+            (Control::TabListSwitch, Some(ACCENT_BLUE)),
+            (Control::TabMove, Some(ACCENT_ORANGE)),
             (Control::TabListClose, Some(Color::Red)),
             (Control::TabListDetails, None),
             (Control::TabAll, None),
@@ -5666,10 +5712,10 @@ mod tests {
             let overlay = layout.overlay.unwrap();
             let y = overlay.bottom() - 3;
             let x = overlay_column(&buffer, overlay, y, "/tmp");
-            assert_eq!(buffer[(x, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 1, y)].fg, Color::Cyan);
-            assert_eq!(buffer[(x + 4, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 5, y)].fg, Color::Cyan);
+            assert_eq!(buffer[(x, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 1, y)].fg, ACCENT_BLUE);
+            assert_eq!(buffer[(x + 4, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 5, y)].fg, ACCENT_BLUE);
             let Some(Modal::Open(dialog)) = &mut app.modal else {
                 unreachable!()
             };
@@ -5677,7 +5723,7 @@ mod tests {
             let (_, buffer) = draw(&mut app, WIDE);
             let x = overlay_column(&buffer, overlay, y, "a.txt");
             assert_eq!(buffer[(x, y)].fg, file, "{mode:?}");
-            assert_eq!(buffer[(x - 1, y)].fg, Color::Yellow);
+            assert_eq!(buffer[(x - 1, y)].fg, ACCENT_ORANGE);
         }
     }
 

@@ -1057,6 +1057,10 @@ struct Coordinator {
     /// Remote settings in force for checks of remote tabs.
     remote: polling::RemoteSettings,
     export: Option<streams::Export>,
+    /// Tests only: runs inside a rename after the entry moved on disk and
+    /// before the catalog follows, while the file-save lock is held.
+    #[cfg(test)]
+    after_disk_rename: Option<Box<dyn FnMut() + Send>>,
 }
 /// Text or staged bytes to insert in one replacement.
 enum Replacement<'a> {
@@ -1132,6 +1136,8 @@ impl Coordinator {
             clipboard_settings: crate::settings::Values::default(),
             remote: polling::RemoteSettings::default(),
             export: None,
+            #[cfg(test)]
+            after_disk_rename: None,
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.

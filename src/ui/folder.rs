@@ -7,7 +7,9 @@
 //! everything derived from it (document size, caret, pointer hits, drag
 //! autoscroll, Find placement) use the reduced rectangle.
 
-use super::{Control, FOCUS_STYLE, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells};
+use super::{
+    ACCENT_BLUE, ACCENT_ORANGE, Control, FOCUS_STYLE, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells,
+};
 use crate::{
     app::{
         AppState,
@@ -243,7 +245,7 @@ pub(super) fn render_menu(
 const MENU_COLORS: [Color; 5] = [
     Color::Green,
     Color::Green,
-    Color::Yellow,
+    ACCENT_ORANGE,
     Color::Red,
     Color::Reset,
 ];
@@ -346,8 +348,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 let (indicator, mut color, mut name) = match kind {
                     Kind::Folder => (
                         if *expanded { "v" } else { ">" },
-                        Color::Yellow,
-                        Style::default().fg(Color::Cyan),
+                        ACCENT_ORANGE,
+                        Style::default().fg(ACCENT_BLUE),
                     ),
                     Kind::File | Kind::Special => ("-", Color::Magenta, Style::default()),
                 };
@@ -405,7 +407,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             }
             RowKind::Draft(kind) => {
                 let (indicator, color) = match kind {
-                    Kind::Folder => (">", Color::Yellow),
+                    Kind::Folder => (">", ACCENT_ORANGE),
                     _ => ("-", Color::Magenta),
                 };
                 if cells > 0 {

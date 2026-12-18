@@ -72,9 +72,15 @@ impl Coordinator {
         // After the dirty claim is recorded above, so a failure here leaves
         // nothing the window does not know about.
         if let Some(path) = in_place {
-            self.shared
-                .as_ref()
-                .ok_or(Error::Closed)?
+            let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+            // A rename or delete in any window holds the file-save lock from
+            // its check of other windows until the catalog agrees with the
+            // disk. Waiting for it here means this save sees either the old
+            // name (and the rename is refused) or the new one (and the save
+            // is refused as renamed), never a folder that is half moved.
+            let lock = crate::recovery::open_file_save_lock(&shared.root)?;
+            let _guard = crate::recovery::lock_file(&lock, &Cancellation::default())?;
+            shared
                 .profile
                 .call(move |registry| registry.claim_save_in_place(at, path))?;
         }

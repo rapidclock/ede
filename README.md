@@ -56,8 +56,8 @@ folder after its name. If the folder is missing or unreadable, the row shows
 why in red and the session can be renamed or closed but not opened until the
 folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
 
-A folder session shows the folder's tree in a panel on the left. Folders show a
-yellow `>` (collapsed) or `v` (expanded) and a cyan name; files show a magenta
+A folder session shows the folder's tree in a panel on the left. Folders show an
+orange `>` (collapsed) or `v` (expanded) and a blue name; files show a magenta
 `-`. Folders list their contents when first expanded; a large folder shows its
 first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
 double-click it to expand or collapse it, and double-click a file to open it
@@ -393,11 +393,11 @@ more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
 Path field (compact **‹** and **›** buttons at the smallest size). The top row
 of the dialog shows errors on a red bar and notes such as Export's extent.
 
-The Path field colors what each part names: `/` separators are yellow,
-existing directories cyan, and an existing file green in Open and Follow.
+The Path field colors what each part names: `/` separators are orange,
+existing directories blue, and an existing file green in Open and Follow.
 A missing or unusable part, and everything after it, is red, as is an existing
 file chosen as a Save As or Export destination. A partial name that still has
-matches, and a new destination name, stay uncolored. Click a cyan directory,
+matches, and a new destination name, stay uncolored. Click a blue directory,
 or the leading `/`, to browse it; clicks elsewhere place the caret.
 
 Type or paste to edit the displayed path. Use Ctrl+A to replace it or enter

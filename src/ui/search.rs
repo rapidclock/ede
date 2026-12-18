@@ -475,8 +475,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 };
                 let color = match index {
                     SUBMIT => Some(Color::Green),
-                    7 => Some(Color::Cyan),
-                    8 => Some(Color::Yellow),
+                    7 => Some(super::ACCENT_BLUE),
+                    8 => Some(super::ACCENT_ORANGE),
                     _ => None,
                 };
                 let mut style = button_style(color, focused);
@@ -868,8 +868,8 @@ mod tests {
             assert_eq!(layout.hit(x, close.y), Some(Control::SearchSurface));
         }
         assert_eq!(buffer[(find.x, find.y)].fg, Color::Green);
-        assert_eq!(buffer[(next.x, next.y)].fg, Color::Cyan);
-        assert_eq!(buffer[(all.x, all.y)].fg, Color::Yellow);
+        assert_eq!(buffer[(next.x, next.y)].fg, super::super::ACCENT_BLUE);
+        assert_eq!(buffer[(all.x, all.y)].fg, super::super::ACCENT_ORANGE);
 
         app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
         app.focus = Some(Control::Search(16));
@@ -880,7 +880,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             terminal.backend().buffer()[(confirm.x, confirm.y)].fg,
-            Color::Yellow
+            super::super::ACCENT_ORANGE
         );
 
         // Focus is bold reverse video in the terminal's own colors, so it

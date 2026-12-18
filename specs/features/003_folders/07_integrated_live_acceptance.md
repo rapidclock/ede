@@ -425,3 +425,33 @@ issues; all are fixed or accepted:
 
 Checks at dev.16: fmt, clippy, `cargo test --locked` pass on macOS. The new
 tests passed 10 repeated runs, and mutation checks confirmed each new guard.
+
+**F11 re-review (dev.17).** A second review found no deadlock and no material
+issues in dev.16. It noted that no test reliably caught a rename releasing the
+lock between the disk rename and the catalog update. A test hook now pauses a
+rename at that point (`after_disk_rename`, test builds only).
+`a_save_started_mid_rename_waits_and_is_refused_as_renamed` showed that a save
+started in that gap failed on the half-moved folder with `No such file or
+directory` before it reached the lock. Fix: a save in place now waits for the
+file-save lock when it is admitted. It then sees either the old name, and the
+rename is refused, or the new one, and the save is refused with `Save failed:
+The file was renamed in another window; save again.` (no Save As advice for
+this or any other "another window" refusal). The test fails every run if the
+admission wait is removed or if the rename releases the lock early.
+`a_rename_waiting_for_the_lock_rechecks_peer_saves` was removed: the hook test
+supersedes it, and its outside lock holder would now deadlock with the
+admission wait.
+
+### Light-theme accents (dev.17)
+
+Decision (2026-12-17): replace the theme-repainted cyan and yellow foregrounds
+with fixed shades from xterm's 256-colour cube. Cyan becomes blue 32 (#0087d7):
+folder names, picker directories, Tabs, Switch, Replace Next and the Tabs
+border. Yellow becomes orange 166 (#d75f00): folder markers, Ren and Rename,
+Move, Session Rename, Replace All, its confirmation, and picker separators.
+Each keeps at least 3:1 contrast on black, #1e1e1e, #f5f5f5 and white
+(`accents_are_fixed_shades_that_read_on_light_and_dark`). Background highlights
+(black on cyan or yellow) and user-configurable syntax colours are unchanged.
+The colour tests and terminal tests now expect the new shades. The README
+describes them.
+

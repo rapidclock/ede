@@ -3079,7 +3079,10 @@ mod tests {
                 .contains(Modifier::REVERSED)
         );
         let rename = layout.target_area(Control::FolderMenuItem(2)).unwrap();
-        assert_eq!(buffer[(rename.x + 1, rename.y)].fg, Color::Yellow);
+        assert_eq!(
+            buffer[(rename.x + 1, rename.y)].fg,
+            crate::ui::ACCENT_ORANGE
+        );
         let delete = layout.target_area(Control::FolderMenuItem(3)).unwrap();
         assert_eq!(buffer[(delete.x + 1, delete.y)].fg, Color::Red);
         // Escape closes it with no effect.
@@ -3938,7 +3941,7 @@ mod tests {
         for (index, color) in [
             (0u8, Color::Green),
             (1, Color::Green),
-            (2, Color::Yellow),
+            (2, crate::ui::ACCENT_ORANGE),
             (3, Color::Red),
         ] {
             let rect = layout.target_area(Control::FolderAction(index)).unwrap();
@@ -4334,8 +4337,8 @@ mod tests {
                 .contains(Modifier::ITALIC)
         );
         // A linked folder keeps the folder colors.
-        assert_eq!(buffer[(tree.x, folder)].fg, Color::Yellow);
-        assert_eq!(buffer[(tree.x + 2, folder)].fg, Color::Cyan);
+        assert_eq!(buffer[(tree.x, folder)].fg, crate::ui::ACCENT_ORANGE);
+        assert_eq!(buffer[(tree.x + 2, folder)].fg, crate::ui::ACCENT_BLUE);
         assert_eq!(buffer[(tree.x, broken)].fg, Color::Red);
         assert!(line(&buffer, looped, tree.width).starts_with("> loop → loop"));
 

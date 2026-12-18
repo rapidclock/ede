@@ -3599,7 +3599,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         // The active heading starts after its left divider.
         assert_eq!(process.parser.screen().cell(0, 0).unwrap().contents(), "│");
         assert!(process.parser.screen().cell(0, 1).unwrap().inverse());
-        for (label, color) in [(session, 4), ("[Tabs]", 6), ("[Menu]", 5), ("[Quit]", 1)] {
+        for (label, color) in [(session, 4), ("[Tabs]", 32), ("[Menu]", 5), ("[Quit]", 1)] {
             let x = start + column(label);
             assert_eq!(
                 process.parser.screen().cell(0, x).unwrap().fgcolor(),
@@ -4626,8 +4626,9 @@ fn picker_path_segment_click_browses_that_directory() {
     process.expect("> original.txt");
     let (row, column) = process.label_position("outer-dir");
     let (row, column) = (row as u16 - 1, column as u16 - 1);
-    syntax_color(&mut process, row, column, vt100::Color::Idx(6));
-    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(3));
+    // Fixed 256-colour accents: blue directories, orange separators.
+    syntax_color(&mut process, row, column, vt100::Color::Idx(32));
+    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(166));
     process.click_label("outer-dir", 1);
     process.expect("> inner-dir/");
     process.expect("sibling.txt");
@@ -5129,8 +5130,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect("[Details]");
     // At 40×8 the actions sit right-aligned above Back with compact labels.
     process.expect(" [Details] [Switch] [Move] [Close]│");
-    syntax_color(&mut process, 4, 14, vt100::Color::Idx(6));
-    syntax_color(&mut process, 4, 23, vt100::Color::Idx(3));
+    syntax_color(&mut process, 4, 14, vt100::Color::Idx(32));
+    syntax_color(&mut process, 4, 23, vt100::Color::Idx(166));
     syntax_color(&mut process, 4, 30, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
     process.expect_absent("Tabs — Enter to switch");

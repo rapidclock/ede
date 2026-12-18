@@ -431,8 +431,8 @@ mod tests {
             let mut places = Vec::new();
             for (control, width, color) in [
                 (Control::SessionNew, 5, Color::Green),
-                (Control::SessionRename, 8, Color::Yellow),
-                (Control::SessionSwitch, 8, Color::Cyan),
+                (Control::SessionRename, 8, crate::ui::ACCENT_ORANGE),
+                (Control::SessionSwitch, 8, crate::ui::ACCENT_BLUE),
                 (Control::SessionClose, close_width, Color::Red),
             ] {
                 assert_eq!(

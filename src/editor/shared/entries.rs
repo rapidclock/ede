@@ -279,6 +279,10 @@ impl Coordinator {
             }
         }
         rename_entry(from, &to).map_err(|error| reason(&error, name))?;
+        #[cfg(test)]
+        if let Some(hook) = &mut self.after_disk_rename {
+            hook();
+        }
         if let Some(shared) = &mut self.shared {
             let change = Change::RetargetPaths {
                 from: prefixes,
@@ -978,38 +982,56 @@ pub(in crate::editor::shared) mod tests {
         assert!(!docs.exists());
     }
 
-    /// A rename checks other windows only once it holds the file-save lock,
-    /// and keeps the lock until the tabs follow. A peer save admitted while
-    /// the rename waited for the lock, and waiting for the lock itself,
-    /// therefore still publishes under the name it was saving, whichever of
-    /// the two gets the lock first, and the rename is refused.
+    /// A save started while a rename is between the disk rename and the
+    /// catalog update waits for the rename's file-save lock instead of
+    /// failing on the half-moved folder. The rename then completes and the
+    /// save is refused as renamed, with no Save As advice; after the
+    /// peer's tab follows, Save writes the new path.
     #[test]
-    fn a_rename_waiting_for_the_lock_rechecks_peer_saves() {
+    fn a_save_started_mid_rename_waits_and_is_refused_as_renamed() {
         let root = tempfile::tempdir().unwrap();
-        let gate = SaveGate::pause_publication();
-        let (mut peer, local, docs) = docs_open_in_two_windows(root.path(), &gate);
-        let profile = root.path().join("state");
-        let lock = crate::recovery::open_file_save_lock(&profile).unwrap();
-        let held = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+        let gate = SaveGate::pause_directory_sync();
+        let (mut peer, mut local, docs) = docs_open_in_two_windows(root.path(), &gate);
+        gate.release();
+        let (moved_tx, moved_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let proceed_rx = std::sync::Mutex::new(proceed_rx);
+        local.after_disk_rename = Some(Box::new(move || {
+            moved_tx.send(()).unwrap();
+            proceed_rx.lock().unwrap().recv().unwrap();
+        }));
         let rename = {
-            let (docs, mut local) = (docs.clone(), local);
+            let docs = docs.clone();
             std::thread::spawn(move || local.rename_entry(&docs, OsStr::new("notes")))
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        peer.action(Action::Insert("peer ".into())).unwrap();
-        peer.action(Action::Save(None)).unwrap();
-        gate.wait_until_blocked();
-        // The peer's save now waits for the lock too.
-        gate.release();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(held);
+        moved_rx.recv().unwrap();
+        assert!(!docs.exists(), "the entry has moved on disk");
+        let save = std::thread::spawn(move || {
+            peer.action(Action::Insert("peer ".into())).unwrap();
+            peer.action(Action::Save(None)).unwrap();
+            peer
+        });
+        // Give the save time to reach the lock.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        proceed_tx.send(()).unwrap();
+        let notes = root.path().join("notes");
+        assert_eq!(rename.join().unwrap(), Ok(notes.clone()));
+        let mut peer = save.join().unwrap();
+        saved(&mut peer);
         assert_eq!(
-            rename.join().unwrap(),
-            Err("Wait for docs to finish saving.".into())
+            peer.tab.screen.message,
+            "Save failed: The file was renamed in another window; save again."
         );
+        assert!(peer.tab.screen.modified, "the edits stay in the tab");
+        assert!(!docs.exists(), "the save recreated the old folder");
+        let moved = notes.join("a.txt");
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        peer.action(Action::Save(None)).unwrap();
         saved(&mut peer);
         assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
-        assert_eq!(fs::read_to_string(docs.join("a.txt")).unwrap(), "peer base");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
     }
 
     /// Undoing back to the saved text while a peer's save is still writing

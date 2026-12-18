@@ -1410,6 +1410,13 @@ impl Coordinator {
                     self.saves.retain(|next| next.tab != intent.tab);
                     self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
                     let mut message = match release {
+                        // Another window is moving the file or working on
+                        // the tab: saving again later works, Save As is not
+                        // needed.
+                        None if matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock) =>
+                        {
+                            format!("Save failed: {error}.")
+                        }
                         None => format!("Save failed: {error}. Use Save As (F4)."),
                         Some(release) => format!(
                             "Save failed: {error}. Save As reservation release pending: {release}."
