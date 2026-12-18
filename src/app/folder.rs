@@ -304,6 +304,9 @@ struct Before {
     cursor: usize,
     /// The selected row's distance from the top, when it was on screen.
     offset: Option<usize>,
+    /// The first visible row and its entry, to keep the view where it was
+    /// when the selection was scrolled out of it.
+    top: (usize, Option<PathBuf>),
 }
 
 impl Panel {
@@ -455,12 +458,22 @@ impl Panel {
                 .cursor
                 .checked_sub(self.top)
                 .filter(|offset| *offset < self.rows_shown.max(1)),
+            top: (
+                self.top,
+                self.tree
+                    .rows()
+                    .get(self.top)
+                    .and_then(|row| row.path().map(Path::to_path_buf)),
+            ),
         }
     }
 
     /// After listings changed the rows: close a name field that lost its
     /// place, keep the selection on the nearest surviving entry, list what
-    /// newly needs it, and keep the selected row's place on screen.
+    /// newly needs it, and keep the selected row's place on screen. A view
+    /// scrolled away from the selection (with the wheel) stays on the rows
+    /// it showed, unless an awaited new or renamed entry was just selected,
+    /// which is scrolled into view.
     fn settle(&mut self, before: Before) {
         if let Some(edit) = &self.edit
             && edit.request.is_none()
@@ -516,9 +529,17 @@ impl Panel {
                 .cloned();
             self.selected = nearest;
         }
+        let awaited = self.wanted.is_some();
         self.request_wanted();
+        let revealed = awaited && self.wanted.is_none();
         if let Some(offset) = before.offset {
             self.top = self.cursor.saturating_sub(offset);
+            self.clamp_top();
+        } else if !revealed {
+            let (top, entry) = before.top;
+            self.top = entry
+                .and_then(|entry| self.tree.index_of(&entry))
+                .unwrap_or(top);
             self.clamp_top();
         }
     }
@@ -5010,6 +5031,50 @@ mod tests {
             Some(()),
             "the change is saved"
         );
+    }
+
+    /// The tree was scrolled with the wheel so the selection is off screen:
+    /// an outside change must not snap the view back to the selection. The
+    /// view stays on the rows it showed, also when a row appears above them.
+    #[test]
+    fn an_outside_change_keeps_a_wheel_scrolled_view() {
+        let root = fixture();
+        for index in 0..60 {
+            fs::write(root.path().join(format!("f{index:02}")), "").unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        let mut clock = Duration::ZERO;
+        let (layout, _) = frame(&mut app, 80, 14);
+        app.folder_tick(clock);
+        let tree = layout.folder.unwrap().tree;
+        for _ in 0..10 {
+            mouse(
+                &mut app,
+                &layout,
+                MouseEventKind::ScrollDown,
+                tree.x + 2,
+                tree.y + 2,
+            );
+        }
+        let _ = frame(&mut app, 80, 14);
+        let panel = app.folder.as_ref().unwrap();
+        let top = panel.top;
+        let first = panel.tree.rows()[top].label();
+        assert_eq!(
+            (panel.cursor, top),
+            (0, 30),
+            "scrolled away from the selection"
+        );
+        fs::write(root.path().join("zzz.txt"), "").unwrap();
+        poll_until(&mut app, &mut clock, |app| has(app, "zzz.txt"));
+        assert_eq!(app.folder.as_ref().unwrap().top, top, "the view jumped");
+        // A row added above the view moves the view down with its rows.
+        fs::write(root.path().join("a.txt"), "").unwrap();
+        poll_until(&mut app, &mut clock, |app| has(app, "a.txt"));
+        let panel = app.folder.as_ref().unwrap();
+        assert_eq!(panel.top, top + 1);
+        assert_eq!(panel.tree.rows()[panel.top].label(), first);
+        assert_eq!(selected(&app), "docs", "the selection is unchanged");
     }
 
     /// L3: folders off screen for a minute and collapsed folders are not
