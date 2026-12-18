@@ -1531,6 +1531,32 @@ impl AppState {
         }
     }
 
+    /// End the name field for a press on `hit`, as
+    /// [`Self::folder_commit_or_cancel`] does, and say what is under the
+    /// pointer afterwards.
+    ///
+    /// `hit` comes from the layout drawn before the press. Cancelling the
+    /// field removes its row (New) and its error row, so every row below
+    /// moves up: a row is found again by its entry, and a row without one
+    /// (or whose entry is no longer shown) becomes the tree's empty space.
+    fn folder_end_edit_at(&mut self, hit: Option<Control>) -> (Option<Intent>, Option<Control>) {
+        let Some(Control::FolderRow(index)) = hit else {
+            return (self.folder_commit_or_cancel(), hit);
+        };
+        let before = self.folder.as_ref().map(|panel| {
+            let entry = panel.tree.rows().get(index).and_then(|row| row.path());
+            (panel.tree.revision(), entry.map(Path::to_path_buf))
+        });
+        let intent = self.folder_commit_or_cancel();
+        let hit = match (&self.folder, before) {
+            (Some(panel), Some((revision, entry))) if panel.tree.revision() != revision => entry
+                .and_then(|entry| panel.tree.index_of(&entry))
+                .map_or(Control::FolderTree, Control::FolderRow),
+            _ => Control::FolderRow(index),
+        };
+        (intent, Some(hit))
+    }
+
     /// The editor's answer to a create or rename request.
     pub(super) fn folder_entry_done(
         &mut self,
@@ -2174,7 +2200,7 @@ impl AppState {
     pub(super) fn folder_pointer(
         &mut self,
         mouse: MouseEvent,
-        hit: Option<Control>,
+        mut hit: Option<Control>,
         layout: &LayoutSnapshot,
     ) -> Option<Option<Intent>> {
         let geometry = layout.folder.as_ref()?;
@@ -2204,7 +2230,7 @@ impl AppState {
                 if !tree_hit || guarded {
                     return None;
                 }
-                let intent = self.folder_commit_or_cancel();
+                let (intent, hit) = self.folder_end_edit_at(hit);
                 self.dirty = true;
                 if intent.is_some() {
                     return Some(intent);
@@ -2251,7 +2277,7 @@ impl AppState {
             {
                 // A click elsewhere in the panel ends the edit: a valid name
                 // is kept, an invalid one dropped.
-                let intent = self.folder_commit_or_cancel();
+                let (intent, moved) = self.folder_end_edit_at(hit);
                 if intent.is_some()
                     || self
                         .folder
@@ -2262,6 +2288,7 @@ impl AppState {
                     self.dirty = true;
                     return Some(intent);
                 }
+                hit = moved;
             }
             _ => {}
         }
@@ -2329,7 +2356,9 @@ impl AppState {
                 self.capture = None;
                 self.focus = Some(Control::FolderTree);
                 self.dirty = true;
-                let row = panel.tree.rows().get(index)?.clone();
+                let Some(row) = panel.tree.rows().get(index).cloned() else {
+                    return Some(None);
+                };
                 panel.select(index);
                 let indicator = geometry.tree.x + row_indent(row.depth, geometry.tree.width);
                 if let RowKind::Entry {
@@ -2741,6 +2770,73 @@ mod tests {
         assert_eq!(app.focus, Some(Control::FolderCollapse));
         key(&mut app, &layout, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.focus, Some(Control::FolderAction(0)));
+    }
+
+    /// Clicking a row while an empty or invalid name field is open cancels
+    /// the field, which removes its rows; the click must still act on the
+    /// row that was clicked, by left click, right click and on a folder's
+    /// indicator, and the last row is still a row.
+    #[test]
+    fn a_click_that_cancels_a_name_acts_on_the_clicked_row() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let drawn = |buffer: &Buffer, text: &str| {
+            (0..24)
+                .find(|&y| line(buffer, y, 20).trim_end() == text)
+                .unwrap_or_else(|| panic!("{text} is not drawn"))
+        };
+        // Left click on `b.txt`.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        press(&mut app, &layout, 4, drawn(&buffer, "- b.txt"));
+        assert!(draft(&app).is_none());
+        assert_eq!(selected(&app), "b.txt", "left click");
+        // Right click on `b.txt`: the menu is for it.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        right_click(&mut app, &layout, 4, drawn(&buffer, "- b.txt"));
+        assert_eq!(
+            menu(&app).target.map(|(path, _)| path),
+            Some(PathBuf::from("b.txt")),
+            "right click"
+        );
+        app.modal = None;
+        // A click on the `>` of `docs` expands `docs`.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        press(&mut app, &layout, 0, drawn(&buffer, "> docs"));
+        settle(&mut app);
+        assert!(
+            app.folder
+                .as_ref()
+                .unwrap()
+                .tree
+                .is_expanded(Path::new("docs")),
+            "indicator click: {:?}",
+            labels(&app)
+        );
+        // The last row, whose old index is past the end once the field's
+        // row is gone, and a Rename's error row, which also moves the rows
+        // below it.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        key(&mut app, &layout, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Backspace, KeyModifiers::NONE);
+        key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(draft(&app).is_some_and(|(.., error)| error.is_some()));
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        press(&mut app, &layout, 4, drawn(&buffer, "- README.md"));
+        assert!(draft(&app).is_none());
+        assert_eq!(selected(&app), "README.md", "last row");
+        assert_eq!(app.focus, Some(Control::FolderTree));
+        assert!(app.capture.is_none());
     }
 
     /// P1. A press in the panel never reaches the document; the editor
