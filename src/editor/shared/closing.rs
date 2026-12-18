@@ -241,6 +241,11 @@ impl Coordinator {
     }
 
     fn choose_close(&mut self, plan: u64, choice: CloseChoice) -> Result<(), Error> {
+        // Scratches moved into a session that cannot be entered would be
+        // out of reach.
+        if let CloseChoice::MoveAll(destination, _) = choice {
+            self.check_session_folder(destination)?;
+        }
         let current = self.close_plan_mut(plan)?;
         let scratches = current.total;
         let valid = match choice {
@@ -1249,6 +1254,34 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// F13: Move All refuses a folder session whose folder is missing, which
+    /// cannot be switched to; the scratch stays in the session being closed.
+    #[test]
+    fn move_all_refuses_a_folder_session_whose_folder_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        local.open_folder(&project).unwrap();
+        let folder = local.session_row().unwrap();
+        local.attach_session(Some(target)).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(folder.id, folder.membership),
+        ));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Folder not found"), "{error}");
+        assert!(sessions(&local).iter().any(|session| session.id == target));
+        assert_eq!(local.session_scope(), Some(target));
+        assert_eq!(contents(&mut local), "kept");
     }
 
     /// A peer showing no tab selects the first row that Move All brings in.

@@ -452,6 +452,9 @@ pub(crate) enum Event {
     RemoveSkipped(TabId),
     Failure(String),
     OpenFailed(String),
+    /// A tab that stays open, marked `!`, failed to load: the message and
+    /// the tab, so the alert can offer to close it.
+    TabOpenFailed(TabId, String),
     Uncertain(u64, After, JobId),
     FieldPaste(u64, Result<String, String>),
     QuitReady(u64),
@@ -466,6 +469,10 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// [`Action::SaveFolderPanel`] for this session failed in storage
+    /// after the window dispatched it: the window keeps the panel state
+    /// unsaved, so Quit or the next change saves it again.
+    FolderPanelUnsaved(crate::recovery::Id),
     /// An answer to [`Action::FolderDelete`] with its request id.
     FolderDelete(u64, shared::DeleteReply),
 }
@@ -1022,6 +1029,9 @@ struct Coordinator {
     opening: Option<OpenJob>,
     saving: Option<RunningSave>,
     saves: VecDeque<SaveIntent>,
+    /// The next save waits for the profile's file-save lock: when to try
+    /// admitting it again (see [`Coordinator::poll_save_retry`]).
+    save_retry: Option<Instant>,
     completed_open: Option<document::Completion>,
     completed_save: Option<document::Completion>,
     waiting_guard: Option<WaitingGuard>,
@@ -1057,6 +1067,10 @@ struct Coordinator {
     /// Remote settings in force for checks of remote tabs.
     remote: polling::RemoteSettings,
     export: Option<streams::Export>,
+    /// Tests only: runs inside a rename after the entry moved on disk and
+    /// before the catalog follows, while the file-save lock is held.
+    #[cfg(test)]
+    after_disk_rename: Option<Box<dyn FnMut() + Send>>,
 }
 /// Text or staged bytes to insert in one replacement.
 enum Replacement<'a> {
@@ -1100,6 +1114,7 @@ impl Coordinator {
             opening: None,
             saving: None,
             saves: VecDeque::new(),
+            save_retry: None,
             completed_open: None,
             completed_save: None,
             waiting_guard: None,
@@ -1132,6 +1147,8 @@ impl Coordinator {
             clipboard_settings: crate::settings::Values::default(),
             remote: polling::RemoteSettings::default(),
             export: None,
+            #[cfg(test)]
+            after_disk_rename: None,
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
@@ -1532,6 +1549,7 @@ impl Coordinator {
     fn poll_background(&mut self) -> bool {
         let result = (|| {
             let changed = self.settle_completions()?
+                | self.poll_save_retry()?
                 | self.receive()?
                 | self.poll_shared()?
                 | self.poll_streams()?
@@ -2347,11 +2365,26 @@ mod tests {
     use std::time::Instant;
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
+        coordinator_with_profile(options, None)
+    }
+
+    /// A coordinator whose saves publish under `profile`'s file-save lock,
+    /// as a window attached to that profile does in production.
+    pub(super) fn coordinator_with_profile(
+        options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
         crate::provide_descriptor_headroom();
         let (_, inbox) = mpsc::sync_channel(256);
         let (events, _) = mpsc::sync_channel(16);
+        let service = StorageService::with_stop_flag(
+            options,
+            Arc::new(AtomicBool::new(false)),
+            profile.map(Arc::from),
+        )
+        .unwrap();
         let mut worker = Coordinator::new(
-            StorageService::new(options).unwrap(),
+            service,
             inbox,
             events,
             Arc::new(Mutex::new(None)),
@@ -2836,6 +2869,21 @@ mod tests {
             Arc::new(Self {
                 fail: false,
                 ..Self::new(document::IoPoint::Publish, 1)
+            })
+        }
+
+        /// Pause a save at publication until the test releases it, then fail
+        /// it before anything is published.
+        pub(super) fn fail_publication() -> Arc<Self> {
+            Arc::new(Self::new(document::IoPoint::Publish, 1))
+        }
+
+        /// Pause a successful save after it has published, while it still
+        /// holds the profile's file-save lock, until the test releases it.
+        pub(super) fn pause_directory_sync() -> Arc<Self> {
+            Arc::new(Self {
+                fail: false,
+                ..Self::new(document::IoPoint::DirectorySync, 1)
             })
         }
 
@@ -4599,8 +4647,8 @@ mod search_tests {
         assert_eq!(app.focus, Some(Control::SearchList));
         assert_eq!(
             app.screen.search.rows.current,
-            Some(1),
-            "first live row follows a receipt"
+            Some(0),
+            "a new Find lists live matches only (F10), so the first row is live"
         );
     }
 

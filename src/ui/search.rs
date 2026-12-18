@@ -382,7 +382,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     }
     if !message.is_empty() {
         frame.render_widget(
-            Paragraph::new(format!(" {message} ")),
+            // Keep one border cell on each side; the full text stays in Summary.
+            Paragraph::new(format!(
+                " {} ",
+                fit_cells(&message, window.width.saturating_sub(4))
+            )),
             Rect::new(window.x + 1, window.bottom() - 1, window.width - 2, 1),
         );
     }
@@ -418,9 +422,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                     if focused { '>' } else { ' ' },
                     display(&text[cursor..])
                 );
-                let color = focused.then_some(Color::Cyan);
                 frame.render_widget(
-                    Paragraph::new(label).style(button_style(color, focused)),
+                    Paragraph::new(label).style(button_style(None, focused)),
                     target.area,
                 );
                 if focused {
@@ -472,17 +475,13 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 };
                 let color = match index {
                     SUBMIT => Some(Color::Green),
-                    7 => Some(Color::Cyan),
-                    8 => Some(Color::Yellow),
-                    _ if focused => Some(Color::Cyan),
+                    7 => Some(super::ACCENT_BLUE),
+                    8 => Some(super::ACCENT_ORANGE),
                     _ => None,
                 };
                 let mut style = button_style(color, focused);
                 if app.search.query.literal.is_empty() && matches!(index, 5..=8 | SUBMIT) {
                     style = style.add_modifier(Modifier::DIM);
-                }
-                if focused && matches!(index, 2 | 3) {
-                    style = style.add_modifier(Modifier::REVERSED);
                 }
                 frame.render_widget(Paragraph::new(text).style(style), target.area);
             }
@@ -621,6 +620,139 @@ mod tests {
         assert!(screen(&mut terminal, &app).contains("24 matches"));
     }
 
+    /// F2: in an empty session the Open File / New Scratch prompt never
+    /// draws over, or takes clicks from, the Find & Replace window.
+    #[test]
+    fn empty_session_prompt_stays_out_of_the_search_window() {
+        for (width, height) in [(80, 24), (40, 8)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = AppState::new();
+            app.search.open = true;
+            app.search.replace = true;
+            app.screen.loading = false;
+            app.screen.tab = None;
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            assert!(layout.signature.welcome, "fixture must be an empty session");
+            let window = layout.search_bounds().unwrap();
+            for target in &layout.targets {
+                if matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew) {
+                    assert!(
+                        target.area.intersection(window).is_empty(),
+                        "{width}×{height}: {:?} overlaps {window:?}",
+                        target.control
+                    );
+                }
+            }
+            terminal
+                .draw(|frame| super::super::render(frame, &app, &layout))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let title: String = (window.x..window.right())
+                .map(|x| buffer[(x, window.y)].symbol().to_owned())
+                .collect();
+            assert!(
+                title.contains("Find & Replace"),
+                "{width}×{height}: {title:?}"
+            );
+            assert!(!title.contains("Scratch"), "{width}×{height}: {title:?}");
+        }
+    }
+
+    /// F8 (review): a scroll position past the end of a resized layout is
+    /// clamped, so the first line is shown again without a key press.
+    #[test]
+    fn replace_all_confirmation_scroll_clamps_after_resize() {
+        use crate::{command::Movement, input::Input};
+        let mut app = AppState::new();
+        app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
+        app.focus = Some(Control::Search(16));
+        let small = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
+        app.input(Input::Command(Command::Move(Movement::End, false)), &small);
+        assert!(app.help_scroll > 0);
+        let large = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 2);
+        assert_eq!(large.dialog_scroll_limit, 0);
+        app.sync_layout(&large);
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    /// F3: a footer message wider than the window ends with `…` inside the
+    /// border instead of being cut mid-word, and keeps its leading facts.
+    #[test]
+    fn long_footer_message_ends_with_an_ellipsis() {
+        for (width, height) in [(80, 24), (40, 8)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = AppState::new();
+            app.search.open = true;
+            app.search.replace = true;
+            app.field_error = Some(
+                "Too many files: 70 need tabs, 64 free. Close tabs or narrow the search. \
+                 Padding that can never fit in one footer row of any window."
+                    .into(),
+            );
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let window = layout.search_bounds().unwrap();
+            terminal
+                .draw(|frame| super::super::render(frame, &app, &layout))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (window.x..window.right())
+                .map(|x| buffer[(x, window.bottom() - 1)].symbol().to_owned())
+                .collect();
+            assert!(
+                row.contains("… ┘") || row.ends_with("…┘"),
+                "{width}×{height}: {row:?}"
+            );
+            assert!(row.contains("Too many"), "{width}×{height}: {row:?}");
+        }
+    }
+
+    /// F8: the Replace All confirmation scrolls only within its text: End
+    /// reaches the last line, Down stops there, and Home returns to the top.
+    #[test]
+    fn replace_all_confirmation_scroll_is_bounded() {
+        use crate::{command::Movement, input::Input};
+        let mut app = AppState::new();
+        app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
+        app.focus = Some(Control::Search(16));
+        let area = Rect::new(0, 0, 40, 8);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let limit = layout.dialog_scroll_limit;
+        assert!(limit > 0, "the fixture must overflow at 40×8");
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        let mut screen = |app: &AppState| {
+            terminal
+                .draw(|frame| super::super::render(frame, app, &layout))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let move_by = |app: &mut AppState, movement| {
+            app.input(Input::Command(Command::Move(movement, false)), &layout);
+        };
+        move_by(&mut app, Movement::Home);
+        assert_eq!(app.help_scroll, 0, "Home at the top must not scroll");
+        move_by(&mut app, Movement::End);
+        assert_eq!(app.help_scroll, limit);
+        assert!(screen(&app).contains("disk save."));
+        for movement in [Movement::Down, Movement::PageDown, Movement::End] {
+            move_by(&mut app, movement);
+            assert_eq!(app.help_scroll, limit, "{movement:?} passed the end");
+        }
+        move_by(&mut app, Movement::Home);
+        assert_eq!(app.help_scroll, 0);
+        assert!(screen(&app).contains("Find:"));
+        move_by(&mut app, Movement::Finish);
+        move_by(&mut app, Movement::Start);
+        assert_eq!(app.help_scroll, 0);
+    }
+
     /// An empty-page refresh cannot cancel a press on an unchanged form control.
     #[test]
     fn only_result_pages_with_rows_change_the_hit_signature() {
@@ -736,8 +868,8 @@ mod tests {
             assert_eq!(layout.hit(x, close.y), Some(Control::SearchSurface));
         }
         assert_eq!(buffer[(find.x, find.y)].fg, Color::Green);
-        assert_eq!(buffer[(next.x, next.y)].fg, Color::Cyan);
-        assert_eq!(buffer[(all.x, all.y)].fg, Color::Yellow);
+        assert_eq!(buffer[(next.x, next.y)].fg, super::super::ACCENT_BLUE);
+        assert_eq!(buffer[(all.x, all.y)].fg, super::super::ACCENT_ORANGE);
 
         app.modal = Some(Modal::ReplaceAll(app.search.request(Operation::ReplaceAll)));
         app.focus = Some(Control::Search(16));
@@ -748,7 +880,33 @@ mod tests {
             .unwrap();
         assert_eq!(
             terminal.backend().buffer()[(confirm.x, confirm.y)].fg,
-            Color::Yellow
+            super::super::ACCENT_ORANGE
         );
+
+        // Focus is bold reverse video in the terminal's own colors, so it
+        // reads on light and dark themes alike: Find, Replace Next, the
+        // focused Cancel in the confirmation, and the Find field.
+        let focused = |app: &AppState, control: Control| {
+            let layout = LayoutSnapshot::for_app(area, app, 3);
+            let rect = layout.target_area(control).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| super::super::render(frame, app, &layout))
+                .unwrap();
+            terminal.backend().buffer()[(rect.x, rect.y)].clone()
+        };
+        let cell = focused(&app, Control::Search(16));
+        assert!(cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        app.modal = None;
+        for index in [SUBMIT, 7, 0] {
+            app.focus = Some(Control::Search(index));
+            let cell = focused(&app, Control::Search(index));
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{index}"
+            );
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{index}");
+        }
     }
 }

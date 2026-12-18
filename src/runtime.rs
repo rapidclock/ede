@@ -1359,6 +1359,7 @@ mod tests {
                 id: TabId(1),
                 label: Arc::from("Untitled 1"),
                 path_hint: None,
+                path: None,
                 modified: false,
                 waiting: false,
                 loading: false,

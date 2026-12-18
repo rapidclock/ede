@@ -12,7 +12,7 @@
 //! Cancel, Escape and a click outside back out at either step. While the
 //! editor is checking a confirmed delete, the dialog waits for its answer.
 
-use crate::editor::shared::{Count, Identity, UNSAVED_SHOWN, count, identify};
+use crate::editor::shared::{Count, Identity, UNSAVED_SHOWN, UnsavedFile, count, identify};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -121,8 +121,18 @@ pub(crate) enum Stage {
     Confirm,
     /// A confirmed delete is being checked by the editor.
     Checking,
-    /// Open tabs hold unsaved edits for these files (`NAME in FOLDER`).
-    Unsaved(Vec<String>),
+    /// Open tabs hold unsaved edits for these files.
+    Unsaved(Vec<UnsavedFile>),
+}
+
+/// Where an entry reached through a followed link really is, when that is
+/// outside the opened folder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Outside {
+    /// The opened folder's name.
+    pub(crate) root: String,
+    /// The entry's real path.
+    pub(crate) real: PathBuf,
 }
 
 /// The Delete confirmation for one entry.
@@ -130,6 +140,8 @@ pub(crate) enum Stage {
 pub(crate) struct Dialog {
     /// Matches the counter and the editor's answers.
     pub(crate) id: u64,
+    /// Set when the entry is outside the opened folder.
+    pub(crate) outside: Option<Outside>,
     /// The entry's absolute path.
     pub(crate) path: PathBuf,
     /// The entry's path relative to the folder session's root.
@@ -172,7 +184,9 @@ impl Dialog {
             format!(
                 "{} and {}",
                 plural(count.files, "file", "files"),
-                plural(count.folders, "folder", "folders")
+                // Every file inside, at any depth, and the folders inside
+                // it: "subfolders", so the folder itself is not counted.
+                plural(count.folders, "subfolder", "subfolders")
             )
         };
         if !self.survey.done {
@@ -197,7 +211,12 @@ impl Dialog {
                 "Unsaved edits will be lost in {}:",
                 plural(files.len(), "file", "files")
             )];
-            lines.extend(files.iter().take(UNSAVED_SHOWN).cloned());
+            lines.extend(
+                files
+                    .iter()
+                    .take(UNSAVED_SHOWN)
+                    .map(|file| file.label.clone()),
+            );
             if files.len() > UNSAVED_SHOWN {
                 lines.push(format!("… and {} more", files.len() - UNSAVED_SHOWN));
             }
@@ -210,17 +229,26 @@ impl Dialog {
         };
         let link = identity.is_some_and(|identity| identity.link);
         let folder = identity.map_or(self.listed_folder, |identity| identity.folder);
-        if link {
-            format!("Delete link {name}?\nIts target is not touched.")
+        let mut lines = vec![if link {
+            format!("Delete link {name}?")
         } else if folder {
-            let question = format!("Delete folder {name} and everything in it permanently?");
-            match self.count_line() {
-                Some(line) => format!("{question}\n{line}"),
-                None => question,
-            }
+            format!("Delete folder {name} and everything in it permanently?")
         } else {
             format!("Delete {name} permanently?")
+        }];
+        if let Some(outside) = &self.outside {
+            lines.push(format!(
+                "It is outside {}, at {}",
+                outside.root,
+                outside.real.display()
+            ));
         }
+        if link {
+            lines.push("Its target is not touched.".into());
+        } else if folder && let Some(line) = self.count_line() {
+            lines.push(line);
+        }
+        lines.join("\n")
     }
 }
 
@@ -231,6 +259,7 @@ mod tests {
     fn dialog(survey: Survey) -> Dialog {
         Dialog {
             id: 1,
+            outside: None,
             path: "/p/src".into(),
             relative: "src".into(),
             name: "src".into(),
@@ -266,11 +295,11 @@ mod tests {
         };
         assert_eq!(
             d.text(),
-            "Delete folder src and everything in it permanently?\nCounting… 3 files and 1 folder"
+            "Delete folder src and everything in it permanently?\nCounting… 3 files and 1 subfolder"
         );
         assert_eq!(d.ready(), None, "Delete waits for the count");
         d.survey.done = true;
-        assert!(d.text().ends_with("\n3 files and 1 folder"));
+        assert!(d.text().ends_with("\n3 files and 1 subfolder"));
         assert!(d.ready().is_some());
         d.survey.count.over = true;
         assert!(d.text().ends_with("\nmore than 100,000 items"));
@@ -297,7 +326,14 @@ mod tests {
     #[test]
     fn unsaved_lists_five_then_counts_the_rest() {
         let mut d = dialog(Survey::default());
-        d.stage = Stage::Unsaved((1..=7).map(|n| format!("{n}.md in src")).collect());
+        d.stage = Stage::Unsaved(
+            (1..=7)
+                .map(|n| UnsavedFile {
+                    path: format!("/p/src/{n}.md").into(),
+                    label: format!("{n}.md in src"),
+                })
+                .collect(),
+        );
         let text = d.text();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines[0], "Unsaved edits will be lost in 7 files:");

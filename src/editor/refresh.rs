@@ -284,7 +284,12 @@ impl Coordinator {
                             watch.confirmed = false;
                             watch.retry = None;
                             watch.failures = 0;
-                            watch.warning = None;
+                            // A recovered file must not keep showing the old warning.
+                            if let Some(warning) = watch.warning.take()
+                                && state.screen.message == warning
+                            {
+                                state.screen.message = "Ready".into();
+                            }
                         }
                         Ok(observed) => {
                             if watch.observed.as_ref() != Some(&observed) {

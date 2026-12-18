@@ -1,7 +1,8 @@
 # 07 — Integrated live acceptance
 
 Final stage version `0.3.0-stage7`. Base `feat/folders` with stages 01–06
-merged. Implementation branch `stage/folders_live_acceptance` when authorized.
+merged. Implementation branch `claude/project-thread-020tyb` (in place of
+`stage/folders_live_acceptance`, as for stages 04–06).
 
 ## Outcome
 
@@ -33,18 +34,777 @@ found during acceptance are fixed in this stage and recorded below.
 | A5 | Delete a file and a folder, cancel each step, the unsaved-edits confirmation, tabs afterwards. |
 | A6 | Symlink display and following, loops, outside changes from another terminal, root removal and Retry. |
 | A7 | Scratches in a folder session; Save As outside the folder; outside file tabs. Quit and relaunch restores tabs, scratches, panel width, collapsed state, options and expanded folders. |
-| A9 | Find and Find & Replace with **Current session** in a folder session: matches in unopened files, opening a result, Replace All opening affected files as unsaved tabs, the tab-capacity refusal, skipped files in Summary. **Current session** in an ordinary session behaves as **All open tabs** did. |
 | A8 | Remove the folder between runs: Sessions mark, disabled Switch, Close with each scratch choice. Restore the folder and verify the mark clears. Close and reopen starts fresh. |
+| A9 | Find and Find & Replace with **Current session** in a folder session: matches in unopened files, opening a result, Replace All opening affected files as unsaved tabs, the tab-capacity refusal, skipped files in Summary. **Current session** in an ordinary session behaves as **All open tabs** did. |
 
 ## Regression and handoff
 
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`
   and `cargo test --locked` on Linux and macOS. The known flaky
-  `clipboard_settings_validate_save_and_reload` (issue #38) is reported, not
-  skipped.
+  `clipboard_settings_validate_save_and_reload` guards the fixed Settings
+  click race ([#37](https://github.com/rapidclock/ede/issues/37), closed in
+  0.2.2); a failure is reported, not skipped.
 - Independent review of the integrated feature under `REVIEW.md`.
 - Record revision, terminal, inputs, visible results and any blocked case.
 
+## Fixtures
+
+Both platforms use this script. It prints the environment to export, which
+isolates the state directory and configuration. Run as an ordinary user: as
+root, the read-only folder does not refuse deletes.
+
+```sh
+#!/bin/sh
+# Folders live-acceptance fixtures. Usage: sh fixtures.sh [ROOT]
+# Creates ROOT (default /tmp/ede-accept) with an isolated state dir and
+# config home, and prints the env to export. Safe to rerun: it starts fresh.
+# ROOT must be absent, empty, or an earlier run's tree (it holds the marker
+# file .ede-accept); any other directory is refused, never removed.
+set -eu
+ROOT=${1:-/tmp/ede-accept}
+MARKER="$ROOT/.ede-accept"
+if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+    if [ -f "$MARKER" ] && [ ! -L "$ROOT" ]; then
+        # The read-only fixture blocks removal: restore write access first.
+        chmod -R u+w "$ROOT"
+        rm -rf "$ROOT"
+    elif [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ -z "$(ls -A "$ROOT")" ]; then
+        rmdir "$ROOT"
+    else
+        echo "fixtures.sh: $ROOT exists and is not an earlier fixture tree; refusing" >&2
+        exit 1
+    fi
+fi
+mkdir -p "$ROOT"
+: > "$MARKER"
+mkdir -p "$ROOT/state" "$ROOT/config" "$ROOT/outside"
+chmod 700 "$ROOT/state"
+P="$ROOT/proj"
+mkdir -p "$P/src/editor/search" "$P/docs" "$P/.hidden_dir" "$P/empty"
+printf 'fn main() {\n    println!("needle");\n}\n' > "$P/src/main.rs"
+printf 'pub fn find() -> &'"'"'static str { "needle" }\n' > "$P/src/editor/search/mod.rs"
+printf '# Notes\n\nneedle in docs\n' > "$P/docs/notes.md"
+printf 'readme needle\n' > "$P/readme.md"
+printf 'hidden needle\n' > "$P/.env"
+printf 'hidden dir needle\n' > "$P/.hidden_dir/secret.txt"
+printf 'outside file\n' > "$ROOT/outside/outside.txt"
+mkdir -p "$ROOT/outside/dir/sub"; printf 'deep\n' > "$ROOT/outside/dir/sub/deep.txt"
+# Symlinks (stage 05): file, folder inside, folder outside, broken, chains, loops.
+mkdir -p "$P/links/sib"
+printf 'sibling\n' > "$P/links/sib/s.txt"
+ln -s ../readme.md "$P/links/file_link"
+ln -s ../src "$P/links/dir_inside"
+ln -s "$ROOT/outside/dir" "$P/links/dir_outside"
+ln -s does_not_exist "$P/links/broken"
+ln -s c2 "$P/links/c1"; ln -s c3 "$P/links/c2"; ln -s ../readme.md "$P/links/c3"
+ln -s d2 "$P/links/d1"; ln -s d3 "$P/links/d2"; ln -s d4 "$P/links/d3"; ln -s ../readme.md "$P/links/d4"
+ln -s . "$P/links/self"; ln -s .. "$P/links/up"; ln -s sib "$P/links/to_sib"
+# Read-only folder (delete error case). As root, permission checks do not apply.
+mkdir -p "$P/readonly/inner"; printf 'locked\n' > "$P/readonly/inner/a.txt"
+chmod 555 "$P/readonly/inner"
+# Large folder: 5,200 entries (cap is 5,000) and a few-thousand delete case.
+mkdir -p "$P/big"
+i=0; while [ $i -lt 5200 ]; do : > "$P/big/f$i.txt"; i=$((i+1)); done
+# Case-only rename (APFS) and dirty-rename targets.
+printf 'rename me\n' > "$P/docs/readme_case.md"
+# Non-UTF-8 name (Linux only; macOS rejects it).
+if [ "$(uname)" = Linux ]; then printf 'latin1\n' > "$P/docs/$(printf 'caf\351').txt"; fi
+# Second folder with the same base name for the "src (2)" check.
+mkdir -p "$ROOT/other/src"; printf 'other src\n' > "$ROOT/other/src/x.txt"
+# A folder to remove between runs (A8).
+mkdir -p "$ROOT/vanish"; printf 'vanish\n' > "$ROOT/vanish/v.txt"
+echo "export EDE_STATE_DIR=$ROOT/state XDG_CONFIG_HOME=$ROOT/config"
+echo "# then: ede $P"
+```
+
+## Decisions
+
+- **Version.** This stage finalizes as `0.3.0-stage7`. The feature becomes
+  `0.3.0` on `feat/folders` in a separate step, after the human approves the
+  merge into `main` (overview, AGENTS.md).
+- **Rename through another path** (review finding). Rename now moves every
+  tab whose path reaches the renamed entry under another spelling, as Delete
+  already matched them: a symlinked folder, a `..` component, or `/tmp` and
+  `/private/tmp`. Before the rename, the window and the catalog collect each
+  spelling in use (`Renamed::prefix`, since dev.18 `Renamed::spelling`, in
+  `src/recovery/catalog/registry/retarget.rs`), and `RetargetPaths` rebases
+  rows under each one. Renaming a symlink still moves only tabs opened through
+  the link itself.
+- **Changes outside the folder** (review finding; human decision
+  2026-12-16: allow, but warn). New, Rename and Delete still act on entries
+  reached through a followed link to a folder outside the opened folder.
+  When the entry's real location (its folder resolved, plus its name) is
+  outside the resolved root, Delete's confirmation adds `It is outside
+  ROOT, at REAL`, and New and Rename show the warning `Creating outside
+  ROOT: REAL` or `Renaming outside ROOT: REAL` in the status line. A link
+  that sits inside the folder, and entries inside it, get no warning
+  (`changes_outside_the_folder_name_the_real_path`).
+- **Round 3 review decisions (dev.18).** These supersede the earlier
+  entries where they differ:
+  - *Save waits without blocking.* A save in place try-locks the profile's
+    file-save lock before taking any claim. If a peer holds it, the save
+    keeps the snapshot it captured, shows `Waiting for another save to
+    finish` and retries every 20 ms from the event loop, so editing
+    continues. This replaces dev.17's blocking wait at admission; the
+    rename-versus-save outcomes are unchanged.
+  - *Link hops count path components.* A link resolves component by
+    component; every symlink met, including folder components and those
+    reached after `..`, counts toward the three-hop limit.
+  - *Rename follows file links into the renamed entry.* A tab opened
+    through a file link whose target lies inside the renamed entry moves to
+    the target's new real path. `RetargetPaths` now carries `(old, new)`
+    spelling pairs (`Renamed::spelling`).
+  - *Reviewed location.* New and Rename are bound to where the folder
+    resolved when the field opened. If a link changed meanwhile, Enter shows
+    the current warning and a second Enter is needed; the editor refuses a
+    request whose folder now resolves elsewhere.
+  - *Delete confirms by path.* The unsaved-file list and its confirmation
+    identify files by resolved path, so two dirty files with one name count
+    as two. A link is located by its resolved parent plus its name.
+  - *Quit waits for a running deletion*, showing `Waiting for the delete of
+    NAME to finish before quitting`.
+  - *Unavailable folder sessions.* Switching to, Move Here or Move All into a
+    session whose folder is missing re-lists first and proceeds if the
+    folder is back; the editor refuses moves into a missing folder.
+  - *Terminal string replies* (OSC, DCS, APC, PM) are consumed, never typed.
+    An unfinished one, when input goes quiet or a control key or another
+    Escape cuts it short, is replayed as the Alt key and text it was.
+  - *Fixture script.* It only removes a ROOT holding its `.ede-accept`
+    marker (or an empty directory), and restores write access before
+    removing an earlier run.
+
+- Terminal.app / iTerm2 feedback decisions (dev.20). These supersede the
+  stage 04 panel appearance and right-click rules where they differ.
+  - *Sessions accent.* The Sessions button and its dialogs (Sessions,
+    session name, Close Session) use the fixed orange accent (256-colour
+    166), so they stay readable next to blue Tabs on light and dark
+    backgrounds.
+  - *Unfocused selection.* The selected row keeps reverse video while the
+    panel has focus; otherwise it is white on dark grey (231 on 240)
+    instead of dim, which was low contrast on Terminal.app.
+  - *Collapse and reopen tabs (dev.21, open tab moved in dev.23).* A
+    two-cell orange tab at the panel's middle row collapses the panel: since
+    dev.23 a blank in the panel's last column, then `‹` on the divider in
+    line with its line, with the gutter uncolored (dev.21 used the divider
+    and the gutter). It is drawn and hit-tested over the end of any tree row
+    under it; the header's `[‹]` button is gone and the
+    tab takes its place after Folder Options in Tab order. Collapsed, the
+    strip shows the same tab with `›` in its outer cell (an orange blank on
+    the strip, then the arrow); the whole strip and both tab cells reopen.
+    iTerm2 paints its left margin in column 0's background, so the blank
+    cell goes on the strip side and the tab reads the same as on other
+    terminals. The divider's tab cell is click-only; the rest of the divider
+    still resizes. Two cells on purpose: a font that draws the arrow wider
+    than one cell stays inside the tab.
+  - *Gutter.* Two blank columns separate the panel's divider from the
+    document (`GUTTER`); the panel's maximum width and the hide threshold
+    account for them.
+  - *Name field drawing.* The field clears its cells before drawing, so the
+    row label never shows through after a deletion, and only the empty
+    cells after the text are underlined, so `_` stays visible.
+  - *Right-click opens on the press*, as native menus do, so a terminal that
+    reports the release late or after motion still opens the menu. When the
+    press ends a name edit by sending it, it only sends it (dev.24): no
+    menu opens then or on the release, and a second right-click opens it
+    once the answer lands. (Waiting for the release never worked: the
+    answer changes the layout generation the release had to match.)
+  - *Alerts say Dismiss (dev.21).* An error alert (`Modal::Details`, such as
+    an open failure) labels its button **Dismiss**: it closes the alert and
+    leaves the failed `!` tab, so Retry refresh can still reach it. About,
+    Tab Details, Search Details and the settings diagnostic keep **Close**.
+    The button's target is its label's width, so focus no longer highlights
+    two blank cells after `>Close<`.
+  - *Close Tab in alerts (dev.23).* An alert, or Tab Details, about a tab
+    marked `!` (it failed to open, or its file can no longer be read, as
+    after an external delete) adds **Close Tab** after Dismiss or Close and
+    before Retry refresh. It dismisses the dialog and closes that tab
+    through the normal unsaved-changes guard. Since dev.24 an alert carries
+    the tab it is about (`Modal::Details(text, Some(tab))`, from
+    `Event::TabOpenFailed`), so a queued alert closes its own tab, and an
+    alert about nothing in particular (recovery, session close) offers no
+    Close Tab; Retry refresh also uses the alert's tab when it names one.
+    Tab Details names its own tab; `!` there also covers failed saves,
+    which the guard keeps safe. Opened from Tabs, Close Tab closes as Tabs'
+    own Close does: when the close stops (Cancel at the unsaved prompt, or a
+    failed save) it returns to Tabs; a completed close leaves Tabs closed,
+    as Tabs' own Close does. Close Tab is left out first when
+    the frame is too narrow for it and what follows (Retry refresh, or a
+    live tab's Poll and Refresh); the tab's × still closes it. A deleted file raises no alert by
+    itself: the tab shows `!` and the status line reports the refresh
+    failure, and Tab Details offers Close Tab.
+  - *Delete count wording.* A folder's confirmation says "N files and M
+    subfolders"; the counts include everything inside it.
+
 ## Validation record
 
-Pending. The stage is a design draft.
+### Cloud pass — 2026-12-16
+
+Linux x86_64 container, Rust 1.100.0, `0.3.0-stage7.dev.1`, ede in tmux 3.x
+(`TERM=xterm-256color`) at 80×24 and 40×8 with the fixtures above. Keys came
+from `tmux send-keys`. Mouse input was SGR reports written to the pane, so
+the terminal's own mouse handling and colors on a real palette were not
+exercised. This is not a substitute for A1–A9 on macOS Terminal and Ptyxis.
+
+| Check | Result |
+| --- | --- |
+| A1 | `ede DIR` opened `proj`. `src` and `other/src` became `src` and `src (2)`. A folder with a file, a folder with `--follow` and a folder with piped stdin each exit 2 with their usage error. |
+| A2 | 80×24: 20-column panel, header `[⚙] [‹]`, action row, rules. 40×8: panel and document both drawn, `[+File]` only. Alt+Right widened to 24 columns; Ctrl+B collapsed to the `›` strip and back. |
+| A3 | Click on `>` expands, click on a name selects, double-click opens. `big` shows 5,000 rows and `… 200 more not shown`. End and Home in the panel. |
+| A4 | Right-click menu at the pointer; New File in `docs` opened `new.txt`. Ctrl+R selected the stem; renaming the open, unsaved tab twice then Save wrote `final.txt`. |
+| A5 | Delete on `docs`: `4 files and 0 folders`, Cancel focused; Escape changed nothing. With unsaved edits, the second dialog listed `final.txt in docs`; Delete Anyway removed the folder; the tab kept its edits with `!`, Save reported `Save failed: No such file or directory … Use Save As`. (With the parent folder gone too, Save fails instead of reporting a conflict, as it does for any open file whose folder is removed.) |
+| A6 | `links` showed italic names (SGR 3) with dim `→`, `self` and `up` as `→ loop`. Files created and removed from another shell appeared within 4 s. Moving the folder away showed `Folder not found` with **Retry**; moving it back restored the tree with `docs` expanded. |
+| A7 | After Quit and plain relaunch, switching to `proj` restored `notes.md`, the scratch text, the collapsed panel, width 24, Show hidden files off and `docs` expanded. |
+| A8 | With the folder moved away before launch, Sessions showed `proj  ! Folder not found` without Switch; Enter showed the error; Close Session offered the scratch choices and Move All moved the scratch to `default`. Opening the folder again started fresh. |
+| A9 | Current session found 6 matches: the open tab first, then unopened files, hidden files included and files reached through links listed once. Replace All counted `Replace 6 matches in 1 tab and 5 unopened files?`. |
+
+Defect found and fixed: after a save error was scrolled with Down or End,
+the next dialog (here the Replace All confirmation) opened scrolled, hiding
+its first line, and Home scrolled further down. The scroll position now
+belongs to one dialog and restarts at the top for the next, and Home goes
+to the top (`dialog_text_scroll_resets_for_the_next_dialog`; removing the
+reset fails it).
+
+A full-suite run on Linux failed once in the existing PTY test
+`mouse_tabs_overflow_and_stale_release`: the click on **[Tabs]** focused the
+button but the pane did not open. Its screen shows `tab-4` joining the strip
+after the press, so the release landed on a changed layout and was ignored as
+stale, which is the intended behavior. The test now repeats the click until
+the pane opens (`click_label_until`); the terminal suite then passed twice.
+
+### Independent review — 2026-12-16
+
+Review under `REVIEW.md` of `e095149..384a6bb` plus the stage 07 change. It
+found two issues:
+
+- Rename missed tabs opened through another spelling of the entry. Fixed as
+  described under Decisions (`rename_retargets_tabs_opened_through_another_path`,
+  `rename_of_a_link_leaves_its_target_and_aliases_wait_for_saves`). Making
+  `Renamed::prefix` match only the literal path fails both tests; ignoring the
+  spellings found in the catalog fails the first.
+- New, Rename and Delete act on files outside the opened folder when they are
+  reached through a followed link. The human chose to allow it with a
+  warning; see Decisions.
+
+### Second full review — 2026-12-17
+
+At the human's request, a second review of everything since `0.2.8`
+(`origin/main...7bec1ba`), on `0.3.0-stage7.dev.6`. Six findings, all fixed:
+
+- An ordinary session redrew the screen on every loop pass while idle:
+  `folder_tick` compared the session with a panel that only folder sessions
+  have. It now remembers the session it last attached
+  (`ordinary_sessions_do_not_redraw_every_tick`).
+- Renaming a folder left another folder session opened at or inside it
+  pointing at the old path (`Folder not found`) while its tabs moved.
+  `RetargetPaths` now moves such sessions' roots too, and a window rebuilds
+  its panel when its root moves
+  (`rename_moves_folder_sessions_opened_inside_it`; removing the root update
+  fails it).
+- Two tabs in one session reaching the entry by different spellings would
+  both take the new path. The check now refuses the rename before anything
+  moves (`rename_refuses_two_spellings_in_one_session`; the catalog's commit
+  check also refused it, but only after the rename on disk was rolled back).
+- Progress reports from a long delete cancelled any search every 250 ms; only
+  the finished delete invalidates search now (`delete_progress_keeps_the_search`;
+  invalidating on progress fails it).
+- Renaming a file whose name is not UTF-8 wrote U+FFFD bytes for the parts
+  shown lossily. The unchanged start and end of the edited name keep the
+  original bytes (`lossy_names_keep_their_bytes`).
+- Session search measured each match's line and column from the line's start,
+  so a long one-line file took time proportional to matches × line length.
+  Lines and columns are now measured incrementally
+  (`hits_on_one_line_are_measured_incrementally` checks they equal a fresh
+  measurement).
+
+### Live acceptance
+
+Pending: macOS Terminal.app and iTerm2, run by the human. On 2026-12-18 the
+human deferred them and approved finalizing the stage version after the
+dev.25 Ubuntu pass below; the version is `0.3.0-stage7` from then on.
+
+#### Ubuntu 26.10 Ptyxis (UTM) — 2026-12-16
+
+- Revision: started at `b8a03dc` (`0.3.0-stage7.dev.1`). Final checks ran on
+  `ddedf69` (`0.3.0-stage7.dev.5`), built with `cargo build --release --locked`.
+- Terminal: Ptyxis 50.1 (GTK 4.24.1), Noto Mono 22. Palette `Ubuntu`, dark and
+  light interface styles. Sizes 80×24, 40×8 and full screen. A6 was also run
+  in tmux 3.7b (`default-terminal tmux-256color`).
+- Run by a local Claude session with real keys, clicks, double-clicks,
+  right-clicks, wheel and divider drags, sent into the UTM window by macOS
+  computer use. Profile and config came from `fixtures.sh` (`EDE_STATE_DIR`,
+  `XDG_CONFIG_HOME` under `/tmp/ede-accept`).
+- Some fixture extras and "another terminal" changes were made over SSH:
+  `docs/caf\351 2.txt`, `binary.dat`, `bad.txt`, `many/m0`…`m69`, the external
+  file create, and the tmux root move. The two-window checks used two Ptyxis
+  tabs.
+
+| Check | Result |
+| --- | --- |
+| A1 | Pass after fix. `ede DIR FILE`, two folders, and piped stdin each exit 2 with their usage error. `ede --follow DIR` opened an empty session with "Cannot open this file type" and exited 0; fixed in dev.2, it now exits 2 with `a folder cannot be opened with piped input or --follow`. `ede src` twice gave `src (2)`. Open Folder by mouse gave `src (3)`; by keyboard (F6 to `>Open Folder<`, Enter) gave `proj (2)`. |
+| A2 | Pass for the panel; Fail for the status bar in the light palette. At 80×24, 40×8 and full screen, the `[‹]` button, strip click and Ctrl+B collapse and expand, divider drag widens, and Alt+Left/Right resize. In both palettes, panel colors (yellow `>`/`v`, cyan names, magenta `-`, red errors, green/yellow/red buttons, reverse selection) are readable. In the light palette the status bar is blank, see Open below. |
+| A3 | Pass. Click on `>` expands, double-click and Enter open, and Enter on an open file focuses its tab. `big` shows `… 200 more not shown`; Home, End and wheel work (the wheel direction is reversed by the host's natural scrolling). Folder Options toggles apply live. `caf�.txt` opens. |
+| A4 | Pass; Shift+F10 Blocked. Right-click menu at the pointer. New Folder and New File land in the clicked folder, and the new file opens focused. Inline errors: `Names cannot contain /.`, `todo already exists.` Ctrl+R renames. With `notes.md` dirty in tab B and renamed to `renamed.md` in tab A, B shows `* renamed.md` with edits kept, and Save writes the new path. Case-only rename `Readme_case.md` → `readme_case.md` works on ext4. The non-UTF-8 name renames to `latin.txt` and its tab follows. Shift+F10 is taken by Ptyxis for its own context menu, so it never reaches ede. |
+| A5 | Pass. Deleting `caf�2.txt`: Cancel is focused, Escape cancels, and Delete reports `Deleted caf�2.txt.` Deleting `docs`: `4 files and 1 folder`, then `renamed.md in docs`. Escape cancels each; Delete Anyway removes the folder. The tabs keep `!` and their edits. |
+| A6 | Pass after fix (Ptyxis and tmux). Links show in italics with a dim `→`, `self` and `up` as `→ loop`, and broken links in red. Changes from outside appear. Moving the root away shows `Folder not found: …` with **Retry**, and Retry restores the expanded tree. Rename and New on `dir_outside` used to show their warning, but the tab's `Ready` replaced it immediately. Fixed in dev.3: `Warning: Renaming outside proj: /tmp/ede-accept/outside/dir/sub` stays while the name is edited. Delete shows `It is outside proj, at …`. |
+| A7 | Pass. Scratch in the folder session; Save As to `outside/saved`. Quit asked only about the dirty `renamed.md`. Relaunch and switching to `proj (2)` restored the tabs, scratch, collapsed state, width, options and expanded folders (`links`, `dir_outside`, `sub`). |
+| A8 | Pass. With the folder moved away, Sessions shows `! Folder not found` and no Switch; Enter explains. Close Session: Cancel; Save Individually → Save As outside. After the folder is restored, the mark clears on the other session, and its Move All defaults to Move Here. Reopening the folder starts fresh. |
+| A9 | Pass after two fixes; one defect open. Current session finds matches in unopened files in tree order. Summary lists binary 1, not UTF-8 1, unreadable 2, and opening a result works. Unopened-file rows were missing when tab rows existed or results grew; fixed in dev.4. Replace All used to open the files but change nothing (`… was not changed: it could not be opened`); fixed in dev.5: `5 occurrences processed; 5 changed documents`, with unsaved tabs and disk unchanged. Capacity refusal: `Replace All would open 70 files, more than the 59 free t…`. In the `default` session, Current session found 4 matches across both scratches. |
+
+Defects fixed (each test failed before its fix):
+
+- dev.2 `9a48f67`: `--follow DIR` from a terminal is a usage error
+  (`follow_of_a_folder_is_a_usage_error`).
+- dev.3 `165151b`: the outside-folder warning stays in the status line while
+  the name is edited (`changes_outside_the_folder_name_the_real_path`,
+  extended).
+- dev.4 `b3e9ab5`: the result page is fetched again when session results grow
+  (`a_page_is_asked_for_again_when_the_result_count_grows`).
+- dev.5 `ddedf69`: Replace All changes the files it opens when its scope was
+  bound at dispatch
+  (`replace_all_changes_the_files_it_opens_when_its_scope_was_bound`).
+
+On each build, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D
+warnings` and `cargo test --locked` (`ulimit -Sn 256`) passed on the Ubuntu
+guest. `clipboard_settings_validate_save_and_reload` (the #37 regression guard) did not fail in
+any run.
+
+Open:
+
+- After a Replace All, a new Find in the same window shows the earlier
+  `Replaced · …` rows while its count reads `70 matches in 70 unopened files`.
+  *Cloud follow-up:* reproduced on `e155f12` by replacing `needle`, adding 70
+  files containing `needle`, and pressing Find again. This is the existing
+  rule that a Find for the same query and scope keeps the replacement
+  receipts above the new matches (`find_completion_respects_newer_focus_and_submissions`
+  asserts it), and the count names only live matches. Scrolling showed the
+  file rows in the cloud run, and a different query clears the receipts. Not
+  changed; listed for the human.
+- Light palette: the status bar (`STATUS_BAR_STYLE`, white on black, since
+  #26) is blank in Ptyxis `Ubuntu` light. That palette draws bright white
+  (SGR 97, index 15) almost black. A probe shows `37;40` is readable there
+  but `97;40` is not. Status messages, including the outside-folder warning,
+  cannot be read. This predates Folders. *Fixed (human decision 2026-12-17):*
+  `STATUS_BAR_STYLE` is now ordinary white (`Color::Gray`, SGR 37, index 7)
+  on black, for the status bar and the rules; the unit and PTY color checks
+  follow it.
+- Shift+F10 is Blocked in Ptyxis (see A4).
+- On the macOS host, `folder_panel_renames_and_creates_entries`
+  (tests/terminal.rs:2862, `missing New Folder` after Shift+F10) fails at
+  `b8a03dc` and on every later build, and passes on Linux. It also fails at
+  `732e956` and `384a6bb`, so it predates this run.
+
+### macOS UI defects — 2026-12-17
+
+Found in the [macOS UI pass](macos_ui_plan.md); details and reproduction
+in [macOS UI findings](macos_ui_findings.md). Each fix lands test-first
+with its own commit and dev bump, and is retested through Chrome → ttyd.
+
+Decision (human, 2026-12-17): in a folder session, Save As, Save
+Individually and remote-tab Save start at the folder root. Export
+Retained Copy and ordinary sessions keep the launch directory.
+
+Supersedes [stage 06](06_session_search.md) wording: the capacity refusal
+now reads `Too many files: N need tabs, M free. Close tabs or narrow the
+search.`, and a search whose only matches are in unopened files reports
+`N matches in M unopened files; none in open tabs`.
+
+| ID | Summary | Cases | Status | Fix | Regression test | Retest |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | Shift+F10 right after rename does not open the menu; terminal test fails on macOS | A4a | Fixed (dev.9) | Cause: `folder_open_menu` silently ignored Shift+F10 while the rename reply was outstanding. The key is now deferred and the menu opens for the renamed entry on the next layout; a failed entry drops it | `context_menu_key_during_a_rename_opens_for_the_new_name` (unit, failed before the fix); `folder_panel_renames_and_creates_entries` (PTY, 8/8 on macOS) | Pass (dev.10, Chrome→ttyd→tmux 80×24): Ren, `notes`, Enter and Shift+F10 sent together opened the menu for notes.md |
+| F2 | Empty-session prompt overlaps Find & Replace title at 40×8 | A9a | Fixed (dev.8) | Layout drops Open File / New Scratch targets under the search window | `empty_session_prompt_stays_out_of_the_search_window` (unit, 80×24 and 40×8) | Pass (dev.10, 40×8): title and controls readable, no prompt overlap |
+| F3 | Replace All capacity error truncated in footer | A9d | Fixed (dev.8) | Footer fits with `…` (full text in Summary); refusal reads `Too many files: N need tabs, M free. Close tabs or narrow the search.` | `long_footer_message_ends_with_an_ellipsis` (unit, 80×24 and 40×8); `replace_all_refuses_past_the_tab_limit` | Pass (dev.10, 80×24 and 40×8): footer `Too many files: 70 need tabs, 64 free. Close tabs or n…`; Summary shows the full text; disk unchanged |
+| F4 | Sessions New/Rename clicks dismissed the dialog (Terminal.app only) | A1a | Deferred: native phase | | | |
+| F5 | Find footer starts with “No matches” when unopened files match | A9a | Fixed (dev.8) | Reads `N matches in M unopened files; none in open tabs` | `unopened_matches_are_not_reported_as_no_matches` (unit) | Pass (dev.10, 80×24): `70 matches in 70 unopened files; none in open tabs` |
+| F6 | Folder-session Save As starts in launch directory | A7 | Fixed (dev.10) | Save and remote Save start at the window's folder root when it exists; Export and ordinary sessions keep the launch directory. Save Individually follows the window it runs in, so closing a missing or other session falls back to the launch directory. README updated | `save_destinations_start_at_the_folder_root` (unit); `picker_destinations_use_the_launch_directory` | Pass (dev.10, 80×24): scratch F4 opened at the src root while launched from the repository |
+| F7 | “File refresh unavailable” status persists after folder returns | A6b | Fixed (dev.8) | A recovered watch replaces its own warning with `Ready` | `refresh_warning_clears_when_the_file_returns` (unit) | Pass (dev.10, 80×24): after moving src away and back the status returned to `Ready` |
+| F8 | Home/End scroll the Replace All confirmation down | A9c | Fixed (dev.7) | Replace All Move clamps to `dialog_scroll_limit`; Home/Ctrl+Home top, End/Ctrl+End last line | `replace_all_confirmation_scroll_is_bounded` (unit, mutation-checked); `replace_all_confirmation_home_and_end_keep_fitting_text` (PTY) | Pass (dev.10, 80×24): End/Home kept the first line; overflow at 40×8 covered by unit tests |
+| F9 | Low-contrast accents in light palettes | Light | Deferred: native phase | | | |
+| F10 | A new Find for the same text kept the previous Replace/Replace All `Replaced` rows above the live matches | A9c | Fixed (dev.13) | Decision (human, 2026-12-17): Replace and Replace All keep their rows; pressing Find again is a new search and lists only live matches. Next and Previous keep the rows. Supersedes the stage 06 rule and the earlier “not changed” note above. README updated | `find_after_replace_all_drops_the_replaced_rows` (unit, failed before the fix); `find_completion_respects_newer_focus_and_submissions` updated | Pass (dev.13, Chrome→ttyd→tmux 80×24): Replace All of needle→thread kept two `Replaced` rows; after adding `c` externally, Find listed only `1:1 c needle` with `1 match in 1 unopened file; none in open tabs`; disk unchanged |
+
+Independent review of `0093cf2..cebdebf` (REVIEW.md, fresh context) found
+no high-severity issues. Addressed in dev.11:
+
+- F1: a deferred Shift+F10 is dropped by any later key press or click, by a
+  failed or out-of-root answer, and by a dialog or Help opened meanwhile
+  (`deferred_context_menu_is_dropped_when_superseded_or_failed`, which fails
+  with the input reset removed).
+- F8: the confirmation's scroll is clamped on every layout, so a resize or a
+  shorter scope never hides its first line
+  (`replace_all_confirmation_scroll_clamps_after_resize`).
+- F7: the reset leaves a newer message alone
+  (`refresh_recovery_keeps_a_newer_message`, which fails with the guard removed).
+- F6: a missing folder falls back to the launch directory
+  (`save_destination_falls_back_when_the_folder_is_missing`).
+- F5: `none in open tabs` precedes the file-limit notice. `No further matches`
+  (Find Next without wrap) is unchanged by design.
+- Doc comment of `replace_all_scope` restored.
+
+At dev.11 on macOS 27.2.1 arm64: `cargo fmt --check`, `cargo clippy --locked
+--all-targets -- -D warnings` and `cargo test --locked` passed (unit 596
+passed, 3 ignored; terminal 138 passed, 13 ignored; other suites passed). The
+ttyd retest ran on dev.10; the dev.11 changes only narrow F1 and F8 and are
+covered by the unit tests above.
+
+Re-review of `cebdebf..31f51d4`: no material issues. Its two nits were
+addressed in dev.12: a paste also drops a deferred Shift+F10, and the F5
+limit ordering is tested (`unopened_only_summary_keeps_the_limit_notice_last`).
+`cargo fmt --check`, clippy and `cargo test --locked` passed at dev.12.
+
+Ubuntu 26.10 guest (arm64, Rust 1.100.0) at `8e72c78` (dev.13), over SSH:
+`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and
+`cargo test --locked` (`ulimit -Sn 256`) passed: unit 599 passed, 3 ignored;
+terminal 139 passed, 13 ignored; other suites passed. A live Ptyxis recheck of
+the fixes is left to the native-terminal phase.
+
+macOS at dev.13: A1b and A1c pass (see the [sign-off table](macos_ui_plan.md#sign-off));
+`only_the_open_picker_offers_open_folder` guards the Open Folder omission for
+Save, Export, Follow and remote Save.
+
+Ubuntu 26.10 live recheck at `98eac7e` (dev.13), Ptyxis on the GNOME desktop,
+driven through UTM with real keyboard and mouse events (2026-12-17):
+
+| Case | Result |
+| --- | --- |
+| F6 Save As in a folder session | Pass: Path started at the folder root |
+| F7 refresh warning after the root returns | Pass: status went back to `Ready` |
+| F8 Replace All confirmation, End/PageDown/Home | Pass: `Current tab` stayed visible |
+| F10 Find after Replace All | Pass: `Replaced` row kept until Find, then `No matches` |
+| F5 Current session, matches only in unopened files | Pass: `3 matches in 3 unopened files; none in open tabs` |
+| Rename by mouse and typed keys; right-click menu | Pass |
+| F1 Shift+F10 after a rename | Blocked: Ptyxis takes Shift+F10 for its own context menu. Right-click works. The PTY test covers the ede side |
+| Light style | Same low-contrast accents as F9. The panel rules use the status bar's black background, so they draw as solid bars on a light palette. `main` (0.2.8) does the same |
+
+Pre-existing, not part of this feature: closing Find after a search leaves
+`Enter search text or press Find` in the status bar. `main` (0.2.8) does the same.
+
+Light-theme fixes at `de5747f` (dev.14), approved 2026-12-17: the rules, the
+folder divider and the status row use the terminal's default colors (they were
+gray on black), and every focused control is bold reverse video in the terminal's
+default colors (it was a cyan accent). Role colors stay on unfocused buttons.
+Tests: `chrome_and_focus_read_on_any_terminal_theme`,
+`focused_dialog_buttons_use_reverse_video`, and focus checks added to
+`search_action_colors_and_right_edge`; the terminal tests now expect default
+colors for the footer, the dividers and the focused header button. macOS fmt,
+clippy and `cargo test --locked` pass. Ptyxis on the Ubuntu guest at dev.14,
+light and dark styles: the rules draw as thin lines, and the focused `>Cancel<`
+in the Open picker shows as clear reverse video. Pass. Option 3 from the review (accent colors that read on light
+themes) remains with F9.
+
+### A4c: rename during a pending save
+
+A save finishes in about a millisecond, so this case cannot be timed live. The
+evidence is unit tests that pause a save at a fixed point (`SaveGate`).
+Approved 2026-12-17.
+
+| Guard | Test | Mutation check |
+| --- | --- | --- |
+| This window's save is writing a file inside the folder | `folder_rename_waits_for_a_save_in_flight_or_queued` | Removing `saving_for` fails the writing phase |
+| This window's save of that file is queued behind another file's | same test (other file outside the folder) | Removing `queued_for` fails the queued phase |
+| A peer window's Save As into the folder | `folder_rename_waits_for_a_peer_save_as_into_it` | Removing the reserved-destination check fails it |
+| A peer's in-place save, from admission until it ends (F11) | `folder_rename_waits_for_a_peer_save_in_place`, `folder_rename_waits_for_a_peer_save_until_it_completes`, `a_peer_save_in_place_blocks_the_delete` | Skipping the advertisement fails all three; skipping its release fails the follow-up renames |
+| The advertisement outlives a released dirty claim | `in_place_save_claim_blocks_retarget_until_released` (registry), `a_clean_tab_keeps_its_save_advertised_until_the_save_ends` | Dropping the claim with the dirty flag fails the registry test |
+| The rename runs under the file-save lock | `folder_rename_waits_for_the_file_save_lock` | Skipping the rename's lock fails it |
+
+In every refused case nothing moves. After the saves land the rename goes
+ahead, the tabs follow, and the next Save writes the new path without
+recreating the old folder. The gated test windows now publish under the
+profile's file-save lock, as production windows do; the previous test
+windows did not take that lock.
+
+**F11 (fixed in dev.15): a peer's in-place save lost a race with a folder rename.**
+Before the fix, a peer's ordinary Save of a file in the folder reserved
+nothing, so a rename that took the lock first went ahead. The peer's save then
+failed with `Save failed: No such file or directory (os error 2). Use Save As
+(F4).` No data was lost, but the message was misleading. Decision (2026-12-17):
+make the save block the rename. A save in place now advertises its file path
+to peers from admission until it completes, using the same reserved-path field
+a Save As uses. It is not exclusive: peers can still edit and save the tab. A
+peer's rename or delete of that file or a folder above it answers `Wait for
+NAME to finish saving.` The work-state file format is unchanged; an older peer
+reads the advertisement as a reserved path. If the release fails, the save's
+status says so, and the advertisement lasts until the window exits or saves the
+tab again.
+
+**F11 review (dev.16).** A separate review of the dev.15 fix found these
+issues; all are fixed or accepted:
+
+| # | Finding | Resolution |
+| --- | --- | --- |
+| 1 | A peer's in-place save also refused opening or moving that file elsewhere (the reserved-path check matched it) | Only a Save As reservation blocks opening at its path. Test: `in_place_save_claim_blocks_retarget_until_released` opens the file in another session during the save |
+| 2 | The rename checked other windows before taking the file-save lock, and released the lock before the catalog update, so a save admitted in between could still lose the race | The rename now takes the lock first and holds it through the check, the disk rename and the catalog update (or its undo), the same order delete already uses. A save under a name the catalog no longer has is refused with `The file was renamed in another window; save again`. Tests: `a_rename_waiting_for_the_lock_rechecks_peer_saves` (it catches the old order about half the time, because which save gets the lock first cannot be controlled; the fixed code passes every run), `folder_rename_waits_for_a_peer_save_until_it_completes`, and the registry stale-path check |
+| 3 | A failure while advertising the save could leave a dirty claim the window did not track | The dirty claim is recorded and tracked before the advertisement is made |
+| 4 | A peer closing the session mid-save drops this window's advertisement (only after an undo back to clean during the save) | Accepted edge case: it needs a close, an undo and a third window's rename all within one save |
+| 5 | A conflict "save a copy" and a peer's queued save do not advertise | Accepted: a queued save is checked when it starts, and a renamed path is then refused as above. Copy saves keep the earlier behaviour |
+| 6 | Double period in a failure message | Fixed |
+
+Checks at dev.16: fmt, clippy, `cargo test --locked` pass on macOS. The new
+tests passed 10 repeated runs, and mutation checks confirmed each new guard.
+
+**F11 re-review (dev.17).** A second review found no deadlock and no material
+issues in dev.16. It noted that no test reliably caught a rename releasing the
+lock between the disk rename and the catalog update. A test hook now pauses a
+rename at that point (`after_disk_rename`, test builds only).
+`a_save_started_mid_rename_waits_and_is_refused_as_renamed` showed that a save
+started in that gap failed on the half-moved folder with `No such file or
+directory` before it reached the lock. Fix: a save in place now waits for the
+file-save lock when it is admitted. It then sees either the old name, and the
+rename is refused, or the new one, and the save is refused with `Save failed:
+The file was renamed in another window; save again.` (no Save As advice for
+this or any other "another window" refusal). The test fails every run if the
+admission wait is removed or if the rename releases the lock early.
+`a_rename_waiting_for_the_lock_rechecks_peer_saves` was removed: the hook test
+supersedes it, and its outside lock holder would now deadlock with the
+admission wait.
+
+### Light-theme accents (dev.17)
+
+Decision (2026-12-17): replace the theme-repainted cyan and yellow foregrounds
+with fixed shades from xterm's 256-colour cube. Cyan becomes blue 32 (#0087d7):
+folder names, picker directories, Tabs, Switch, Replace Next and the Tabs
+border. Yellow becomes orange 166 (#d75f00): folder markers, Ren and Rename,
+Move, Session Rename, Replace All, its confirmation, and picker separators.
+Each keeps at least 3:1 contrast on black, #1e1e1e, #f5f5f5 and white
+(`accents_are_fixed_shades_that_read_on_light_and_dark`). Background highlights
+(black on cyan or yellow) and user-configurable syntax colours are unchanged.
+The colour tests and terminal tests now expect the new shades. The README
+describes them.
+
+
+Ptyxis on the Ubuntu guest at dev.17, dark and light styles: folder names and
+picker directories show blue, folder markers and path separators orange, all
+clearly legible in both. Pass.
+
+### Round 3 review fixes (dev.18) — 2026-12-17
+
+The round 2 review of `79d06d7` (`tmp/feat_folders_final_bugs.md`, not part
+of the crate) listed F01–F28 (F20 already fixed), O01–O03, a pending native
+observation, and testing gaps T01–T12. Each was confirmed against the code
+and fixed test-first: the new or extended test failed before the change,
+except T04 and T12, which pinned behaviour that already held, and F22–F24,
+which are spec and script corrections. The file records each item's fix and
+test. Guards protecting user data were checked by deliberately breaking
+them (the guard disabled, the named assertion failing): poll rotation (F27),
+link rechecks (F10), alias filtering in Replace All (F28), the idle footer
+(O02), the picker root (F12), the missing-folder move refusal (F13), peer
+Save As destinations (F25), file-link retargeting (F04), the reviewed
+location (F01), the rename rollback (T03) and the claim release (T04).
+
+New terminal tests: `folder_root_loss_preserves_a_dirty_tab` (T12) and
+`sessions_new_and_rename_clicks_open_their_forms_at_80x24` (macOS F4; each
+click sent with any-motion reports as Terminal.app sends them). Both passed
+three consecutive runs. F4 did not reproduce; a physical-mouse check in
+Terminal.app is still pending, since this session's background control
+could not deliver mouse reports to Terminal.app.
+
+F4 browser recheck at dev.18: ttyd 1.7.7 on loopback, opened in the
+Claude desktop app's built-in browser (Chromium), 124×47 grid, with the
+fixture from the macOS findings' "Chrome via ttyd" recipe and the
+non-default `src` session active. Menu → Sessions → Sessions, then a click
+on Rename opened the Rename session form with `src` prefilled; Cancel,
+the same menu path, and a click on New opened the New session form with
+an empty name. Opening Sessions from the header's `[src]` button and
+clicking Rename also opened the prefilled form. Pass.
+
+F4 native recheck at dev.18 on the Ubuntu guest (Ubuntu 26.10 arm64, UTM,
+Ptyxis 50.1, default size): the same steps with real pointer clicks through
+the UTM display, non-default `src` session active. Menu → Sessions →
+Sessions → Rename opened the prefilled form; Cancel, the same path → New
+opened a blank form; the header `[src]` button → Rename opened the
+prefilled form. Pass. Terminal.app and iTerm2 remain unchecked.
+
+The fixture script was checked on macOS with `sh` and `dash`: an unrelated
+ROOT (directory, file or symlink) is refused and kept, an empty one is used,
+and two consecutive runs on one ROOT succeed. `shellcheck -s sh`
+(shellcheck-py) is clean.
+
+**Independent review (dev.18).** A separate reviewer following `REVIEW.md`
+checked the diff against each item's expected behaviour. Findings and
+outcomes:
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| 1 | A control byte or a non-ST ESC cut a typed "string" short and dropped its keys (Escape, `Please`, Enter in one read lost `Please`) | Fixed: the cut string is replayed as Alt plus its keys before the byte is decoded; test extended, fails before |
+| 2 | Skip mode for an overlong string survived input going quiet | Fixed: `expire` ends it; test extended, fails with the reset removed |
+| 3 | Saving again while a save waits for the lock merged into it and saved the older captured revision, so Quit asked twice | Fixed: the waiting save drops its captured text and saves the latest; `a_save_waiting_for_the_lock_keeps_the_window_responsive` extended, fails before |
+| 4 | Each 20 ms retry rewrote the tab's status; a waiting save holds the FIFO for other tabs | Status fixed (set once per wait). The FIFO wait is accepted: saves stay ordered and the wait is a peer's save |
+| 5 | `open_failed` was never cleared and was also set by failed refreshes of loaded tabs | Fixed: set only for a tab that never loaded, cleared when document info arrives |
+| 6 | Alias filtering stats every session tab on the editor thread; an atomic save changes the inode | Accepted for this stage: one metadata read per session tab per search step; a replaced inode falls back to path matching, the behaviour before F28 |
+| 7 | New File's cleanup could remove an empty file a peer wrote in the same instant | Fixed: cleanup removes the file only if its device and inode are the ones created |
+
+Checks at dev.18 on macOS 27.2.1 arm64, Rust 1.100.0: `cargo fmt`, `cargo
+clippy --locked --all-targets -- -D warnings`, and `cargo test --locked
+--no-fail-fast` pass: 856 passed, 17 ignored, including 140 terminal tests.
+On the Ubuntu guest (Ubuntu 26.10, Linux 7.3 aarch64, Rust 1.100.0,
+`ulimit -Sn 256`), `cargo fmt --check`, `cargo clippy --locked --all-targets
+-- -D warnings` and `cargo test --locked --no-fail-fast` pass: 860 passed,
+18 ignored, including 141 terminal tests. (The first attempt failed to build
+on a full guest disk; `cargo clean` freed 20 GB of stale build output.)
+Not rerun at dev.18: the full Ubuntu Ptyxis live pass beyond F4, and
+physical input in Terminal.app and iTerm2.
+
+### CI flakes (dev.19) — 2026-12-18
+
+The macOS CI job failed intermittently on two terminal tests, at dev.17 as
+well as dev.18 (runs 50199636656, 50211011252, 50214090032, 50219785768,
+50235336794); both passed locally.
+
+- `saving_a_remote_tab_switches_it_to_the_local_copy` expected `Saved local
+  copy as copy.rs` but saw `Ready`. Cause: the copy's report reached the
+  status line before the local copy finished loading, and the load's
+  `Ready` replaced it. Fix: the report is kept for the tab
+  (`TabState::loaded_message`) and shown when its load completes.
+  `saving_a_remote_tab_replaces_it_with_the_local_copy` now checks the tab's
+  status after the load and fails without the fix.
+- `settings_diagnostic_opens_and_returns_to_settings` panicked locating
+  `[Details]` right after a resize to 40×8. The screen text matched across a
+  soft-wrapped row from a frame drawn at the old width, so no single row
+  held the label. Fix (test harness): `label_position` waits for the label
+  in one row, and the test repeats its click until Settings Details opens.
+
+### Terminal.app / iTerm2 feedback (dev.20) — 2026-12-18
+
+Findings from a hand check on Terminal.app, iTerm2 and Ubuntu Ptyxis.
+
+| # | Finding | Outcome | Check |
+| --- | --- | --- | --- |
+| 1 | Sessions button dark blue, unreadable | Orange accent | `buttons_borders_and_highlights_use_role_colors`, Sessions and Close Session border tests, PTY `workspace_header_buttons_are_spaced_colored_and_reachable` |
+| 2 | Unfocused selection dim, low contrast | 231 on 240 | `an_unfocused_selection_stays_readable` |
+| 3 | Collapsed reopen arrow too small | Bold orange markers | collapsed strip layout test |
+| 4 | No space between panel and text | Two-column gutter | `layout_reserves_the_panel_columns_at_each_size`, `width_rules_follow_the_terminal`, `pointer_presses_in_the_panel_never_move_the_caret` |
+| 5 | Right-click does nothing in iTerm2 | Menu opens on the press. Root cause was iTerm2: with mouse reporting on it still keeps right-clicks for its own menu (a raw `cat -v` with 1000/1006 got no report). Enabling Settings › Pointer › "Right click reported to apps, does not open menu" fixed it on the user's Mac; README documents the setting | `the_context_menu_opens_on_the_right_press`; `context_menu_opens_by_right_click_and_shift_f10` updated |
+| 6, 7, 9 | Rename Backspace left stale characters (`abcd.txtx`); `_` invisible | Field clears its cells; text not underlined | `a_rename_from_the_menu_edits_and_commits_the_field`, PTY `folder_panel_menu_rename_edits_and_commits` (saw `- a_b.txttxt` before the fix) |
+| 8 | Enter after a rename opened the file | Not reproduced: Enter commits and opens nothing. Most likely the stale drawing (6, 7) made the rename look unconfirmed, and a second Enter opened the renamed file from the tree | PTY test renames by menu and by `[Ren]` and checks no tab opens; `editing_keys_stay_in_the_name_field`, `the_ren_button_renames_the_clicked_row` |
+| 10 | "4 files and 1 folder" | "subfolder(s)" | delete unit tests and PTY delete test |
+
+Each new or changed test failed against the old code for the expected
+reason before the fix. macOS: `cargo fmt`, `cargo clippy --all-targets -D warnings`
+clean; `cargo test --locked --no-fail-fast` all passed (lib 643, terminal 141,
+13 ignored as before). Pending: a hand recheck on Terminal.app and iTerm2.
+
+### Collapse and reopen tabs, Dismiss alerts (dev.21–dev.23) — 2026-12-18
+
+On iTerm2 the dev.20 collapsed strip showed two orange markers, and the
+top marker's arrow spilled into an orange-looking second cell that did not
+respond. dev.21 replaces the markers and the header `[‹]` with one two-cell
+tab on the divider (open) or strip (collapsed).
+
+| Check | Result |
+| --- | --- |
+| `the_collapse_tab_peeks_out_of_the_divider` (new): tab cells, colors, hits, divider above and below still resizes, header has no `‹`, focus is reverse | Failed before (Collapse was the header button), passes |
+| `layout_reserves_the_panel_columns_at_each_size`: collapsed tab is `› ` in orange across strip and gutter, only one tab, both cells reopen | Failed before (second cell not orange), passes |
+| `mouse_selects_toggles_opens_scrolls_and_resizes`: either tab cell collapses and reopens | Failed before (`cell 1`), passes |
+| PTY `folder_panel_tabs_collapse_and_reopen` (new): click the gutter cell of `‹ `, then `› ` | Passes |
+| Tab order: Folder Options, collapse tab, actions, tree | Unchanged test passes |
+| (dev.23) Open tab moved left: blank in the panel's last column, `‹` on the divider, gutter uncolored; covers and wins over a tree row at that row; Tab order made explicit (`next_folder`) since the tab is now added last. `the_collapse_tab_sits_on_the_divider` (replaces `..._peeks_out_of_the_divider`) and PTY `folder_panel_tabs_collapse_and_reopen` | Unit test failed before (tab at the divider and gutter), both pass |
+| (dev.22) Collapsed tab reordered to blank then `›` after an iTerm2 check showed the margin fill to the left of `› ` as a third orange cell; `layout_reserves_the_panel_columns_at_each_size` and PTY `folder_panel_tabs_collapse_and_reopen` updated | Layout test failed before the swap (`›` at column 0), both pass |
+| `details_buttons_name_what_they_do_and_fit_their_label` (new): alert shows `>Dismiss<`, About `>Close<`, no highlight past `<` | Failed before (`>Close<  `), passes |
+| PTY `an_open_failure_alert_is_dismissed` (new): double-click a binary file, `>Dismiss<` with no trailing highlight, Enter leaves `! blob.bin` | Passes |
+| (dev.23) `dialogs_about_a_failed_tab_offer_close_tab` (new): no Close Tab without `!` or on About; Dismiss, Close Tab, Retry refresh in order; Tab reaches it; it dismisses and guards the close of the active tab, or of the parked tab Tab Details describes | Failed before (no button), passes |
+| (dev.23) PTY `an_open_failure_alert_is_dismissed` extended: `[Close Tab]` shown; on a second binary file it closes that tab and keeps `! blob.bin` | Passes |
+
+Pending: a hand check on iTerm2 and Terminal.app.
+
+### Full-PR review (dev.24) — 2026-12-18
+
+Four independent reviewers (REVIEW.md) covered the whole PR diff against
+`origin/feat/folders` at 36a665b: panel UI and app layer; create, rename
+and save; delete and the recovery catalog; search and terminal input.
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| A link named like its target (`app/shared -> ../lib/shared`, `mirror/a.txt -> ../foo/a.txt`) made its parent count as a spelling of the renamed entry: renaming `lib`/`foo` moved unrelated rows (including dirty ones) and re-rooted folder sessions. Found by two reviewers | High | `Renamed::prefix` accepts a head only if it resolves to the renamed entry; otherwise the link's own path is replaced by where it now leads | `a_same_named_link_does_not_make_its_parent_an_alias`, `a_same_named_link_does_not_retarget_its_folder`, `a_same_named_link_does_not_move_its_folder_session`: all failed before, pass |
+| Close Tab on an alert closed the active `!` tab, not the one the alert named (queued open failures), and appeared on unrelated alerts | Medium | Alerts carry their tab (`Event::TabOpenFailed`, `Modal::Details(_, Option<TabId>)`) | `close_tab_on_a_queued_alert_closes_the_tab_it_names`; `dialogs_about_a_failed_tab_offer_close_tab` extended (unrelated alert offers none); both fail with the old active-tab target |
+| Close Tab from Tabs → Details did not return to Tabs after a cancelled prompt | Low | One-tab Tabs close batch (`close_tab_from_tabs`) | `close_tab_from_tab_details_returns_to_tabs`: fails with plain `close_tab` |
+| Close Tab crowded a live tab's Poll and Refresh out of Tab Details | Low | Fit check counts what follows Close Tab | `close_tab_never_crowds_out_live_source_buttons`: fails with the old check |
+| A right-press that sent a pending name never opened the menu on release, contrary to the dev.20 text | Low | Behavior made explicit: the press only sends; a second right-click opens the menu | `a_right_press_that_sends_a_name_opens_no_menu` |
+| Delete opened the confirmed folder by name without checking the opened descriptor, so a folder renamed into its place between the check and the open could be emptied (pre-existing, narrow) | Low | `fstat` of the opened folder must match the confirmed identity | `emptying_refuses_a_folder_swapped_in_after_the_check`: failed before, passes |
+| A remote copy's pending load report outlived a failed load | Low | Cleared in `shared_open_failed` | `a_failed_load_drops_the_pending_load_report`: failed before, passes |
+| New File's take-back of its empty file when no tab can be admitted was untested | Test gap | — | `new_file_without_a_tab_takes_back_its_empty_file` (path reserved by a waiting Save As); removing the cleanup fails it |
+| An overlong unterminated terminal string being skipped swallowed a bracketed paste that followed it | Low | An Escape that does not start ST ends the skip and is decoded normally | `a_skipped_overlong_string_does_not_swallow_a_paste`: failed before, passes |
+| (re-review) No test checked that the editor names the tab in a failed shared load's alert | Test gap | — | `a_failed_shared_load_names_its_tab`: emitting `OpenFailed` instead fails it |
+| PTY timing: `folder_panel_menu_rename_edits_and_commits` slept 200 ms before clicking [Ren] (fails at 0 ms); `folder_root_loss_preserves_a_dirty_tab` relied on a 150 ms pause between Escape and Ctrl+Z | Flake risk | Wait for the selected row's redraw; focus the document by clicking at the caret instead of Escape | Both pass 3 of 3 |
+
+Deferred test gaps (code correct, no failure hook without test-only
+production seams): the dev/ino condition of that take-back (needs a file
+swapped between create and cleanup), and releasing the in-place save
+advertisement when `submit` fails after admission (needs a refused
+submit). Reviewers' mutation checks on every other changed data guard
+killed the mutant.
+
+A reviewer re-checked the rename, delete and Close Tab fixes at b06af95:
+real aliases (other root spelling, `..`, symlinked folders, missing
+tails) still match; dangling or missing heads return no alias without
+panicking; mutating each new guard fails its test. (The re-review also noted that
+a failed reopen in a window without a shared profile names no tab; every
+production window has one, since ede exits when its profile cannot open,
+so this arises only in legacy test fixtures.)
+
+Remaining limitations and open questions from the review:
+
+- A terminal string reply split by a pause of 40 ms or more (for example
+  over a jittery SSH link) is still replayed as typed keys, as the
+  terminal-string decision says. Before this PR every reply was typed.
+- Resolved (dev.25, the human chose to add the notice): a Replace All count
+  stopped at the 100,000-file limit stays confirmable, and `Counts::limited`
+  adds a second line to the confirmation, `Searched the first 100,000
+  files; later files are not changed.` Checks:
+  `a_count_stopped_at_the_file_limit_is_marked_limited` (editor, with a
+  one-file limit) and `replace_all_in_a_folder_session_counts_before_confirming`
+  (confirmation text, absent when not limited); both failed before.
+- `click_label_until` repeats its click after 500 ms; on a heavily loaded
+  runner a late redraw could make the repeat land on the new screen. It
+  passed six runs under a CPU hog on every core.
+
+### Ubuntu 26.10 Ptyxis (UTM), dev.25 — 2026-12-18
+
+- Revision `66209b6` (`0.3.0-stage7.dev.25`), `cargo build --release
+  --locked`. Ptyxis 50.1 (VTE 0.84.1), Noto Mono at sizes giving 161×47,
+  105×31, 104×31, 96×28, 82×24 and 41×12, plus 39×11 for the size notice.
+  Dark and light interface styles. Fixtures from `fixtures.sh`; extra files
+  and "another terminal" changes over SSH. Run by a local Claude session
+  with keys, clicks, double-clicks, right-clicks and a divider drag sent
+  into the UTM window by macOS computer use; terminal input was logged with
+  `script -I` to tell ede behavior from input-injection faults.
+- Suite on the guest (4 cores, Rust 1.100.0): `cargo fmt --check` and
+  `cargo clippy --locked --all-targets -- -D warnings` clean; `cargo test
+  --locked` 883 passed, 0 failed, three runs in a row and once more with
+  `--test-threads=8` under four busy-loop CPU hogs. Ignored probes in
+  release: `interactive_resource_and_incorporation_measurements` passed;
+  `large_refresh_storage_measurements` passed with `TMPDIR` on disk (on the
+  4.6 GB `/tmp` tmpfs it stops with `insufficient working disk space`, by
+  design); `legacy_executable_refuses_upgraded_profile` passed against an
+  0.1.8 build from `f94760d`.
+
+| Check | Result |
+| --- | --- |
+| Panel tabs (dev.21–23) | Pass. Clicking the blank orange cell of the open tab collapses; the collapsed strip's blank cell and its `›` cell each reopen; Ctrl+B toggles; the tab follows a divider drag; in the light style the tabs and the unfocused selection (white on dark grey) read clearly. |
+| Sizes | Pass. 161×47, 105×31, 82×24 and 41×12 lay out; 39×11 shows `Resize to 40x8`. At the default panel width the action row drops **Del** (stage 02 design); Delete, the menu and the forward-Delete key still reach it. |
+| Right-click and menu rename (dev.20, dev.24) | Pass. The menu opens at the pointer on press; Rename from it edits the stem; typed text and Backspace edit the field; Enter commits without opening the file. A right-press during an edit only commits it; the next right-press opens the menu. |
+| Delete (A5) | Pass. Folder count line (`3 files and 0 subfolders`, `1 file and 1 subfolder`), Cancel and Escape back out, **Delete** by click and by keyboard removes the folder; a folder holding a dirty tab asks **Unsaved edits**, **Delete Anyway** removes it, and the tab keeps `*!` and its edits. |
+| Alerts and Close Tab (dev.21–24) | Pass. Opening `blob.bin` shows `[Dismiss] [Close Tab] [Retry refresh]`; Close Tab closes the `!` tab. A file deleted from outside marks its tab `!`; Tabs → Details offers Close Tab, which closes it. |
+| A3 | Pass. Click and double-click open; Enter on an open file switches to its tab; the panel keeps focus after opening from it. |
+| A4 rename with a dirty tab | Pass. `docs` → `docz` with `mynotes.md` open: the tab stays clean of `!` and Save writes `docz/mynotes.md`. |
+| A6 | Pass. Links in italics with `→`, `self`/`up` as `→ loop`, broken link red. Moving the root away shows `Folder not found: …` and **Retry**; moving it back restores the tree with `links` still expanded. |
+| A7/A8 | Pass. Quit asks Save / Discard / Cancel for each of six unsaved tabs. With `vanish` moved away, Sessions shows `! Folder not found`, Rename and Close Session but no Switch, and Enter explains; after it is restored the mark is gone on reopening Sessions. Switching to `proj (3)` restores its tabs and expanded folders. |
+| A9 and the limit notice (dev.25) | Pass. Current session Replace All with 100,050 extra files: `Replace 4 matches in 0 tabs and 4 unopened files?` then `Searched the first 100,000 files; later files are not changed.`; without them, 6 matches and no notice. Confirming opens six unsaved tabs (the readme through its first tree-order path, `links/c1`, as stage 06 specifies); disk unchanged. |
+
+No ede defect was found. Input-injection faults, confirmed in the `script
+-I` log and not ede behavior: a click without a preceding pointer move
+reports the guest pointer's previous cell (an early "Delete click closes the
+dialog" was such a click landing outside it); pointer moves to the right
+part of the screen did not reach the guest, so controls there were used by
+keyboard; Shift+minus produced no character in any program (`showkey -a`
+saw only `-`), so underscores were not typed live (the PTY test
+`folder_panel_menu_rename_edits_and_commits` covers them); the tool's
+"Delete" key sends DEL (Backspace); an Escape sent immediately before
+Ctrl+H arrives within 40 ms and reads as Alt+Ctrl+H, as designed.
+
+Notes for the human (pre-existing wording, not changed):
+
+- The folder count reads `0 subfolders` when there are none (asserted by
+  existing tests).
+- **Unsaved edits** says the edits "will be lost", yet the tabs keep them
+  after the delete (marked `!`); only the files on disk are gone.
+- After **Delete Anyway**, the tab's refresh error replaces `Deleted …` in
+  the status line at once.
+

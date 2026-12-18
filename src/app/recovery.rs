@@ -442,7 +442,7 @@ mod tests {
         let mut app = AppState::new();
         app.screen.tab = Some(TabId(7));
         app.screen.path = Some(PathBuf::from("/fixture"));
-        app.modal = Some(Modal::Details("fixture".into()));
+        app.modal = Some(Modal::Details("fixture".into(), None));
         app.focus = Some(Control::DetailsClose);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
         app.command(Command::Tab, &layout);

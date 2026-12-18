@@ -248,4 +248,7 @@ double-click delivery. Planned for
   (the `documented_default_catalog_matches_dispatch` test prints it).
 - Catalog: the folder record is layout 2 (`codec.rs`, `FOLDER_LAYOUT`);
   `Change::FolderPanel` replaces the panel state.
-- Known flaky test outside this feature: issue #38.
+- Test outside this feature to watch: `clipboard_settings_validate_save_and_reload`,
+  the guard for the Settings click race fixed in 0.2.2
+  ([#37](https://github.com/rapidclock/ede/issues/37), closed). (Corrected
+  in stage 07: this note first cited #38, an unrelated offscreen-copy flake.)

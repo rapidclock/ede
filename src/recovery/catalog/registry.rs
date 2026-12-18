@@ -21,7 +21,7 @@ mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
 mod retarget;
-pub(crate) use retarget::rebase;
+pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -76,12 +76,13 @@ pub(crate) enum Change {
     Tab(TabChange),
     Move(MoveBatch),
     Close(CloseBatch),
-    /// A file or folder was renamed from `from` to `to` (both absolute):
-    /// every named tab at or inside `from`, in any session, follows it.
-    /// The rows keep their membership; see [`retarget`].
+    /// A file or folder was renamed. `spellings` holds every absolute
+    /// spelling of its old path that a tab uses, each with the path that
+    /// replaces it (see [`Registry::check_retarget`]): every named tab at
+    /// or inside one of them, in any session, follows it. The rows keep
+    /// their membership; see [`retarget`].
     RetargetPaths {
-        from: PathBuf,
-        to: PathBuf,
+        spellings: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -202,7 +203,7 @@ impl Registry {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
-            Change::RetargetPaths { from, to } => self.prepare_retarget(&path, &from, &to)?,
+            Change::RetargetPaths { spellings } => self.prepare_retarget(&path, &spellings)?,
             change => Update {
                 sessions: vec![prepare_session(&path, generation, change)?],
                 tabs: vec![],

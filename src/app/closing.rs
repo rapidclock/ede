@@ -386,7 +386,7 @@ impl AppState {
                 self.abort_guard();
                 self.close_plan = None;
                 self.close_progress = None;
-                self.modal = Some(Modal::Details(error));
+                self.modal = Some(Modal::Details(error, None));
                 self.focus = Some(Control::DetailsClose);
                 self.help_scroll = 0;
             }
@@ -691,7 +691,11 @@ mod tests {
                     .draw(|frame| crate::ui::render(frame, &app, &layout))
                     .unwrap();
                 let buffer = terminal.backend().buffer();
-                assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+                assert_eq!(
+                    buffer[(overlay.x, overlay.y)].fg,
+                    crate::ui::ACCENT_ORANGE,
+                    "border"
+                );
                 if confirm {
                     assert_eq!(buffer[(overlay.right() - 9, bottom)].fg, Color::Red);
                 }

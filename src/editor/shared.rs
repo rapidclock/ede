@@ -16,7 +16,7 @@ mod checkpoint;
 mod delete;
 pub(crate) use delete::{
     Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
-    count, identify, wait_for_delete,
+    UnsavedFile, count, identify, wait_for_delete,
 };
 mod entries;
 pub(crate) use entries::{EntryKind, EntryRequest};
@@ -320,6 +320,15 @@ impl Coordinator {
     /// showing a session that is being closed, skip this check so a session
     /// whose folder is gone can still be closed.
     pub(super) fn select_session(&mut self, id: Id) -> Result<(), Error> {
+        self.check_session_folder(id)?;
+        self.attach_session(Some(id))
+    }
+
+    /// Refuse a folder session whose folder cannot be listed now, naming
+    /// the session and the reason (`project: Folder not found`). Switching
+    /// to a session and moving tabs into one both need its folder: tabs
+    /// moved into a session that cannot be entered would be out of reach.
+    pub(super) fn check_session_folder(&self, id: Id) -> Result<(), Error> {
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let session = shared
             .profile
@@ -330,7 +339,7 @@ impl Coordinator {
             folder::check_root(&folder.root)
                 .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
         }
-        self.attach_session(Some(id))
+        Ok(())
     }
 
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
@@ -398,7 +407,10 @@ impl Coordinator {
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.event(Event::FolderPanelUnsaved(id));
+                Err(error.into())
+            }
         }
     }
 
@@ -820,6 +832,11 @@ impl Coordinator {
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
         let path = if let Some(state) = self.state_mut(id) {
             state.screen.loading = false;
+            // A report left for this load (a remote copy's) no longer applies.
+            state.loaded_message = None;
+            // Only a tab that never loaded failed to open; a failed refresh
+            // keeps the document it has.
+            state.open_failed = state.info.is_none();
             state.screen.preview = None;
             state.attention = true;
             state.screen.message = format!("Could not open shared tab: {error}");
@@ -829,7 +846,11 @@ impl Coordinator {
         };
         if !matches!(error, Error::Cancelled) {
             if let Some(path) = path {
-                self.open_error(&path, error);
+                // The tab stays, marked `!`: name it so the alert can close it.
+                self.event(Event::TabOpenFailed(
+                    id,
+                    super::session::open_error_message(&path, error),
+                ));
             } else {
                 self.event(Event::OpenFailed(format!(
                     "Could not open shared tab: {error}"
@@ -985,12 +1006,11 @@ impl Coordinator {
         state.undo_views.clear();
         state.redo_views.clear();
         state.apply_info(info);
-        state.screen.message = if old.is_some() {
-            "Refreshed from session"
-        } else {
-            "Ready"
-        }
-        .into();
+        state.screen.message = match state.loaded_message.take() {
+            Some(message) => message,
+            None if old.is_some() => "Refreshed from session".into(),
+            None => "Ready".into(),
+        };
         self.acknowledge_shared_open(id);
         if old.is_some() {
             self.search.invalidate_documents();
@@ -1532,7 +1552,7 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{coordinator, saved};
     use std::{fs, thread};
@@ -1556,6 +1576,53 @@ mod tests {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A shared tab that fails to load stays, marked `!`, and its alert
+    /// names it (`Event::TabOpenFailed`) so the alert can offer Close Tab.
+    #[test]
+    fn a_failed_shared_load_names_its_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("blob.bin");
+        fs::write(&path, b"\0\x01binary\0").unwrap();
+        let mut local = window(&options);
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        let named: Vec<TabId> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::TabOpenFailed(id, message) if message.contains("binary") => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [tab]);
+    }
+
+    /// A failed load drops the report a remote copy left for its load, so a
+    /// later successful load shows its own status instead of the old report.
+    #[test]
+    fn a_failed_load_drops_the_pending_load_report() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        local.state_mut(tab).unwrap().loaded_message = Some("Saved local copy as a.txt".into());
+        local.shared_open_failed(tab, &Error::Binary);
+        assert_eq!(local.state_mut(tab).unwrap().loaded_message, None);
     }
 
     /// A peer's Save As retargets this window's tab, and the path that Close
@@ -1705,6 +1772,24 @@ mod tests {
             first
                 .action(Action::SaveFolderPanel(default, FolderPanel::default()))
                 .is_err()
+        );
+        // F14: a save that fails in storage tells the window, which keeps
+        // the state to save again.
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        first.events = sender;
+        let state = &options.root;
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(state, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let failed = first.action(Action::SaveFolderPanel(row.id, saved.clone()));
+        mode(0o700);
+        assert!(failed.is_err());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::FolderPanelUnsaved(id) if id == row.id))
         );
     }
 

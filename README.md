@@ -56,14 +56,15 @@ folder after its name. If the folder is missing or unreadable, the row shows
 why in red and the session can be renamed or closed but not opened until the
 folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
 
-A folder session shows the folder's tree in a panel on the left. Folders show a
-yellow `>` (collapsed) or `v` (expanded) and a cyan name; files show a magenta
+A folder session shows the folder's tree in a panel on the left. Folders show an
+orange `>` (collapsed) or `v` (expanded) and a blue name; files show a magenta
 `-`. Folders list their contents when first expanded; a large folder shows its
 first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
 double-click it to expand or collapse it, and double-click a file to open it
 (or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
-the panel, or press Alt+Left / Alt+Right in the panel. **‹** (Ctrl+B) collapses
-the panel to a `›` strip that reopens it. Ctrl+E moves focus to the panel and
+the panel, or press Alt+Left / Alt+Right in the panel. The orange **‹** tab
+on the middle of the divider (Ctrl+B) collapses the panel to a narrow strip
+with an orange **›** tab; click the strip to reopen it. Ctrl+E moves focus to the panel and
 back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
 Right and Left expand, collapse or move to a child or parent, Enter opens, and
 Escape returns to the document. **⚙** opens Folder Options: **Show hidden
@@ -73,7 +74,10 @@ and restored after Quit. Closing the session discards them.
 
 Right-click a row, or press Shift+F10 in the panel, for **New File**, **New
 Folder**, **Rename** and **Delete**; right-click empty space below the tree to
-create in the folder itself. The **+File**, **+Dir**, **Ren** and **Del**
+create in the folder itself. iTerm2 keeps right-clicks for its own menu
+unless Settings › Pointer › **Right click reported to apps, does not open
+menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
+works either way. The **+File**, **+Dir**, **Ren** and **Del**
 buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
@@ -85,8 +89,8 @@ or folder moves every tab open on it, in every window and session, unsaved
 edits included; a file that is still saving must finish first.
 
 Delete removes a file, or a folder with everything in it, permanently; there is
-no trash. The confirmation focuses **Cancel** and, for a folder, counts its
-files and folders first (**Delete** is offered once counting has finished). If
+no trash. The confirmation focuses **Cancel** and, for a folder, counts all the
+files and subfolders inside it first (**Delete** is offered once counting has finished). If
 open tabs in any window or session have unsaved edits inside it, a second
 confirmation lists them and asks for **Delete Anyway**; a file that is still
 saving must finish first. Escape, **Cancel** or a click outside backs out.
@@ -104,7 +108,10 @@ chain or an unreadable target shows a red `-` and the reason in the status line
 when selected. A linked folder expands one level at a time like any other, and
 may lead outside the opened folder; one that leads back to the opened folder or
 a folder above it is marked `loop` and does not expand. Opening a file through
-a link keeps the link's path, and Tab Details also shows the resolved path.
+a link keeps the link's path, and Tab Details also shows the resolved path. New
+File, New Folder, Rename and Delete work inside a linked folder outside the
+opened folder too; they warn with the real path, and Delete's confirmation
+names it.
 
 The tree follows changes made outside ede: folders on screen (or shown within
 the last minute) are checked every two seconds and listed again when they
@@ -170,7 +177,7 @@ also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
 Now**).
 
 To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
-(F4) on a remote tab opens the file browser in the launch directory with no
+(F4) on a remote tab opens the file browser where Save As starts with no
 file name filled in. Like every Save As, it only creates a new file. The copy
 holds the downloaded bytes unchanged, and the tab, in the same place, becomes
 that editable local file: polling stops and the session restores the file.
@@ -231,7 +238,9 @@ regardless of total size. Lines do not wrap; horizontal scrolling follows the
 caret. Enter uses the document's first LF or CRLF, or the configured default if
 the document has no line endings. Tab inserts a
 literal tab, and existing bytes are not normalized. Unsupported encodings and
-binary data report errors.
+binary data report errors in an alert. **Dismiss** closes the alert and leaves
+the failed tab, marked `!`; **Close Tab** also closes that tab. Tab Details
+for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 
 ## Controls
 
@@ -358,7 +367,8 @@ Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
 until you save. If the files would not fit in the session's 64 tabs, nothing is
-changed.
+changed. When the search stopped at its 100,000-file limit, the confirmation
+says so: files past the limit are not changed.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -370,7 +380,8 @@ closes the idle window.
 
 **Replace Next** reveals a match before changing it and advances without
 wrapping. **Replace All** confirms the scope with Cancel focused. **Replaced**
-and **Removed** mark the latest committed changes in the result list. Each
+and **Removed** mark the latest committed changes in the result list until
+the next **Find**, which lists only current matches. Each
 changed document gets one Undo step, and saving remains a separate action.
 Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement
@@ -379,7 +390,9 @@ range.
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
 in Path, else the highlighted folder, else the folder being browsed.
-Save As and Export Retained Copy start in the launch directory. Arrows, the
+Save As starts in the opened folder in a folder session (unless that folder
+is missing) and in the launch directory otherwise; Export Retained Copy
+starts in the launch directory. Arrows, the
 wheel, and clicks select a row and fill the Path field. Enter or double-click a
 directory to browse it. **Up** at the bottom left opens the parent directory,
 and the primary button and **Cancel** sit at the bottom right. A directory with
@@ -387,11 +400,11 @@ more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
 Path field (compact **‹** and **›** buttons at the smallest size). The top row
 of the dialog shows errors on a red bar and notes such as Export's extent.
 
-The Path field colors what each part names: `/` separators are yellow,
-existing directories cyan, and an existing file green in Open and Follow.
+The Path field colors what each part names: `/` separators are orange,
+existing directories blue, and an existing file green in Open and Follow.
 A missing or unusable part, and everything after it, is red, as is an existing
 file chosen as a Save As or Export destination. A partial name that still has
-matches, and a new destination name, stay uncolored. Click a cyan directory,
+matches, and a new destination name, stay uncolored. Click a blue directory,
 or the leading `/`, to browse it; clicks elsewhere place the caret.
 
 Type or paste to edit the displayed path. Use Ctrl+A to replace it or enter

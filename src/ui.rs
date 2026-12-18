@@ -60,7 +60,24 @@ const MAX_ARROW: u16 = 3;
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
-const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
+/// Rules, the folder divider and the status row use the terminal's own
+/// foreground and background, so they read on light and dark themes alike.
+/// Blue for folders and for switching (Tabs, Switch): a fixed shade from
+/// xterm's 256-colour cube (#0087d7), so a theme cannot fade it the way
+/// light themes fade cyan.
+pub(crate) const ACCENT_BLUE: Color = Color::Indexed(32);
+/// Orange for actions that change a name or place (Rename, Move, Replace
+/// All) and for path separators and folder markers: a fixed shade (#d75f00)
+/// that stays legible on light themes, unlike yellow.
+pub(crate) const ACCENT_ORANGE: Color = Color::Indexed(166);
+
+const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
+
+/// Every focused control: bold reverse video in the terminal's own colors.
+/// A fixed accent such as cyan can vanish against a light background;
+/// reversing the terminal's own colors always contrasts.
+pub(crate) const FOCUS_STYLE: Style =
+    Style::new().add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 
 /// Stable visible control; text byte positions live in the prepared document view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,6 +196,8 @@ pub(crate) enum Control {
     /// **Cancel** in the Delete confirmation.
     FolderDeleteCancel,
     DetailsClose,
+    /// **Close Tab** in an alert or Tab Details about a tab marked `!`.
+    DetailsCloseTab,
     SaveErrorAs,
     KeepEditing,
     OpenSavedVersion,
@@ -363,6 +382,7 @@ impl Control {
             Self::Quit | Self::HelpQuit => "Quit",
             Self::HelpSuspend => "Suspend",
             Self::HelpClose | Self::DetailsClose => "Close",
+            Self::DetailsCloseTab => "Close Tab",
             Self::MenuCategory(index) => menu::GROUPS[index].0,
             Self::MenuItem(_) => "",
             Self::PathSubmit => "OK",
@@ -431,6 +451,13 @@ pub(crate) struct Signature {
     folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
 }
 
+impl Signature {
+    /// Help, or the kind of dialog shown: what a scrolled text view belongs to.
+    pub(crate) fn scroll_view(&self) -> (bool, u8) {
+        (self.help, self.modal)
+    }
+}
+
 /// The tab strip's visible window, kept for scrolling and arrow labels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TabScroll {
@@ -461,6 +488,8 @@ pub(crate) struct LayoutSnapshot {
     search_bar: Option<Rect>,
     search_list: Option<Rect>,
     pub(crate) search_details_scroll_limit: u16,
+    /// Last scroll offset of a scrolling text dialog (Replace All); 0 when it fits.
+    pub(crate) dialog_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
     /// The file picker's separator row between its list and Path field, when
@@ -591,6 +620,7 @@ impl LayoutSnapshot {
             search_bar: None,
             search_list: None,
             search_details_scroll_limit: 0,
+            dialog_scroll_limit: 0,
             dialog_button_rows: 1,
             picker_rule: None,
             tab_scroll: None,
@@ -623,7 +653,7 @@ impl LayoutSnapshot {
             Some(Modal::GoTo(_)) => (2, 0),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
-            Some(Modal::Details(_)) => (4, u64::from(app.details_refresh_target().is_some())),
+            Some(Modal::Details(..)) => (4, u64::from(app.details_refresh_target().is_some())),
             Some(Modal::SearchDetails(_)) => (18, 0),
             Some(Modal::TabDetails { tab, .. }) => (
                 13,
@@ -803,6 +833,14 @@ impl LayoutSnapshot {
                 }
                 if app.search.open {
                     result.add_search_window(app);
+                    // The empty-session prompt sits under the window: drop the rows it
+                    // covers so they neither draw over its title nor take its clicks.
+                    if let Some(window) = result.search_bounds() {
+                        result.targets.retain(|target| {
+                            !matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew)
+                                || target.area.intersection(window).is_empty()
+                        });
+                    }
                 } else if app.search.minimized {
                     result.add_search_bar(app);
                 }
@@ -846,6 +884,16 @@ impl LayoutSnapshot {
             result.overlay_rect(76, 22)
         };
         result.overlay = Some(overlay);
+        if let Some(Modal::ReplaceAll(request)) = &app.modal {
+            // Home, End and paging stop at the text's ends; see `move_replace_all_text`.
+            let width = overlay.width.saturating_sub(2);
+            let lines = Paragraph::new(replace_all_text(app, request))
+                .wrap(Wrap { trim: false })
+                .line_count(width);
+            result.dialog_scroll_limit = lines
+                .saturating_sub(usize::from(overlay.height.saturating_sub(3)))
+                .min(usize::from(u16::MAX)) as u16;
+        }
         let y = overlay.bottom() - 2;
         match &app.modal {
             Some(Modal::Settings) => {
@@ -1079,7 +1127,13 @@ impl LayoutSnapshot {
                 let (dismiss, slots) = if moving {
                     (
                         Control::TabListBack,
-                        vec![(Control::MoveHere, highlighted.is_some() && !dialog.busy())],
+                        // A session whose folder is missing cannot be entered,
+                        // so it takes no tabs either.
+                        vec![(
+                            Control::MoveHere,
+                            highlighted.is_some_and(|row| row.folder_error.is_none())
+                                && !dialog.busy(),
+                        )],
                     )
                 } else {
                     (
@@ -1493,28 +1547,56 @@ impl LayoutSnapshot {
                 );
             }
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
                 | Modal::SettingsDiagnostic { .. },
             ) => {
-                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, 9, 1));
-                if app.details_refresh_target().is_some() {
-                    result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
-                } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
-                    && let Some(stream) = app.details_stream()
-                {
-                    let controls: &[(Control, u16)] = if stream.remote.is_some() {
+                let close = details_close_label(app).width() as u16 + 2;
+                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, close, 1));
+                // Close Tab, when offered, comes next; it is left out first
+                // when the frame is too narrow for it and what follows.
+                let mut start = overlay.x + 13;
+                let refresh = app.details_refresh_target().is_some();
+                let stream = if refresh {
+                    None
+                } else {
+                    app.details_stream()
+                        .filter(|_| matches!(app.modal, Some(Modal::TabDetails { .. })))
+                };
+                let controls: &[(Control, u16)] = match stream {
+                    Some(stream) if stream.remote.is_some() => {
                         &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
-                    } else {
-                        &[(Control::DetailsFollow, 13)]
-                    };
+                    }
+                    Some(_) => &[(Control::DetailsFollow, 13)],
+                    None => &[],
+                };
+                // What follows Close Tab, packed: Retry refresh, or the live
+                // source's buttons. Close Tab is left out first when they
+                // would not all fit inside the frame.
+                let following: u16 = if refresh {
+                    17
+                } else {
+                    controls
+                        .iter()
+                        .map(|&(control, _)| stream_label(app, control).width() as u16 + 3)
+                        .sum::<u16>()
+                        .saturating_sub(1)
+                };
+                if app.details_close_tab_target().is_some()
+                    && start + 13 + following < overlay.right()
+                {
+                    result.add(Control::DetailsCloseTab, Rect::new(start, y, 11, 1));
+                    start += 13;
+                }
+                if refresh {
+                    result.add(Control::RetryRefresh, Rect::new(start, y, 17, 1));
+                } else if !controls.is_empty() {
                     // Fixed slots keep buttons still while labels change;
                     // a narrow dialog packs them instead, and a button that
                     // still does not fit inside the frame is left out.
                     let inner = overlay.right().saturating_sub(1);
-                    let start = overlay.x + 13;
                     let slots: u16 = controls.iter().map(|(_, slot)| slot + 1).sum();
                     let packed = start + slots > inner + 1;
                     let mut x = start;
@@ -2718,7 +2800,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
-            Some(Modal::Details(_)) => " Details ",
+            Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
             Some(Modal::About { .. }) => " About ",
@@ -2740,12 +2822,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     app.marked_tabs.len(),
                     app.screen.tabs.len()
                 ))
-                .border_style(Style::default().fg(Color::Cyan));
+                .border_style(Style::default().fg(ACCENT_BLUE));
         } else if matches!(
             app.modal,
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
         ) {
-            block = block.border_style(Style::default().fg(Color::Blue));
+            block = block.border_style(Style::default().fg(ACCENT_ORANGE));
         }
         frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
@@ -2776,19 +2858,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         );
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
-            Some(Modal::ReplaceAll(request)) => format!(
-                "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
-                replace_all_scope(app, request),
-                crate::app::search::display(&request.query.literal),
-                crate::app::search::display(&request.replacement),
-                request.query.match_case,
-                request.query.whole_word,
-                if request.count.is_some() {
-                    "Unopened files open as tabs; one undo step each; no disk save."
-                } else {
-                    "One undo step per changed document; no disk save."
-                }
-            ),
+            Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
             Some(
                 Modal::Menu(_)
                 | Modal::Language { .. }
@@ -2878,7 +2948,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::About { .. }) => app.about(),
             Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
             Some(
-                Modal::Details(text)
+                Modal::Details(text, _)
                 | Modal::SaveError(text)
                 | Modal::SaveConflict(_, text)
                 | Modal::ScratchConflict(_, text)
@@ -3009,7 +3079,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         || matches!(
                             app.modal,
                             Some(
-                                Modal::Details(_)
+                                Modal::Details(..)
                                     | Modal::SearchDetails(_)
                                     | Modal::TabDetails { .. }
                                     | Modal::About { .. }
@@ -3235,9 +3305,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 ) {
                 HIGHLIGHT_STYLE
             } else if focused {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                FOCUS_STYLE
             } else {
                 Style::default()
             };
@@ -3296,7 +3364,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 } else {
                     format!("[{arrow}]")
                 };
-                (text, button_style(focused.then_some(Color::Cyan), focused))
+                (text, button_style(None, focused))
             };
             frame.render_widget(Paragraph::new(text).style(style), target.area);
             continue;
@@ -3309,13 +3377,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 format!("[{label}]")
             };
-            let color = if index == 15 {
-                Some(Color::Yellow)
-            } else if focused {
-                Some(Color::Cyan)
-            } else {
-                None
-            };
+            let color = (index == 15).then_some(ACCENT_ORANGE);
             frame.render_widget(
                 Paragraph::new(text).style(button_style(color, focused)),
                 target.area,
@@ -3329,7 +3391,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         } else {
             format!("[{title}]")
         };
-        let color = button_color(app, target.control).or(focused.then_some(Color::Cyan));
+        let color = button_color(app, target.control);
         let style = button_style(color, focused);
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
@@ -3451,7 +3513,12 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             messages.push_str(" | ");
             messages.push_str(&message);
         }
-    } else if !app.search.open && !app.search.minimized && !app.screen.search.message.is_empty() {
+    } else if !app.search.open
+        && !app.search.minimized
+        && !app.screen.search.message.is_empty()
+        // The idle instruction is for the search fields, which are closed.
+        && app.screen.search.message != crate::editor::search::IDLE_MESSAGE
+    {
         messages.push_str(" | ");
         messages.push_str(&app.screen.search.message);
     }
@@ -3473,9 +3540,7 @@ fn render_actions(
     for target in &layout.targets {
         let focused = app.focus == Some(target.control);
         let style = if focused {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            FOCUS_STYLE
         } else {
             Style::default()
         };
@@ -3591,6 +3656,7 @@ pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
 fn button_label(app: &AppState, target: &Target) -> String {
     let cells = target.area.width.saturating_sub(2);
     match target.control {
+        Control::DetailsClose => details_close_label(app).to_owned(),
         Control::ToggleFollow
         | Control::TogglePoll
         | Control::RefreshRemote
@@ -3608,11 +3674,23 @@ fn button_label(app: &AppState, target: &Target) -> String {
     }
 }
 
+/// The details dialogs' close button: **Dismiss** on an alert (an open or
+/// close error), which leaves any tab it is about open, else **Close**.
+fn details_close_label(app: &AppState) -> &'static str {
+    if matches!(app.modal, Some(Modal::Details(..))) {
+        "Dismiss"
+    } else {
+        Control::DetailsClose.label()
+    }
+}
+
 /// Role colors for buttons; `None` keeps the terminal's default foreground.
 fn button_color(app: &AppState, control: Control) -> Option<Color> {
     Some(match control {
-        Control::Sessions => Color::Blue,
-        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => Color::Cyan,
+        // The theme's blue is unreadably dark on some profiles (Terminal.app's
+        // default dark); Tabs already takes the fixed blue.
+        Control::Sessions => ACCENT_ORANGE,
+        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => ACCENT_BLUE,
         Control::Menu => Color::Magenta,
         Control::Quit
         | Control::SessionClose
@@ -3623,21 +3701,19 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::FolderDeleteAnyway => Color::Red,
         Control::SessionNew | Control::MoveHere => Color::Green,
         Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
-        Control::SessionRename | Control::TabMove => Color::Yellow,
+        Control::SessionRename | Control::TabMove => ACCENT_ORANGE,
         _ => return None,
     })
 }
 
-/// Preserve button meaning and a distinct focus indicator in any terminal palette.
+/// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
+/// meaning and a distinct focus indicator survive any terminal palette.
 fn button_style(color: Option<Color>, focused: bool) -> Style {
-    let mut style = Style::default();
-    if let Some(color) = color {
-        style = style.fg(color);
-    }
     if focused {
-        style = style.add_modifier(Modifier::BOLD);
+        FOCUS_STYLE
+    } else {
+        color.map_or_else(Style::default, |color| Style::default().fg(color))
     }
-    style
 }
 
 /// Display the right end of an editable field using the prepared hit geometry.
@@ -3713,13 +3789,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
     for target in &layout.targets {
         let focus = app.focus == Some(target.control);
-        let style = if focus {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
+        let style = if focus { FOCUS_STYLE } else { Style::default() };
         match target.control {
             Control::SettingsButton(button) => {
                 use settings_ui::Button as B;
@@ -4001,14 +4071,14 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
         let at = start + offset;
         let mut style = Style::default();
         if part == "/" {
-            style = style.fg(Color::Yellow);
+            style = style.fg(ACCENT_ORANGE);
         } else if let Some(segment) = dialog
             .paint
             .iter()
             .find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
         {
             style = style.fg(match segment.tint {
-                picker::Tint::Directory => Color::Cyan,
+                picker::Tint::Directory => ACCENT_BLUE,
                 picker::Tint::File => Color::Green,
                 picker::Tint::Invalid => Color::Red,
             });
@@ -4219,6 +4289,23 @@ fn paint_syntax(
         }
     }
 }
+/// Body of the Replace All confirmation, shared by drawing and the scroll limit.
+fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
+    format!(
+        "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
+        replace_all_scope(app, request),
+        crate::app::search::display(&request.query.literal),
+        crate::app::search::display(&request.replacement),
+        request.query.match_case,
+        request.query.whole_word,
+        if request.count.is_some() {
+            "Unopened files open as tabs; one undo step each; no disk save."
+        } else {
+            "One undo step per changed document; no disk save."
+        }
+    )
+}
+
 /// The first line of the Replace All confirmation: its scope, or for
 /// Current session in a folder session, the count of what will change.
 fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
@@ -4239,7 +4326,7 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
             } else if matches == 0 {
                 "No matches to replace".into()
             } else {
-                format!(
+                let question = format!(
                     "Replace {} {} in {} {} and {} unopened {}?",
                     grouped(matches),
                     plural(matches, "match", "matches"),
@@ -4247,7 +4334,16 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
                     plural(counts.tabs, "tab", "tabs"),
                     grouped(counts.files),
                     plural(counts.files, "file", "files")
-                )
+                );
+                if counts.limited {
+                    // Files past the limit are neither counted nor changed.
+                    format!(
+                        "{question}\n{}; later files are not changed.",
+                        crate::editor::search::limit_notice()
+                    )
+                } else {
+                    question
+                }
             }
         }
         _ => format!(
@@ -4260,6 +4356,24 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O02: after Find closes, the footer does not keep the search fields'
+    /// idle instruction, which invalidating the search leaves behind; a
+    /// real result (such as a replacement count) still shows there.
+    #[test]
+    fn closed_find_leaves_no_field_instruction_in_the_footer() {
+        let mut app = AppState::new();
+        let area = Rect::new(0, 0, 80, 24);
+        std::sync::Arc::make_mut(&mut app.screen.search).message =
+            crate::editor::search::IDLE_MESSAGE.into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(!footer.contains("press Find"), "{footer:?}");
+        std::sync::Arc::make_mut(&mut app.screen.search).message = "Replaced 3 matches".into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(footer.ends_with(" | Replaced 3 matches"), "{footer:?}");
+    }
     use crate::app::Intent;
     use crate::editor::{Action, After};
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -4379,6 +4493,96 @@ mod tests {
     /// U6. Headings show up to 30 cells and truncate with an ellipsis; when
     /// tabs do not fit, headings shrink toward 16 cells and counted arrows
     /// mark the hidden sides.
+    /// A1b: only Open offers Open Folder; Save, Export, Follow and a remote
+    /// tab's Save never do, at any size.
+    #[test]
+    fn only_the_open_picker_offers_open_folder() {
+        use crate::picker::{Dialog, Mode};
+        for (width, height) in [(80, 24), (40, 8)] {
+            for mode in [
+                Mode::Open,
+                Mode::Save,
+                Mode::Export,
+                Mode::Follow,
+                Mode::SaveRemote,
+            ] {
+                let mut app = AppState::new();
+                app.modal = Some(Modal::Open(Box::new(Dialog::new("/tmp".into(), mode))));
+                let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, height), &app, 1);
+                assert_eq!(
+                    layout.contains(Control::PickerOpenFolder),
+                    mode == Mode::Open,
+                    "{mode:?} at {width}×{height}"
+                );
+            }
+        }
+    }
+
+    /// The accents come from xterm's fixed 256-colour cube, which themes do
+    /// not repaint, and each keeps at least 3:1 contrast (WCAG's floor for
+    /// non-text and large text) on black, white, and common near-black and
+    /// near-white backgrounds.
+    #[test]
+    fn accents_are_fixed_shades_that_read_on_light_and_dark() {
+        fn rgb(index: u8) -> [f64; 3] {
+            const LEVELS: [f64; 6] = [0.0, 95.0, 135.0, 175.0, 215.0, 255.0];
+            let cube = usize::from(index - 16);
+            [LEVELS[cube / 36], LEVELS[cube / 6 % 6], LEVELS[cube % 6]]
+        }
+        fn luminance([r, g, b]: [f64; 3]) -> f64 {
+            let linear = |c: f64| {
+                let c = c / 255.0;
+                if c <= 0.039_28 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for accent in [ACCENT_BLUE, ACCENT_ORANGE] {
+            let Color::Indexed(index) = accent else {
+                panic!("{accent:?} is a themed color");
+            };
+            assert!((16..=231).contains(&index), "{index} is outside the cube");
+            let accent = luminance(rgb(index));
+            for background in [0.0, 30.0, 245.0, 255.0] {
+                let background = luminance([background; 3]);
+                let (high, low) = (accent.max(background), accent.min(background));
+                let ratio = (high + 0.05) / (low + 0.05);
+                assert!(ratio >= 3.0, "{index} on {background}: {ratio:.2}");
+            }
+        }
+    }
+
+    /// Dialog buttons show focus as bold reverse video in the terminal's own
+    /// colors, whatever their role color, so focus reads on light themes.
+    #[test]
+    fn focused_dialog_buttons_use_reverse_video() {
+        use crate::picker::Mode;
+        for control in [
+            Control::PickerOpen,
+            Control::PickerOpenFolder,
+            Control::PathCancel,
+        ] {
+            let mut app = picker_app(Mode::Open, false, false);
+            app.focus = Some(control);
+            let (layout, buffer) = draw(&mut app, WIDE);
+            let rect = layout.target_area(control).unwrap();
+            let cell = &buffer[(rect.x, rect.y)];
+            assert_eq!(cell.symbol(), ">", "{control:?}");
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{control:?}"
+            );
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Reset, Color::Reset),
+                "{control:?}"
+            );
+        }
+    }
+
     #[test]
     fn tab_strip_truncates_and_marks_hidden_tabs() {
         let mut app = long_tabs();
@@ -4918,8 +5122,10 @@ mod tests {
         let mut app = workspace("Work", &["a.txt", "b.txt"]);
         let (layout, buffer) = draw(&mut app, WIDE);
         for (control, color) in [
-            (Control::Sessions, Color::Blue),
-            (Control::Tabs, Color::Cyan),
+            // Orange, not the theme's blue, which is too dark to read on
+            // some dark profiles (Terminal.app's default).
+            (Control::Sessions, ACCENT_ORANGE),
+            (Control::Tabs, ACCENT_BLUE),
             (Control::Menu, Color::Magenta),
             (Control::Quit, Color::Red),
         ] {
@@ -4935,12 +5141,12 @@ mod tests {
         let overlay = layout.overlay.unwrap();
         assert_eq!(
             buffer[(overlay.x, overlay.y)].fg,
-            Color::Cyan,
+            ACCENT_BLUE,
             "Tabs border"
         );
         for (control, color) in [
-            (Control::TabListSwitch, Some(Color::Cyan)),
-            (Control::TabMove, Some(Color::Yellow)),
+            (Control::TabListSwitch, Some(ACCENT_BLUE)),
+            (Control::TabMove, Some(ACCENT_ORANGE)),
             (Control::TabListClose, Some(Color::Red)),
             (Control::TabListDetails, None),
             (Control::TabAll, None),
@@ -5199,7 +5405,7 @@ mod tests {
                 }
                 if (0..width).any(|x| {
                     let cell = &buffer[(x, 23)];
-                    cell.fg != Color::White || cell.bg != Color::Black
+                    cell.fg != Color::Reset || cell.bg != Color::Reset
                 }) {
                     failures.push(format!("{width} {state}: incomplete footer colors"));
                 }
@@ -5590,10 +5796,10 @@ mod tests {
             let overlay = layout.overlay.unwrap();
             let y = overlay.bottom() - 3;
             let x = overlay_column(&buffer, overlay, y, "/tmp");
-            assert_eq!(buffer[(x, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 1, y)].fg, Color::Cyan);
-            assert_eq!(buffer[(x + 4, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 5, y)].fg, Color::Cyan);
+            assert_eq!(buffer[(x, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 1, y)].fg, ACCENT_BLUE);
+            assert_eq!(buffer[(x + 4, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 5, y)].fg, ACCENT_BLUE);
             let Some(Modal::Open(dialog)) = &mut app.modal else {
                 unreachable!()
             };
@@ -5601,7 +5807,7 @@ mod tests {
             let (_, buffer) = draw(&mut app, WIDE);
             let x = overlay_column(&buffer, overlay, y, "a.txt");
             assert_eq!(buffer[(x, y)].fg, file, "{mode:?}");
-            assert_eq!(buffer[(x - 1, y)].fg, Color::Yellow);
+            assert_eq!(buffer[(x - 1, y)].fg, ACCENT_ORANGE);
         }
     }
 
@@ -5892,6 +6098,41 @@ mod tests {
         }
     }
 
+    /// An alert (an open or close error) offers **Dismiss**, since it
+    /// leaves the tab open; information dialogs keep **Close**. The focus
+    /// highlight covers exactly the bracketed label, no trailing cells.
+    #[test]
+    fn details_buttons_name_what_they_do_and_fit_their_label() {
+        let mut app = AppState::new();
+        for (modal, label) in [
+            (
+                Modal::Details("x: Cannot open binary file".into(), None),
+                "Dismiss",
+            ),
+            (
+                Modal::About {
+                    settings_focus: None,
+                },
+                "Close",
+            ),
+        ] {
+            app.modal = Some(modal);
+            app.focus = Some(Control::DetailsClose);
+            let (layout, buffer) = draw(&mut app, Rect::new(0, 0, 80, 24));
+            let rect = layout.target_area(Control::DetailsClose).unwrap();
+            assert_eq!(rect.width as usize, label.len() + 2, "{label}");
+            let text: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol().to_owned())
+                .collect();
+            assert_eq!(text, format!(">{label}<"));
+            let after = &buffer[(rect.right(), rect.y)];
+            assert!(
+                !after.modifier.contains(Modifier::REVERSED),
+                "{label}: highlight runs past the button"
+            );
+        }
+    }
+
     fn layout_has_refresh(app: &mut AppState, width: u16) -> bool {
         use crate::editor::polling::Activity;
         app.screen
@@ -5905,6 +6146,40 @@ mod tests {
         draw(app, Rect::new(0, 0, width, 24))
             .0
             .contains(Control::DetailsRefresh)
+    }
+
+    /// Close Tab never crowds a live tab's Poll and Refresh out of Tab
+    /// Details: it is left out first when they would not all fit, and shown
+    /// when there is room.
+    #[test]
+    fn close_tab_never_crowds_out_live_source_buttons() {
+        use crate::editor::polling::PollStatus;
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        let mut parked = TabSummary::sample(TabId(2), "data.json");
+        parked.attention = true;
+        parked.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 90,
+            ..Default::default()
+        }));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+            resolved: None,
+        });
+        for width in [40u16, 50, 60, 80] {
+            let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+            let poll = layout.contains(Control::DetailsPoll);
+            let refresh = layout.contains(Control::DetailsRefresh);
+            if layout.contains(Control::DetailsCloseTab) {
+                assert!(poll && refresh, "{width}: Close Tab crowded them out");
+            }
+            if width == 80 {
+                assert!(layout.contains(Control::DetailsCloseTab), "room at 80");
+            }
+        }
     }
 
     /// Tab Details shows a remote tab's polling state and offers Poll and
@@ -6273,7 +6548,15 @@ mod tests {
             .target_area(Control::SettingsDomainRemove(0))
             .unwrap();
         assert_eq!(buffer[(plus.x + 2, plus.y)].symbol(), "+");
-        assert_eq!(buffer[(plus.x + 2, plus.y)].fg, Color::Green);
+        // Focused, `[ + ]` trades its green for the shared focus look.
+        assert_eq!(app.focus, Some(Control::SettingsDomainAdd));
+        let plus_cell = &buffer[(plus.x + 2, plus.y)];
+        assert_eq!(plus_cell.fg, Color::Reset);
+        assert!(plus_cell.modifier.contains(Modifier::REVERSED));
+        let focus = app.focus.replace(Control::SettingsDomainRemove(0));
+        let (_, unfocused) = draw(&mut app, area);
+        assert_eq!(unfocused[(plus.x + 2, plus.y)].fg, Color::Green);
+        app.focus = focus;
         assert_eq!(buffer[(minus.x + 2, minus.y)].symbol(), "-");
         assert_eq!(buffer[(minus.x + 2, minus.y)].fg, Color::Red);
         let row = line(&buffer, minus.y);

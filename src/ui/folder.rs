@@ -1,13 +1,19 @@
 //! Geometry and drawing of the folder session side panel and Folder Options.
 //!
 //! The panel takes columns from the left of the content rectangle, between
-//! the two workspace rules: the panel itself, then a one-column divider. A
-//! collapsed panel leaves a one-column `›` strip. [`FolderLayout::left`] is
-//! the number of columns taken, so [`LayoutSnapshot::content`] and
-//! everything derived from it (document size, caret, pointer hits, drag
-//! autoscroll, Find placement) use the reduced rectangle.
+//! the two workspace rules: the panel itself, then a one-column divider and
+//! a blank column. A collapsed panel leaves a one-column strip and the blank
+//! column. Either way a two-cell orange tab at the middle row collapses or
+//! reopens the panel: open, a blank in the panel's last column then `‹` on
+//! the divider; collapsed, a blank on the strip then `›` in the blank
+//! column. [`FolderLayout::left`] is the number of columns taken, so
+//! [`LayoutSnapshot::content`] and everything derived from it (document
+//! size, caret, pointer hits, drag autoscroll, Find placement) use the
+//! reduced rectangle.
 
-use super::{Control, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells};
+use super::{
+    ACCENT_BLUE, ACCENT_ORANGE, Control, FOCUS_STYLE, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells,
+};
 use crate::{
     app::{
         AppState,
@@ -31,11 +37,33 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) const MENU_LABELS: [&str; 5] = ["New File", "New Folder", "Rename", "Delete", "Refresh"];
 /// Labels of the action row, in [`Control::FolderAction`] order.
 pub(crate) const ACTION_LABELS: [&str; 4] = ["+File", "+Dir", "Ren", "Del"];
-/// Header buttons, right-aligned: Folder Options, then collapse.
-const HEADER_BUTTONS: [(Control, &str); 2] = [
-    (Control::FolderOptions, "⚙"),
-    (Control::FolderCollapse, "‹"),
-];
+/// Header buttons, right-aligned. Collapse is the divider's tab instead.
+const HEADER_BUTTONS: [(Control, &str); 1] = [(Control::FolderOptions, "⚙")];
+
+/// The reopen tab: two cells at the middle row of the collapsed `strip`,
+/// the second in the blank column after it.
+fn expand_rect(strip: Rect) -> Rect {
+    Rect::new(strip.x, strip.y + strip.height / 2, 2, 1)
+}
+
+/// The collapse tab: two cells at the middle row of `divider`, the first in
+/// the panel's last column, the second (the arrow) on the divider.
+fn collapse_rect(divider: Rect) -> Rect {
+    Rect::new(divider.x - 1, divider.y + divider.height / 2, 2, 1)
+}
+
+/// The tab's look: a bold arrow in orange cells, reverse video when focused.
+fn tab_style(focused: bool) -> Style {
+    let style = Style::default()
+        .fg(Color::Indexed(16))
+        .bg(ACCENT_ORANGE)
+        .add_modifier(Modifier::BOLD);
+    if focused {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style
+    }
+}
 
 /// The side panel's place in one frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +94,8 @@ pub(crate) fn place(area: Rect, top: u16, bottom: u16, panel: &Panel) -> Option<
             tree: Rect::new(area.x, top, 0, 0),
             divider: None,
             collapsed: true,
-            left: 1,
+            // The strip, then a blank column before the document.
+            left: 2,
         }),
         Geometry::Open(width) => {
             let header = 1 + u16::from(panel.show_buttons);
@@ -76,7 +105,7 @@ pub(crate) fn place(area: Rect, top: u16, bottom: u16, panel: &Panel) -> Option<
                 tree: Rect::new(area.x, tree_top, width, bottom - tree_top),
                 divider: Some(Rect::new(area.x + width, top, 1, height)),
                 collapsed: false,
-                left: width + 1,
+                left: width + crate::app::folder::GUTTER,
             })
         }
     }
@@ -91,6 +120,7 @@ impl LayoutSnapshot {
         };
         if folder.collapsed {
             self.add(Control::FolderExpand, folder.panel);
+            self.add(Control::FolderExpand, expand_rect(folder.panel));
             return;
         }
         let area = folder.panel;
@@ -130,9 +160,7 @@ impl LayoutSnapshot {
             if folder.tree.height > 1 && folder.tree.width >= retry.width {
                 self.add(Control::FolderRetry, retry);
             }
-            if let Some(divider) = folder.divider {
-                self.add(Control::FolderDivider, divider);
-            }
+            self.add_divider(folder.divider);
             return;
         }
         let rows = panel.tree.rows().len();
@@ -149,25 +177,48 @@ impl LayoutSnapshot {
         if let Some(rect) = name_field(panel, folder.tree) {
             self.add(Control::FolderName, rect);
         }
-        if let Some(divider) = folder.divider {
-            self.add(Control::FolderDivider, divider);
-        }
+        self.add_divider(folder.divider);
     }
 
-    /// The next panel control for Tab inside the panel: header buttons,
-    /// action row, then the tree.
+    /// The divider's resize targets above and below its tab, then the tab,
+    /// added last so it is on top of the tree row it overlaps. The tab's
+    /// cells are click-only.
+    fn add_divider(&mut self, divider: Option<Rect>) {
+        let Some(divider) = divider else {
+            return;
+        };
+        let tab = collapse_rect(divider);
+        let above = Rect::new(divider.x, divider.y, 1, tab.y - divider.y);
+        let below = Rect::new(divider.x, tab.y + 1, 1, divider.bottom() - tab.y - 1);
+        for part in [above, below] {
+            if part.height > 0 {
+                self.add(Control::FolderDivider, part);
+            }
+        }
+        self.add(Control::FolderCollapse, tab);
+    }
+
+    /// The next panel control for Tab inside the panel: Folder Options,
+    /// the collapse tab, the action row, Retry, then the tree. The order is
+    /// fixed here because the collapse tab is added last, to be on top.
     pub(crate) fn next_folder(&self, current: Option<Control>, backwards: bool) -> Option<Control> {
-        self.next_when(current, backwards, |control| {
-            matches!(
-                control,
-                Control::FolderOptions
-                    | Control::FolderCollapse
-                    | Control::FolderAction(_)
-                    | Control::FolderRetry
-                    | Control::FolderTree
-            )
-        })
-        .or(Some(Control::FolderTree))
+        let order: Vec<Control> = [Control::FolderOptions, Control::FolderCollapse]
+            .into_iter()
+            .chain((0..ACTION_LABELS.len() as u8).map(Control::FolderAction))
+            .chain([Control::FolderRetry, Control::FolderTree])
+            .filter(|control| self.contains(*control))
+            .collect();
+        let count = order.len();
+        if count == 0 {
+            return Some(Control::FolderTree);
+        }
+        let next = match order.iter().position(|control| Some(*control) == current) {
+            None if backwards => count - 1,
+            None => 0,
+            Some(index) if backwards => (index + count - 1) % count,
+            Some(index) => (index + 1) % count,
+        };
+        Some(order[next])
     }
 }
 
@@ -202,7 +253,8 @@ fn name_field(panel: &Panel, tree: Rect) -> Option<Rect> {
         return None;
     }
     let depth = panel.tree.rows()[index].depth;
-    let indent = (2 * depth + 2).min(usize::from(tree.width)) as u16;
+    let indent = (usize::from(crate::app::folder::row_indent(depth, tree.width)) + 2)
+        .min(usize::from(tree.width)) as u16;
     (tree.width > indent).then(|| {
         Rect::new(
             tree.x + indent,
@@ -238,12 +290,17 @@ pub(super) fn render_menu(
     }
 }
 
+/// The selected row while the panel does not have focus: white (231) on
+/// dark grey (240), about 7:1, whatever the terminal's palette.
+pub(crate) const UNFOCUSED_SELECTION: Style =
+    Style::new().fg(Color::Indexed(231)).bg(Color::Indexed(240));
+
 /// Role colors of the context menu items and action buttons: create, create,
 /// change, destroy, neutral.
 const MENU_COLORS: [Color; 5] = [
     Color::Green,
     Color::Green,
-    Color::Yellow,
+    ACCENT_ORANGE,
     Color::Red,
     Color::Reset,
 ];
@@ -258,12 +315,33 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             folder.panel,
         );
+        // The whole strip reopens the panel; the tab shows where. The arrow
+        // is in the outer cell: iTerm2 paints the left margin in column 0's
+        // background, so an arrow on the strip would look off-centre there.
         frame.render_widget(
-            Paragraph::new("›").style(STATUS_BAR_STYLE.add_modifier(Modifier::BOLD)),
-            Rect::new(folder.panel.x, folder.panel.y, 1, 1),
+            Paragraph::new(" ›").style(tab_style(app.focus == Some(Control::FolderExpand))),
+            expand_rect(folder.panel),
         );
         return;
     }
+    render_open(frame, app, layout, folder, panel);
+    // The collapse tab last, over the end of any tree row under it.
+    if let Some(divider) = folder.divider {
+        frame.render_widget(
+            Paragraph::new(" ‹").style(tab_style(app.focus == Some(Control::FolderCollapse))),
+            collapse_rect(divider),
+        );
+    }
+}
+
+/// Draw an open panel: divider, header, action row and tree.
+fn render_open(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    folder: FolderLayout,
+    panel: &Panel,
+) {
     if let Some(divider) = folder.divider {
         frame.render_widget(
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
@@ -298,10 +376,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         let control = Control::FolderAction(index as u8);
         if let Some(rect) = layout.target_area(control) {
             let focused = app.focus == Some(control);
-            let mut style = Style::default().fg(MENU_COLORS[index]);
-            if focused {
-                style = style.add_modifier(Modifier::BOLD);
-            }
+            let style = if focused {
+                FOCUS_STYLE
+            } else {
+                Style::default().fg(MENU_COLORS[index])
+            };
             frame.render_widget(Paragraph::new(bracket(label, focused)).style(style), rect);
         }
     }
@@ -331,7 +410,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             break;
         };
         let y = folder.tree.y + offset;
-        let indent = (2 * row.depth).min(usize::from(area.width)) as u16;
+        let indent = crate::app::folder::row_indent(row.depth, area.width);
         let x = area.x + indent;
         let cells = area.width - indent;
         let selected = index == panel.cursor;
@@ -345,8 +424,8 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
                 let (indicator, mut color, mut name) = match kind {
                     Kind::Folder => (
                         if *expanded { "v" } else { ">" },
-                        Color::Yellow,
-                        Style::default().fg(Color::Cyan),
+                        ACCENT_ORANGE,
+                        Style::default().fg(ACCENT_BLUE),
                     ),
                     Kind::File | Kind::Special => ("-", Color::Magenta, Style::default()),
                 };
@@ -404,7 +483,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             }
             RowKind::Draft(kind) => {
                 let (indicator, color) = match kind {
-                    Kind::Folder => (">", Color::Yellow),
+                    Kind::Folder => (">", ACCENT_ORANGE),
                     _ => ("-", Color::Magenta),
                 };
                 if cells > 0 {
@@ -430,10 +509,14 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             }
         }
         if selected && panel.edit.is_none() {
-            let mut style = Style::default().add_modifier(Modifier::REVERSED);
-            if !focused {
-                style = style.add_modifier(Modifier::DIM);
-            }
+            // Focused: reverse video. Unfocused: white on a fixed dark grey,
+            // which reads on light and dark profiles alike (dim reverse
+            // video did not on some).
+            let style = if focused {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                UNFOCUSED_SELECTION
+            };
             frame
                 .buffer_mut()
                 .set_style(Rect::new(area.x, y, area.width, 1), style);
@@ -442,9 +525,13 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     render_name_field(frame, app, layout, panel);
 }
 
-/// Draw the inline name field: underlined text scrolled to keep the caret in
+/// Draw the inline name field: its text scrolled to keep the caret in
 /// view, the selection in reverse video, and the terminal cursor at the
-/// caret while it has focus. The field is dim while its request runs.
+/// caret while it has focus. The field first clears its cells, so nothing
+/// of the entry's old name shows past a shorter one. Only the empty cells
+/// after the text are underlined, marking the field's extent without
+/// hiding an underscore in the name. The field is dim while its request
+/// runs.
 fn render_name_field(
     frame: &mut Frame<'_>,
     app: &AppState,
@@ -458,7 +545,7 @@ fn render_name_field(
     let width = usize::from(rect.width);
     let start = field.scroll(width);
     let selection = field.selection();
-    let mut base = Style::default().add_modifier(Modifier::UNDERLINED);
+    let mut base = Style::default();
     if !app.folder_naming() {
         base = base.add_modifier(Modifier::DIM);
     }
@@ -471,7 +558,14 @@ fn render_name_field(
         ),
         Span::styled(part(selection.end.max(start)..field.text.len()), base),
     ];
-    frame.buffer_mut().set_style(rect, base);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    let shown = part(start..field.text.len()).width().min(width) as u16;
+    if shown < rect.width {
+        frame.buffer_mut().set_style(
+            Rect::new(rect.x + shown, rect.y, rect.width - shown, 1),
+            base.add_modifier(Modifier::UNDERLINED),
+        );
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     if app.folder_naming() {
         let column = part(start..field.caret.max(start)).width() as u16;
@@ -533,12 +627,10 @@ fn bracket(label: &str, focused: bool) -> String {
     }
 }
 
-/// Neutral-role buttons: default foreground, bold and cyan when focused.
+/// Neutral-role buttons: default colors, [`FOCUS_STYLE`] when focused.
 fn focus_style(focused: bool) -> Style {
     if focused {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        FOCUS_STYLE
     } else {
         Style::default()
     }

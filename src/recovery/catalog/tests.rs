@@ -870,3 +870,72 @@ fn concurrent_folder_opens_get_distinct_names() {
     labels.sort();
     assert_eq!(labels, ["default", "src", "src (2)"]);
 }
+
+/// F11: an in-place save advertised by a peer blocks a rename at or above
+/// its file until it ends, even after the peer's dirty claim is released,
+/// and takes no exclusive authority: another window can still claim the tab
+/// dirty and the owner can still claim it for its own save.
+#[test]
+fn in_place_save_claim_blocks_retarget_until_released() {
+    use super::registry::{NewTab, Renamed, TabAuthority, TabChange, Work};
+    use crate::recovery::profile::transact_tab;
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut owner = Registry::open(options.clone()).unwrap();
+    let mut peer = Registry::open(options).unwrap();
+    let session = owner.page(None).unwrap()[0].id;
+    let docs = fixture.path().join("docs");
+    let file = docs.join("a.txt");
+    let row = transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(file.clone()),
+        },
+    )
+    .unwrap();
+    let at = TabAuthority::from(&row);
+    let renamed = Renamed::new(&docs);
+    let to = fixture.path().join("notes");
+
+    peer.claim(at, None, Work::Dirty).unwrap();
+    peer.claim_save_in_place(at, file.clone()).unwrap();
+    peer.release(at, Work::Dirty).unwrap();
+    let error = owner.check_retarget(&renamed, &to).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    // Not exclusive: the owner may still edit and save the tab.
+    owner.claim(at, None, Work::Dirty).unwrap();
+    owner.claim_save_in_place(at, file).unwrap();
+    owner.release_save_in_place(at).unwrap();
+    owner.release(at, Work::Dirty).unwrap();
+
+    // Opening the file in another session is not a Save As: it goes ahead.
+    let generation = crate::recovery::profile::transact(
+        &mut owner,
+        Change::Create {
+            name: String::new(),
+            folder: None,
+        },
+    )
+    .unwrap();
+    let other = owner.created_at(generation).unwrap();
+    transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: other,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(fixture.path().join("docs/a.txt")),
+        },
+    )
+    .unwrap();
+
+    peer.release_save_in_place(at).unwrap();
+    owner.check_retarget(&renamed, &to).unwrap();
+
+    // A save under a name the catalog no longer has is refused.
+    let error = peer
+        .claim_save_in_place(at, fixture.path().join("old/a.txt"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+}
