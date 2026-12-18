@@ -746,7 +746,8 @@ impl Panel {
     }
 
     /// Show the name field's rows (and its error) in the tree, and select
-    /// the field's row.
+    /// the field's row. Once the field is closed its rows are gone and the
+    /// rows below them have moved, so the selection returns to its entry.
     fn sync_draft(&mut self) {
         let draft = self
             .edit
@@ -759,6 +760,8 @@ impl Panel {
                 self.selected = Some(path.clone());
             }
             self.keep_visible();
+        } else {
+            self.reselect();
         }
     }
 
@@ -2837,6 +2840,43 @@ mod tests {
         assert_eq!(selected(&app), "README.md", "last row");
         assert_eq!(app.focus, Some(Control::FolderTree));
         assert!(app.capture.is_none());
+    }
+
+    /// Cancelling New File returns the selection to the entry that was
+    /// selected, so the highlight and the next Delete agree on it. The same
+    /// holds when a request already sent fails after focus left the field.
+    #[test]
+    fn cancelling_a_new_name_restores_the_selection() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(selected(&app), "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(delete_dialog(&app).name, "b.txt");
+        app.modal = None;
+
+        // A refused create whose field lost focus closes the field too.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "new.txt");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a create request: {intent:?}");
+        };
+        app.focus = Some(Control::Content);
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Err("Permission denied".into()),
+        ));
+        assert!(draft(&app).is_none());
+        assert_eq!(selected(&app), "b.txt", "after a refused request");
     }
 
     /// P1. A press in the panel never reaches the document; the editor
