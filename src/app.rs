@@ -780,7 +780,17 @@ impl AppState {
                 Control::MenuCategory(menu.category)
             });
         }
-        if !self.focus.is_some_and(|focus| layout.contains(focus)) {
+        // A layout built before a resize scrolled the name field back into
+        // view lacks its target for one pass; the field keeps the focus.
+        let naming = self.focus == Some(Control::FolderName)
+            && self.modal.is_none()
+            && !self.help
+            && self.folder.as_ref().is_some_and(|panel| {
+                layout.folder.is_some_and(|geometry| {
+                    !geometry.collapsed && panel.edit_in_view(usize::from(geometry.tree.height))
+                })
+            });
+        if !naming && !self.focus.is_some_and(|focus| layout.contains(focus)) {
             if layout.search_bounds().is_some()
                 && matches!(
                     self.focus,

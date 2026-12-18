@@ -753,15 +753,18 @@ impl Panel {
         self.top = self.top.min(last);
     }
 
-    /// Record how many tree rows the layout shows.
+    /// Record how many tree rows the layout shows. A name being typed
+    /// stays in view when rows are taken away.
     pub(crate) fn set_rows_shown(&mut self, rows: usize) {
         if self.rows_shown != rows {
             self.rows_shown = rows;
             self.clamp_top();
+            self.keep_edit_visible();
         }
     }
 
-    /// Scroll the tree without moving the selection.
+    /// Scroll the tree without moving the selection. A name being typed
+    /// stays in view: the tree scrolls only as far as its row allows.
     pub(crate) fn scroll(&mut self, down: bool, rows: usize) {
         self.top = if down {
             self.top.saturating_add(rows)
@@ -769,6 +772,27 @@ impl Panel {
             self.top.saturating_sub(rows)
         };
         self.clamp_top();
+        self.keep_edit_visible();
+    }
+
+    /// Keep the name field's row in view while one is open. A field
+    /// scrolled out of the layout would lose the keyboard focus, which
+    /// cancels it and discards the typed name.
+    fn keep_edit_visible(&mut self) {
+        if self.edit.is_some() && self.tree.draft_index() == Some(self.cursor) {
+            self.keep_visible();
+        }
+    }
+
+    /// Whether the name field's row is within the `rows` tree rows shown
+    /// from the current scroll position.
+    pub(crate) fn edit_in_view(&self, rows: usize) -> bool {
+        self.edit.is_some()
+            && self.root_message().is_none()
+            && self
+                .tree
+                .draft_index()
+                .is_some_and(|index| (self.top..self.top + rows).contains(&index))
     }
 
     /// List `folder` (root-relative) again after a change made here. A
@@ -3109,6 +3133,71 @@ mod tests {
             y,
         );
         assert!(!app.folder.as_ref().unwrap().dragging);
+    }
+
+    /// Scrolling is not a way to cancel a name: the wheel over the tree,
+    /// or a terminal resize that takes rows away, keeps the field in view
+    /// (and with it the keyboard focus and the typed name).
+    #[test]
+    fn scrolling_and_resizing_keep_a_name_being_typed() {
+        let root = fixture();
+        for index in 0..40 {
+            fs::write(root.path().join(format!("f{index:02}.txt")), "x").unwrap();
+        }
+        let typed = |app: &AppState| {
+            assert_eq!(app.focus, Some(Control::FolderName));
+            draft(app).map(|(_, text, _)| text)
+        };
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 12);
+        app.focus = Some(Control::FolderTree);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        let (layout, _) = frame(&mut app, 80, 12);
+        type_text(&mut app, &layout, "typed-name.txt");
+        let tree = layout.folder.unwrap().tree;
+        for _ in 0..3 {
+            mouse(
+                &mut app,
+                &layout,
+                MouseEventKind::ScrollDown,
+                tree.x + 2,
+                tree.y + 1,
+            );
+        }
+        let _ = frame(&mut app, 80, 12);
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(typed(&app).as_deref(), Some("typed-name.txt"), "wheel");
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        // A field low in a tall window, then a much shorter window: the
+        // layout built for the new size still has the old scroll position.
+        let (layout, _) = frame(&mut app, 80, 30);
+        select_entry(&mut app, "f20.txt");
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 30);
+        assert!(layout.contains(Control::FolderName));
+        type_text(&mut app, &layout, "x");
+        let (layout, _) = frame(&mut app, 80, 10);
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(typed(&app).as_deref(), Some("x.txt"), "resize");
+        assert!(!layout.contains(Control::FolderName), "a stale layout");
+        let (layout, _) = frame(&mut app, 80, 10);
+        assert!(layout.contains(Control::FolderName), "back in view");
+        // The wheel stops where the field would leave the view.
+        let tree = layout.folder.unwrap().tree;
+        for _ in 0..20 {
+            mouse(
+                &mut app,
+                &layout,
+                MouseEventKind::ScrollUp,
+                tree.x + 2,
+                tree.y + 1,
+            );
+        }
+        let (layout, _) = frame(&mut app, 80, 10);
+        app.folder_tick(Duration::ZERO);
+        assert!(layout.contains(Control::FolderName));
+        assert_eq!(typed(&app).as_deref(), Some("x.txt"));
     }
 
     /// P1. A press in the panel never reaches the document; the editor
