@@ -9,7 +9,8 @@
 //! [`HOP_LIMIT`](crate::app::folder::tree::HOP_LIMIT) links deep and may
 //! lead outside the folder, a symlinked folder that leads back to a folder
 //! being walked is skipped, and hidden names (starting with `.`) are skipped
-//! when **Show hidden files** is off. `.git` folders are always skipped.
+//! when **Show hidden files** is off. `.git` folders are always skipped,
+//! also when a link with another name leads into one.
 //!
 //! Each file is read once, at most [`Limits::size`] bytes, and matched in
 //! memory with [`Literal::find_in`]. Only the match positions and short
@@ -105,6 +106,9 @@ pub(crate) struct FileMatches {
     pub(crate) path: PathBuf,
     /// The root-relative path for display, with control characters replaced.
     pub(crate) label: Arc<str>,
+    /// The file's device and inode when it was read, so a tab opened on it
+    /// later through another path (a link) is recognized as the same file.
+    pub(crate) identity: Option<Identity>,
     /// Every match in the file.
     pub(crate) count: u64,
     /// The first matches, within the scan's row budget.
@@ -310,6 +314,25 @@ enum Outcome {
     Cancelled,
 }
 
+/// Whether the link at `path` leads into a `.git` folder, which the walk
+/// skips however it is reached. A `.git` folder holding the opened folder
+/// (`root_real`, resolved) does not count: the user chose to search there.
+fn into_git(path: &Path, root_real: Option<&Path>) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let mut prefix = PathBuf::new();
+    for component in real.components() {
+        prefix.push(component);
+        if component.as_os_str() == ".git"
+            && !root_real.is_some_and(|root| root.starts_with(&prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Walk {
     fn run(&mut self, searched: &mut Searched) {
         let root = match tree::list_contents(&self.scope.root) {
@@ -328,6 +351,7 @@ impl Walk {
             .map(|metadata| (metadata.dev(), metadata.ino()))
             .collect();
         let open_paths: HashSet<PathBuf> = open.into_iter().collect();
+        let root_real = std::fs::canonicalize(&self.scope.root).ok();
         let mut ancestors: Vec<Identity> = root.stamp.iter().map(|s| s.identity).collect();
         let mut stack = vec![Level {
             path: self.scope.root.clone(),
@@ -354,7 +378,9 @@ impl Walk {
             let relative = level.relative.join(&entry.name);
             match entry.kind {
                 Kind::Folder => {
-                    if entry.name == OsStr::new(".git") {
+                    if entry.name == OsStr::new(".git")
+                        || entry.link.is_some() && into_git(&path, root_real.as_deref())
+                    {
                         continue;
                     }
                     if matches!(&entry.link, Some(Link::Resolved(Some(id))) if ancestors.contains(id))
@@ -379,6 +405,9 @@ impl Walk {
                     }
                 }
                 Kind::File | Kind::Special => {
+                    if entry.link.is_some() && into_git(&path, root_real.as_deref()) {
+                        continue;
+                    }
                     if examined == self.limits.files {
                         let mut progress = lock(&self.progress);
                         progress.limited = true;
@@ -496,6 +525,7 @@ impl Walk {
         Outcome::Searched((count != 0).then(|| FileMatches {
             path: path.to_path_buf(),
             label: crate::app::folder::tree::display_name(relative.as_os_str()).into(),
+            identity: Some(identity),
             count,
             hits,
         }))
@@ -692,6 +722,29 @@ mod tests {
             !shown.iter().any(|(label, _)| label.contains(".git")),
             "{shown:?}"
         );
+    }
+
+    /// F05: Git metadata stays out of the walk when a link with another
+    /// name leads into it, whether the link is to `.git`, a folder inside
+    /// it or a file in it. A folder session opened inside `.git` itself
+    /// is still searched.
+    #[test]
+    fn git_metadata_is_skipped_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/config"), "needle").unwrap();
+        fs::write(root.join(".git/objects/pack"), "needle").unwrap();
+        fs::write(root.join("plain.txt"), "needle").unwrap();
+        symlink(".git", root.join("history")).unwrap();
+        symlink(".git/objects", root.join("objs")).unwrap();
+        symlink(".git/config", root.join("cfg")).unwrap();
+        for hidden in [false, true] {
+            let progress = scan(root, hidden, Vec::new(), Limits::default());
+            assert_eq!(labels(&progress), [("plain.txt", 1)], "hidden {hidden}");
+        }
+        let inside = scan(&root.join(".git"), true, Vec::new(), Limits::default());
+        assert_eq!(labels(&inside), [("objects/pack", 1), ("config", 1)]);
     }
 
     /// S2: links are followed out of the folder, loops are skipped, and the

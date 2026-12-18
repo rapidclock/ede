@@ -43,6 +43,8 @@ pub(crate) struct TabSummary {
     pub id: TabId,
     pub label: Arc<str>,
     pub path_hint: Option<Arc<str>>,
+    /// The tab's file path, native and unescaped; `None` for scratches.
+    pub path: Option<PathBuf>,
     pub modified: bool,
     pub waiting: bool,
     pub loading: bool,
@@ -69,6 +71,7 @@ impl TabSummary {
             id,
             label: Arc::from(label),
             path_hint: None,
+            path: None,
             modified: false,
             waiting: false,
             loading: false,
@@ -115,6 +118,10 @@ pub(super) struct TabState {
     pub(super) view_retry: Option<std::time::Instant>,
     reopen: Option<Reopen>,
     pub(super) pending_shared_save: Option<PendingSave>,
+    /// The tab's document failed to load: it will not get document info,
+    /// so work waiting for it to load (a Replace All opening its files)
+    /// stops waiting. Cleared when document info arrives.
+    pub(super) open_failed: bool,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
@@ -140,12 +147,18 @@ pub(super) struct OpenJob {
     shared: Option<super::shared::LoadAuthority>,
 }
 
+/// How often a save waiting for the profile's file-save lock tries again.
+const SAVE_RETRY: Duration = Duration::from_millis(20);
+
 /// The destination and its charge are retained until the save outcome is reconciled.
 pub(super) struct SaveIntent {
     pub(super) tab: TabId,
     destination: Option<(Arc<Path>, document::Permit)>,
     copy: Option<NamedConflict>,
     close_membership: Option<(u64, TabAuthority)>,
+    /// The text captured when the save was first admitted but had to wait
+    /// for the profile's file-save lock; the save writes this revision.
+    captured: Option<Snapshot>,
 }
 
 pub(super) struct RunningSave {
@@ -399,6 +412,7 @@ impl Coordinator {
                     id: tab.id,
                     label: tab.label.clone(),
                     path_hint: tab.path_hint.clone(),
+                    path: state.screen.path.clone(),
                     modified: state.screen.modified,
                     waiting: state.screen.loading && !opening,
                     loading: state.screen.loading && opening,
@@ -1038,6 +1052,7 @@ impl Coordinator {
                 state.screen.preview = None;
                 state.screen.message = "Ready".into();
                 state.info = Some(info);
+                state.open_failed = false;
                 state.parked_cursor = Some((0, 0));
                 let restored = self.restore_view(id)?;
                 self.acknowledge_shared_open(id);
@@ -1191,6 +1206,13 @@ impl Coordinator {
             Some((path.into(), charge))
         } else {
             if pending {
+                // A save still waiting for the file-save lock saves the
+                // latest text once it runs, as this request asks.
+                for save in self.saves.iter_mut() {
+                    if save.tab == id && save.copy.is_none() {
+                        save.captured = None;
+                    }
+                }
                 return Ok(());
             }
             if state.screen.path.is_none() && !running_as {
@@ -1213,6 +1235,7 @@ impl Coordinator {
             destination,
             copy,
             close_membership,
+            captured: None,
         });
         self.start_next_save()
     }
@@ -1316,7 +1339,7 @@ impl Coordinator {
     /// Capture the latest acknowledged state when the single save worker becomes available.
     pub(super) fn start_next_save(&mut self) -> Result<(), Error> {
         while self.saving.is_none() {
-            let Some(intent) = self.saves.pop_front() else {
+            let Some(mut intent) = self.saves.pop_front() else {
                 break;
             };
             if let Some((after, sequence)) = self
@@ -1361,33 +1384,56 @@ impl Coordinator {
                 });
             let mut reservation = None;
             let mut in_place = None;
-            let result = self.snapshot_of(document).and_then(|snapshot| {
-                self.settle_pending_save(intent.tab, intent.destination.is_some())?;
-                (reservation, in_place) = self.admit_shared_save(
-                    intent.tab,
-                    intent
-                        .destination
-                        .as_ref()
-                        .filter(|_| intent.copy.is_none())
-                        .map(|(path, _)| path.to_path_buf()),
-                    intent.copy.is_some(),
-                )?;
-                self.counter += 1;
-                if let Some(copy) = intent.copy {
-                    if copy.document != document || copy.revision != snapshot.revision() {
-                        return Err(Error::StaleRevision);
+            let mut waiting = None;
+            let retry = intent.captured.is_some();
+            let captured = intent.captured.take();
+            let result = captured
+                .map_or_else(|| self.snapshot_of(document), Ok)
+                .and_then(|snapshot| {
+                    self.settle_pending_save(intent.tab, intent.destination.is_some())?;
+                    let Some(admitted) = self.admit_shared_save(
+                        intent.tab,
+                        intent
+                            .destination
+                            .as_ref()
+                            .filter(|_| intent.copy.is_none())
+                            .map(|(path, _)| path.to_path_buf()),
+                        intent.copy.is_some(),
+                    )?
+                    else {
+                        // Another window's save or rename holds the file-save
+                        // lock: keep this revision and try again shortly,
+                        // without stalling edits meanwhile.
+                        waiting = Some(snapshot);
+                        return Err(Error::Busy);
+                    };
+                    (reservation, in_place) = admitted;
+                    self.counter += 1;
+                    if let Some(copy) = intent.copy {
+                        if copy.document != document || copy.revision != snapshot.revision() {
+                            return Err(Error::StaleRevision);
+                        }
+                        let (path, _) = intent.destination.as_ref().ok_or(Error::InvalidRange)?;
+                        return self.service.submit_save_copy(
+                            self.counter,
+                            snapshot,
+                            path.to_path_buf(),
+                        );
                     }
-                    let (path, _) = intent.destination.as_ref().ok_or(Error::InvalidRange)?;
-                    return self.service.submit_save_copy(
-                        self.counter,
-                        snapshot,
-                        path.to_path_buf(),
-                    );
+                    self.service
+                        .submit(self.counter, Request::Save { snapshot, target })
+                        .map_err(|error| error.error)
+                });
+            if let Some(snapshot) = waiting {
+                intent.captured = Some(snapshot);
+                // Say so once; a retry leaves any newer message alone.
+                if !retry && let Some(state) = self.state_mut(intent.tab) {
+                    state.screen.message = "Waiting for another save to finish".into();
                 }
-                self.service
-                    .submit(self.counter, Request::Save { snapshot, target })
-                    .map_err(|error| error.error)
-            });
+                self.saves.push_front(intent);
+                self.save_retry = Some(Instant::now() + SAVE_RETRY);
+                break;
+            }
             match result {
                 Ok(job) => {
                     if let Some(state) = self.state_mut(intent.tab) {
@@ -1428,6 +1474,17 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    /// Admit a save that waited for the file-save lock, once it is due.
+    /// Returns whether anything changed.
+    pub(super) fn poll_save_retry(&mut self) -> Result<bool, Error> {
+        if self.saving.is_some() || self.save_retry.is_none_or(|due| Instant::now() < due) {
+            return Ok(false);
+        }
+        self.save_retry = None;
+        self.start_next_save()?;
+        Ok(self.save_retry.is_none())
     }
 
     /// Stop advertising an in-place save to peers. Returns the status
@@ -1965,6 +2022,8 @@ impl TabState {
         self.screen.modified =
             info.dirty && (info.path.is_some() || info.len != 0 || self.uncertain.is_some());
         self.info = Some(info);
+        // A tab whose document is in hand is no longer a failed open.
+        self.open_failed = false;
     }
 }
 

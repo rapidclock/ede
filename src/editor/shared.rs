@@ -16,7 +16,7 @@ mod checkpoint;
 mod delete;
 pub(crate) use delete::{
     Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
-    count, identify, wait_for_delete,
+    UnsavedFile, count, identify, wait_for_delete,
 };
 mod entries;
 pub(crate) use entries::{EntryKind, EntryRequest};
@@ -320,6 +320,15 @@ impl Coordinator {
     /// showing a session that is being closed, skip this check so a session
     /// whose folder is gone can still be closed.
     pub(super) fn select_session(&mut self, id: Id) -> Result<(), Error> {
+        self.check_session_folder(id)?;
+        self.attach_session(Some(id))
+    }
+
+    /// Refuse a folder session whose folder cannot be listed now, naming
+    /// the session and the reason (`project: Folder not found`). Switching
+    /// to a session and moving tabs into one both need its folder: tabs
+    /// moved into a session that cannot be entered would be out of reach.
+    pub(super) fn check_session_folder(&self, id: Id) -> Result<(), Error> {
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let session = shared
             .profile
@@ -330,7 +339,7 @@ impl Coordinator {
             folder::check_root(&folder.root)
                 .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
         }
-        self.attach_session(Some(id))
+        Ok(())
     }
 
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
@@ -398,7 +407,10 @@ impl Coordinator {
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.event(Event::FolderPanelUnsaved(id));
+                Err(error.into())
+            }
         }
     }
 
@@ -820,6 +832,9 @@ impl Coordinator {
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
         let path = if let Some(state) = self.state_mut(id) {
             state.screen.loading = false;
+            // Only a tab that never loaded failed to open; a failed refresh
+            // keeps the document it has.
+            state.open_failed = state.info.is_none();
             state.screen.preview = None;
             state.attention = true;
             state.screen.message = format!("Could not open shared tab: {error}");
@@ -1532,7 +1547,7 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{coordinator, saved};
     use std::{fs, thread};
@@ -1705,6 +1720,24 @@ mod tests {
             first
                 .action(Action::SaveFolderPanel(default, FolderPanel::default()))
                 .is_err()
+        );
+        // F14: a save that fails in storage tells the window, which keeps
+        // the state to save again.
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        first.events = sender;
+        let state = &options.root;
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(state, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let failed = first.action(Action::SaveFolderPanel(row.id, saved.clone()));
+        mode(0o700);
+        assert!(failed.is_err());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::FolderPanelUnsaved(id) if id == row.id))
         );
     }
 

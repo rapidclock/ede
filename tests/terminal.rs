@@ -2939,6 +2939,85 @@ fn folder_panel_follows_links_and_outside_changes() {
     process.assert_restored();
 }
 
+/// T12: a dirty tab keeps its text, caret and history while its folder
+/// session root is missing and after Retry restores the expanded tree;
+/// the disk is untouched until Save.
+#[test]
+fn folder_root_loss_preserves_a_dirty_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    // Expand `src`, open main.rs and type at its start.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("  - main.rs");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("fn main() {}", support::timeout());
+    // A click puts the caret at the start of the document.
+    process.click_label("fn main() {}", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"ab");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    // Still modified (*), and marked for attention (!) while its file is gone.
+    process.expect("*! main.rs");
+    assert_eq!(
+        std::fs::read(moved.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    std::fs::rename(&moved, &folder).unwrap();
+    // Retry (polling may restore the panel first; either way it returns).
+    process.drain();
+    if process.parser.screen().contents().contains("[Retry]") {
+        process.click_label("[Retry]", 1);
+    }
+    process.expect_absent("Folder not found:");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    // Escape leaves the panel if Retry focused it (and is harmless in the
+    // document); the pause lets it resolve as a lone Escape.
+    process.send(b"\x1b");
+    thread::sleep(Duration::from_millis(150));
+    // Undo, Redo and Save act on the edit only.
+    process.send(b"\x1a");
+    process.expect_absent("abfn");
+    process.expect_body("fn main() {}", support::timeout());
+    process.send(b"\x19");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    process.expect_absent("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"abfn main() {}\n"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
 #[test]
 fn settings_checkpoint_interval_reaches_promoted_stdin() {
@@ -3996,6 +4075,70 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse
+/// click on **New** or **Rename** opens the name form rather than
+/// dismissing the pane. Each click arrives as a terminal with any-motion
+/// tracking sends it: motion onto the button, then press and release, with
+/// a motion report between them at the same cell.
+#[test]
+fn sessions_new_and_rename_clicks_open_their_forms_at_80x24() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let mut editor = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    editor.expect_status("No open tabs");
+    // Make "Planning" the active session.
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Planning\r");
+    editor.expect_absent("New session");
+    editor.choose_session("Planning");
+    editor.expect("Planning<");
+    let native_click = |editor: &mut PtyChild, label: &str| {
+        let (row, column) = editor.label_position(label);
+        let click = format!(
+            "\x1b[<35;{column};{row}M\x1b[<0;{column};{row}M\x1b[<32;{column};{row}M\x1b[<0;{column};{row}m"
+        );
+        editor.send(click.as_bytes());
+    };
+    for (button, form, prefilled) in [
+        ("[Rename]", "Rename session", Some("Planning")),
+        ("[New]", "New session", None),
+    ] {
+        editor.open_sessions();
+        editor.expect("┌ Sessions");
+        native_click(&mut editor, button);
+        editor.expect(&format!("┌ {form}"));
+        editor.expect("[OK]");
+        if let Some(name) = prefilled {
+            let screen = editor.parser.screen().contents();
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.starts_with(&format!("    │{name} "))),
+                "{screen}"
+            );
+        }
+        // Escape leaves the form, and the pane if it returns to it.
+        editor.send(b"\x1b");
+        editor.expect_absent(form);
+        thread::sleep(Duration::from_millis(100));
+        editor.drain();
+        if editor.parser.screen().contents().contains("┌ Sessions") {
+            editor.send(b"\x1b");
+            editor.expect_absent("┌ Sessions");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    editor.assert_restored();
 }
 
 /// Session naming, parking and reattachment use the same UI at the minimum size.

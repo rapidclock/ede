@@ -466,6 +466,10 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// [`Action::SaveFolderPanel`] for this session failed in storage
+    /// after the window dispatched it: the window keeps the panel state
+    /// unsaved, so Quit or the next change saves it again.
+    FolderPanelUnsaved(crate::recovery::Id),
     /// An answer to [`Action::FolderDelete`] with its request id.
     FolderDelete(u64, shared::DeleteReply),
 }
@@ -1022,6 +1026,9 @@ struct Coordinator {
     opening: Option<OpenJob>,
     saving: Option<RunningSave>,
     saves: VecDeque<SaveIntent>,
+    /// The next save waits for the profile's file-save lock: when to try
+    /// admitting it again (see [`Coordinator::poll_save_retry`]).
+    save_retry: Option<Instant>,
     completed_open: Option<document::Completion>,
     completed_save: Option<document::Completion>,
     waiting_guard: Option<WaitingGuard>,
@@ -1104,6 +1111,7 @@ impl Coordinator {
             opening: None,
             saving: None,
             saves: VecDeque::new(),
+            save_retry: None,
             completed_open: None,
             completed_save: None,
             waiting_guard: None,
@@ -1538,6 +1546,7 @@ impl Coordinator {
     fn poll_background(&mut self) -> bool {
         let result = (|| {
             let changed = self.settle_completions()?
+                | self.poll_save_retry()?
                 | self.receive()?
                 | self.poll_shared()?
                 | self.poll_streams()?
@@ -2858,6 +2867,12 @@ mod tests {
                 fail: false,
                 ..Self::new(document::IoPoint::Publish, 1)
             })
+        }
+
+        /// Pause a save at publication until the test releases it, then fail
+        /// it before anything is published.
+        pub(super) fn fail_publication() -> Arc<Self> {
+            Arc::new(Self::new(document::IoPoint::Publish, 1))
         }
 
         /// Pause a successful save after it has published, while it still

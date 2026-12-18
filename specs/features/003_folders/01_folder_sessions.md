@@ -171,5 +171,7 @@ column and red error row, and `ede DIR` from a real shell. Planned for
 - The picker's `Operation::Folder` / `Outcome::Folder` and
   `Action::OpenFolder` are the open path; the CLI path is
   `lib.rs::startup_folder` → `Startup.folder` → `attach_startup`.
-- Known flaky test outside this feature: issue #38
-  (`clipboard_settings_validate_save_and_reload`).
+- Test outside this feature to watch: `clipboard_settings_validate_save_and_reload`
+  guards the Settings click race fixed in 0.2.2
+  ([#37](https://github.com/rapidclock/ede/issues/37), closed). (Corrected
+  in stage 07: this note first cited #38, an unrelated offscreen-copy flake.)

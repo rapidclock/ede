@@ -7,18 +7,22 @@ impl AppState {
     /// Open a details dialog without changing the active document or its viewport.
     pub(super) fn open_tab_details(&mut self, tab: Option<TabId>, from_tabs: bool) {
         // A file opened through a link keeps the link's path; show where it
-        // leads too.
-        let resolved = self
-            .screen
-            .path
-            .as_ref()
-            .filter(|_| tab == self.screen.tab)
-            .and_then(|path| {
-                std::fs::canonicalize(path)
-                    .ok()
-                    .filter(|real| real != path)
-                    .map(|real| crate::text::safe(&real.to_string_lossy()))
-            });
+        // leads too, for the active tab or a parked one.
+        let path = if tab == self.screen.tab {
+            self.screen.path.as_ref()
+        } else {
+            self.screen
+                .tabs
+                .iter()
+                .find(|summary| Some(summary.id) == tab)
+                .and_then(|summary| summary.path.as_ref())
+        };
+        let resolved = path.and_then(|path| {
+            std::fs::canonicalize(path)
+                .ok()
+                .filter(|real| real != path)
+                .map(|real| crate::text::safe(&real.to_string_lossy()))
+        });
         self.modal = Some(Modal::TabDetails {
             tab,
             from_tabs,
@@ -1363,6 +1367,99 @@ mod tests {
             Some(Intent::Editor(Action::OpenFolder(path))) if path == std::path::Path::new("/var/data")
         ));
         assert!(app.modal.is_none());
+    }
+
+    /// Run a picker request on the real file system and deliver its reply.
+    fn run_picker(app: &mut AppState, intent: Option<Intent>) {
+        if let Some(Intent::Picker(request)) = intent {
+            let result = picker::read(&request, &crate::document::Cancellation::default())
+                .map_err(|error| error.to_string());
+            app.picker_reply(picker::Reply {
+                generation: request.generation,
+                result,
+            });
+        }
+    }
+
+    /// F07, F12 / T11. Open Folder after the asynchronous preview of a typed
+    /// path opens the typed folder: a relative path is not resolved a second
+    /// time from the previewed folder, and a path whose `link/..` means
+    /// different folders lexically and on disk is checked as the session
+    /// would store it, so an absent lexical folder keeps the picker open.
+    #[test]
+    fn open_folder_opens_the_typed_folder_after_its_preview() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        std::fs::create_dir_all(base.join("docs/docs")).unwrap();
+        std::fs::write(base.join("docs/intended.txt"), "").unwrap();
+        std::fs::write(base.join("docs/docs/wrong.txt"), "").unwrap();
+        let mut app = AppState::new();
+        app.set_launch_directory(base.to_path_buf());
+        let intent = app.open_picker(picker::Mode::Open, None, None);
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.finish_picker(&layout);
+        app.picker_edit(picker::FieldEdit::SelectAll);
+        let intent = app.picker_edit(picker::FieldEdit::Text("docs".into()));
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert!(app.finish_picker(&layout).is_none());
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert_eq!(
+            dialog.directory,
+            base.join("docs"),
+            "the preview shows docs/"
+        );
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.focus = Some(Control::PickerOpenFolder);
+        let intent = app.command(Command::Activate, &layout);
+        run_picker(&mut app, intent);
+        let opened = app.finish_picker(&layout);
+        assert!(
+            matches!(
+                &opened,
+                Some(Intent::Editor(Action::OpenFolder(path))) if *path == base.join("docs")
+            ),
+            "{opened:?} {:?}",
+            app.field_error
+        );
+
+        // `link/../picked`: on disk it is physical/picked, lexically base/picked.
+        std::fs::create_dir_all(base.join("physical/target")).unwrap();
+        std::fs::create_dir_all(base.join("physical/picked")).unwrap();
+        std::fs::write(base.join("physical/picked/listed.txt"), "").unwrap();
+        std::os::unix::fs::symlink("physical/target", base.join("link")).unwrap();
+        let typed = format!("{}/link/../picked", base.display());
+        let intent = app.open_picker(picker::Mode::Open, None, None);
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.finish_picker(&layout);
+        app.picker_edit(picker::FieldEdit::SelectAll);
+        let intent = app.picker_edit(picker::FieldEdit::Text(typed));
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert!(app.finish_picker(&layout).is_none());
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert!(
+            dialog
+                .page
+                .as_ref()
+                .is_some_and(|page| page.entries.iter().any(|entry| entry.name == "listed.txt")),
+            "the preview follows the link on disk"
+        );
+        app.focus = Some(Control::PickerOpenFolder);
+        let intent = app.command(Command::Activate, &layout);
+        run_picker(&mut app, intent);
+        assert!(app.finish_picker(&layout).is_none());
+        assert!(
+            matches!(app.modal, Some(Modal::Open(_))),
+            "the picker stays open"
+        );
+        assert_eq!(app.field_error.as_deref(), Some("picked is not a folder"));
     }
 
     /// Each intent that changes the selected target invalidates older in-flight replies.

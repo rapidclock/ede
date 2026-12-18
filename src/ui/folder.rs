@@ -204,7 +204,8 @@ fn name_field(panel: &Panel, tree: Rect) -> Option<Rect> {
         return None;
     }
     let depth = panel.tree.rows()[index].depth;
-    let indent = (2 * depth + 2).min(usize::from(tree.width)) as u16;
+    let indent = (usize::from(crate::app::folder::row_indent(depth, tree.width)) + 2)
+        .min(usize::from(tree.width)) as u16;
     (tree.width > indent).then(|| {
         Rect::new(
             tree.x + indent,
@@ -334,7 +335,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             break;
         };
         let y = folder.tree.y + offset;
-        let indent = (2 * row.depth).min(usize::from(area.width)) as u16;
+        let indent = crate::app::folder::row_indent(row.depth, area.width);
         let x = area.x + indent;
         let cells = area.width - indent;
         let selected = index == panel.cursor;

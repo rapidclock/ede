@@ -41,8 +41,9 @@ found during acceptance are fixed in this stage and recorded below.
 
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`
   and `cargo test --locked` on Linux and macOS. The known flaky
-  `clipboard_settings_validate_save_and_reload` (issue #38) is reported, not
-  skipped.
+  `clipboard_settings_validate_save_and_reload` guards the fixed Settings
+  click race ([#37](https://github.com/rapidclock/ede/issues/37), closed in
+  0.2.2); a failure is reported, not skipped.
 - Independent review of the integrated feature under `REVIEW.md`.
 - Record revision, terminal, inputs, visible results and any blocked case.
 
@@ -57,9 +58,25 @@ root, the read-only folder does not refuse deletes.
 # Folders live-acceptance fixtures. Usage: sh fixtures.sh [ROOT]
 # Creates ROOT (default /tmp/ede-accept) with an isolated state dir and
 # config home, and prints the env to export. Safe to rerun: it starts fresh.
+# ROOT must be absent, empty, or an earlier run's tree (it holds the marker
+# file .ede-accept); any other directory is refused, never removed.
 set -eu
 ROOT=${1:-/tmp/ede-accept}
-rm -rf "$ROOT"
+MARKER="$ROOT/.ede-accept"
+if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+    if [ -f "$MARKER" ] && [ ! -L "$ROOT" ]; then
+        # The read-only fixture blocks removal: restore write access first.
+        chmod -R u+w "$ROOT"
+        rm -rf "$ROOT"
+    elif [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ -z "$(ls -A "$ROOT")" ]; then
+        rmdir "$ROOT"
+    else
+        echo "fixtures.sh: $ROOT exists and is not an earlier fixture tree; refusing" >&2
+        exit 1
+    fi
+fi
+mkdir -p "$ROOT"
+: > "$MARKER"
 mkdir -p "$ROOT/state" "$ROOT/config" "$ROOT/outside"
 chmod 700 "$ROOT/state"
 P="$ROOT/proj"
@@ -109,7 +126,7 @@ echo "# then: ede $P"
   tab whose path reaches the renamed entry under another spelling, as Delete
   already matched them: a symlinked folder, a `..` component, or `/tmp` and
   `/private/tmp`. Before the rename, the window and the catalog collect each
-  spelling in use (`Renamed::prefix` in
+  spelling in use (`Renamed::prefix`, since dev.18 `Renamed::spelling`, in
   `src/recovery/catalog/registry/retarget.rs`), and `RetargetPaths` rebases
   rows under each one. Renaming a symlink still moves only tabs opened through
   the link itself.
@@ -122,6 +139,39 @@ echo "# then: ede $P"
   ROOT: REAL` or `Renaming outside ROOT: REAL` in the status line. A link
   that sits inside the folder, and entries inside it, get no warning
   (`changes_outside_the_folder_name_the_real_path`).
+- **Round 3 review decisions (dev.18).** These supersede the earlier
+  entries where they differ:
+  - *Save waits without blocking.* A save in place try-locks the profile's
+    file-save lock before taking any claim. If a peer holds it, the save
+    keeps the snapshot it captured, shows `Waiting for another save to
+    finish` and retries every 20 ms from the event loop, so editing
+    continues. This replaces dev.17's blocking wait at admission; the
+    rename-versus-save outcomes are unchanged.
+  - *Link hops count path components.* A link resolves component by
+    component; every symlink met, including folder components and those
+    reached after `..`, counts toward the three-hop limit.
+  - *Rename follows file links into the renamed entry.* A tab opened
+    through a file link whose target lies inside the renamed entry moves to
+    the target's new real path. `RetargetPaths` now carries `(old, new)`
+    spelling pairs (`Renamed::spelling`).
+  - *Reviewed location.* New and Rename are bound to where the folder
+    resolved when the field opened. If a link changed meanwhile, Enter shows
+    the current warning and a second Enter is needed; the editor refuses a
+    request whose folder now resolves elsewhere.
+  - *Delete confirms by path.* The unsaved-file list and its confirmation
+    identify files by resolved path, so two dirty files with one name count
+    as two. A link is located by its resolved parent plus its name.
+  - *Quit waits for a running deletion*, showing `Waiting for the delete of
+    NAME to finish before quitting`.
+  - *Unavailable folder sessions.* Switching to, Move Here or Move All into a
+    session whose folder is missing re-lists first and proceeds if the
+    folder is back; the editor refuses moves into a missing folder.
+  - *Terminal string replies* (OSC, DCS, APC, PM) are consumed, never typed.
+    An unfinished one, when input goes quiet or a control key or another
+    Escape cuts it short, is replayed as the Alt key and text it was.
+  - *Fixture script.* It only removes a ROOT holding its `.ede-accept`
+    marker (or an empty directory), and restores write access before
+    removing an earlier run.
 
 ## Validation record
 
@@ -251,7 +301,7 @@ Defects fixed (each test failed before its fix):
 
 On each build, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D
 warnings` and `cargo test --locked` (`ulimit -Sn 256`) passed on the Ubuntu
-guest. `clipboard_settings_validate_save_and_reload` (#38) did not fail in
+guest. `clipboard_settings_validate_save_and_reload` (the #37 regression guard) did not fail in
 any run.
 
 Open:
@@ -459,3 +509,71 @@ describes them.
 Ptyxis on the Ubuntu guest at dev.17, dark and light styles: folder names and
 picker directories show blue, folder markers and path separators orange, all
 clearly legible in both. Pass.
+
+### Round 3 review fixes (dev.18) — 2026-12-17
+
+The round 2 review of `79d06d7` (`tmp/feat_folders_final_bugs.md`, not part
+of the crate) listed F01–F28 (F20 already fixed), O01–O03, a pending native
+observation, and testing gaps T01–T12. Each was confirmed against the code
+and fixed test-first: the new or extended test failed before the change,
+except T04 and T12, which pinned behaviour that already held, and F22–F24,
+which are spec and script corrections. The file records each item's fix and
+test. Guards protecting user data were checked by deliberately breaking
+them (the guard disabled, the named assertion failing): poll rotation (F27),
+link rechecks (F10), alias filtering in Replace All (F28), the idle footer
+(O02), the picker root (F12), the missing-folder move refusal (F13), peer
+Save As destinations (F25), file-link retargeting (F04), the reviewed
+location (F01), the rename rollback (T03) and the claim release (T04).
+
+New terminal tests: `folder_root_loss_preserves_a_dirty_tab` (T12) and
+`sessions_new_and_rename_clicks_open_their_forms_at_80x24` (macOS F4; each
+click sent with any-motion reports as Terminal.app sends them). Both passed
+three consecutive runs. F4 did not reproduce; a physical-mouse check in
+Terminal.app is still pending, since this session's background control
+could not deliver mouse reports to Terminal.app.
+
+F4 browser recheck at dev.18: ttyd 1.7.7 on loopback, opened in the
+Claude desktop app's built-in browser (Chromium), 124×47 grid, with the
+fixture from the macOS findings' "Chrome via ttyd" recipe and the
+non-default `src` session active. Menu → Sessions → Sessions, then a click
+on Rename opened the Rename session form with `src` prefilled; Cancel,
+the same menu path, and a click on New opened the New session form with
+an empty name. Opening Sessions from the header's `[src]` button and
+clicking Rename also opened the prefilled form. Pass.
+
+F4 native recheck at dev.18 on the Ubuntu guest (Ubuntu 26.10 arm64, UTM,
+Ptyxis 50.1, default size): the same steps with real pointer clicks through
+the UTM display, non-default `src` session active. Menu → Sessions →
+Sessions → Rename opened the prefilled form; Cancel, the same path → New
+opened a blank form; the header `[src]` button → Rename opened the
+prefilled form. Pass. Terminal.app and iTerm2 remain unchecked.
+
+The fixture script was checked on macOS with `sh` and `dash`: an unrelated
+ROOT (directory, file or symlink) is refused and kept, an empty one is used,
+and two consecutive runs on one ROOT succeed. `shellcheck -s sh`
+(shellcheck-py) is clean.
+
+**Independent review (dev.18).** A separate reviewer following `REVIEW.md`
+checked the diff against each item's expected behaviour. Findings and
+outcomes:
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| 1 | A control byte or a non-ST ESC cut a typed "string" short and dropped its keys (Escape, `Please`, Enter in one read lost `Please`) | Fixed: the cut string is replayed as Alt plus its keys before the byte is decoded; test extended, fails before |
+| 2 | Skip mode for an overlong string survived input going quiet | Fixed: `expire` ends it; test extended, fails with the reset removed |
+| 3 | Saving again while a save waits for the lock merged into it and saved the older captured revision, so Quit asked twice | Fixed: the waiting save drops its captured text and saves the latest; `a_save_waiting_for_the_lock_keeps_the_window_responsive` extended, fails before |
+| 4 | Each 20 ms retry rewrote the tab's status; a waiting save holds the FIFO for other tabs | Status fixed (set once per wait). The FIFO wait is accepted: saves stay ordered and the wait is a peer's save |
+| 5 | `open_failed` was never cleared and was also set by failed refreshes of loaded tabs | Fixed: set only for a tab that never loaded, cleared when document info arrives |
+| 6 | Alias filtering stats every session tab on the editor thread; an atomic save changes the inode | Accepted for this stage: one metadata read per session tab per search step; a replaced inode falls back to path matching, the behaviour before F28 |
+| 7 | New File's cleanup could remove an empty file a peer wrote in the same instant | Fixed: cleanup removes the file only if its device and inode are the ones created |
+
+Checks at dev.18 on macOS 27.2.1 arm64, Rust 1.100.0: `cargo fmt`, `cargo
+clippy --locked --all-targets -- -D warnings`, and `cargo test --locked
+--no-fail-fast` pass: 856 passed, 17 ignored, including 140 terminal tests.
+On the Ubuntu guest (Ubuntu 26.10, Linux 7.3 aarch64, Rust 1.100.0,
+`ulimit -Sn 256`), `cargo fmt --check`, `cargo clippy --locked --all-targets
+-- -D warnings` and `cargo test --locked --no-fail-fast` pass: 860 passed,
+18 ignored, including 141 terminal tests. (The first attempt failed to build
+on a full guest disk; `cargo clean` freed 20 GB of stale build output.)
+Not rerun at dev.18: the full Ubuntu Ptyxis live pass beyond F4, and
+physical input in Terminal.app and iTerm2.

@@ -92,6 +92,34 @@ impl Renamed {
             .eq(rest.components().map(|part| part.as_os_str()))
             .then(|| head.iter().collect())
     }
+
+    /// Whether `path` is the entry or lies inside it, under any spelling
+    /// [`Self::spelling`] recognizes.
+    pub(crate) fn reaches(&self, path: &Path) -> bool {
+        self.spelling(path, Path::new("/")).is_some()
+    }
+
+    /// How `path` follows the entry renamed to `to`: the spelling to
+    /// replace and what replaces it, if `path` is the entry or lies inside
+    /// it. A path with [`Self::prefix`] keeps its spelling, rebased onto
+    /// `to`. A link elsewhere that resolves inside the entry (`alias.txt →
+    /// foo/real.txt` when `foo` is renamed) would dangle after the rename,
+    /// so the whole path is replaced by where it now leads (`bar/real.txt`).
+    pub(crate) fn spelling(&self, path: &Path, to: &Path) -> Option<(PathBuf, PathBuf)> {
+        if let Some(prefix) = self.prefix(path) {
+            return Some((prefix, to.to_path_buf()));
+        }
+        let rest = resolve_existing(path)?
+            .strip_prefix(self.resolved.as_ref()?)
+            .ok()?
+            .to_path_buf();
+        let target = if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        };
+        Some((path.to_path_buf(), target))
+    }
 }
 
 impl Registry {
@@ -99,13 +127,18 @@ impl Registry {
     /// can be followed by every tab: no other window is saving an affected
     /// tab or has reserved a Save As path inside it, and no session would
     /// end up with two tabs for one path. Returns every spelling of the
-    /// entry that a tab uses, the entry's own path first, for
+    /// entry that a tab uses with what replaces it (see
+    /// [`Renamed::spelling`]), the entry's own path first, for
     /// [`super::Change::RetargetPaths`].
-    pub(crate) fn check_retarget(&self, renamed: &Renamed, to: &Path) -> io::Result<Vec<PathBuf>> {
+    pub(crate) fn check_retarget(
+        &self,
+        renamed: &Renamed,
+        to: &Path,
+    ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
         let path = self.path();
         self.verify(&path)?;
-        let mut prefixes = vec![renamed.from.clone()];
+        let mut spellings = vec![(renamed.from.clone(), to.to_path_buf())];
         for row in Reader::open(&path)? {
             let current = match row? {
                 Record::Tab(tab) => match tab.kind {
@@ -119,14 +152,15 @@ impl Registry {
                 }) => root,
                 _ => continue,
             };
-            if let Some(prefix) = renamed.prefix(&current)
-                && !prefixes.contains(&prefix)
+            if let Some(spelling) = renamed.spelling(&current, to)
+                && !spellings.contains(&spelling)
             {
-                prefixes.push(prefix);
+                spellings.push(spelling);
             }
         }
-        self.retargeted_rows(&path, &prefixes, to)?;
-        Ok(prefixes)
+        self.retargeted_rows(&path, &spellings)?;
+        self.check_peer_destinations(renamed)?;
+        Ok(spellings)
     }
 
     /// The catalog update for a rename: every row at or inside one of the
@@ -134,11 +168,10 @@ impl Registry {
     pub(super) fn prepare_retarget(
         &self,
         path: &Path,
-        from: &[PathBuf],
-        to: &Path,
+        spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Update> {
         let tabs = self
-            .retargeted_rows(path, from, to)?
+            .retargeted_rows(path, spellings)?
             .into_iter()
             .map(|tab| TabUpdate {
                 replaces: Some(tab.id),
@@ -151,7 +184,9 @@ impl Registry {
         for row in Reader::open(path)? {
             if let Record::Session(mut session) = row?
                 && let Some(folder) = &mut session.folder
-                && let Some(root) = from.iter().find_map(|from| rebase(&folder.root, from, to))
+                && let Some(root) = spellings
+                    .iter()
+                    .find_map(|(from, to)| rebase(&folder.root, from, to))
             {
                 folder.root = root;
                 sessions.push(SessionUpdate {
@@ -172,12 +207,12 @@ impl Registry {
     fn retargeted_rows(
         &self,
         path: &Path,
-        from: &[PathBuf],
-        to: &Path,
+        spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Vec<super::Tab>> {
-        if from.is_empty()
-            || !to.is_absolute()
-            || from.iter().any(|from| !from.is_absolute() || from == to)
+        if spellings.is_empty()
+            || spellings
+                .iter()
+                .any(|(from, to)| !from.is_absolute() || !to.is_absolute() || from == to)
         {
             return Err(invalid("Invalid rename paths"));
         }
@@ -194,7 +229,10 @@ impl Registry {
             let TabKind::Named { path: current, .. } = &mut tab.kind else {
                 continue;
             };
-            match from.iter().find_map(|from| rebase(current, from, to)) {
+            match spellings
+                .iter()
+                .find_map(|(from, to)| rebase(current, from, to))
+            {
                 Some(rebased) => {
                     if rebased.as_os_str().len() > MAX_PATH_BYTES {
                         return Err(invalid("The new path is too long for an open tab"));
@@ -233,7 +271,8 @@ impl Registry {
             }
         }
         let ids: Vec<Id> = moved.iter().map(|tab| tab.id).collect();
-        self.check_peer_retarget(&ids, from)?;
+        let from: Vec<PathBuf> = spellings.iter().map(|(from, _)| from.clone()).collect();
+        self.check_peer_retarget(&ids, &from)?;
         Ok(moved)
     }
 }

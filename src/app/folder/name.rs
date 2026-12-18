@@ -94,10 +94,11 @@ pub(crate) fn splice_lossy(original: &std::ffi::OsStr, edited: &std::ffi::OsStr)
 }
 
 /// The part of `name` Rename selects first: before the last `.`, or all of
-/// it for folders and dot-files.
+/// it for folders and dot-files (any name starting with `.`, such as
+/// `.env.local`).
 pub(crate) fn stem(name: &str, folder: bool) -> Range<usize> {
     match name.rfind('.') {
-        Some(dot) if !folder && dot > 0 => 0..dot,
+        Some(dot) if !folder && !name.starts_with('.') => 0..dot,
         _ => 0..name.len(),
     }
 }
@@ -252,6 +253,9 @@ mod tests {
         assert_eq!(stem("notes.md", false), 0..5);
         assert_eq!(stem("archive.tar.gz", false), 0..11);
         assert_eq!(stem(".env", false), 0..4);
+        // A dot-file is selected whole, however many dots it has (F19).
+        assert_eq!(stem(".env.local", false), 0..10);
+        assert_eq!(stem(".config.tar.gz", false), 0..14);
         assert_eq!(stem("src.old", true), 0..7);
         assert_eq!(stem("README", false), 0..6);
     }

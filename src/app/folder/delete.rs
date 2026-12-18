@@ -12,7 +12,7 @@
 //! Cancel, Escape and a click outside back out at either step. While the
 //! editor is checking a confirmed delete, the dialog waits for its answer.
 
-use crate::editor::shared::{Count, Identity, UNSAVED_SHOWN, count, identify};
+use crate::editor::shared::{Count, Identity, UNSAVED_SHOWN, UnsavedFile, count, identify};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -121,8 +121,8 @@ pub(crate) enum Stage {
     Confirm,
     /// A confirmed delete is being checked by the editor.
     Checking,
-    /// Open tabs hold unsaved edits for these files (`NAME in FOLDER`).
-    Unsaved(Vec<String>),
+    /// Open tabs hold unsaved edits for these files.
+    Unsaved(Vec<UnsavedFile>),
 }
 
 /// Where an entry reached through a followed link really is, when that is
@@ -209,7 +209,12 @@ impl Dialog {
                 "Unsaved edits will be lost in {}:",
                 plural(files.len(), "file", "files")
             )];
-            lines.extend(files.iter().take(UNSAVED_SHOWN).cloned());
+            lines.extend(
+                files
+                    .iter()
+                    .take(UNSAVED_SHOWN)
+                    .map(|file| file.label.clone()),
+            );
             if files.len() > UNSAVED_SHOWN {
                 lines.push(format!("… and {} more", files.len() - UNSAVED_SHOWN));
             }
@@ -319,7 +324,14 @@ mod tests {
     #[test]
     fn unsaved_lists_five_then_counts_the_rest() {
         let mut d = dialog(Survey::default());
-        d.stage = Stage::Unsaved((1..=7).map(|n| format!("{n}.md in src")).collect());
+        d.stage = Stage::Unsaved(
+            (1..=7)
+                .map(|n| UnsavedFile {
+                    path: format!("/p/src/{n}.md").into(),
+                    label: format!("{n}.md in src"),
+                })
+                .collect(),
+        );
         let text = d.text();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines[0], "Unsaved edits will be lost in 7 files:");

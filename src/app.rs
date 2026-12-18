@@ -591,23 +591,22 @@ impl AppState {
             return "Tab is no longer available".into();
         }
         let mut label = if active {
-            let mut label = self.screen.path.as_ref().map_or_else(
+            self.screen.path.as_ref().map_or_else(
                 || self.tab_label(id).to_owned(),
                 |path| crate::text::safe(&path.to_string_lossy()),
-            );
-            if let Some(Modal::TabDetails {
-                resolved: Some(resolved),
-                ..
-            }) = &self.modal
-            {
-                label.push_str(&format!("\nResolved path: {resolved}"));
-            }
-            label
+            )
         } else {
             self.tab_path_hint(id)
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        if let Some(Modal::TabDetails {
+            resolved: Some(resolved),
+            ..
+        }) = &self.modal
+        {
+            label.push_str(&format!("\nResolved path: {resolved}"));
+        }
         let (language, auto) = self.details_language(active, summary);
         let fields = self.document_fields(active, summary, language);
         label.push('\n');
@@ -1015,9 +1014,10 @@ impl AppState {
             Event::CloseCommitting(plan) => self.close_committing(plan),
             Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
             Event::Closed(plan, result) => self.close_reply(plan, result),
-            Event::Sessions(rows, next) => self.sessions_reply(rows, next),
+            Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
+            Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
@@ -4316,6 +4316,7 @@ mod tests {
             id: selected,
             label: Arc::from("selected"),
             path_hint: None,
+            path: None,
             modified: false,
             waiting: false,
             loading: false,

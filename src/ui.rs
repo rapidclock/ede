@@ -1124,7 +1124,13 @@ impl LayoutSnapshot {
                 let (dismiss, slots) = if moving {
                     (
                         Control::TabListBack,
-                        vec![(Control::MoveHere, highlighted.is_some() && !dialog.busy())],
+                        // A session whose folder is missing cannot be entered,
+                        // so it takes no tabs either.
+                        vec![(
+                            Control::MoveHere,
+                            highlighted.is_some_and(|row| row.folder_error.is_none())
+                                && !dialog.busy(),
+                        )],
                     )
                 } else {
                     (
@@ -3476,7 +3482,12 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             messages.push_str(" | ");
             messages.push_str(&message);
         }
-    } else if !app.search.open && !app.search.minimized && !app.screen.search.message.is_empty() {
+    } else if !app.search.open
+        && !app.search.minimized
+        && !app.screen.search.message.is_empty()
+        // The idle instruction is for the search fields, which are closed.
+        && app.screen.search.message != crate::editor::search::IDLE_MESSAGE
+    {
         messages.push_str(" | ");
         messages.push_str(&app.screen.search.message);
     }
@@ -4292,6 +4303,24 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O02: after Find closes, the footer does not keep the search fields'
+    /// idle instruction, which invalidating the search leaves behind; a
+    /// real result (such as a replacement count) still shows there.
+    #[test]
+    fn closed_find_leaves_no_field_instruction_in_the_footer() {
+        let mut app = AppState::new();
+        let area = Rect::new(0, 0, 80, 24);
+        std::sync::Arc::make_mut(&mut app.screen.search).message =
+            crate::editor::search::IDLE_MESSAGE.into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(!footer.contains("press Find"), "{footer:?}");
+        std::sync::Arc::make_mut(&mut app.screen.search).message = "Replaced 3 matches".into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(footer.ends_with(" | Replaced 3 matches"), "{footer:?}");
+    }
     use crate::app::Intent;
     use crate::editor::{Action, After};
     use crossterm::event::{MouseButton, MouseEventKind};

@@ -269,6 +269,20 @@ impl Coordinator {
             return Ok(true);
         }
         if let Some(sequence) = quitting {
+            // A confirmed deletion cannot be stopped part way: Quit waits
+            // for it, so its result is reported and nothing is left half
+            // deleted by the process exiting.
+            if let Some(deletion) = self.deletions.first() {
+                let message = format!(
+                    "Waiting for the delete of {} to finish before quitting",
+                    deletion.name()
+                );
+                if self.tab.screen.message != message {
+                    self.tab.screen.message = message;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
             self.finish_shared_quit(sequence)?;
             return Ok(true);
         }

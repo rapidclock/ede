@@ -70,6 +70,19 @@ pub(crate) const MIN_WIDTH: u16 = 12;
 pub(crate) const DEFAULT_WIDTH: u16 = 30;
 /// Below this many document columns the panel is hidden for display.
 pub(crate) const MIN_DOCUMENT: u16 = 20;
+/// Cells a tree row keeps after its indentation: the indicator, a gap and
+/// two label cells (a clipped name shows its first cell and `…`).
+const ROW_MIN_CELLS: usize = 4;
+
+/// The indentation, in cells, of a tree row at `depth` in a tree `width`
+/// cells wide: two cells per level, stopping short of the last
+/// [`ROW_MIN_CELLS`] so a deep row keeps its indicator and part of its name.
+/// Rendering and mouse hit-testing both use it.
+pub(crate) fn row_indent(depth: usize, width: u16) -> u16 {
+    let width = usize::from(width);
+    (2 * depth).min(width.saturating_sub(ROW_MIN_CELLS)) as u16
+}
+
 /// Columns Alt+Left and Alt+Right change the width by.
 const WIDTH_STEP: u16 = 2;
 /// Rows the mouse wheel scrolls the tree by.
@@ -85,6 +98,20 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const SEEN_WINDOW: Duration = Duration::from_secs(60);
 /// The most folders one check reads.
 pub(crate) const POLL_LIMIT: usize = 200;
+
+/// A folder a poll may check, with the keys that order the candidates
+/// (see `Panel::checks_due`).
+struct Due {
+    /// False only for the root, which goes first.
+    nested: bool,
+    /// When it was last checked; never-checked folders sort first.
+    checked: Option<Duration>,
+    /// When it was last on screen; more recent goes first.
+    seen: Duration,
+    folder: PathBuf,
+    /// Its listing's stamp, or `None` to list a failed folder again.
+    stamp: Option<tree::Stamp>,
+}
 
 /// The panel's place in a terminal `width` columns wide.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,6 +192,16 @@ pub(crate) struct Edit {
     /// The warning shown in the status line while the name is edited, when
     /// the entry is reached through a link to a folder outside the root.
     pub(crate) warning: Option<StatusMessage>,
+    /// Where the entry's folder resolved when the field opened (or was last
+    /// reviewed). A link in its path that changes meanwhile is caught at
+    /// Enter, and again by the editor, so nothing changes in a place the
+    /// warning did not name.
+    location: Option<PathBuf>,
+}
+
+/// Where `folder` (absolute) resolves now, links followed.
+fn location(folder: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(folder).ok()
 }
 
 /// What a sent create or rename request does to the tree when it succeeds.
@@ -205,8 +242,10 @@ pub(crate) struct Panel {
     changed_at: Option<Duration>,
     /// The state differs from what was last saved.
     unsaved: bool,
-    /// The last row press, for double-click: row, terminal row and time.
-    click: Option<(usize, u16, Instant)>,
+    /// The last row press, for double-click: row, the entry it showed (so
+    /// a tree change that moves another entry under the pointer does not
+    /// complete it), terminal row and time.
+    click: Option<(usize, Option<PathBuf>, u16, Instant)>,
     /// A divider drag is in progress.
     pub(crate) dragging: bool,
     /// The inline name field, while one is open.
@@ -225,6 +264,13 @@ pub(crate) struct Panel {
     deleting: Option<(u64, PathBuf, String)>,
     /// When each folder (root-relative) was last on screen, for polling.
     seen: HashMap<PathBuf, Duration>,
+    /// When each seen folder was last put in a check, so successive checks
+    /// rotate through more folders than one check takes.
+    checked: HashMap<PathBuf, Duration>,
+    /// Link entries (root-relative) on screen at the last schedule; checks
+    /// resolve them again, since a link's target can change without
+    /// touching the folder holding it.
+    visible_links: HashSet<PathBuf>,
     /// When the last check or root retry was sent.
     last_check: Option<Duration>,
     /// A check is with the lister.
@@ -281,6 +327,8 @@ impl Panel {
             counter: None,
             deleting: None,
             seen: HashMap::new(),
+            checked: HashMap::new(),
+            visible_links: HashSet::new(),
             last_check: None,
             checking: false,
             root_listing: false,
@@ -449,9 +497,10 @@ impl Panel {
 
     /// Record which folders are on screen and, every [`POLL_INTERVAL`],
     /// send the lister a check of up to [`POLL_LIMIT`] listed, expanded
-    /// folders seen within [`SEEN_WINDOW`], most recently seen first. While
-    /// the root is missing, list it again instead.
+    /// folders seen within [`SEEN_WINDOW`] (see [`Panel::checks_due`] for
+    /// the order). While the root is missing, list it again instead.
     pub(crate) fn schedule(&mut self, now: Duration) {
+        self.visible_links.clear();
         if !self.collapsed {
             let shown = self
                 .tree
@@ -463,6 +512,11 @@ impl Panel {
             for (index, row) in shown {
                 if let Some(folder) = self.tree.row_folder(index) {
                     self.seen.insert(folder, now);
+                }
+                if let RowKind::Entry { path, mark, .. } = &row.kind
+                    && *mark != Mark::Plain
+                {
+                    self.visible_links.insert(path.clone());
                 }
                 if let RowKind::Entry {
                     path,
@@ -499,29 +553,62 @@ impl Panel {
         }
     }
 
-    /// The folders the next check reads: listed (or failed), expanded folders seen
-    /// within [`SEEN_WINDOW`] of `now`, most recently seen first, at most
-    /// [`POLL_LIMIT`], with the stamps of their listings. Forgets folders
-    /// not seen for longer.
-    fn checks_due(&mut self, now: Duration) -> Vec<(PathBuf, Option<tree::Stamp>)> {
+    /// The folders the next check reads: listed (or failed), expanded
+    /// folders seen within [`SEEN_WINDOW`] of `now`, at most [`POLL_LIMIT`],
+    /// with the stamps of their listings. The root comes first; the rest go
+    /// least recently checked first (never checked before all), then most
+    /// recently seen, then by path. Each folder returned is recorded as
+    /// checked at `now`, so with more folders than one check takes,
+    /// successive checks rotate through all of them. Forgets folders not
+    /// seen for longer.
+    fn checks_due(&mut self, now: Duration) -> Vec<tree::Check> {
         self.seen
             .retain(|_, at| now.saturating_sub(*at) <= SEEN_WINDOW);
+        let seen = &self.seen;
+        self.checked.retain(|folder, _| seen.contains_key(folder));
         // A listed folder is checked by its stamp; one that failed (for
         // example while unreadable) is simply listed again.
-        let mut due: Vec<(Duration, PathBuf, Option<tree::Stamp>)> = self
+        let mut due: Vec<Due> = self
             .seen
             .iter()
             .filter(|(folder, _)| self.tree.is_expanded(folder))
-            .filter_map(|(folder, at)| match self.tree.stamp(folder) {
-                Some(stamp) => Some((*at, folder.clone(), Some(stamp))),
-                None if self.tree.failed(folder) => Some((*at, folder.clone(), None)),
-                None => None,
+            .filter_map(|(folder, at)| {
+                let stamp = match self.tree.stamp(folder) {
+                    Some(stamp) => Some(stamp),
+                    None if self.tree.failed(folder) => None,
+                    None => return None,
+                };
+                let root = folder.as_os_str().is_empty();
+                let checked = self.checked.get(folder).copied();
+                Some(Due {
+                    nested: !root,
+                    checked,
+                    seen: *at,
+                    folder: folder.clone(),
+                    stamp,
+                })
             })
             .collect();
-        due.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        due.sort_by(|a, b| {
+            a.nested
+                .cmp(&b.nested)
+                .then_with(|| a.checked.cmp(&b.checked))
+                .then_with(|| b.seen.cmp(&a.seen))
+                .then_with(|| a.folder.cmp(&b.folder))
+        });
         due.truncate(POLL_LIMIT);
         due.into_iter()
-            .map(|(_, folder, stamp)| (folder, stamp))
+            .map(|Due { folder, stamp, .. }| {
+                self.checked.insert(folder.clone(), now);
+                let links = self.tree.links(&folder, |name| {
+                    self.visible_links.contains(&folder.join(name))
+                });
+                tree::Check {
+                    folder,
+                    stamp,
+                    links,
+                }
+            })
             .collect()
     }
 
@@ -886,6 +973,17 @@ impl AppState {
         }
     }
 
+    /// A dispatched save of session `id`'s panel failed: keep its state
+    /// unsaved so Quit (or leaving the session) saves it again. It is not
+    /// retried on a timer, which would repeat the error while storage fails.
+    pub(crate) fn folder_unsaved(&mut self, id: crate::recovery::Id) {
+        if let Some(panel) = &mut self.folder
+            && panel.session == id
+        {
+            panel.unsaved = true;
+        }
+    }
+
     /// Whether `control` belongs to the side panel.
     pub(crate) fn folder_control(control: Control) -> bool {
         matches!(
@@ -962,12 +1060,14 @@ impl AppState {
         let outside = outside_root(&panel.root.join(&folder).join("new"), &panel.root)
             .and_then(|real| Some(outside_warning("Creating", &panel.root, real.parent()?)));
         let kind = if directory { Kind::Folder } else { Kind::File };
+        let location = location(&panel.root.join(&folder));
         panel.edit = Some(Edit {
             draft: Draft::New { folder, kind },
             field: NameField::new("", 0..0),
             error: None,
             request: None,
             warning: outside.clone(),
+            location,
         });
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
@@ -1005,12 +1105,14 @@ impl AppState {
         let selected = name::stem(&shown, kind == Kind::Folder);
         let outside = outside_root(&panel.root.join(&path), &panel.root)
             .map(|real| outside_warning("Renaming", &panel.root, &real));
+        let location = panel.root.join(&path).parent().and_then(location);
         panel.edit = Some(Edit {
             draft: Draft::Rename(path),
             field: NameField::new(&shown, selected),
             error: None,
             request: None,
             warning: outside.clone(),
+            location,
         });
         panel.sync_draft();
         self.focus = Some(Control::FolderName);
@@ -1140,7 +1242,9 @@ impl AppState {
                 }
                 let identity = dialog.ready()?;
                 let confirmed = match &dialog.stage {
-                    delete::Stage::Unsaved(files) => Some(files.clone()),
+                    delete::Stage::Unsaved(files) => {
+                        Some(files.iter().map(|file| file.path.clone()).collect())
+                    }
                     _ => None,
                 };
                 dialog.stage = delete::Stage::Checking;
@@ -1292,6 +1396,53 @@ impl AppState {
                 return None;
             }
         };
+        // A link in the folder's path changed while the name was edited:
+        // show where the action would now happen, and act only on the next
+        // Enter.
+        let (folder, verb) = match &edit.draft {
+            Draft::New { folder, .. } => (root.join(folder), "Creating"),
+            Draft::Rename(path) => (
+                root.join(path)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default(),
+                "Renaming",
+            ),
+        };
+        let now = location(&folder);
+        if now != edit.location {
+            let entry = match &edit.draft {
+                Draft::New { .. } => folder.join("new"),
+                Draft::Rename(path) => root.join(path),
+            };
+            let real = outside_root(&entry, &root);
+            let shown = match (&edit.draft, &real) {
+                (Draft::New { .. }, Some(real)) => real.parent().map(Path::to_path_buf),
+                (_, real) => real.clone(),
+            };
+            edit.warning = shown
+                .as_deref()
+                .map(|real| outside_warning(verb, &root, real));
+            edit.location = now;
+            edit.error = Some(match &shown {
+                Some(real) => format!(
+                    "The folder changed: this now acts outside {} at {}. Press Enter to continue.",
+                    folder::base_name(&root),
+                    real.display()
+                ),
+                None => {
+                    "The folder changed while the name was edited. Press Enter to continue.".into()
+                }
+            });
+            let warning = edit.warning.clone();
+            panel.sync_draft();
+            self.dirty = true;
+            if let Some(warning) = warning {
+                self.notify(warning);
+            }
+            return None;
+        }
+        let location = edit.location.clone();
         let (kind, sent) = match &edit.draft {
             Draft::New { folder, kind } => (
                 EntryKind::Create {
@@ -1342,6 +1493,7 @@ impl AppState {
         Some(Intent::Editor(Action::FolderEntry(EntryRequest {
             id,
             kind,
+            location,
         })))
     }
 
@@ -1531,7 +1683,7 @@ impl AppState {
                     .map_or(0, |row| row.depth);
                 let row = panel.cursor.saturating_sub(panel.top) as u16;
                 (
-                    geometry.tree.x + 2 * depth as u16,
+                    geometry.tree.x + row_indent(depth, geometry.tree.width),
                     geometry.tree.y + row.min(geometry.tree.height) + 1,
                 )
             });
@@ -2153,7 +2305,7 @@ impl AppState {
                 self.dirty = true;
                 let row = panel.tree.rows().get(index)?.clone();
                 panel.select(index);
-                let indicator = geometry.tree.x + 2 * row.depth as u16;
+                let indicator = geometry.tree.x + row_indent(row.depth, geometry.tree.width);
                 if let RowKind::Entry {
                     path,
                     kind: Kind::Folder,
@@ -2167,14 +2319,21 @@ impl AppState {
                     return Some(None);
                 }
                 let now = Instant::now();
-                let double = panel.click.is_some_and(|(previous, y, at)| {
-                    previous == index && y == mouse.row && now.duration_since(at) <= CLICK_INTERVAL
-                });
+                let entry = row.path().map(Path::to_path_buf);
+                let double = panel
+                    .click
+                    .as_ref()
+                    .is_some_and(|(previous, shown, y, at)| {
+                        *previous == index
+                            && *shown == entry
+                            && *y == mouse.row
+                            && now.duration_since(*at) <= CLICK_INTERVAL
+                    });
                 if double {
                     panel.click = None;
                     return Some(self.folder_activate());
                 }
-                panel.click = Some((index, mouse.row, now));
+                panel.click = Some((index, entry, mouse.row, now));
                 Some(None)
             }
             _ => None,
@@ -2526,6 +2685,75 @@ mod tests {
         assert!(app.modal.is_none());
     }
 
+    /// F11. A second click completes a double-click only on the same entry:
+    /// when the tree changes between the clicks and another entry takes the
+    /// clicked row, the click selects it without opening it.
+    #[test]
+    fn a_changed_row_does_not_complete_a_double_click() {
+        let root = fixture();
+        fs::write(root.path().join("docs/child.txt"), "x").unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert_eq!(labels(&app)[0..2], ["docs", "src"]);
+        let y = row_y(&layout, 1);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert_eq!(selected(&app), "src");
+        // Expanding `docs` moves `child.txt` into the clicked row.
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("docs"), true);
+        frame(&mut app, 80, 24);
+        settle(&mut app);
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert_eq!(labels(&app)[1], "  child.txt");
+        assert_eq!(row_y(&layout, 1), y);
+        assert!(
+            press(&mut app, &layout, 4, y).is_none(),
+            "opened on one click"
+        );
+        assert_eq!(selected(&app), "child.txt");
+        // A real double-click on it still opens it.
+        let intent = press(&mut app, &layout, 4, y);
+        assert!(
+            matches!(&intent, Some(Intent::Editor(Action::Open(path))) if *path == root.path().join("docs/child.txt")),
+            "{intent:?}"
+        );
+    }
+
+    /// F17. A row deeper than the panel is wide keeps its indicator and a
+    /// clipped label: indentation stops short of the last cells.
+    #[test]
+    fn deep_rows_keep_an_indicator_and_a_label() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a/b/c/d/e/f");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("secret.txt"), "x").unwrap();
+        let mut app = folder_app(root.path(), None);
+        let mut folder = PathBuf::new();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            folder.push(name);
+            app.folder.as_mut().unwrap().set_expanded(&folder, true);
+            frame(&mut app, 80, 24);
+            settle(&mut app);
+        }
+        assert_eq!(labels(&app)[6], "            secret.txt");
+        frame(&mut app, 40, 8);
+        app.folder.as_mut().unwrap().select(6);
+        let (layout, buffer) = frame(&mut app, 40, 8);
+        let tree = layout.folder.unwrap().tree;
+        assert_eq!(tree.width, 12);
+        let shown = line(&buffer, row_y(&layout, 6), tree.width);
+        assert!(shown.trim_end().ends_with("- s…"), "{shown:?}");
+        let shown = line(&buffer, row_y(&layout, 5), tree.width);
+        assert!(shown.trim_end().ends_with("v f"), "{shown:?}");
+        // The indicator of the deepest folder is still where a click on it
+        // toggles the folder.
+        let indicator = shown.find('v').unwrap() as u16;
+        press(&mut app, &layout, tree.x + indicator, row_y(&layout, 5));
+        assert_eq!(labels(&app).len(), 6);
+    }
+
     /// P3. Select, toggle by indicator and by double-click, open by
     /// double-click, wheel and divider drag.
     #[test]
@@ -2703,6 +2931,18 @@ mod tests {
         assert!(app.folder_flush().is_none());
         app.folder_retry();
         assert!(app.folder_flush().is_some());
+        // F14: so does one that failed after it was dispatched; Quit saves
+        // it again. A failure for another session changes nothing here.
+        let session = app.folder.as_ref().unwrap().session;
+        app.event(crate::editor::Event::FolderPanelUnsaved(
+            Id::fresh().unwrap(),
+        ));
+        assert!(app.folder_flush().is_none());
+        app.event(crate::editor::Event::FolderPanelUnsaved(session));
+        assert!(matches!(
+            app.folder_flush(),
+            Some(Action::SaveFolderPanel(id, FolderPanel { collapsed: true, .. })) if id == session
+        ));
     }
 
     /// P4. Every panel key, focus moves, and the commands outside a folder
@@ -3565,6 +3805,14 @@ mod tests {
         assert_eq!(selected(&app), "code");
     }
 
+    /// An unsaved file as the editor reports it to a Delete.
+    fn main_rs() -> crate::editor::shared::UnsavedFile {
+        crate::editor::shared::UnsavedFile {
+            path: "/p/src/main.rs".into(),
+            label: "main.rs in src".into(),
+        }
+    }
+
     fn delete_dialog(app: &AppState) -> delete::Dialog {
         match &app.modal {
             Some(Modal::FolderDelete(dialog)) => (**dialog).clone(),
@@ -3699,7 +3947,7 @@ mod tests {
         // Unsaved edits: the second confirmation; Cancel backs out.
         app.event(crate::editor::Event::FolderDelete(
             request.id,
-            DeleteReply::Unsaved(vec!["main.rs in src".into()]),
+            DeleteReply::Unsaved(vec![main_rs()]),
         ));
         assert_eq!(app.focus, Some(Control::FolderDeleteCancel));
         assert_eq!(
@@ -3721,12 +3969,12 @@ mod tests {
         let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
         app.event(crate::editor::Event::FolderDelete(
             request.id,
-            DeleteReply::Unsaved(vec!["main.rs in src".into()]),
+            DeleteReply::Unsaved(vec![main_rs()]),
         ));
         app.focus = Some(Control::FolderDeleteAnyway);
         let (layout, _) = frame(&mut app, 120, 24);
         let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(request.confirmed, Some(vec!["main.rs in src".into()]));
+        assert_eq!(request.confirmed, Some(vec![main_rs().path]));
 
         // A refusal closes the dialog and says why.
         app.event(crate::editor::Event::FolderDelete(
@@ -3818,6 +4066,81 @@ mod tests {
             assert_eq!(app.status.text(), "", "{entry}");
             app.folder.as_mut().unwrap().edit = None;
         }
+    }
+
+    /// F01: a link in the entry's path that changes while the name field is
+    /// open does not let Rename or New act somewhere the warning did not
+    /// name. Enter shows the new location and acts only on the next Enter,
+    /// bound to that location.
+    #[test]
+    fn a_link_changed_during_naming_is_reviewed_before_acting() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        let inside = root.join("inside");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(inside.join("notes.txt"), "inside").unwrap();
+        fs::write(outside.join("notes.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink("inside", root.join("alias")).unwrap();
+        let real = fs::canonicalize(&outside).unwrap();
+        let mut app = folder_app(&root, None);
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("alias"), true);
+        settle(&mut app);
+        let retarget = || {
+            fs::remove_file(root.join("alias")).unwrap();
+            std::os::unix::fs::symlink("../outside", root.join("alias")).unwrap();
+        };
+
+        app.status = StatusMessage::new(Severity::Info, "");
+        select_entry(&mut app, "alias/notes.txt");
+        app.folder_begin_rename(None);
+        assert_eq!(app.status.text(), "", "inside the folder: no warning");
+        retarget();
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "renamed");
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        let warning = format!(
+            "Renaming outside project: {}",
+            real.join("notes.txt").display()
+        );
+        assert_eq!(app.status.text(), warning);
+        let (_, _, error) = draft(&app).unwrap();
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains(&real.join("notes.txt").display().to_string())),
+            "{error:?}"
+        );
+        assert!(inside.join("notes.txt").exists() && outside.join("notes.txt").exists());
+        // The second Enter acts there, bound to that location.
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = &intent else {
+            panic!("{intent:?}");
+        };
+        assert_eq!(request.location.as_deref(), Some(real.as_path()));
+        answer(&mut app, intent).unwrap();
+        assert!(outside.join("renamed.txt").exists());
+
+        // New File the same way: the field opened for `alias` inside.
+        fs::remove_file(root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("inside", root.join("alias")).unwrap();
+        app.status = StatusMessage::new(Severity::Info, "");
+        select_entry(&mut app, "alias");
+        app.folder_begin_new(None, false);
+        assert_eq!(app.status.text(), "");
+        retarget();
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "extra.txt");
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert_eq!(
+            app.status.text(),
+            format!("Creating outside project: {}", real.display())
+        );
+        assert!(!outside.join("extra.txt").exists() && !inside.join("extra.txt").exists());
     }
 
     /// After a delete the rows go and the next sibling, else the previous
@@ -4277,13 +4600,107 @@ mod tests {
         let due = panel.checks_due(clock);
         assert_eq!(due.len(), POLL_LIMIT);
         // Most recently seen first: the root is seen on every tick.
-        assert_eq!(due[0].0, PathBuf::new());
+        assert_eq!(due[0].folder, PathBuf::new());
         // Nothing more is sent while a check is outstanding.
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.folder.as_ref().unwrap().checking {
             assert!(Instant::now() < deadline);
             app.folder_tick(clock);
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// F10. A visible link whose target returns becomes usable without a
+    /// change to the folder holding it: checks resolve visible links again.
+    #[test]
+    fn polling_notices_a_repaired_link() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink("../outside/target.txt", root.join("alias")).unwrap();
+        // The root's listing must look settled, or every check lists it
+        // again anyway.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::open(&root).unwrap().set_modified(old).unwrap();
+        let mut app = folder_app(&root, None);
+        let _ = frame(&mut app, 80, 24);
+        let mark = |app: &AppState| match &app.folder.as_ref().unwrap().tree.rows()[0].kind {
+            RowKind::Entry { mark, kind, .. } => (mark.clone(), *kind),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(mark(&app).0, Mark::Problem(_)), "{:?}", mark(&app));
+        let mut clock = Duration::ZERO;
+        idle_cycles(&mut app, &mut clock);
+        fs::write(outside.join("target.txt"), "x").unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            mark(app) == (Mark::Link, Kind::File)
+        });
+        // And breaks again when the target goes.
+        fs::remove_file(outside.join("target.txt")).unwrap();
+        poll_until(&mut app, &mut clock, |app| {
+            matches!(mark(app).0, Mark::Problem(_))
+        });
+    }
+
+    /// F27 / T07. Bounded polling makes progress across batches: with more
+    /// visible folders than one check takes, successive checks visit every
+    /// one (the root in each), so a change at either end of the order shows
+    /// without scrolling or re-expanding.
+    #[test]
+    fn bounded_polling_visits_every_visible_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<PathBuf> = (0..250)
+            .map(|n| PathBuf::from(format!("d{n:03}")))
+            .collect();
+        for name in &names {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let saved = FolderPanel {
+            expanded: names.clone(),
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let _ = frame(&mut app, 80, 600);
+        // The selection alone, as the scheduler sends it.
+        let mut clock = Duration::ZERO;
+        let mut visited = std::collections::HashSet::new();
+        let panel = app.folder.as_mut().unwrap();
+        panel.schedule(clock);
+        for _ in 0..2 {
+            clock += POLL_INTERVAL;
+            panel.schedule(clock);
+            let due = panel.checks_due(clock);
+            assert!(due.len() <= POLL_LIMIT);
+            assert!(due.iter().any(|check| check.folder.as_os_str().is_empty()));
+            visited.extend(due.into_iter().map(|check| check.folder));
+        }
+        assert_eq!(visited.len(), names.len() + 1, "two checks cover all");
+        // End to end: changes inside the first and last folders show up with
+        // the viewport still.
+        app.folder_tick(clock);
+        fs::write(root.path().join("d000/early-probe"), "x").unwrap();
+        fs::write(root.path().join("d249/last-probe"), "x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let shown = labels(&app);
+            if ["early-probe", "last-probe"]
+                .iter()
+                .all(|probe| shown.iter().any(|label| label.trim() == *probe))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a probe never appeared");
+            while app.folder.as_ref().unwrap().checking {
+                assert!(Instant::now() < deadline, "check never finished");
+                app.folder_tick(clock);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            clock += POLL_INTERVAL;
+            let _ = frame(&mut app, 80, 600);
+            app.folder_tick(clock);
+            settle(&mut app);
         }
     }
 
@@ -4379,6 +4796,24 @@ mod tests {
             )),
             "{details}"
         );
+        // F18: the same for the link tab while another tab is active, as
+        // Details from the Tabs pane shows it.
+        let mut link = TabSummary::sample(TabId(2), "link_file");
+        link.path_hint = Some(root.join("link_file").to_string_lossy().into());
+        link.path = Some(root.join("link_file"));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "real.txt"), link].into();
+        app.screen.tab = Some(TabId(1));
+        app.screen.path = Some(root.join("real.txt"));
+        app.open_tab_details(Some(TabId(2)), true);
+        let details = app.tab_details();
+        assert!(
+            details.starts_with(&format!(
+                "{}\nResolved path: {}",
+                root.join("link_file").display(),
+                real.display()
+            )),
+            "{details}"
+        );
     }
 
     /// Review: a poll that lists the parent after the editor renamed an
@@ -4455,7 +4890,11 @@ mod tests {
             .tree
             .apply("docs".into(), Err("Permission denied".into()));
         let due = panel.checks_due(Duration::ZERO);
-        assert!(due.contains(&(PathBuf::from("docs"), None)), "{due:?}");
+        assert!(
+            due.iter()
+                .any(|check| check.folder == Path::new("docs") && check.stamp.is_none()),
+            "{due:?}"
+        );
         fs::write(root.path().join("docs/back.md"), "").unwrap();
         let mut clock = Duration::ZERO;
         poll_until(&mut app, &mut clock, |app| has(app, "  back.md"));

@@ -469,6 +469,27 @@ impl Tree {
         }
     }
 
+    /// The symlink entries of a listed `folder` whose names `keep` accepts,
+    /// with how each resolved, for a [`Check`].
+    pub(crate) fn links(
+        &self,
+        folder: &Path,
+        keep: impl Fn(&OsStr) -> bool,
+    ) -> Vec<(OsString, Kind, Link)> {
+        match self.listings.get(folder) {
+            Some(Listing::Loaded(contents)) => contents
+                .entries
+                .iter()
+                .filter(|entry| keep(&entry.name))
+                .filter_map(|entry| {
+                    let link = entry.link.clone()?;
+                    Some((entry.name.clone(), entry.kind, link))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Folders Refresh lists again: the root and every expanded folder that
     /// has been listed or failed, parents first.
     pub(crate) fn refreshable(&self) -> Vec<PathBuf> {
@@ -857,55 +878,109 @@ fn link_reason(error: &io::Error) -> String {
     }
 }
 
-/// Follow the symlink at `path` link by link, at most [`HOP_LIMIT`] links,
-/// and classify what it leads to.
+/// Follow the symlink at `path` and classify what it leads to.
+///
+/// The target is walked one component at a time, as the kernel would,
+/// counting every symlink met: the link itself, each link in a chain, and
+/// links in the target's folder components (`a → p1/file` where `p1` is a
+/// link). More than [`HOP_LIMIT`] in all is [`Link::TooMany`]. The folder
+/// holding `path` is taken as resolved (its own links were followed by
+/// whoever listed it) and does not count. `..` steps out of the physical
+/// folder reached so far, which is what the kernel does after a link.
 pub(crate) fn resolve(path: &Path) -> (Kind, Link) {
     let first = match fs::read_link(path) {
         Ok(target) => target,
         Err(error) => return (Kind::Special, Link::Unreadable(link_reason(&error))),
     };
-    let mut current = path.to_path_buf();
-    let mut target = first.clone();
-    for _ in 0..HOP_LIMIT {
-        // A relative link is relative to the folder holding it.
-        let next = current.parent().unwrap_or(Path::new("/")).join(&target);
+    let broken = || {
+        (
+            Kind::Special,
+            Link::Broken(first.to_string_lossy().into_owned()),
+        )
+    };
+    let mut base = match fs::canonicalize(path.parent().unwrap_or(Path::new("/"))) {
+        Ok(base) => base,
+        Err(error) => return (Kind::Special, Link::Unreadable(link_reason(&error))),
+    };
+    let mut hops = 1;
+    // Components still to walk, last first.
+    let mut pending: Vec<OsString> = Vec::new();
+    push_components(&first, &mut pending);
+    let mut last = None;
+    while let Some(component) = pending.pop() {
+        if component == "/" {
+            base = PathBuf::from("/");
+            last = None;
+            continue;
+        }
+        if component == ".." {
+            base.pop();
+            last = None;
+            continue;
+        }
+        let next = base.join(&component);
         match fs::symlink_metadata(&next) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (
-                    Kind::Special,
-                    Link::Broken(first.to_string_lossy().into_owned()),
-                );
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return broken(),
             Err(error) => return (Kind::Special, Link::Unreadable(link_reason(&error))),
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                target = match fs::read_link(&next) {
-                    Ok(target) => target,
+                hops += 1;
+                if hops > HOP_LIMIT {
+                    return (Kind::Special, Link::TooMany);
+                }
+                match fs::read_link(&next) {
+                    Ok(target) => push_components(&target, &mut pending),
                     Err(error) => {
                         return (Kind::Special, Link::Unreadable(link_reason(&error)));
                     }
-                };
-                current = next;
+                }
             }
-            Ok(_) => {
-                // The final target: classify it through the kernel so path
-                // components that are links resolve as opening would.
-                return match fs::metadata(&next) {
-                    Ok(metadata) if metadata.is_dir() => (
-                        Kind::Folder,
-                        Link::Resolved(Some((metadata.dev(), metadata.ino()))),
-                    ),
-                    Ok(metadata) if metadata.is_file() => (Kind::File, Link::Resolved(None)),
-                    Ok(_) => (Kind::Special, Link::Resolved(None)),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                        Kind::Special,
-                        Link::Broken(first.to_string_lossy().into_owned()),
-                    ),
-                    Err(error) => (Kind::Special, Link::Unreadable(link_reason(&error))),
-                };
+            Ok(metadata) => {
+                if !pending.is_empty() && !metadata.is_dir() {
+                    // `file/more`: the kernel reports "Not a directory".
+                    let error = io::Error::from(io::ErrorKind::NotADirectory);
+                    return (Kind::Special, Link::Unreadable(link_reason(&error)));
+                }
+                base = next;
+                last = Some(metadata);
             }
         }
     }
-    (Kind::Special, Link::TooMany)
+    // The walk ended on a folder named by `/`, `..` or a link to one: read
+    // it, since no component's metadata describes it.
+    let metadata = match last {
+        Some(metadata) => metadata,
+        None => match fs::symlink_metadata(&base) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return broken(),
+            Err(error) => return (Kind::Special, Link::Unreadable(link_reason(&error))),
+        },
+    };
+    if metadata.is_dir() {
+        (
+            Kind::Folder,
+            Link::Resolved(Some((metadata.dev(), metadata.ino()))),
+        )
+    } else if metadata.is_file() {
+        (Kind::File, Link::Resolved(None))
+    } else {
+        (Kind::Special, Link::Resolved(None))
+    }
+}
+
+/// Push the components of a link `target` onto `pending` so they pop in
+/// order: an absolute target starts with `/`; `.` is dropped.
+fn push_components(target: &Path, pending: &mut Vec<OsString>) {
+    use std::path::Component;
+    let parts: Vec<OsString> = target
+        .components()
+        .filter_map(|component| match component {
+            Component::RootDir | Component::Prefix(_) => Some("/".into()),
+            Component::CurDir => None,
+            Component::ParentDir => Some("..".into()),
+            Component::Normal(name) => Some(name.to_os_string()),
+        })
+        .collect();
+    pending.extend(parts.into_iter().rev());
 }
 
 /// List the direct children of `folder`, sorted for display: folders, then
@@ -970,9 +1045,22 @@ pub(crate) enum Request {
     List(PathBuf),
     /// Read each folder's stamp and list those that changed since the
     /// given stamp, or that can no longer be read; a folder without a stamp
-    /// (its last listing failed) is listed again. Ends with
-    /// [`Reply::Checked`].
-    Check(Vec<(PathBuf, Option<Stamp>)>),
+    /// (its last listing failed) is listed again, and so is one where a
+    /// listed link now resolves differently. Ends with [`Reply::Checked`].
+    Check(Vec<Check>),
+}
+
+/// One folder of a [`Request::Check`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Check {
+    /// The folder, root-relative.
+    pub(crate) folder: PathBuf,
+    /// Its stamp when last listed; `None` when that listing failed.
+    pub(crate) stamp: Option<Stamp>,
+    /// Links in it (name, kind, how they resolved when listed) to resolve
+    /// again. A link's target can change without touching the folder that
+    /// holds the link, so its stamp alone misses a repaired or broken link.
+    pub(crate) links: Vec<(OsString, Kind, Link)>,
 }
 
 /// What the [`Lister`]'s worker sends back.
@@ -1030,7 +1118,7 @@ impl Lister {
 
     /// Ask for the given listed folders to be checked for outside changes.
     /// Returns whether the worker accepted it.
-    pub(crate) fn check(&self, folders: Vec<(PathBuf, Option<Stamp>)>) -> bool {
+    pub(crate) fn check(&self, folders: Vec<Check>) -> bool {
         self.requests.send(Request::Check(folders)).is_ok()
     }
 
@@ -1049,12 +1137,20 @@ fn work(root: &Path, request: Request, outbox: &Sender<Reply>) -> Result<(), ()>
             outbox.send(Reply::Listed(folder, listed)).map_err(|_| ())
         }
         Request::Check(folders) => {
-            for (folder, stamp) in folders {
+            for Check {
+                folder,
+                stamp,
+                links,
+            } in folders
+            {
                 let path = root.join(&folder);
                 let stale = match stamp {
                     Some(stamp) => Stamp::read(&path).ok().is_none_or(|now| stamp.stale(&now)),
                     None => true,
-                };
+                } || links.iter().any(|(name, kind, link)| {
+                    let (now_kind, now_link) = resolve(&path.join(name));
+                    (now_kind, &now_link) != (*kind, link)
+                });
                 if stale {
                     let listed = list_contents(&path);
                     outbox.send(Reply::Listed(folder, listed)).map_err(|_| ())?;
@@ -1352,6 +1448,25 @@ mod tests {
             four.link.as_ref().unwrap().problem().as_deref(),
             Some("Too many links")
         );
+        // F09: links met in the target's folder components count too.
+        // `via3` → p2/far.txt passes p2 → p3 → real (three links);
+        // `via4` → p1/far.txt passes p1 → p2 → p3 → real (four).
+        fs::create_dir(outside.join("real")).unwrap();
+        fs::write(outside.join("real/far.txt"), "x").unwrap();
+        symlink("p2", outside.join("p1")).unwrap();
+        symlink("p3", outside.join("p2")).unwrap();
+        symlink("real", outside.join("p3")).unwrap();
+        symlink("../outside/p2/far.txt", root.join("via3")).unwrap();
+        symlink("../outside/p1/far.txt", root.join("via4")).unwrap();
+        symlink("../outside/p1", root.join("via4_dir")).unwrap();
+        symlink("../outside/p3/../real/far.txt", root.join("via_dotdot")).unwrap();
+        let entries = list(&root).unwrap();
+        assert_eq!(entry(&entries, "via3").kind, Kind::File);
+        assert_eq!(entry(&entries, "via4").link, Some(Link::TooMany));
+        assert_eq!(entry(&entries, "via4_dir").link, Some(Link::TooMany));
+        // `..` after a link component leaves the link's target, as the
+        // kernel does: p3 → real, then `..` is `outside`.
+        assert_eq!(entry(&entries, "via_dotdot").kind, Kind::File);
         // A plain entry is not a link; links keep their place in the order.
         assert_eq!(entry(&entries, "real.txt").link, None);
         assert_eq!(
@@ -1540,7 +1655,11 @@ mod tests {
         let settled = |folder: &str| {
             let mut stamp = Stamp::read(&fixture.path().join(folder)).unwrap();
             stamp.unsettled = false;
-            (PathBuf::from(folder), Some(stamp))
+            Check {
+                folder: PathBuf::from(folder),
+                stamp: Some(stamp),
+                links: Vec::new(),
+            }
         };
         let check = vec![settled("same"), settled("changed"), settled("gone")];
         fs::write(fixture.path().join("changed/new"), "").unwrap();

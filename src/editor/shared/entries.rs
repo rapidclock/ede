@@ -25,7 +25,16 @@ use std::{
 pub(crate) struct EntryRequest {
     pub(crate) id: u64,
     pub(crate) kind: EntryKind,
+    /// Where the folder that receives the new entry, or holds the renamed
+    /// one, resolved (links followed) when the user reviewed the action.
+    /// If a link in its path has changed since, the request is refused
+    /// rather than acting somewhere the user was not shown.
+    pub(crate) location: Option<PathBuf>,
 }
+
+/// The answer to a request whose folder now resolves somewhere else.
+pub(crate) const MOVED: &str =
+    "The folder changed while the name was edited; press Enter to review it.";
 
 /// What the panel asked for. Names are single, already validated components.
 #[derive(Clone, Debug)]
@@ -143,6 +152,19 @@ impl Coordinator {
     /// Do a panel request and answer it with its result: the new entry's
     /// absolute path, or a message to show under the name field.
     pub(in crate::editor) fn folder_entry(&mut self, request: EntryRequest) {
+        let folder = match &request.kind {
+            EntryKind::Create { folder, .. } => Some(folder.as_path()),
+            EntryKind::Rename { from, .. } => from.parent(),
+        };
+        if let Some(expected) = &request.location
+            && folder
+                .and_then(|folder| fs::canonicalize(folder).ok())
+                .as_ref()
+                != Some(expected)
+        {
+            self.event(Event::FolderEntry(request.id, Err(MOVED.into())));
+            return;
+        }
         let result = match request.kind {
             EntryKind::Create {
                 folder,
@@ -164,16 +186,26 @@ impl Coordinator {
             return Err("Invalid name.".into());
         }
         let path = folder.join(name);
+        // New File promises a tab: refuse before creating the file when the
+        // session has none free, so the name is not taken for nothing.
+        if !directory && self.tab_slots_used() >= crate::TAB_LIMIT {
+            return Err(format!(
+                "Close a tab first: {} tabs are open.",
+                crate::TAB_LIMIT
+            ));
+        }
+        // The new file's (device, inode), so a cleanup removes only it.
         let created = if directory {
-            fs::create_dir(&path)
+            fs::create_dir(&path).map(|()| None)
         } else {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-                .map(drop)
+                .and_then(|file| file.metadata())
+                .map(|meta| Some((meta.dev(), meta.ino())))
         };
-        created.map_err(|error| reason(&error, name))?;
+        let created = created.map_err(|error| reason(&error, name))?;
         if !directory {
             // The file exists now; a failure to open it is reported like any
             // other open failure, in its tab.
@@ -185,7 +217,20 @@ impl Coordinator {
                         self.active_open_admission = Some((tab, self.active_sequence));
                     }
                 }
-                Err(error) => self.event(Event::OpenFailed(error.to_string())),
+                Err(error) => {
+                    // No tab could be admitted (for example, out of memory
+                    // for its history): take back the empty file this call
+                    // just made, unless something has written to it or
+                    // replaced it since.
+                    if fs::symlink_metadata(&path).is_ok_and(|meta| {
+                        meta.is_file()
+                            && meta.len() == 0
+                            && created == Some((meta.dev(), meta.ino()))
+                    }) {
+                        let _ = fs::remove_file(&path);
+                    }
+                    return Err(format!("Cannot open {}: {error}", shown(name)));
+                }
             }
         }
         Ok(path)
@@ -216,10 +261,10 @@ impl Coordinator {
         // This window's tabs, under whichever spelling of `from` each uses:
         // nothing affected may be saving or opening.
         let renamed = Renamed::new(from);
-        let affected: Vec<(TabId, PathBuf)> = self
+        let affected: Vec<(TabId, (PathBuf, PathBuf))> = self
             .tabs
             .iter()
-            .filter_map(|tab| Some((tab.id, renamed.prefix(&self.tab_path(tab.id)?)?)))
+            .filter_map(|tab| Some((tab.id, renamed.spelling(&self.tab_path(tab.id)?, &to)?)))
             .collect();
         for &(id, _) in &affected {
             let label = self
@@ -239,6 +284,15 @@ impl Coordinator {
             if state.is_none_or(|state| state.screen.loading) {
                 return Err(format!("Wait for {label} to finish opening."));
             }
+        }
+        // A Save As or save in this window writing into the entry, under
+        // any spelling: a scratch saving into the folder has no path yet.
+        if self
+            .save_destinations()
+            .iter()
+            .any(|path| renamed.reaches(path))
+        {
+            return Err(format!("Wait for {} to finish saving.", shown(old_name)));
         }
         let busy = |error: io::Error| match error.kind() {
             io::ErrorKind::WouldBlock => format!("Wait for {} to finish saving.", shown(old_name)),
@@ -264,18 +318,18 @@ impl Coordinator {
             .transpose()
             .map_err(|error| error.to_string())?;
         // Other windows: no affected save in progress, no duplicate tabs.
-        let mut prefixes = if let Some(shared) = &self.shared {
+        let mut spellings = if let Some(shared) = &self.shared {
             let (check, check_to) = (renamed.clone(), to.clone());
             shared
                 .profile
                 .call(move |registry| registry.check_retarget(&check, &check_to))
                 .map_err(busy)?
         } else {
-            vec![renamed.from().to_path_buf()]
+            vec![(renamed.from().to_path_buf(), to.clone())]
         };
-        for (_, prefix) in &affected {
-            if !prefixes.contains(prefix) {
-                prefixes.push(prefix.clone());
+        for (_, spelling) in &affected {
+            if !spellings.contains(spelling) {
+                spellings.push(spelling.clone());
             }
         }
         rename_entry(from, &to).map_err(|error| reason(&error, name))?;
@@ -284,10 +338,7 @@ impl Coordinator {
             hook();
         }
         if let Some(shared) = &mut self.shared {
-            let change = Change::RetargetPaths {
-                from: prefixes,
-                to: to.clone(),
-            };
+            let change = Change::RetargetPaths { spellings };
             if let Err(error) = shared
                 .profile
                 .call(move |registry| transact(registry, change))
@@ -304,8 +355,8 @@ impl Coordinator {
             shared.refresh_after_publication();
         }
         drop(guard);
-        for (id, prefix) in affected {
-            self.retarget_tab(id, &prefix, &to);
+        for (id, (from, to)) in affected {
+            self.retarget_tab(id, &from, &to);
         }
         self.search.invalidate_documents();
         Ok(to)
@@ -691,6 +742,45 @@ pub(in crate::editor::shared) mod tests {
         assert!(folder.is_dir());
     }
 
+    /// F15: with no free tab, New File refuses before creating anything, so
+    /// the name stays free for a retry once a tab is closed.
+    #[test]
+    fn create_refuses_a_file_without_a_free_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let mut local = window(&options);
+        while local.tab_slots_used() < crate::TAB_LIMIT {
+            local.add_new().unwrap();
+        }
+        let file = root.path().join("extra.txt");
+        let tabs = local.tabs.len();
+        let refused = local.create_entry(root.path(), OsStr::new("extra.txt"), false);
+        assert_eq!(
+            refused,
+            Err(format!(
+                "Close a tab first: {} tabs are open.",
+                crate::TAB_LIMIT
+            ))
+        );
+        assert!(!file.exists(), "nothing was created");
+        assert_eq!(local.tabs.len(), tabs);
+        // A folder needs no tab.
+        assert!(
+            local
+                .create_entry(root.path(), OsStr::new("dir"), true)
+                .is_ok()
+        );
+        let last = local.tabs.last().unwrap().id;
+        local.action(Action::RemoveTab(last)).unwrap();
+        assert_eq!(
+            local.create_entry(root.path(), OsStr::new("extra.txt"), false),
+            Ok(file.clone())
+        );
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(file.as_path()) && !local.tab.screen.loading
+        });
+    }
+
     /// A tab with a save in progress blocks the rename.
     #[test]
     fn rename_waits_for_a_queued_save() {
@@ -864,6 +954,169 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(fs::read_to_string(&draft).unwrap(), "draft");
     }
 
+    /// F04: a tab opened through a file link elsewhere that leads into a
+    /// renamed folder would be left on a dangling link: it follows the file
+    /// to its new real path, in this window and a peer, keeping unsaved
+    /// edits and history, and Save writes the new path.
+    #[test]
+    fn rename_moves_tabs_opened_through_a_file_link_into_it() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("foo")).unwrap();
+        fs::write(project.join("foo/real.txt"), "base").unwrap();
+        symlink("foo/real.txt", project.join("alias.txt")).unwrap();
+        let alias = project.join("alias.txt");
+        let mut local = window(&options);
+        local.open_and_switch(&alias).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edit ".into())).unwrap();
+        let mut peer = window(&options);
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(alias.as_path()) && !peer.tab.screen.loading
+        });
+        assert_eq!(
+            local.rename_entry(&project.join("foo"), OsStr::new("bar")),
+            Ok(project.join("bar"))
+        );
+        let moved = project.join("bar/real.txt");
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert!(local.tab.screen.modified);
+        assert_eq!(contents(&mut local), "edit base");
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        local.action(Action::Command(Command::Undo)).unwrap();
+        assert_eq!(contents(&mut local), "base");
+        local.action(Action::Command(Command::Redo)).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "edit base");
+        assert!(!local.tab.screen.modified);
+    }
+
+    /// F01: a request bound to where its folder resolved is refused if a
+    /// link in the path changed after the user reviewed it; nothing on
+    /// either side of the link changes.
+    #[test]
+    fn entry_requests_are_bound_to_the_reviewed_location() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        let inside = project.join("inside");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(inside.join("notes.txt"), "inside").unwrap();
+        fs::write(outside.join("notes.txt"), "outside").unwrap();
+        symlink("inside", project.join("alias")).unwrap();
+        let reviewed = fs::canonicalize(&inside).unwrap();
+        fs::remove_file(project.join("alias")).unwrap();
+        symlink("../outside", project.join("alias")).unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        let mut local = window(&options);
+        local.events = sender;
+        for kind in [
+            EntryKind::Rename {
+                from: project.join("alias/notes.txt"),
+                name: "renamed.txt".into(),
+            },
+            EntryKind::Create {
+                folder: project.join("alias"),
+                name: "extra.txt".into(),
+                directory: false,
+            },
+        ] {
+            local.folder_entry(EntryRequest {
+                id: 7,
+                kind,
+                location: Some(reviewed.clone()),
+            });
+            let answer = events
+                .try_iter()
+                .find_map(|event| match event {
+                    Event::FolderEntry(7, result) => Some(result),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(answer, Err(MOVED.into()));
+        }
+        let names = |dir: &Path| {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&inside), ["notes.txt"]);
+        assert_eq!(names(&outside), ["notes.txt"]);
+    }
+
+    /// F25 / T05: a pending Save As into the folder blocks its rename when
+    /// it comes from a scratch in this window, which no tab path shows, and
+    /// when a peer's destination reaches the folder through a link that no
+    /// tab or session record uses. After the save, the rename goes ahead
+    /// and the saved tab follows.
+    #[test]
+    fn folder_rename_waits_for_save_as_destinations_under_any_spelling() {
+        // This window: a scratch saving into docs.
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let gate = SaveGate::pause_publication();
+        let mut local = gated_window(&options, &gate);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("draft".into())).unwrap();
+        let draft = docs.join("draft.txt");
+        local.action(Action::Save(Some(draft.clone()))).unwrap();
+        gate.wait_until_blocked();
+        let refused = local.rename_entry(&docs, OsStr::new("notes"));
+        assert_eq!(refused, Err("Wait for docs to finish saving.".into()));
+        assert!(docs.exists() && !root.path().join("notes").exists());
+        gate.release();
+        saved(&mut local);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft");
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        assert_eq!(local.tab.screen.path, Some(notes.join("draft.txt")));
+        local.action(Action::Insert(" more".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert_eq!(
+            fs::read_to_string(notes.join("draft.txt")).unwrap(),
+            "draft more"
+        );
+
+        // A peer: a scratch saving to alias/draft.txt, alias -> docs.
+        let root = tempfile::tempdir().unwrap();
+        let options = self::options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        symlink("docs", root.path().join("alias")).unwrap();
+        let gate = SaveGate::pause_publication();
+        let mut peer = gated_window(&options, &gate);
+        let mut local = window(&options);
+        peer.action(Action::New).unwrap();
+        peer.action(Action::Insert("draft".into())).unwrap();
+        let draft = root.path().join("alias/draft.txt");
+        peer.action(Action::Save(Some(draft.clone()))).unwrap();
+        gate.wait_until_blocked();
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Err("Wait for docs to finish saving.".into())
+        );
+        assert!(docs.exists() && !root.path().join("notes").exists());
+        assert!(root.path().join("alias").exists());
+        gate.release();
+        saved(&mut peer);
+        assert_eq!(fs::read_to_string(docs.join("draft.txt")).unwrap(), "draft");
+    }
+
     /// A4c across windows: a rename waits for a peer save that has
     /// published and still holds the file-save lock, then finds the save
     /// still advertised until the peer sees it complete, and is refused.
@@ -943,6 +1196,80 @@ pub(in crate::editor::shared) mod tests {
         assert!(!docs.exists());
     }
 
+    /// O03 / T02: a Save that must wait for the profile's file-save lock
+    /// (held by a peer's save or rename) does not stall the window: typing
+    /// and switching tabs are acknowledged meanwhile. The save writes the
+    /// text as it was at Ctrl+S once the lock is free; newer text stays
+    /// unsaved.
+    #[test]
+    fn a_save_waiting_for_the_lock_keeps_the_window_responsive() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let file = root.path().join("a.txt");
+        let other = root.path().join("b.txt");
+        fs::write(&file, "original").unwrap();
+        fs::write(&other, "other").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&other).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let second = local.tab.screen.tab.unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let first = local.tab.screen.tab.unwrap();
+        local.action(Action::Insert("pre-".into())).unwrap();
+        let lock = crate::recovery::open_file_save_lock(&options.root).unwrap();
+        let guard = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            local.action(Action::Save(None)).unwrap();
+            local.action(Action::Insert("post-".into())).unwrap();
+            local.switch_tab(second).unwrap();
+            local.switch_tab(first).unwrap();
+            sender.send(contents(&mut local)).unwrap();
+            local
+        });
+        let shown = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(
+            shown.as_deref(),
+            Ok("pre-post-original"),
+            "edits waited for the lock"
+        );
+        let mut local = worker.join().unwrap();
+        for _ in 0..20 {
+            local.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        drop(guard);
+        settle(&mut local, |local| {
+            local.saves.is_empty() && local.saving.is_none()
+        });
+        saved(&mut local);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "pre-original");
+        assert_eq!(contents(&mut local), "pre-post-original");
+        assert!(local.tab.screen.modified, "the newer edit is unsaved");
+
+        // Saving again while a save waits (as Quit's Save does) saves the
+        // latest text, not the revision the first Save captured.
+        let guard = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+        local.action(Action::Insert("again-".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        local.action(Action::Insert("more-".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        assert_eq!(local.saves.len(), 1, "one waiting save");
+        drop(guard);
+        settle(&mut local, |local| {
+            local.saves.is_empty() && local.saving.is_none()
+        });
+        saved(&mut local);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "pre-post-again-more-original"
+        );
+        assert!(!local.tab.screen.modified, "{}", local.tab.screen.message);
+    }
+
     /// A4c across windows (F11): a peer's in-place save of a file in the
     /// folder, paused before it takes the file-save lock, refuses the
     /// rename and nothing moves. After the save lands the rename goes
@@ -987,6 +1314,10 @@ pub(in crate::editor::shared) mod tests {
     /// failing on the half-moved folder. The rename then completes and the
     /// save is refused as renamed, with no Save As advice; after the
     /// peer's tab follows, Save writes the new path.
+    ///
+    /// T01: the save's first lock attempt is observed directly (the save
+    /// is left waiting, not blocked), while the catalog still names `docs`;
+    /// no timing is assumed.
     #[test]
     fn a_save_started_mid_rename_waits_and_is_refused_as_renamed() {
         let root = tempfile::tempdir().unwrap();
@@ -1006,17 +1337,34 @@ pub(in crate::editor::shared) mod tests {
         };
         moved_rx.recv().unwrap();
         assert!(!docs.exists(), "the entry has moved on disk");
-        let save = std::thread::spawn(move || {
-            peer.action(Action::Insert("peer ".into())).unwrap();
-            peer.action(Action::Save(None)).unwrap();
-            peer
-        });
-        // Give the save time to reach the lock.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        // The save tried the lock, found the rename holding it, and waits:
+        // nothing completed or failed on the missing folder.
+        assert!(peer.saving.is_none() && peer.saves.len() == 1);
+        assert_eq!(
+            peer.tab.screen.message,
+            "Waiting for another save to finish"
+        );
+        for _ in 0..10 {
+            peer.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            peer.saving.is_none() && peer.saves.len() == 1,
+            "still waiting"
+        );
+        assert_eq!(
+            peer.tab.screen.path.as_deref(),
+            Some(docs.join("a.txt").as_path()),
+            "the catalog still names docs"
+        );
         proceed_tx.send(()).unwrap();
         let notes = root.path().join("notes");
         assert_eq!(rename.join().unwrap(), Ok(notes.clone()));
-        let mut peer = save.join().unwrap();
+        settle(&mut peer, |peer| {
+            peer.saves.is_empty() && peer.saving.is_none()
+        });
         saved(&mut peer);
         assert_eq!(
             peer.tab.screen.message,
@@ -1032,6 +1380,234 @@ pub(in crate::editor::shared) mod tests {
         saved(&mut peer);
         assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
         assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
+    }
+
+    /// T04: an in-place save that fails or is cancelled before publication
+    /// stops advertising its path, so a peer's rename or delete of the
+    /// folder, deferred while it ran, goes ahead afterwards. When releasing
+    /// the advertisement itself fails, the status says so and the next Save
+    /// clears it.
+    #[test]
+    fn a_failed_or_cancelled_save_releases_its_folder() {
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(root.path());
+            let docs = root.path().join("docs");
+            fs::create_dir(&docs).unwrap();
+            let file = docs.join("a.txt");
+            fs::write(&file, "base").unwrap();
+            let gate = SaveGate::fail_publication();
+            let mut local = gated_window(&options, &gate);
+            local.open_and_switch(&file).unwrap();
+            settle(&mut local, |local| !local.tab.screen.loading);
+            local.action(Action::Insert("edit ".into())).unwrap();
+            let mut peer = window(&options);
+            settle(&mut peer, |peer| {
+                peer.tab.screen.path.as_deref() == Some(file.as_path()) && !peer.tab.screen.loading
+            });
+            local.action(Action::Save(None)).unwrap();
+            gate.wait_until_blocked();
+            assert_eq!(
+                peer.rename_entry(&docs, OsStr::new("notes")),
+                Err("Wait for docs to finish saving.".into())
+            );
+            let (sender, events) = std::sync::mpsc::sync_channel(16);
+            peer.events = sender;
+            peer.folder_delete(super::super::DeleteRequest {
+                id: 3,
+                path: docs.clone(),
+                root: root.path().to_path_buf(),
+                identity: super::super::identify(&docs).unwrap(),
+                confirmed: None,
+            });
+            assert!(
+                events.try_iter().any(|event| matches!(
+                    event,
+                    Event::FolderDelete(3, super::super::DeleteReply::Refused(ref reason))
+                        if reason == "Wait for a.txt to finish saving."
+                )),
+                "the delete waits"
+            );
+            if cancel {
+                local.saving.as_ref().unwrap().job.cancellation().cancel();
+            }
+            gate.release();
+            saved(&mut local);
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "base",
+                "cancel {cancel}"
+            );
+            assert!(local.tab.screen.modified);
+            assert!(
+                !local.tab.screen.message.contains("release pending"),
+                "{}",
+                local.tab.screen.message
+            );
+            assert_eq!(
+                peer.rename_entry(&docs, OsStr::new("notes")),
+                Ok(root.path().join("notes")),
+                "cancel {cancel}"
+            );
+            let moved = root.path().join("notes/a.txt");
+            settle(&mut local, |local| {
+                local.tab.screen.path.as_deref() == Some(moved.as_path())
+            });
+            // The tab follows with its edit (this window's gate fails every
+            // later save, so it is not saved again here).
+            assert!(local.tab.screen.modified);
+            assert_eq!(contents(&mut local), "edit base");
+        }
+
+        // Releasing the advertisement fails once: the status says so, and
+        // the retried Save clears it so the rename can go ahead.
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let gate = SaveGate::pause_publication();
+        let mut local = gated_window(&options, &gate);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edit ".into())).unwrap();
+        let mut peer = window(&options);
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(file.as_path()) && !peer.tab.screen.loading
+        });
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let instances: Vec<PathBuf> = fs::read_dir(options.root.join("instances"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            for directory in &instances {
+                fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        mode(0o500);
+        gate.release();
+        saved(&mut local);
+        mode(0o700);
+        assert!(
+            local
+                .tab
+                .screen
+                .message
+                .contains("Save reservation release pending"),
+            "{}",
+            local.tab.screen.message
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edit base");
+        assert_eq!(
+            peer.rename_entry(&docs, OsStr::new("notes")),
+            Err("Wait for docs to finish saving.".into()),
+            "the advertisement is still there"
+        );
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert!(
+            !local.tab.screen.message.contains("pending"),
+            "{}",
+            local.tab.screen.message
+        );
+        assert_eq!(
+            peer.rename_entry(&docs, OsStr::new("notes")),
+            Ok(root.path().join("notes"))
+        );
+    }
+
+    /// Fails the next catalog publication once armed.
+    #[derive(Debug, Default)]
+    struct FailCatalogOnce(std::sync::atomic::AtomicBool);
+
+    impl crate::document::FaultInjector for FailCatalogOnce {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Publish
+                && self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(io::Error::other("injected catalog failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// T03: when the catalog update after the disk rename fails, the rename
+    /// is undone on disk before a peer's waiting save can take the
+    /// file-save lock. Tabs and the catalog keep `docs`, the peer's save
+    /// writes its captured text there with newer edits kept, and a later
+    /// rename succeeds.
+    #[test]
+    fn a_failed_catalog_update_rolls_the_rename_back_before_a_waiting_save() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let mut peer = window(&options);
+        peer.open_and_switch(&file).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        let fault = std::sync::Arc::new(FailCatalogOnce::default());
+        let mut local = window(&Options {
+            faults: Some(fault.clone()),
+            ..options.clone()
+        });
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(file.as_path()) && !local.tab.screen.loading
+        });
+        let (moved_tx, moved_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let proceed_rx = std::sync::Mutex::new(proceed_rx);
+        let arm = fault.clone();
+        local.after_disk_rename = Some(Box::new(move || {
+            arm.0.store(true, std::sync::atomic::Ordering::Release);
+            moved_tx.send(()).unwrap();
+            proceed_rx.lock().unwrap().recv().unwrap();
+        }));
+        let rename = {
+            let docs = docs.clone();
+            std::thread::spawn(move || {
+                let result = local.rename_entry(&docs, OsStr::new("notes"));
+                (local, result)
+            })
+        };
+        moved_rx.recv().unwrap();
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        assert!(
+            peer.saving.is_none() && peer.saves.len() == 1,
+            "the save waits"
+        );
+        peer.action(Action::Insert("newer ".into())).unwrap();
+        proceed_tx.send(()).unwrap();
+        let (mut local, result) = rename.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("injected catalog failure"), "{error}");
+        assert!(docs.exists() && !root.path().join("notes").exists());
+        assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+        settle(&mut peer, |peer| {
+            peer.saves.is_empty() && peer.saving.is_none()
+        });
+        saved(&mut peer);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "peer base");
+        assert_eq!(peer.tab.screen.path.as_deref(), Some(file.as_path()));
+        assert!(peer.tab.screen.modified, "the newer edit is kept");
+        assert_eq!(contents(&mut peer), "peer newer base");
+        // A later rename goes ahead.
+        local.after_disk_rename = None;
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(root.path().join("notes"))
+        );
+        let moved = root.path().join("notes/a.txt");
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
     }
 
     /// Undoing back to the saved text while a peer's save is still writing

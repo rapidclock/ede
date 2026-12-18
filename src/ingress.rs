@@ -189,10 +189,21 @@ struct Paste {
     cancel: Cancellation,
     error: Option<String>,
 }
-/// Incremental VT parser. Escape sequences are bounded to 128 bytes.
+/// Introducers (after ESC) of terminal string replies: OSC, DCS, APC and
+/// PM. Their payload runs to BEL or ST (`ESC \\`) and is never input.
+const STRING_INTRODUCERS: &[u8] = b"]P_^";
+
+/// The longest terminal string reply kept; a longer one is dropped whole.
+const STRING_LIMIT: usize = 4 << 10;
+
+/// Incremental VT parser. Escape sequences are bounded to 128 bytes, and
+/// terminal string replies to [`STRING_LIMIT`].
 #[derive(Default)]
 struct Parser {
     pending: Vec<u8>,
+    /// A string reply longer than [`STRING_LIMIT`] is being skipped to its
+    /// terminator; the last byte seen was ESC when `Some(true)`.
+    skipping: Option<bool>,
     paste: Option<Paste>,
     /// Keep the last file owned by this I/O thread until every consumer releases it.
     /// This also limits completed terminal pastes independently of event-channel capacity.
@@ -215,14 +226,102 @@ impl Parser {
             self.outstanding = None;
         }
     }
-    /// Resolve a lone Escape; retain bounded partial protocol replies across slow transport gaps.
+    /// Resolve a lone Escape or an unfinished string reply (typed Alt keys);
+    /// retain bounded partial CSI replies across slow transport gaps.
     fn expire(&mut self) -> Vec<Input> {
         self.reclaim();
         if self.paste.is_none() && self.pending == b"\x1b" {
             self.pending.clear();
             return vec![Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
         }
+        // A terminal sends a string reply in one burst. One left unfinished
+        // when input goes quiet was typed: Alt+] (or Alt+P, Alt+_, Alt+^)
+        // and whatever followed it, which is replayed as keys.
+        self.skipping = None;
+        if self.paste.is_none() && self.in_string() {
+            let mut events = self.replay_string();
+            events.extend(self.expire());
+            return events;
+        }
         vec![]
+    }
+
+    /// Whether `pending` holds the start of a terminal string reply.
+    fn in_string(&self) -> bool {
+        self.pending.len() >= 2
+            && self.pending[0] == 0x1b
+            && STRING_INTRODUCERS.contains(&self.pending[1])
+    }
+
+    /// Replay an unfinished string as the keys that were typed: Alt plus
+    /// its introducer, then each byte after it. A trailing ESC stays
+    /// pending as the start of the next key.
+    fn replay_string(&mut self) -> Vec<Input> {
+        let mut typed = std::mem::take(&mut self.pending);
+        let escape = typed.len() > 2 && typed.last() == Some(&0x1b);
+        if escape {
+            typed.pop();
+        }
+        let mut events = vec![Input::Key(KeyEvent::new(
+            KeyCode::Char(char::from(typed[1])),
+            KeyModifiers::ALT,
+        ))];
+        for byte in &typed[2..] {
+            events.extend(self.push(*byte));
+        }
+        if escape {
+            events.extend(self.push(0x1b));
+        }
+        events
+    }
+
+    /// Consume a byte of a terminal string reply (OSC, DCS, APC, PM), if
+    /// one is in progress. Returns `None` when the byte is not part of one.
+    /// The reply ends at BEL or ST and produces nothing. Another control
+    /// byte, or ESC not followed by `\\`, shows it was typed: its keys are
+    /// replayed and the byte is decoded as usual.
+    fn string_byte(&mut self, byte: u8) -> Option<Vec<Input>> {
+        if let Some(escaped) = self.skipping {
+            match (escaped, byte) {
+                (_, 0x07) | (true, b'\\') => self.skipping = None,
+                (_, 0x1b) => self.skipping = Some(true),
+                (_, byte) if byte < 0x20 => {
+                    self.skipping = None;
+                    return None;
+                }
+                _ => self.skipping = Some(false),
+            }
+            return Some(vec![]);
+        }
+        if !self.in_string() {
+            return None;
+        }
+        let escaped = self.pending.last() == Some(&0x1b) && self.pending.len() > 2;
+        match byte {
+            0x07 => self.pending.clear(),
+            b'\\' if escaped => self.pending.clear(),
+            0x1b => self.pending.push(byte),
+            _ if escaped => {
+                // Not ST, so not a reply: replay what was typed, and this
+                // ESC starts the next key.
+                let mut events = self.replay_string();
+                events.extend(self.push(byte));
+                return Some(events);
+            }
+            byte if byte < 0x20 => {
+                // A control key cuts a typed "reply" short: replay its keys
+                // first, then decode the control key as usual.
+                let mut events = self.replay_string();
+                events.extend(self.push(byte));
+                return Some(events);
+            }
+            _ if self.pending.len() >= STRING_LIMIT => {
+                self.pending.clear();
+                self.skipping = Some(false);
+            }
+            _ => self.pending.push(byte),
+        }
+        Some(vec![])
     }
     /// Consume one byte; bracketed paste is staged before any String is constructed.
     fn push(&mut self, byte: u8) -> Vec<Input> {
@@ -252,6 +351,9 @@ impl Parser {
                 };
             }
             return vec![];
+        }
+        if let Some(events) = self.string_byte(byte) {
+            return events;
         }
         if self.pending == b"\x1b" && byte == 0x1b {
             // Two Escapes are two cancels, rather than an unbound Alt+Escape.
@@ -427,6 +529,10 @@ fn decode(bytes: &[u8]) -> Decoded {
         return key(code, KeyModifiers::NONE, press);
     }
     if bytes.len() == 1 {
+        return Decoded::More;
+    }
+    if bytes.len() == 2 && STRING_INTRODUCERS.contains(&bytes[1]) {
+        // A terminal string reply, or Alt+] alone (see `Parser::expire`).
         return Decoded::More;
     }
     if bytes[1] != b'[' && bytes[1] != b'O' {
@@ -733,6 +839,152 @@ mod tests {
             })]
         ));
     }
+    /// O01: terminal string replies (OSC colour reports ended by BEL or ST,
+    /// DCS, APC) are consumed whole: their text is not typed and a BEL
+    /// terminator is not Ctrl+G. A lone `ESC ]` that nothing follows is
+    /// still Alt+], and a control key interrupts an unterminated reply.
+    #[test]
+    fn terminal_string_replies_are_not_typed() {
+        let mut parser = Parser::default();
+        let typed = |parser: &mut Parser, bytes: &[u8]| -> Vec<Input> {
+            bytes.iter().flat_map(|byte| parser.push(*byte)).collect()
+        };
+        for reply in [
+            &b"\x1b]10;rgb:d2d2/d2d2/d2d2\x07"[..],
+            b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+            b"\x1bP>|xterm(390)\x1b\\",
+            b"\x1b_Gi=1;OK\x1b\\",
+        ] {
+            let events = typed(&mut parser, reply);
+            assert!(events.is_empty(), "{reply:?}: {events:?}");
+            assert!(parser.expire().is_empty());
+        }
+        // Typing continues normally afterwards.
+        assert!(matches!(
+            typed(&mut parser, b"x").as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('x'),
+                ..
+            })]
+        ));
+        // Alt+] on its own.
+        assert!(typed(&mut parser, b"\x1b]").is_empty());
+        assert!(matches!(
+            parser.expire().as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char(']'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            })]
+        ));
+        // Alt+] typed with text right behind it: once input goes quiet the
+        // unfinished "reply" is replayed as the keys it was.
+        assert!(typed(&mut parser, b"\x1b]ab").is_empty());
+        assert!(matches!(
+            parser.expire().as_slice(),
+            [
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char(']'),
+                    modifiers: KeyModifiers::ALT,
+                    ..
+                }),
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char('a'),
+                    ..
+                }),
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char('b'),
+                    ..
+                }),
+            ]
+        ));
+        // A control key cuts an unfinished string short: it was typed, so
+        // its keys are replayed before the control key (Escape, then
+        // "Please" and Enter arriving in one read keep every key).
+        let keys = |events: &[Input]| -> Vec<(KeyCode, KeyModifiers)> {
+            events
+                .iter()
+                .map(|event| match event {
+                    Input::Key(key) => (key.code, key.modifiers),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let none = KeyModifiers::NONE;
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1bPlease\r")),
+            [
+                (KeyCode::Char('P'), KeyModifiers::ALT),
+                (KeyCode::Char('l'), none),
+                (KeyCode::Char('e'), none),
+                (KeyCode::Char('a'), none),
+                (KeyCode::Char('s'), none),
+                (KeyCode::Char('e'), none),
+                (KeyCode::Enter, none),
+            ]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]x\x11")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('x'), none),
+                (KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ]
+        );
+        // Alt+] straight after Alt+] or before Alt+f keeps both keys.
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]\x1bf")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('f'), KeyModifiers::ALT),
+            ]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]a\x1b]")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('a'), none),
+            ]
+        );
+        assert_eq!(
+            keys(&parser.expire()),
+            [(KeyCode::Char(']'), KeyModifiers::ALT)]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"y")),
+            [(KeyCode::Char('y'), none)]
+        );
+        // An overlong reply is skipped whole.
+        let mut long = b"\x1b]52;c;".to_vec();
+        long.extend(std::iter::repeat_n(b'A', 3 * STRING_LIMIT));
+        long.extend_from_slice(b"\x1b\\z");
+        assert!(matches!(
+            typed(&mut parser, &long).as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('z'),
+                ..
+            })]
+        ));
+        // Skipping an overlong string stops once input goes quiet.
+        let mut unfinished = b"\x1b]52;c;".to_vec();
+        unfinished.extend(std::iter::repeat_n(b'A', 2 * STRING_LIMIT));
+        assert!(typed(&mut parser, &unfinished).is_empty());
+        parser.expire();
+        assert_eq!(
+            keys(&typed(&mut parser, b"w")),
+            [(KeyCode::Char('w'), none)]
+        );
+        // Other Alt keys are unchanged.
+        assert!(matches!(
+            typed(&mut parser, b"\x1bf").as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            })]
+        ));
+    }
+
     /// A multi-megabyte paste never builds a payload-sized buffer and preserves embedded controls.
     #[test]
     fn streaming_paste_arbitrary_splits_and_controls() {

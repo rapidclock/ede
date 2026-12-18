@@ -39,6 +39,7 @@ impl Coordinator {
         if self.session_scope() != Some(request.source.0) || self.search.busy() {
             return Err(Error::Busy);
         }
+        self.check_session_folder(request.destination.0)?;
         let mut captures = Vec::new();
         for &id in &request.tabs {
             let entry = self
@@ -250,6 +251,47 @@ mod tests {
         local.action(Action::RemoveTab(id)).unwrap();
         local.attach_session(Some(sessions[0].id)).unwrap();
         assert_eq!(contents(&mut local), "kept");
+    }
+
+    /// F13: a folder session whose folder is missing cannot receive tabs,
+    /// as it cannot be switched to; the tab stays in its session.
+    #[test]
+    fn move_tabs_refuses_a_folder_session_whose_folder_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true, None).unwrap();
+        let source = local.session_scope().unwrap();
+        local.open_folder(&project).unwrap();
+        let folder = local.session_scope().unwrap();
+        local.attach_session(Some(source)).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let id = local.tab.screen.tab.unwrap();
+        std::fs::rename(&project, root.path().join("moved")).unwrap();
+        let peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let membership = |id| sessions.iter().find(|s| s.id == id).unwrap().membership;
+        let request = MoveRequest {
+            source: (source, membership(source)),
+            destination: (folder, membership(folder)),
+            tabs: vec![id],
+            gate: Arc::default(),
+        };
+        let error = local.move_tabs(&request).unwrap_err().to_string();
+        assert!(error.contains("Folder not found"), "{error}");
+        assert_eq!(local.session_scope(), Some(source));
+        assert_eq!(local.tab.screen.tab, Some(id));
+        assert_eq!(contents(&mut local), "kept");
+        // Restored, the folder accepts the move.
+        std::fs::rename(root.path().join("moved"), &project).unwrap();
+        local.move_tabs(&request).unwrap();
     }
 
     /// A peer replaces one of 63 cached tabs before our move. Only live slots count.

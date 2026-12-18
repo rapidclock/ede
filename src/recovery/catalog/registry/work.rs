@@ -357,6 +357,26 @@ impl Registry {
         })
     }
 
+    /// Refuse a rename while another window has reserved a Save As or
+    /// in-place save path inside the renamed entry under any spelling: a
+    /// path through a link to it that no tab or session record uses.
+    pub(super) fn check_peer_destinations(&self, renamed: &super::Renamed) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            if claim
+                .destination
+                .as_ref()
+                .is_some_and(|path| renamed.reaches(path))
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window is saving a file being renamed",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     /// Refuse a new tab or a Save As at `destination` while a peer's Save
     /// As reserved it. A peer's save in place does not reserve its own path
     /// against opening the file elsewhere.

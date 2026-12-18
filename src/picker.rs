@@ -315,7 +315,7 @@ impl Drop for Picker {
 }
 
 /// Dispatch filesystem operations on the picker thread.
-fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
+pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
     match &request.operation {
         Operation::Browse {
             directory,
@@ -340,6 +340,10 @@ fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
             })
         }
         Operation::Folder(path) => {
+            // Check the folder the session will store: `.` and `..` resolved
+            // lexically, as `open_folder` does, so a `link/..` that means
+            // another folder on disk cannot pass here and fail later.
+            let path = &crate::recovery::catalog::folder::normalize_root(path, Path::new("/"));
             let not_folder = || {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 io::Error::other(format!("{} is not a folder", name.to_string_lossy()))
@@ -649,12 +653,14 @@ impl Dialog {
 
     /// The folder Open Folder targets: a typed path when the Path field holds
     /// the user's own text, else the highlighted folder, else the directory
-    /// being browsed. A typed path is checked by the worker, which reports a
-    /// path that is not a folder.
+    /// being browsed. A typed relative path is resolved from the field's
+    /// base, as its preview was, not from the folder the preview lists. A
+    /// typed path is checked by the worker, which reports a path that is not
+    /// a folder.
     pub fn folder_target(&self) -> PathBuf {
         if self.field_target && !self.field.native_only && !self.field.text.is_empty() {
             let text = &self.field.text;
-            if let Some(path) = path::resolve(&self.directory, text, text.len()) {
+            if let Some(path) = path::resolve(&self.base, text, text.len()) {
                 return path;
             }
         }
