@@ -80,25 +80,20 @@ impl Renamed {
     /// matching trailing names alone is not enough, since a link named like
     /// what it points to (`app/shared -> ../lib/shared`) would make its
     /// parent (`app`) look like an alias of `lib`.
+    ///
+    /// What follows the alias is not looked at: it may be a name that does
+    /// not exist yet, or a link inside the entry that points anywhere
+    /// (`alias/src/out.txt -> ../../elsewhere/real.txt`). The link is an
+    /// entry of the renamed folder and moves with it. Of several leading
+    /// parts that resolve to the entry, the longest is the spelling.
     pub(crate) fn prefix(&self, path: &Path) -> Option<PathBuf> {
         if path.starts_with(&self.from) {
             return Some(self.from.clone());
         }
         let resolved = self.resolved.as_ref()?;
-        let rest = resolve_existing(path)?
-            .strip_prefix(resolved)
-            .ok()?
-            .to_path_buf();
-        let components: Vec<_> = path.components().collect();
-        let kept = components.len().checked_sub(rest.components().count())?;
-        let (head, tail) = components.split_at(kept);
-        let head: PathBuf = head.iter().collect();
-        (tail
-            .iter()
-            .map(|part| part.as_os_str())
-            .eq(rest.components().map(|part| part.as_os_str()))
-            && fs::canonicalize(&head).is_ok_and(|real| real == *resolved))
-        .then_some(head)
+        path.ancestors()
+            .find(|head| fs::canonicalize(head).is_ok_and(|real| real == *resolved))
+            .map(Path::to_path_buf)
     }
 
     /// Whether `path` is the entry or lies inside it, under any spelling
@@ -220,9 +215,19 @@ impl Registry {
         if spellings.is_empty()
             || spellings
                 .iter()
-                .any(|(from, to)| !from.is_absolute() || !to.is_absolute() || from == to)
+                .any(|(from, to)| !from.is_absolute() || !to.is_absolute())
+            || spellings[0].0 == spellings[0].1
         {
             return Err(invalid("Invalid rename paths"));
+        }
+        // A tab's path that already is the new name (a link named like it,
+        // or the same entry under another letter case): the session has a
+        // tab at the new name.
+        if spellings.iter().any(|(from, to)| from == to) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "A tab for the new name is already open",
+            ));
         }
         let mut moved = Vec::new();
         // Paths of the rows that stay where they are, per session.
@@ -330,5 +335,71 @@ mod tests {
             renamed.prefix(&base.join("alias/shared/util.rs")),
             Some(base.join("alias"))
         );
+    }
+
+    /// C-8: a path whose last component is a link, reached through an
+    /// alias of the renamed folder (`alias -> project`, renaming
+    /// `project/src`), keeps that spelling like any other path in the
+    /// folder: the link moves with the folder, wherever it points. Paths
+    /// that only resolve into the folder, or do not reach it, are treated
+    /// as before.
+    #[test]
+    fn an_alias_path_ending_in_a_link_follows_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir_all(base.join("project/src")).unwrap();
+        fs::create_dir_all(base.join("elsewhere")).unwrap();
+        fs::write(base.join("elsewhere/real.txt"), "x").unwrap();
+        fs::write(base.join("project/src/in.txt"), "x").unwrap();
+        fs::write(base.join("project/top.txt"), "x").unwrap();
+        let link = std::os::unix::fs::symlink;
+        link("../../elsewhere/real.txt", base.join("project/src/out.txt")).unwrap();
+        link("in.txt", base.join("project/src/l.txt")).unwrap();
+        link("project", base.join("alias")).unwrap();
+        link("../project/src/in.txt", base.join("elsewhere/in.txt")).unwrap();
+        let renamed = Renamed::new(&base.join("project/src"));
+        let to = base.join("project/lib");
+        let entry = (base.join("alias/src"), to.clone());
+        for name in ["in.txt", "out.txt", "l.txt", "missing.txt"] {
+            // The direct spelling and the alias agree for every name.
+            assert_eq!(
+                renamed.spelling(&base.join("project/src").join(name), &to),
+                Some((base.join("project/src"), to.clone())),
+                "{name}"
+            );
+            assert_eq!(
+                renamed.spelling(&base.join("alias/src").join(name), &to),
+                Some(entry.clone()),
+                "{name}"
+            );
+            assert!(
+                renamed.reaches(&base.join("alias/src").join(name)),
+                "{name}"
+            );
+        }
+        // A `..` after the alias leaves the folder but still goes through
+        // its old name, which stops existing.
+        assert_eq!(
+            renamed.spelling(&base.join("alias/src/../top.txt"), &to),
+            Some(entry.clone())
+        );
+        // A link elsewhere that leads into the folder is replaced whole.
+        let inward = base.join("elsewhere/in.txt");
+        assert_eq!(renamed.prefix(&inward), None);
+        assert_eq!(
+            renamed.spelling(&inward, &to),
+            Some((inward.clone(), to.join("in.txt")))
+        );
+        // Unrelated paths, the link's own target and the alias's other
+        // entries do not move.
+        for other in [
+            "elsewhere/real.txt",
+            "alias/top.txt",
+            "project/top.txt",
+            "alias",
+        ] {
+            assert_eq!(renamed.spelling(&base.join(other), &to), None, "{other}");
+            assert!(!renamed.reaches(&base.join(other)), "{other}");
+        }
     }
 }
