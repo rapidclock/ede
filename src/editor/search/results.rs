@@ -286,6 +286,10 @@ impl Index {
 
 struct Pending {
     request: PageRequest,
+    /// The unopened files' rows the page was started with. They join a
+    /// generation as the folder scan delivers them, so the same request can
+    /// later name more rows than this page will hold.
+    file_rows: u64,
     cancel: Cancellation,
     handle: JoinHandle<Result<Page, Error>>,
 }
@@ -322,9 +326,19 @@ pub(super) struct Results {
     pub(super) files: Vec<Arc<FileMatches>>,
     request: Option<PageRequest>,
     pending: Option<Pending>,
+    /// Test hook: a page thread takes this lock before it prepares its
+    /// rows, so a test holding it keeps the page in flight.
+    #[cfg(test)]
+    pub(super) gate: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 impl Results {
+    /// Whether a page is queued or being prepared.
+    #[cfg(test)]
+    pub(super) fn preparing(&self) -> bool {
+        self.request.is_some() || self.pending.is_some()
+    }
+
     /// Rows listed for unopened folder files.
     pub(super) fn file_rows(&self) -> u64 {
         self.files.iter().map(|file| file.hits.len() as u64).sum()
@@ -430,10 +444,13 @@ impl Results {
         {
             return;
         }
+        // The page being prepared answers this request only if it was
+        // started with the file rows there are now.
+        let file_rows = self.file_rows();
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.request == request)
+            .is_some_and(|pending| pending.request == request && pending.file_rows == file_rows)
         {
             return;
         }
@@ -525,6 +542,7 @@ impl Results {
         {
             let ordered = self.ordered(owner);
             let files = self.files.clone();
+            let file_rows = self.file_rows();
             let current = status.current.clone();
             let mut snapshots = Vec::new();
             let end = request.start.saturating_add(PAGE_SIZE as u64);
@@ -553,9 +571,15 @@ impl Results {
             }
             let cancel = Cancellation::default();
             let token = cancel.clone();
+            #[cfg(test)]
+            let gate = self.gate.clone();
             let handle = thread::Builder::new()
                 .name("ede-search-page".into())
                 .spawn(move || {
+                    #[cfg(test)]
+                    if let Some(gate) = &gate {
+                        drop(gate.lock());
+                    }
                     let mut rows = Vec::new();
                     let mut selected = None;
                     let mut jump_ordinal = None;
@@ -626,6 +650,7 @@ impl Results {
                 })?;
             self.pending = Some(Pending {
                 request,
+                file_rows,
                 cancel,
                 handle,
             });

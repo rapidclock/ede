@@ -3599,6 +3599,67 @@ mod tests {
         assert!(worker.search.scanning(), "the walk is held");
     }
 
+    /// A page asked for again because unopened files' rows arrived is not
+    /// dropped as a duplicate of the page still being prepared without
+    /// them: the list would keep showing the tabs' rows only, while the
+    /// counter already includes the files.
+    #[test]
+    fn a_page_in_flight_does_not_swallow_the_request_for_new_file_rows() {
+        let dir = sample();
+        let root = dir.path();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.action(Action::Insert("one".into())).unwrap();
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        wait_for_scan_progress(&mut worker);
+        assert_eq!(worker.search.status.rows.count, 1, "only the tab's row");
+        let generation = worker.search.status.rows.generation;
+        let page = PageRequest {
+            generation,
+            start: 0,
+            jump: None,
+            navigation: None,
+        };
+        // The window asks for the first page. Its preparation starts and
+        // is held.
+        let gate = Arc::new(Mutex::new(()));
+        worker.search.results.gate = Some(gate.clone());
+        let held = gate.lock().unwrap();
+        worker.action(Action::SearchPage(page)).unwrap();
+        let deadline = crate::test_support::deadline();
+        while !worker.search.results.preparing() {
+            assert!(Instant::now() < deadline, "the page did not start");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        // The walk finishes: the files' rows join the same generation.
+        drop(step);
+        let deadline = crate::test_support::deadline();
+        while worker.search.status.rows.count != 4 {
+            assert!(Instant::now() < deadline, "file rows did not arrive");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        assert_eq!(worker.search.status.rows.generation, generation);
+        assert!(worker.search.status.rows.page.is_empty());
+        // The window sees the larger count and asks again.
+        worker.action(Action::SearchPage(page)).unwrap();
+        drop(held);
+        let deadline = crate::test_support::deadline();
+        while worker.search.results.preparing() || worker.search.status.rows.page.is_empty() {
+            assert!(Instant::now() < deadline, "no page arrived");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        assert_eq!(worker.search.status.rows.page.len(), 4);
+    }
+
     /// E-5: `busy` stays set while the folder scan runs, also while a
     /// highlight pass for the active tab starts and finishes (the user
     /// scrolls). Otherwise the window shows its idle layout and Escape

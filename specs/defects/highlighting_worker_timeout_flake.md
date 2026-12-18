@@ -65,8 +65,8 @@ rerun on the merge.
   `left: (5, …)`; capping at two attempts fails it with `left: (2, …)`.
 - Criterion 2, end to end: the 1 ms scratch request retried four times, then
   failed with the same `unexpected response [82, 82, 84]`.
-- Criteria 3–4: the diff touches only `tests/highlighting.rs`, this spec and
-  the version. The heap-limit test still calls `run_command` directly.
+- Criteria 3–4: the diff touches only `tests/highlighting.rs` and this spec.
+  The heap-limit test still calls `run_command` directly.
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`:
   clean. `cargo test --locked`: 679 passed, 0 failed.
 - Review: self-review against `REVIEW.md` (test-only change of one helper).
@@ -75,4 +75,4 @@ rerun on the merge.
 - CI against `main` (`59c0cd8`): green on Ubuntu and macOS after re-runs
   (a runner that never started; an unrelated
   `clipboard_backpressure_preserves_signal_exit_status` flake). CI on the
-  merge with `feat/folders`: pending.
+  merge with `feat/folders` (`94330a0`, run 50291258570, macOS): green.

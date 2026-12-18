@@ -234,6 +234,64 @@ echo "# then: ede $P"
     failure, and Tab Details offers Close Tab.
   - *Delete count wording.* A folder's confirmation says "N files and M
     subfolders"; the counts include everything inside it.
+- **Final review** (2026-12-18; findings and checks under
+  [Final review and 0.3.0](#final-review-and-030--2026-12-18)). These
+  supersede the earlier stages where they differ.
+  - *The root under any spelling.* Rename and Delete are refused for the
+    opened folder however the row reaches it, and for a folder that
+    contains it: a link to its parent shows the root again as
+    `to_parent/root`. Rename is also refused for an entry reached through a
+    path that leads back into itself. A link's own row can still be renamed
+    and deleted. (Stages 03 and 04 refused only the root's own row.)
+  - *An unconfirmed session update keeps the rename.* Stage 03 renames the
+    entry back when the catalog commit fails. When the new catalog is
+    already in place and only its confirmation failed, the rename is now
+    kept, tabs follow it, and the status line says `Renamed. The session
+    update is not yet confirmed: …`. Rolling back there left the catalog
+    naming paths that no longer existed.
+  - *Tabs follow a rename wherever they are.* A tab that never loaded
+    (`!`), a tab in a session this window has parked, and a tab whose open
+    finished around the rename all move to the new path. A Save refused as
+    renamed moves its tab, so the next Save works.
+  - *Open Folder is a session switch.* It closes Find, revokes the paste
+    target and holds the switching guard, as Sessions › Switch and New do.
+    A cancelled or failed Open Folder or New session takes its empty
+    session back.
+  - *Search skips every `.git` entry*, file or folder, at any depth: a
+    worktree or submodule pointer is Git metadata too. A folder is walked
+    once, at its first tree-order path, and the 100,000-file limit counts
+    only files that are searched or skipped for a reason.
+  - *Replace All counts what it can change.* A tab that failed to open, a
+    read-only tab and a closed tab no longer make the count incomplete; a
+    tab still loading does. If the search was invalidated after the count,
+    or a tab the count left out has since become editable, Replace All is
+    refused with `Results changed; press Replace All again`.
+  - *Folder key defaults yield.* A `folder` default steps aside for any
+    chord a configuration gives a `global` command, so every 0.2.8
+    configuration still loads. If that takes the panel's Cancel, focus or
+    Activate keys, the panel uses the `controls` keys for them. A chord the
+    file gives a `folder` command itself must still not conflict.
+  - *Listing replies.* One tick applies at most 64 listing replies and
+    rebuilds the rows once. Lister requests are numbered; a reply asked for
+    before a create or rename in its folder is dropped.
+  - *New on a loop link* is refused with the loop message, and a name field
+    whose row is gone closes with `NAME no longer exists.`
+  - *Accepted limitations.* (a) The Sessions pane checks each folder
+    session's root on the editor thread; a root on an unresponsive mount
+    stalls the window while the pane lists. (b) A tab opened through a link
+    loop (`sub/out/root/sub/a.txt`) is rebased once by a rename of `sub`
+    and then names a missing path; Save reports it and Save As works.
+    (c) A rename that lands while a peer's open is still reading raises
+    that open's failure alert before the reload at the new path succeeds.
+    (d) Finding aliases for a rename resolves each folder above every
+    catalog path under the catalog lock; cost grows with path depth.
+    (e) Delete's unsaved-edits list misses a dirty tab reached through an
+    alias whose last component is a link out of the deleted folder; that
+    file is not deleted. (f) A typed `~` path with `HOME` unset makes Open
+    Folder fall back to the highlighted folder. (g) A collapsed folder that
+    vanishes keeps its old listing until it is expanded and listed again.
+    (h) After a remote page refresh, Search Details can show that tab's old
+    count; Replace All is not affected.
 
 ## Validation record
 
@@ -808,3 +866,124 @@ Notes for the human (pre-existing wording, not changed):
 - After **Delete Anyway**, the tab's refresh error replaces `Deleted …` in
   the status line at once.
 
+
+### Final review and 0.3.0 — 2026-12-18
+
+At the human's request, an extra review of the whole PR
+(`origin/main...94330a0`, `0.3.0-stage7`) before the version is finalized.
+Six independent reviewers followed `REVIEW.md`, one per area: folder
+sessions and the catalog; the side panel and input; create, rename and
+delete; the tree, links and outside changes; session search; and tests,
+CI reliability, README and release readiness. Each reproduced its findings
+with failing tests in an isolated copy. None was Critical or High. Fixes
+were made test-first by separate implementers, one per area, and the
+reviewers of the panel, tree, rename/delete and search areas then
+re-reviewed the fixes for their area on the resulting revision.
+
+Each regression test failed before its fix for the reason given, unless
+marked *gap* (the behaviour already held and a deliberate break of the
+guard now fails the test) or *new* (added with the fix).
+
+**Folder sessions and the catalog**
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| Open Folder left a session behind when the attach step failed or was cancelled (also New session) | Low | A cancelled request creates nothing; a lost attach race is retried as at startup; a failed attach closes the still empty session | `a_cancelled_open_folder_leaves_no_session_behind` (left `["default", "project"]`); removing the take-back fails it |
+| Open Folder was not treated as a session switch: Find stayed open over the new session, no switching guard, no paste-target revoke, path not charged to the queue budget | Low | Handled as Switch and New session are | `open_folder_closes_find_like_other_session_switches` |
+| A panel save refused as the window left its session was dropped, and the new session's panel was marked unsaved in its place | Nit | The parting save waits and is offered again for its own session | `a_refused_parting_save_is_offered_again_for_its_session` (`the new panel was marked unsaved`) |
+| Doc comments had drifted from `Editor::submit`, `ui::button` and `Claim::destination` | Nit | Reattached | — |
+
+**Side panel and input**
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| A click that cancelled a name field acted on the row that moved under the pointer: the wrong row was selected, expanded or given the context menu | Medium | The pressed row is found again by its entry after the cancel | `a_click_that_cancels_a_name_acts_on_the_clicked_row`; disabling the remap fails it |
+| Cancelling New File or New Folder left the selection on another row | Medium | The selection returns to its entry when the draft row goes | `cancelling_a_new_name_restores_the_selection` |
+| The Delete confirmation could stay in "checking" for ever when another window closed the session | Medium | The context menu and the confirmation close with their panel; the request is built before the stage changes | `panel_dialogs_close_when_the_session_goes_away` |
+| An outside change snapped a wheel-scrolled tree back to the selection | Low | The top row's entry is kept across a listing change | `an_outside_change_keeps_a_wheel_scrolled_view` |
+| A divider drag whose release was lost stayed armed | Low | A drag ends on any press, on focus loss and under a dialog or Help | `a_lost_release_does_not_leave_the_divider_armed` |
+| The `folder` key context rejected 0.2.8 configurations that give a global command one of its default chords | Low | See Decisions, *Folder key defaults yield* | `folder_defaults_yield_to_a_global_override_on_any_chord`, `folder_recovery_keys_follow_controls_when_globals_take_them`, `explicit_folder_shortcuts_that_conflict_are_rejected`, `folder_command_defaults_yield_to_global_overrides` |
+| The wheel or a resize silently discarded a name being typed | Low | The field's row is kept in view | `scrolling_and_resizing_keep_a_name_being_typed` |
+| Enter right behind a paste committed the name without the pasted text | Low | Name edits and Enter queue behind a pending paste, as other fields do | `keys_and_enter_behind_a_paste_wait_for_the_pasted_name` |
+| A create or rename the busy queue refused left the panel blocked | Low | The refusal is answered to the panel | `a_refused_folder_entry_request_is_answered_to_the_panel` |
+| Widening at the cap shrank the saved width | Nit | Stored only when the displayed width changes | `widening_at_the_cap_keeps_the_saved_width` |
+| Shift+F10 anchored on an off-screen selection; the wheel scrolled under the collapsed strip; three panel commands sat under "Other" in Settings; stale doc comments | Nit | Fixed | `the_keyboard_menu_follows_a_selection_scrolled_out_of_view` (*new*) |
+
+**Create, rename and delete**
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| The opened folder could be renamed or deleted through a link to its parent (`to_parent/root`): Delete removed the whole folder, Rename left every tab and the session on a missing path | Medium | Refused in the editor by resolved path, also for a folder that contains the root; the panel dims Rename and Delete for such a row | `the_root_cannot_be_renamed_through_a_link`, `an_entry_is_not_renamed_through_a_path_that_leads_back_to_it`, `the_root_cannot_be_deleted_through_a_link`, `the_root_reached_through_a_link_cannot_be_renamed_or_deleted`; eight deliberate breaks of the guards each fail a test |
+| A tab that failed to open kept its old path after a rename in the renaming window | Medium | Its path is rebased | `rename_moves_a_tab_that_failed_to_open` |
+| A dirty tab in a session the window had parked did not follow a peer's rename; every Save failed with "save again" | Medium | Parked rows follow on poll, and a Save refused as renamed moves its tab | `a_parked_dirty_tab_follows_a_peer_rename`, `a_save_refused_as_renamed_retargets_its_tab_for_the_next_save`; the stale-path refusal still fails its test when removed, so Save never writes the old path |
+| A peer tab whose open finished around a rename kept the old path | Low | The loaded document follows its row | `an_open_finished_before_a_rename_does_not_restore_the_old_path`, `a_peer_tab_opening_during_a_rename_loads_the_new_path` |
+| Alias matching missed a path whose last component is a link | Low | The longest leading part that resolves to the entry is the alias | `an_alias_path_ending_in_a_link_follows_its_folder`; the three same-named-link tests are unchanged |
+| A case-only rename between two hard links reported success and renamed nothing | Low | Refused when the folder lists the new spelling as its own entry | `case_rename_between_two_hard_links_is_refused`, `case_only_rename_of_a_hard_linked_file_works` |
+| Rolling back after an unconfirmed catalog publication left catalog and disk disagreeing | Low | See Decisions, *An unconfirmed session update keeps the rename* | `an_unconfirmed_catalog_update_keeps_the_rename` |
+| A tab already at the new name was reported as `Invalid rename paths` | Nit | `A tab for NAME is already open.` | `rename_onto_a_link_with_a_tab_says_the_tab_is_open` |
+| Untested guards: the same-file condition of a case-only rename; a tab already at the new path; a tab still opening | Test gap | — | `case_differing_names_of_two_files_are_not_replaced`, `rename_onto_a_path_with_a_tab_is_refused`, `rename_waits_for_a_tab_that_is_still_opening` (*gap*; each fails when its guard is removed) |
+
+**Tree, links and outside changes**
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| A folder renamed while its listing was outstanding showed `loading…` for ever | Medium | The renamed folder is asked for again; a reply for a folder the tree holds nothing for is ignored | `a_rename_while_listing_asks_for_the_folder_again`, `a_rename_replaces_a_stale_listing_at_the_new_name`, `a_rename_while_a_listing_is_outstanding_still_lists_the_folder` |
+| One tick applied every queued listing and rebuilt all rows per reply: seconds on the input thread with many expanded folders (8.4 s for 1,500 folders in a debug build) | Medium | At most 64 replies a tick and one rebuild (39 ms for the same case) | `polling_is_bounded_and_off_the_input_thread`, rewritten without a clock: with the worker held nothing is applied; with 250 replies queued one tick applies 64 and rebuilds once |
+| New File or New Folder on a `→ loop` row opened a name field no row could show, then dropped it with focus in the document | Low | Refused with the loop message; a field whose row is gone closes with a message | `new_on_a_loop_link_is_refused_with_the_reason`, `a_menu_for_a_vanished_entry_opens_no_name_field` |
+| A parent listing read before a rename and applied after it collapsed the renamed folder | Low | Numbered requests; older replies for that folder are dropped | `a_listing_read_before_a_rename_does_not_collapse_the_folder` |
+| An awaited new entry that never got a row stayed awaited | Nit | Given up when its folder's later listing lacks it | `an_awaited_entry_missing_from_its_listing_is_given_up` |
+
+**Session search**
+
+| Finding | Severity | Fix | Check |
+| --- | --- | --- | --- |
+| One tab that failed to open, or a read-only stream still receiving data, made every Replace All count incomplete, so Replace All in Current session could not run | Medium | See Decisions, *Replace All counts what it can change* | `a_failed_tab_does_not_make_the_count_incomplete`, `a_growing_stream_does_not_make_the_count_incomplete`, `a_tab_still_loading_keeps_the_count_incomplete` (*gap*: treating a loading tab as harmless fails it), `an_updated_page_does_not_make_the_replace_all_count_incomplete` |
+| A `.git` file (worktree or submodule pointer) was searched and rewritten by Replace All | Low | Every entry named `.git` is skipped | `git_pointer_files_are_skipped`; skipping folders only fails it |
+| A tab-search error during the folder scan left Find busy for ever and lost the reason | Low | Busy is computed in one place and ends with the scan; the reason is kept | `a_stopped_tab_search_ends_with_the_scan_and_keeps_its_reason` |
+| Busy dropped during the scan whenever a highlight pass started, so Escape closed Find instead of stopping the walk | Low | Same single computation | `busy_stays_set_while_the_scan_runs_through_a_highlight_pass` |
+| Files reached again through folder links used up the file limit; linked folders were walked once per path | Low | A folder is walked once, by identity | `link_duplicates_do_not_use_up_the_file_limit`, `a_folder_is_walked_at_its_first_tree_order_path` |
+| A cancelled Replace All said its files had "changed since the search" | Low | `… was not changed: Replace All stopped` | `a_cancelled_replace_all_does_not_say_its_files_changed` |
+| A confirmed folder Replace All arriving after the search was invalidated ran on the open tabs only | Low | Refused | `a_replace_all_after_the_search_was_invalidated_is_refused`; restoring the old return fails it |
+| A tab the count had left out could be replaced, uncounted, once it became editable (found while fixing the first row) | Low | Refused | `a_tab_that_became_editable_after_the_count_is_not_replaced_uncounted`; disabling the guard fails it |
+| In a folder session with no tabs, choosing a result by keyboard moved focus to the document | Low | Focus stays in the results list | `the_first_tab_opened_from_the_results_list_leaves_focus_there` |
+| Measuring the column of a match on a very long line could not be cancelled | Low | Checked every 4,096 graphemes | `column_measurement_stops_when_cancelled` |
+| `Searching 1 files…`; missing doc comments; no test for Replace Next on an unopened file's row; no PTY test of Current session in a folder session | Nit, test gap | Fixed; tests added | `scan_progress_uses_the_singular_for_one_file`, `replace_next_on_an_unopened_files_row_replaces_in_its_tab`, PTY `folder_session_search_lists_and_replaces_in_unopened_files` |
+
+**Tests and CI reliability**
+
+Each was reproduced under CPU load (busy loops on every core, or the test
+binary pinned to one core beside three busy loops).
+
+| Finding | Fix |
+| --- | --- |
+| PTY `sessions_new_and_rename_clicks_open_their_forms_at_80x24` clicked while the window was still switching sessions (1 in 8 runs) | Waits for the session button and for `working` to clear; the redundant second switch and a dead Escape branch are gone |
+| `expect_status` was satisfied while settings were still starting, when keys other than Escape are dropped (two old search tests) | Not satisfied while the row shows the Use defaults button |
+| `click_label_until` waited 30 s for a label that had gone after a late first click, and could not click a button the stale release had left focused as `>Label<` (`mouse_tabs_overflow_and_stale_release`, 3 in 20 runs on one core) | Checks the text first, looks the label up without waiting, and clicks either form |
+| PTY `folder_root_loss_preserves_a_dirty_tab` expected the caret position in the status row while the tab's refresh error held it (1 in 20), and clicked **Retry** after polling could have removed it | Checks the caret by the terminal cursor; clicks Retry only if it is on screen |
+| `polling_is_bounded_and_off_the_input_thread` asserted a tick took under 250 ms (2 in 8) | Rewritten without a clock (above) |
+| The test helper `open_and_switch` could wait for a completion a foreground call already held (1 in 17 full runs) | Settles completions in its loop |
+| An unwaited cursor assertion in a search test (1 in 25 on one core) | Polls |
+| Two tests forced a write failure with directory permissions, which a privileged user ignores | Both inject the failure; they pass as root and unprivileged |
+| Two tree tests relied on directory timestamps finer than some file systems keep | The folder is aged first |
+| New unit tests used fixed 10 s and 20 s waits | `crate::test_support::deadline()` |
+
+The retry added for the highlighting worker test (`94330a0`) was reviewed
+and judged sound: only an exact timeout reply from a cleanly exiting worker
+is retried.
+
+**Re-review of the fixes.** The rename and delete fixes: correct; one
+hardening taken (a Save that moves its tab asks for a fresh catalog
+observation, so an observation already in flight cannot move it back for
+one poll). The tree fixes: no finding; 40 runs of the panel's unit tests
+under load without a failure, where the old clock assertion failed about
+once in 20.
+
+**README.** `folder` is listed as a workspace key context with its yielding
+rule; `.git` entries; the root's Rename and Delete; New on a loop link.
+
+**Not changed.** `decode_panel` accepts `..` in a saved expanded path, which
+ede never writes; such a path is never joined to the root and is dropped at
+the next listing. The lossy-name length check can refuse a non-UTF-8 name
+near 255 bytes that would fit. `.gitignore` still ignores `.cargo`
+anywhere. `macos_ui_findings.md` and `macos_ui_plan.md` stay beside this
+file as working notes linked from it.

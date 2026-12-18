@@ -2191,7 +2191,8 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "missing {text:?}: {}",
+                "missing {text:?} on screen:\n{}\nraw output: {}",
+                self.parser.screen().contents(),
                 String::from_utf8_lossy(&self.output)
             );
             thread::sleep(Duration::from_millis(5));
