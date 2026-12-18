@@ -364,15 +364,8 @@ impl Tree {
         self.apply_listing(folder, result.map(Contents::from))
     }
 
-    /// Install a listing for `folder`, as first listed or listed again.
-    ///
-    /// Expanded children that are no longer folders here are forgotten with
-    /// everything below them. A restored folder that no longer exists is
-    /// forgotten; one listed before that vanished keeps its rows and its
-    /// parent is queued to be listed again ([`Tree::take_relists`]); one
-    /// the user expanded for the first time shows the error. If the root cannot be listed,
-    /// every listing is dropped and the expanded folders are kept to be
-    /// restored when it lists again.
+    /// Install a listing for `folder`, as first listed or listed again, and
+    /// rebuild the rows: [`Tree::install`] followed by [`Tree::rebuild`].
     ///
     /// Returns whether the expanded set changed.
     pub(crate) fn apply_listing(
@@ -380,6 +373,27 @@ impl Tree {
         folder: PathBuf,
         result: Result<Contents, String>,
     ) -> bool {
+        let changed = self.install(folder, result);
+        self.rebuild();
+        changed
+    }
+
+    /// Record a listing for `folder` without rebuilding the rows. Several
+    /// listings that arrive together are installed one after another and
+    /// followed by a single [`Tree::rebuild`], so a batch costs one pass
+    /// over the rows instead of one per listing. Until then
+    /// [`Tree::rows`] still shows the tree as it was.
+    ///
+    /// Expanded children that are no longer folders here are forgotten with
+    /// everything below them. A restored folder that no longer exists is
+    /// forgotten; one listed before that vanished keeps its rows and its
+    /// parent is queued to be listed again ([`Tree::take_relists`]); one
+    /// the user expanded for the first time shows the error. If the root
+    /// cannot be listed, every listing is dropped and the expanded folders
+    /// are kept to be restored when it lists again.
+    ///
+    /// Returns whether the expanded set changed.
+    pub(crate) fn install(&mut self, folder: PathBuf, result: Result<Contents, String>) -> bool {
         // While the root fails, listings below it (asked for before it
         // failed) are stale and must not prune the saved expanded set.
         if !folder.as_os_str().is_empty() && self.root_error().is_some() {
@@ -416,7 +430,6 @@ impl Tree {
             // goes when its parent is listed.
             Err(message) if restored && message == NOT_FOUND => {
                 self.forget(&folder);
-                self.rebuild();
                 return self.expanded.len() != before;
             }
             // A folder shown before that vanished keeps its rows until its
@@ -435,7 +448,6 @@ impl Tree {
             Err(message) => Listing::Failed(message),
         };
         self.listings.insert(folder, listing);
-        self.rebuild();
         self.expanded.len() != before
     }
 
@@ -731,7 +743,10 @@ impl Tree {
         self.rebuild();
     }
 
-    fn rebuild(&mut self) {
+    /// Flatten the expanded folders into the visible rows again, after a
+    /// change to the listings, the expanded set or the name field. The
+    /// revision moves only if a row changed.
+    pub(crate) fn rebuild(&mut self) {
         let mut rows = Vec::new();
         self.flatten(Path::new(""), 0, &mut Vec::new(), &mut rows);
         if rows != self.rows {
@@ -1048,6 +1063,10 @@ pub(crate) enum Request {
     /// (its last listing failed) is listed again, and so is one where a
     /// listed link now resolves differently. Ends with [`Reply::Checked`].
     Check(Vec<Check>),
+    /// Wait at the barrier before taking the next request (see
+    /// [`Lister::pause`]).
+    #[cfg(test)]
+    Pause(std::sync::Arc<std::sync::Barrier>),
 }
 
 /// One folder of a [`Request::Check`].
@@ -1112,7 +1131,7 @@ impl Lister {
             .send(Request::List(folder))
             .map_err(|error| match error.0 {
                 Request::List(folder) => folder,
-                Request::Check(_) => unreachable!("sent a listing"),
+                _ => unreachable!("sent a listing"),
             })
     }
 
@@ -1125,6 +1144,20 @@ impl Lister {
     /// A finished request, if one is ready.
     pub(crate) fn poll(&self) -> Option<Reply> {
         self.results.try_recv().ok()
+    }
+
+    /// Make the worker stop when it reaches this point in its queue, until
+    /// the returned barrier is waited on. Tests use it to order listings
+    /// against the input thread without sleeping: holding the barrier keeps
+    /// every later request unanswered, and waiting on it at once returns
+    /// when everything asked before has been answered.
+    #[cfg(test)]
+    pub(crate) fn pause(&self) -> std::sync::Arc<std::sync::Barrier> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        self.requests
+            .send(Request::Pause(barrier.clone()))
+            .expect("a running worker");
+        barrier
     }
 }
 
@@ -1157,6 +1190,11 @@ fn work(root: &Path, request: Request, outbox: &Sender<Reply>) -> Result<(), ()>
                 }
             }
             outbox.send(Reply::Checked).map_err(|_| ())
+        }
+        #[cfg(test)]
+        Request::Pause(barrier) => {
+            barrier.wait();
+            Ok(())
         }
     }
 }

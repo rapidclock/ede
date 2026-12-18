@@ -101,6 +101,8 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const SEEN_WINDOW: Duration = Duration::from_secs(60);
 /// The most folders one check reads.
 pub(crate) const POLL_LIMIT: usize = 200;
+/// The most finished listings one tick applies (see [`Panel::poll`]).
+pub(crate) const REPLY_LIMIT: usize = 64;
 
 /// A folder a poll may check, with the keys that order the candidates
 /// (see `Panel::checks_due`).
@@ -377,16 +379,18 @@ impl Panel {
     /// nearest entry that survived; the selected row keeps its place on
     /// screen. An inline name field whose folder (or renamed entry)
     /// vanished is cancelled with a [`Panel::notice`].
+    ///
+    /// This runs on the input thread, so its work is bounded: at most
+    /// [`REPLY_LIMIT`] replies are taken, however many are waiting (the
+    /// rest follow on the next ticks, which come every few milliseconds),
+    /// and the rows are rebuilt once for all of them rather than once per
+    /// listing.
     pub(crate) fn poll(&mut self) -> bool {
-        // Nothing arrived: an idle tick does no work proportional to rows.
-        let Some(first) = self.lister.poll() else {
-            return false;
-        };
-        let revision = self.tree.revision();
-        let before = self.before();
         let mut listed = false;
-        let mut next = Some(first);
-        while let Some(reply) = next.take().or_else(|| self.lister.poll()) {
+        for _ in 0..REPLY_LIMIT {
+            let Some(reply) = self.lister.poll() else {
+                break;
+            };
             match reply {
                 Reply::Checked => self.checking = false,
                 Reply::Listed(folder, result) => {
@@ -395,16 +399,22 @@ impl Panel {
                     }
                     // A restored or shown folder that vanished leaves the
                     // saved state.
-                    if self.tree.apply_listing(folder, result) {
+                    if self.tree.install(folder, result) {
                         self.touch();
                     }
                     listed = true;
                 }
             }
         }
+        // Nothing listed: an idle tick does no work proportional to rows.
         if !listed {
             return false;
         }
+        // Installing a listing leaves the rows alone, so they still show
+        // the tree as it was before this batch.
+        let revision = self.tree.revision();
+        let before = self.before();
+        self.tree.rebuild();
         for parent in self.tree.take_relists() {
             self.relist(&parent);
         }
@@ -5181,8 +5191,15 @@ mod tests {
         poll_until(&mut app, &mut clock, |app| labels(app) == tree);
     }
 
-    /// L5: with 250 expanded folders on screen a check reads at most 200,
-    /// and the input thread only schedules it.
+    /// L5: the input thread never waits for the file system and does a
+    /// bounded amount of work per tick. Listings are answered on the worker,
+    /// a tick applies at most [`REPLY_LIMIT`] of those that arrived and
+    /// rebuilds the rows once for all of them, and with 250 expanded folders
+    /// on screen a check is only scheduled by the tick and reads at most
+    /// [`POLL_LIMIT`].
+    ///
+    /// The worker is held and released with [`Lister::pause`], so every
+    /// step is ordered explicitly and nothing depends on timing.
     #[test]
     fn polling_is_bounded_and_off_the_input_thread() {
         let root = tempfile::tempdir().unwrap();
@@ -5191,22 +5208,60 @@ mod tests {
             .collect();
         for name in &names {
             fs::create_dir(root.path().join(name)).unwrap();
+            fs::write(root.path().join(name).join("f"), "").unwrap();
         }
-        let saved = FolderPanel {
-            expanded: names.clone(),
-            ..FolderPanel::default()
+        let mut app = folder_app(root.path(), None);
+        let loading = |app: &AppState| {
+            let rows = app.folder.as_ref().unwrap().tree.rows();
+            rows.iter()
+                .filter(|row| row.kind == RowKind::Loading)
+                .count()
         };
-        let mut app = folder_app(root.path(), Some(saved));
-        let _ = frame(&mut app, 80, 600);
-        let mut clock = POLL_INTERVAL;
-        let started = Instant::now();
-        app.folder_tick(clock);
-        let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        // Everything asked so far has been answered and is waiting.
+        let answered = |app: &AppState| {
+            app.folder.as_ref().unwrap().lister.pause().wait();
+        };
+
+        // Nothing from attaching is still on its way.
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+
+        // Expand every folder while the worker is held: the tick returns
+        // with all of them still loading.
         let panel = app.folder.as_mut().unwrap();
-        // The same tick polls the lister, which may already have answered,
-        // so `checking` can be false again here; the check time shows it
-        // was sent.
+        let held = panel.lister.pause();
+        for name in &names {
+            panel.set_expanded(name, true);
+        }
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(loading(&app), names.len());
+
+        // All 250 listings are waiting: one tick takes a bounded share of
+        // them and changes the rows once.
+        held.wait();
+        answered(&app);
+        let revision = app.folder.as_ref().unwrap().tree.revision();
+        app.folder_tick(Duration::ZERO);
+        assert_eq!(loading(&app), names.len() - REPLY_LIMIT);
+        assert_eq!(
+            app.folder.as_ref().unwrap().tree.revision(),
+            revision + 1,
+            "one rebuild for the whole batch"
+        );
+        let ticks = (names.len() - REPLY_LIMIT).div_ceil(REPLY_LIMIT);
+        for _ in 0..ticks {
+            assert!(loading(&app) > 0);
+            app.folder_tick(Duration::ZERO);
+        }
+        assert_eq!(loading(&app), 0, "the rest follows on the next ticks");
+
+        // A check is scheduled by the tick and answered by the worker.
+        let _ = frame(&mut app, 80, 600);
+        let held = app.folder.as_ref().unwrap().lister.pause();
+        let mut clock = POLL_INTERVAL;
+        app.folder_tick(clock);
+        let panel = app.folder.as_mut().unwrap();
+        assert!(panel.checking, "the check is with the worker");
         assert_eq!(panel.last_check, Some(clock), "a check was sent");
         clock += POLL_INTERVAL;
         let due = panel.checks_due(clock);
@@ -5214,11 +5269,19 @@ mod tests {
         // Most recently seen first: the root is seen on every tick.
         assert_eq!(due[0].folder, PathBuf::new());
         // Nothing more is sent while a check is outstanding.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        app.folder_tick(clock);
+        let panel = app.folder.as_ref().unwrap();
+        assert!(panel.checking);
+        assert_eq!(panel.last_check, Some(clock - POLL_INTERVAL));
+        // Its listings (every folder was just created, so up to all of
+        // them) and its end arrive over a bounded number of ticks.
+        held.wait();
+        answered(&app);
+        let mut ticks = 0;
         while app.folder.as_ref().unwrap().checking {
-            assert!(Instant::now() < deadline);
+            ticks += 1;
+            assert!(ticks <= (POLL_LIMIT + 1).div_ceil(REPLY_LIMIT), "{ticks}");
             app.folder_tick(clock);
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
