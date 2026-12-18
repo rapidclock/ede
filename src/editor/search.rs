@@ -156,7 +156,7 @@ impl FolderStatus {
 }
 
 /// The notice when the walk stopped at its file limit.
-fn limit_notice() -> String {
+pub(crate) fn limit_notice() -> String {
     format!(
         "Searched the first {} files",
         grouped(folder::Limits::default().files)
@@ -174,6 +174,9 @@ pub(crate) struct Counts {
     pub file_matches: u64,
     /// The count ran to the end (not cancelled or stopped by an error).
     pub complete: bool,
+    /// The walk stopped at its file limit: later files are neither counted
+    /// nor replaced.
+    pub limited: bool,
 }
 impl Status {
     pub(crate) fn total(&self) -> u64 {
@@ -2382,6 +2385,11 @@ impl State {
                     .outcomes
                     .iter()
                     .all(|outcome| outcome.message == "Complete"),
+            limited: self
+                .status
+                .folder
+                .as_ref()
+                .is_some_and(|folder| folder.limited),
         }
     }
 
@@ -2875,6 +2883,28 @@ mod tests {
         }
     }
 
+    /// A count stopped by the file limit is still complete (it can be
+    /// confirmed) but says it was limited, so the confirmation can say so.
+    #[test]
+    fn a_count_stopped_at_the_file_limit_is_marked_limited() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.search.limits = Some(folder::Limits {
+            files: 1,
+            ..folder::Limits::default()
+        });
+        worker.add_new().unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(7);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let Some((7, counts)) = worker.search.status.counted else {
+            panic!("no count: {:?}", worker.search.status.counted);
+        };
+        assert!(counts.complete && counts.limited, "{counts:?}");
+    }
+
     /// S5: the count for the confirmation, then Replace All opens each
     /// affected file as a tab with one unsaved Undo step, writing nothing.
     #[test]
@@ -2898,6 +2928,7 @@ mod tests {
                     files: 2,
                     file_matches: 3,
                     complete: true,
+                    limited: false,
                 }
             ))
         );

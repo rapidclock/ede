@@ -739,10 +739,13 @@ Remaining limitations and open questions from the review:
 - A terminal string reply split by a pause of 40 ms or more (for example
   over a jittery SSH link) is still replayed as typed keys, as the
   terminal-string decision says. Before this PR every reply was typed.
-- Open question, older than this PR: a Replace All count stopped at the
-  100,000-file limit is reported complete, so its confirmation omits the
-  limit notice although files past the limit are neither counted nor
-  replaced. Needs a decision before changing.
+- Resolved (dev.25, the human chose to add the notice): a Replace All count
+  stopped at the 100,000-file limit stays confirmable, and `Counts::limited`
+  adds a second line to the confirmation, `Searched the first 100,000
+  files; later files are not changed.` Checks:
+  `a_count_stopped_at_the_file_limit_is_marked_limited` (editor, with a
+  one-file limit) and `replace_all_in_a_folder_session_counts_before_confirming`
+  (confirmation text, absent when not limited); both failed before.
 - `click_label_until` repeats its click after 500 ms; on a heavily loaded
   runner a late redraw could make the repeat land on the new screen. It
   passed six runs under a CPU hog on every core.

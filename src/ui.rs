@@ -4326,7 +4326,7 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
             } else if matches == 0 {
                 "No matches to replace".into()
             } else {
-                format!(
+                let question = format!(
                     "Replace {} {} in {} {} and {} unopened {}?",
                     grouped(matches),
                     plural(matches, "match", "matches"),
@@ -4334,7 +4334,16 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
                     plural(counts.tabs, "tab", "tabs"),
                     grouped(counts.files),
                     plural(counts.files, "file", "files")
-                )
+                );
+                if counts.limited {
+                    // Files past the limit are neither counted nor changed.
+                    format!(
+                        "{question}\n{}; later files are not changed.",
+                        crate::editor::search::limit_notice()
+                    )
+                } else {
+                    question
+                }
             }
         }
         _ => format!(

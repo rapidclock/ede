@@ -367,7 +367,8 @@ Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
 until you save. If the files would not fit in the session's 64 tabs, nothing is
-changed.
+changed. When the search stopped at its 100,000-file limit, the confirmation
+says so: files past the limit are not changed.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click

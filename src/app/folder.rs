@@ -5292,6 +5292,31 @@ mod tests {
                 files: 7,
                 file_matches: 38,
                 complete: true,
+                limited: false,
+            },
+        ));
+        screen.search = std::sync::Arc::new(status);
+        app.update(screen, false);
+        let (_, buffer) = frame(&mut app, 100, 30);
+        let text: String = (0..30).map(|y| line(&buffer, y, 100)).collect();
+        assert!(
+            text.contains("Replace 42 matches in 1 tab and 7 unopened files?"),
+            "{text}"
+        );
+        assert!(!text.contains("Searched the first"), "{text}");
+        // A count stopped at the file limit says so, and can still be
+        // confirmed.
+        let mut screen = app.screen.clone();
+        let mut status = Status::default();
+        status.counted = Some((
+            token,
+            Counts {
+                tabs: 1,
+                tab_matches: 4,
+                files: 7,
+                file_matches: 38,
+                complete: true,
+                limited: true,
             },
         ));
         screen.search = std::sync::Arc::new(status);
@@ -5300,6 +5325,10 @@ mod tests {
         let text: String = (0..30).map(|y| line(&buffer, y, 100)).collect();
         assert!(
             text.contains("Replace 42 matches in 1 tab and 7 unopened files?"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Searched the first 100,000 files; later files are not changed."),
             "{text}"
         );
         app.focus = Some(Control::Search(15));
