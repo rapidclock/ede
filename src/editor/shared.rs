@@ -1578,6 +1578,33 @@ pub(in crate::editor) mod tests {
         }
     }
 
+    /// A shared tab that fails to load stays, marked `!`, and its alert
+    /// names it (`Event::TabOpenFailed`) so the alert can offer Close Tab.
+    #[test]
+    fn a_failed_shared_load_names_its_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("blob.bin");
+        fs::write(&path, b"\0\x01binary\0").unwrap();
+        let mut local = window(&options);
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        let named: Vec<TabId> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::TabOpenFailed(id, message) if message.contains("binary") => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [tab]);
+    }
+
     /// A failed load drops the report a remote copy left for its load, so a
     /// later successful load shows its own status instead of the old report.
     #[test]

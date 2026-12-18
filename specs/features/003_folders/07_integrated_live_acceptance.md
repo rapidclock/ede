@@ -717,6 +717,7 @@ and save; delete and the recovery catalog; search and terminal input.
 | A remote copy's pending load report outlived a failed load | Low | Cleared in `shared_open_failed` | `a_failed_load_drops_the_pending_load_report`: failed before, passes |
 | New File's take-back of its empty file when no tab can be admitted was untested | Test gap | — | `new_file_without_a_tab_takes_back_its_empty_file` (path reserved by a waiting Save As); removing the cleanup fails it |
 | An overlong unterminated terminal string being skipped swallowed a bracketed paste that followed it | Low | An Escape that does not start ST ends the skip and is decoded normally | `a_skipped_overlong_string_does_not_swallow_a_paste`: failed before, passes |
+| (re-review) No test checked that the editor names the tab in a failed shared load's alert | Test gap | — | `a_failed_shared_load_names_its_tab`: emitting `OpenFailed` instead fails it |
 | PTY timing: `folder_panel_menu_rename_edits_and_commits` slept 200 ms before clicking [Ren] (fails at 0 ms); `folder_root_loss_preserves_a_dirty_tab` relied on a 150 ms pause between Escape and Ctrl+Z | Flake risk | Wait for the selected row's redraw; focus the document by clicking at the caret instead of Escape | Both pass 3 of 3 |
 
 Deferred test gaps (code correct, no failure hook without test-only
@@ -725,6 +726,13 @@ swapped between create and cleanup), and releasing the in-place save
 advertisement when `submit` fails after admission (needs a refused
 submit). Reviewers' mutation checks on every other changed data guard
 killed the mutant.
+
+A reviewer re-checked the rename, delete and Close Tab fixes at b06af95:
+real aliases (other root spelling, `..`, symlinked folders, missing
+tails) still match; dangling or missing heads return no alias without
+panicking; mutating each new guard fails its test. Note: a failed reopen
+in a window without a shared profile sends an alert naming no tab, so it
+offers no Close Tab (the tab's × still closes it).
 
 Remaining limitations and open questions from the review:
 
