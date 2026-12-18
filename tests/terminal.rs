@@ -2892,7 +2892,8 @@ fn folder_panel_renames_and_creates_entries() {
 /// Backspace deletes the selected stem, the row shows only the new name,
 /// and Enter renames the file without opening it.
 /// A file that cannot open shows an alert whose button says **Dismiss**,
-/// highlighted over exactly its label; dismissing leaves the failed tab.
+/// highlighted over exactly its label; dismissing leaves the failed tab,
+/// and **Close Tab** closes it.
 #[test]
 fn an_open_failure_alert_is_dismissed() {
     let root = tempfile::tempdir().unwrap();
@@ -2900,6 +2901,7 @@ fn an_open_failure_alert_is_dismissed() {
     let folder = root.path().join("project");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("blob.bin"), b"\0\x01\x02binary\0").unwrap();
+    std::fs::write(folder.join("other.bin"), b"\0\x01\x02binary\0").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- blob.bin");
     process.click_label("blob.bin", 2);
@@ -2913,9 +2915,17 @@ fn an_open_failure_alert_is_dismissed() {
         .unwrap()
         .inverse();
     assert!(!after, "highlight runs past the button");
+    process.expect("[Close Tab]");
     process.send(b"\r");
     process.expect_absent(">Dismiss<");
     process.expect("! blob.bin");
+    // Another binary file: Close Tab closes its tab and keeps the first.
+    process.click_label("- other.bin", 2);
+    process.expect(">Dismiss<");
+    process.click_label("[Close Tab]", 1);
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin ×");
+    process.expect_absent("other.bin ×");
     process.send(b"\x11");
 }
 
@@ -2930,16 +2940,19 @@ fn folder_panel_tabs_collapse_and_reopen() {
     std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- abcdef.txt");
-    let (row, column) = process.label_position("‹ ");
-    let cell = process
-        .parser
-        .screen()
-        .cell(row as u16 - 1, column as u16 - 1)
-        .unwrap()
-        .bgcolor();
-    assert_eq!(cell, vt100::Color::Idx(166));
-    // The tab's second cell, in the gutter.
-    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 1, column + 1).as_bytes());
+    let (row, column) = process.label_position("‹");
+    let screen = process.parser.screen();
+    let background = |column: usize| {
+        screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .unwrap()
+            .bgcolor()
+    };
+    assert_eq!(background(column), vt100::Color::Idx(166));
+    assert_eq!(background(column - 1), vt100::Color::Idx(166));
+    assert_eq!(background(column + 1), vt100::Color::Default, "gutter");
+    // The tab's first cell, in the panel's last column.
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column - 1, column - 1).as_bytes());
     process.expect_absent("abcdef.txt");
     let (row, column) = process.label_position("›");
     assert_eq!(column, 2, "the arrow is in the tab's outer cell");

@@ -182,9 +182,12 @@ echo "# then: ede $P"
   - *Unfocused selection.* The selected row keeps reverse video while the
     panel has focus; otherwise it is white on dark grey (231 on 240)
     instead of dim, which was low contrast on Terminal.app.
-  - *Collapse and reopen tabs (dev.21).* A two-cell orange tab at the
-    panel's middle row, on the divider and the blank column after it, holds
-    `‹` and collapses the panel; the header's `[‹]` button is gone and the
+  - *Collapse and reopen tabs (dev.21, open tab moved in dev.23).* A
+    two-cell orange tab at the panel's middle row collapses the panel: since
+    dev.23 a blank in the panel's last column, then `‹` on the divider in
+    line with its line, with the gutter uncolored (dev.21 used the divider
+    and the gutter). It is drawn and hit-tested over the end of any tree row
+    under it; the header's `[‹]` button is gone and the
     tab takes its place after Folder Options in Tab order. Collapsed, the
     strip shows the same tab with `›` in its outer cell (an orange blank on
     the strip, then the arrow); the whole strip and both tab cells reopen.
@@ -209,6 +212,16 @@ echo "# then: ede $P"
     Tab Details, Search Details and the settings diagnostic keep **Close**.
     The button's target is its label's width, so focus no longer highlights
     two blank cells after `>Close<`.
+  - *Close Tab in alerts (dev.23).* An alert, or Tab Details, about a tab
+    marked `!` (it failed to open, or its file can no longer be read, as
+    after an external delete) adds **Close Tab** after Dismiss or Close and
+    before Retry refresh. It dismisses the dialog and closes that tab
+    through the normal unsaved-changes guard. An alert names the active
+    tab, as Retry refresh already assumes; Tab Details names its own tab.
+    In a frame too narrow for it and Retry refresh, Close Tab is left out
+    (the tab's × still closes it). A deleted file raises no alert by
+    itself: the tab shows `!` and the status line reports the refresh
+    failure, and Tab Details offers Close Tab.
   - *Delete count wording.* A folder's confirmation says "N files and M
     subfolders"; the counts include everything inside it.
 
@@ -656,7 +669,7 @@ reason before the fix. macOS: `cargo fmt`, `cargo clippy --all-targets -D warnin
 clean; `cargo test --locked --no-fail-fast` all passed (lib 643, terminal 141,
 13 ignored as before). Pending: a hand recheck on Terminal.app and iTerm2.
 
-### Collapse and reopen tabs, Dismiss alerts (dev.21) — 2026-12-18
+### Collapse and reopen tabs, Dismiss alerts (dev.21–dev.23) — 2026-12-18
 
 On iTerm2 the dev.20 collapsed strip showed two orange markers, and the
 top marker's arrow spilled into an orange-looking second cell that did not
@@ -670,8 +683,11 @@ tab on the divider (open) or strip (collapsed).
 | `mouse_selects_toggles_opens_scrolls_and_resizes`: either tab cell collapses and reopens | Failed before (`cell 1`), passes |
 | PTY `folder_panel_tabs_collapse_and_reopen` (new): click the gutter cell of `‹ `, then `› ` | Passes |
 | Tab order: Folder Options, collapse tab, actions, tree | Unchanged test passes |
+| (dev.23) Open tab moved left: blank in the panel's last column, `‹` on the divider, gutter uncolored; covers and wins over a tree row at that row; Tab order made explicit (`next_folder`) since the tab is now added last. `the_collapse_tab_sits_on_the_divider` (replaces `..._peeks_out_of_the_divider`) and PTY `folder_panel_tabs_collapse_and_reopen` | Unit test failed before (tab at the divider and gutter), both pass |
 | (dev.22) Collapsed tab reordered to blank then `›` after an iTerm2 check showed the margin fill to the left of `› ` as a third orange cell; `layout_reserves_the_panel_columns_at_each_size` and PTY `folder_panel_tabs_collapse_and_reopen` updated | Layout test failed before the swap (`›` at column 0), both pass |
 | `details_buttons_name_what_they_do_and_fit_their_label` (new): alert shows `>Dismiss<`, About `>Close<`, no highlight past `<` | Failed before (`>Close<  `), passes |
 | PTY `an_open_failure_alert_is_dismissed` (new): double-click a binary file, `>Dismiss<` with no trailing highlight, Enter leaves `! blob.bin` | Passes |
+| (dev.23) `dialogs_about_a_failed_tab_offer_close_tab` (new): no Close Tab without `!` or on About; Dismiss, Close Tab, Retry refresh in order; Tab reaches it; it dismisses and guards the close of the active tab, or of the parked tab Tab Details describes | Failed before (no button), passes |
+| (dev.23) PTY `an_open_failure_alert_is_dismissed` extended: `[Close Tab]` shown; on a second binary file it closes that tab and keeps `! blob.bin` | Passes |
 
 Pending: a hand check on iTerm2 and Terminal.app.

@@ -3,13 +3,13 @@
 //! The panel takes columns from the left of the content rectangle, between
 //! the two workspace rules: the panel itself, then a one-column divider and
 //! a blank column. A collapsed panel leaves a one-column strip and the blank
-//! column. Either way a two-cell orange tab at the middle row, on the
-//! divider (or strip) and the blank column, collapses (`‹`, in the
-//! divider's cell) or reopens (`›`, in the blank column's cell) the panel.
-//! [`FolderLayout::left`] is the number of columns taken, so
-//! [`LayoutSnapshot::content`] and
-//! everything derived from it (document size, caret, pointer hits, drag
-//! autoscroll, Find placement) use the reduced rectangle.
+//! column. Either way a two-cell orange tab at the middle row collapses or
+//! reopens the panel: open, a blank in the panel's last column then `‹` on
+//! the divider; collapsed, a blank on the strip then `›` in the blank
+//! column. [`FolderLayout::left`] is the number of columns taken, so
+//! [`LayoutSnapshot::content`] and everything derived from it (document
+//! size, caret, pointer hits, drag autoscroll, Find placement) use the
+//! reduced rectangle.
 
 use super::{
     ACCENT_BLUE, ACCENT_ORANGE, Control, FOCUS_STYLE, LayoutSnapshot, STATUS_BAR_STYLE, fit_cells,
@@ -40,10 +40,16 @@ pub(crate) const ACTION_LABELS: [&str; 4] = ["+File", "+Dir", "Ren", "Del"];
 /// Header buttons, right-aligned. Collapse is the divider's tab instead.
 const HEADER_BUTTONS: [(Control, &str); 1] = [(Control::FolderOptions, "⚙")];
 
-/// The collapse or reopen tab: two cells at the middle row of `column` (the
-/// divider or the strip), the second in the blank column after it.
-fn tab_rect(column: Rect) -> Rect {
-    Rect::new(column.x, column.y + column.height / 2, 2, 1)
+/// The reopen tab: two cells at the middle row of the collapsed `strip`,
+/// the second in the blank column after it.
+fn expand_rect(strip: Rect) -> Rect {
+    Rect::new(strip.x, strip.y + strip.height / 2, 2, 1)
+}
+
+/// The collapse tab: two cells at the middle row of `divider`, the first in
+/// the panel's last column, the second (the arrow) on the divider.
+fn collapse_rect(divider: Rect) -> Rect {
+    Rect::new(divider.x - 1, divider.y + divider.height / 2, 2, 1)
 }
 
 /// The tab's look: a bold arrow in orange cells, reverse video when focused.
@@ -114,7 +120,7 @@ impl LayoutSnapshot {
         };
         if folder.collapsed {
             self.add(Control::FolderExpand, folder.panel);
-            self.add(Control::FolderExpand, tab_rect(folder.panel));
+            self.add(Control::FolderExpand, expand_rect(folder.panel));
             return;
         }
         let area = folder.panel;
@@ -132,10 +138,6 @@ impl LayoutSnapshot {
         }
         for (control, rect) in header.into_iter().rev() {
             self.add(control, rect);
-        }
-        // After Folder Options, so Tab visits it next.
-        if let Some(divider) = folder.divider {
-            self.add(Control::FolderCollapse, tab_rect(divider));
         }
         if panel.show_buttons && area.height > 1 {
             let mut x = area.x;
@@ -178,13 +180,14 @@ impl LayoutSnapshot {
         self.add_divider(folder.divider);
     }
 
-    /// The divider's resize targets: above and below its tab, so the tab's
-    /// cell is click-only.
+    /// The divider's resize targets above and below its tab, then the tab,
+    /// added last so it is on top of the tree row it overlaps. The tab's
+    /// cells are click-only.
     fn add_divider(&mut self, divider: Option<Rect>) {
         let Some(divider) = divider else {
             return;
         };
-        let tab = tab_rect(divider);
+        let tab = collapse_rect(divider);
         let above = Rect::new(divider.x, divider.y, 1, tab.y - divider.y);
         let below = Rect::new(divider.x, tab.y + 1, 1, divider.bottom() - tab.y - 1);
         for part in [above, below] {
@@ -192,22 +195,30 @@ impl LayoutSnapshot {
                 self.add(Control::FolderDivider, part);
             }
         }
+        self.add(Control::FolderCollapse, tab);
     }
 
-    /// The next panel control for Tab inside the panel: header buttons,
-    /// action row, then the tree.
+    /// The next panel control for Tab inside the panel: Folder Options,
+    /// the collapse tab, the action row, Retry, then the tree. The order is
+    /// fixed here because the collapse tab is added last, to be on top.
     pub(crate) fn next_folder(&self, current: Option<Control>, backwards: bool) -> Option<Control> {
-        self.next_when(current, backwards, |control| {
-            matches!(
-                control,
-                Control::FolderOptions
-                    | Control::FolderCollapse
-                    | Control::FolderAction(_)
-                    | Control::FolderRetry
-                    | Control::FolderTree
-            )
-        })
-        .or(Some(Control::FolderTree))
+        let order: Vec<Control> = [Control::FolderOptions, Control::FolderCollapse]
+            .into_iter()
+            .chain((0..ACTION_LABELS.len() as u8).map(Control::FolderAction))
+            .chain([Control::FolderRetry, Control::FolderTree])
+            .filter(|control| self.contains(*control))
+            .collect();
+        let count = order.len();
+        if count == 0 {
+            return Some(Control::FolderTree);
+        }
+        let next = match order.iter().position(|control| Some(*control) == current) {
+            None if backwards => count - 1,
+            None => 0,
+            Some(index) if backwards => (index + count - 1) % count,
+            Some(index) => (index + 1) % count,
+        };
+        Some(order[next])
     }
 }
 
@@ -309,18 +320,32 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
         // background, so an arrow on the strip would look off-centre there.
         frame.render_widget(
             Paragraph::new(" ›").style(tab_style(app.focus == Some(Control::FolderExpand))),
-            tab_rect(folder.panel),
+            expand_rect(folder.panel),
         );
         return;
     }
+    render_open(frame, app, layout, folder, panel);
+    // The collapse tab last, over the end of any tree row under it.
+    if let Some(divider) = folder.divider {
+        frame.render_widget(
+            Paragraph::new(" ‹").style(tab_style(app.focus == Some(Control::FolderCollapse))),
+            collapse_rect(divider),
+        );
+    }
+}
+
+/// Draw an open panel: divider, header, action row and tree.
+fn render_open(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    folder: FolderLayout,
+    panel: &Panel,
+) {
     if let Some(divider) = folder.divider {
         frame.render_widget(
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             divider,
-        );
-        frame.render_widget(
-            Paragraph::new("‹ ").style(tab_style(app.focus == Some(Control::FolderCollapse))),
-            tab_rect(divider),
         );
     }
     let area = folder.panel;

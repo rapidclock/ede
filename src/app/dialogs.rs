@@ -77,6 +77,22 @@ impl AppState {
         true
     }
 
+    /// The tab an alert or Tab Details offers to close: the active tab for
+    /// an alert, or the tab Tab Details describes, when that tab is marked
+    /// `!` (it failed to open, or its file can no longer be read).
+    pub(crate) fn details_close_tab_target(&self) -> Option<TabId> {
+        let tab = match self.modal {
+            Some(Modal::Details(_)) => self.screen.tab?,
+            Some(Modal::TabDetails { tab, .. }) => tab?,
+            _ => return None,
+        };
+        self.screen
+            .tabs
+            .iter()
+            .any(|entry| entry.id == tab && entry.attention)
+            .then_some(tab)
+    }
+
     /// Details can refresh only the named, non-streaming tab they describe.
     pub(crate) fn details_refresh_target(&self) -> Option<TabId> {
         let tab = match self.modal {
@@ -850,6 +866,75 @@ impl AppState {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    /// An alert, or Tab Details, about a tab marked `!` offers **Close Tab**
+    /// between Dismiss (or Close) and Retry refresh. It dismisses the dialog
+    /// and closes that tab through the normal guard. Without the mark, or on
+    /// About, there is no Close Tab.
+    #[test]
+    fn dialogs_about_a_failed_tab_offer_close_tab() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = AppState::new();
+        let marked = |flags: [bool; 2]| {
+            (1..=2)
+                .map(|id| crate::editor::TabSummary {
+                    attention: flags[id as usize - 1],
+                    ..crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.txt"))
+                })
+                .collect()
+        };
+        app.screen.tabs = marked([false, false]);
+        app.screen.tab = Some(TabId(1));
+        app.screen.path = Some("/tmp/t1.txt".into());
+        app.modal = Some(Modal::Details(
+            "Open t1.txt: Cannot open binary file".into(),
+        ));
+        app.focus = Some(Control::DetailsClose);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+
+        app.screen.tabs = marked([true, false]);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let xs: Vec<u16> = [
+            Control::DetailsClose,
+            Control::DetailsCloseTab,
+            Control::RetryRefresh,
+        ]
+        .map(|control| layout.target_area(control).expect("button").x)
+        .to_vec();
+        assert!(xs.windows(2).all(|pair| pair[0] < pair[1]), "{xs:?}");
+        // Tab visits it after Dismiss.
+        app.command(Command::FocusNext, &layout);
+        assert_eq!(app.focus, Some(Control::DetailsCloseTab));
+        let intent = app.command(Command::Activate, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert!(matches!(
+            intent,
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(1)))))
+        ));
+
+        // Tab Details about a parked `!` tab closes that tab.
+        app.screen.tabs = marked([true, true]);
+        app.modal = Some(Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+            resolved: None,
+        });
+        app.focus = Some(Control::DetailsCloseTab);
+        let layout = LayoutSnapshot::for_app(area, &app, 3);
+        app.sync_layout(&layout);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+
+        app.modal = Some(Modal::About {
+            settings_focus: None,
+        });
+        let layout = LayoutSnapshot::for_app(area, &app, 4);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+    }
 
     /// Three clean tabs with the first one highlighted in Tabs.
     fn tabs_app() -> (AppState, LayoutSnapshot) {

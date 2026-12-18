@@ -238,8 +238,9 @@ regardless of total size. Lines do not wrap; horizontal scrolling follows the
 caret. Enter uses the document's first LF or CRLF, or the configured default if
 the document has no line endings. Tab inserts a
 literal tab, and existing bytes are not normalized. Unsupported encodings and
-binary data report errors in an alert; **Dismiss** closes the alert and leaves
-the failed tab, marked `!`, which its × closes.
+binary data report errors in an alert. **Dismiss** closes the alert and leaves
+the failed tab, marked `!`; **Close Tab** also closes that tab. Tab Details
+for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 
 ## Controls
 

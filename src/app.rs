@@ -2619,6 +2619,16 @@ impl AppState {
             {
                 return self.command(Command::Cancel, layout);
             }
+            if matches!(command, Command::Activate | Command::Newline)
+                && self.focus == Some(Control::DetailsCloseTab)
+                && layout.contains(Control::DetailsCloseTab)
+            {
+                let tab = self.details_close_tab_target()?;
+                return match self.command(Command::Cancel, layout) {
+                    Some(intent) => Some(intent),
+                    None => self.close_tab(tab),
+                };
+            }
             return None;
         }
         if let Some(Modal::Menu(menu)) = &mut self.modal {

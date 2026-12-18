@@ -196,6 +196,8 @@ pub(crate) enum Control {
     /// **Cancel** in the Delete confirmation.
     FolderDeleteCancel,
     DetailsClose,
+    /// **Close Tab** in an alert or Tab Details about a tab marked `!`.
+    DetailsCloseTab,
     SaveErrorAs,
     KeepEditing,
     OpenSavedVersion,
@@ -380,6 +382,7 @@ impl Control {
             Self::Quit | Self::HelpQuit => "Quit",
             Self::HelpSuspend => "Suspend",
             Self::HelpClose | Self::DetailsClose => "Close",
+            Self::DetailsCloseTab => "Close Tab",
             Self::MenuCategory(index) => menu::GROUPS[index].0,
             Self::MenuItem(_) => "",
             Self::PathSubmit => "OK",
@@ -1552,8 +1555,19 @@ impl LayoutSnapshot {
             ) => {
                 let close = details_close_label(app).width() as u16 + 2;
                 result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, close, 1));
-                if app.details_refresh_target().is_some() {
-                    result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
+                // Close Tab, when offered, comes next; it is left out first
+                // when the frame is too narrow for it and what follows.
+                let mut start = overlay.x + 13;
+                let refresh = app.details_refresh_target().is_some();
+                let following = if refresh { 17 } else { 0 };
+                if app.details_close_tab_target().is_some()
+                    && start + 11 + 2 + following < overlay.right()
+                {
+                    result.add(Control::DetailsCloseTab, Rect::new(start, y, 11, 1));
+                    start += 13;
+                }
+                if refresh {
+                    result.add(Control::RetryRefresh, Rect::new(start, y, 17, 1));
                 } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
                     && let Some(stream) = app.details_stream()
                 {
@@ -1566,7 +1580,6 @@ impl LayoutSnapshot {
                     // a narrow dialog packs them instead, and a button that
                     // still does not fit inside the frame is left out.
                     let inner = overlay.right().saturating_sub(1);
-                    let start = overlay.x + 13;
                     let slots: u16 = controls.iter().map(|(_, slot)| slot + 1).sum();
                     let packed = start + slots > inner + 1;
                     let mut x = start;

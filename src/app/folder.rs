@@ -2670,12 +2670,14 @@ mod tests {
         assert_eq!(layout.content().x, 0);
     }
 
-    /// The open panel's collapse control is a two-cell orange tab, `‹` and
-    /// a space, on the divider and the gutter at the panel's middle row;
-    /// the header keeps only Folder Options. The rest of the divider still
-    /// resizes, and a focused tab is reverse video.
+    /// The open panel's collapse control is a two-cell orange tab at the
+    /// panel's middle row: a blank in the panel's last column, then `‹` on
+    /// the divider, in line with its line. The gutter stays uncolored, the
+    /// header keeps only Folder Options, the rest of the divider still
+    /// resizes, the tab wins over a tree row under it, and a focused tab is
+    /// reverse video.
     #[test]
-    fn the_collapse_tab_peeks_out_of_the_divider() {
+    fn the_collapse_tab_sits_on_the_divider() {
         let root = fixture();
         let mut app = folder_app(root.path(), None);
         let (layout, buffer) = frame(&mut app, 80, 24);
@@ -2684,15 +2686,18 @@ mod tests {
         let middle = divider.y + divider.height / 2;
         assert_eq!(
             layout.target_area(Control::FolderCollapse),
-            Some(Rect::new(divider.x, middle, 2, 1))
+            Some(Rect::new(divider.x - 1, middle, 2, 1))
         );
-        for (x, symbol) in [(divider.x, "‹"), (divider.x + 1, " ")] {
+        for (x, symbol) in [(divider.x - 1, " "), (divider.x, "‹")] {
             let cell = &buffer[(x, middle)];
             assert_eq!(cell.symbol(), symbol);
             assert_eq!(cell.bg, crate::ui::ACCENT_ORANGE);
             assert!(cell.modifier.contains(Modifier::BOLD));
             assert_eq!(layout.hit(x, middle), Some(Control::FolderCollapse));
         }
+        let gutter = &buffer[(divider.x + 1, middle)];
+        assert_eq!(gutter.bg, Color::Reset, "the gutter stays uncolored");
+        assert_eq!(layout.hit(divider.x + 1, middle), None);
         for y in [divider.y, middle - 1, middle + 1, divider.bottom() - 1] {
             assert_eq!(layout.hit(divider.x, y), Some(Control::FolderDivider));
             assert_eq!(buffer[(divider.x, y)].symbol(), "│");
@@ -2707,6 +2712,27 @@ mod tests {
                 .modifier
                 .contains(Modifier::REVERSED)
         );
+        // In a short window a tree row runs under the tab: the tab is drawn
+        // over the row's last cell and takes the click there.
+        app.focus = Some(Control::FolderTree);
+        let (layout, buffer) = frame(&mut app, 80, 12);
+        let divider = layout.folder.unwrap().divider.unwrap();
+        let middle = divider.y + divider.height / 2;
+        assert!(matches!(
+            layout.hit(divider.x - 2, middle),
+            Some(Control::FolderRow(_))
+        ));
+        assert_eq!(
+            layout.hit(divider.x - 1, middle),
+            Some(Control::FolderCollapse)
+        );
+        assert_eq!(buffer[(divider.x - 1, middle)].bg, crate::ui::ACCENT_ORANGE);
+        // Tab still visits Folder Options, the tab, then the action row.
+        app.focus = Some(Control::FolderOptions);
+        key(&mut app, &layout, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus, Some(Control::FolderCollapse));
+        key(&mut app, &layout, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus, Some(Control::FolderAction(0)));
     }
 
     /// P1. A press in the panel never reaches the document; the editor
