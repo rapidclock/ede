@@ -907,8 +907,15 @@ impl AppState {
                 saves.push(Intent::Editor(Action::SaveFolderPanel(old.session, state)));
             }
             self.folder = session.and_then(Panel::new);
-            if matches!(self.modal, Some(Modal::FolderOptions)) {
+            // Folder Options, the context menu and the Delete confirmation
+            // act on the panel that was just replaced: its rows and root.
+            if matches!(
+                self.modal,
+                Some(Modal::FolderOptions | Modal::FolderMenu(_) | Modal::FolderDelete(_))
+            ) {
                 self.modal = None;
+                self.opener = None;
+                self.capture = None;
                 self.focus = Some(Control::Content);
             }
             self.dirty = true;
@@ -1257,6 +1264,12 @@ impl AppState {
                     return Some(None);
                 }
                 let identity = dialog.ready()?;
+                // Without its panel nothing can be sent, and a dialog left
+                // waiting for an answer could never be dismissed.
+                let Some(root) = self.folder.as_ref().map(|panel| panel.root.clone()) else {
+                    self.folder_delete_close();
+                    return Some(None);
+                };
                 let confirmed = match &dialog.stage {
                     delete::Stage::Unsaved(files) => {
                         Some(files.iter().map(|file| file.path.clone()).collect())
@@ -1267,7 +1280,7 @@ impl AppState {
                 let request = DeleteRequest {
                     id: dialog.id,
                     path: dialog.path.clone(),
-                    root: self.folder.as_ref()?.root.clone(),
+                    root,
                     identity,
                     confirmed,
                 };
@@ -2877,6 +2890,55 @@ mod tests {
         ));
         assert!(draft(&app).is_none());
         assert_eq!(selected(&app), "b.txt", "after a refused request");
+    }
+
+    /// The folder session is closed by another window while the context
+    /// menu or the Delete confirmation is open: both belong to the panel
+    /// that is gone, so they close with it. A confirmation that still meets
+    /// a missing panel closes instead of waiting for an answer to a request
+    /// that was never sent, which nothing could dismiss.
+    #[test]
+    fn panel_dialogs_close_when_the_session_goes_away() {
+        let root = fixture();
+        let leave = |app: &mut AppState| {
+            // A peer closed the session: this window fell back to `default`.
+            let mut plain = row(root.path(), None);
+            plain.folder = None;
+            plain.panel = None;
+            app.screen.session = Some(plain);
+            app.folder_tick(Duration::ZERO);
+            assert!(app.folder.is_none());
+        };
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        leave(&mut app);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.focus, Some(Control::Content));
+        assert!(app.opener.is_none() && app.capture.is_none());
+
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        assert!(matches!(app.modal, Some(Modal::FolderMenu(_))));
+        leave(&mut app);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.focus, Some(Control::Content));
+
+        // Confirming with the panel already gone sends nothing and closes.
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 120, 24);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        app.folder = None;
+        let (layout, _) = frame(&mut app, 120, 24);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
     /// P1. A press in the panel never reaches the document; the editor
