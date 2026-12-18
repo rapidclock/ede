@@ -992,6 +992,9 @@ impl AppState {
             self.folder_cancel_edit();
         }
         self.folder_delete_tick();
+        if self.modal.is_some() || self.help {
+            self.folder_end_drag();
+        }
         let focused = self.folder_focused();
         if let Some(panel) = &mut self.folder {
             panel.schedule(now);
@@ -1044,6 +1047,14 @@ impl AppState {
     pub(crate) fn folder_retry(&mut self) {
         if let Some(panel) = &mut self.folder {
             panel.touch();
+        }
+    }
+
+    /// End a divider drag whose release may never arrive: the terminal lost
+    /// focus, or Help or a dialog opened over the panel.
+    pub(crate) fn folder_end_drag(&mut self) {
+        if let Some(panel) = &mut self.folder {
+            panel.dragging = false;
         }
     }
 
@@ -2282,7 +2293,22 @@ impl AppState {
         mut hit: Option<Control>,
         layout: &LayoutSnapshot,
     ) -> Option<Option<Intent>> {
+        // A divider drag ends at its release wherever that lands, even with
+        // the panel no longer laid out. A release that never arrived (a
+        // dialog took it, the terminal lost focus) leaves a drag that is
+        // over by the next press at the latest.
+        let ended = matches!(
+            mouse.kind,
+            MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Down(_)
+        ) && self
+            .folder
+            .as_mut()
+            .is_some_and(|panel| std::mem::take(&mut panel.dragging));
         let geometry = layout.folder.as_ref()?;
+        if ended && mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+            self.dirty = true;
+            return Some(None);
+        }
         // A press that started elsewhere (a document selection drag, a
         // button) ends through the ordinary handlers wherever it is released.
         if self
@@ -2377,11 +2403,6 @@ impl AppState {
             MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
                 let width = mouse.column.saturating_sub(layout.area.x);
                 panel.set_width(width, layout.area.width);
-                self.dirty = true;
-                return Some(None);
-            }
-            MouseEventKind::Up(MouseButton::Left) if panel.dragging => {
-                panel.dragging = false;
                 self.dirty = true;
                 return Some(None);
             }
@@ -3002,6 +3023,92 @@ mod tests {
         app.focus = Some(Control::FolderDeleteConfirm);
         assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// A divider drag whose release never reaches the panel must not stay
+    /// armed, or a later press on a row followed by pointer motion would
+    /// resize the panel. It ends when the terminal loses focus, when Help
+    /// or a dialog opens over it, and at the latest with the next press.
+    #[test]
+    fn a_lost_release_does_not_leave_the_divider_armed() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let divider = layout.folder.unwrap().divider.unwrap();
+        let grab = |app: &mut AppState, layout: &LayoutSnapshot| {
+            mouse(
+                app,
+                layout,
+                MouseEventKind::Down(MouseButton::Left),
+                divider.x,
+                divider.y,
+            );
+            assert!(app.folder.as_ref().unwrap().dragging);
+        };
+        let width = |app: &AppState| app.folder.as_ref().unwrap().effective_width(80);
+        let before = width(&app);
+        let y = row_y(&layout, 0);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+
+        // The terminal loses focus mid-drag.
+        grab(&mut app, &layout);
+        app.input(Input::FocusLost, &layout);
+        mouse(&mut app, &layout, drag, 14, y);
+        assert_eq!(width(&app), before, "after losing focus");
+
+        // Help opens mid-drag and takes the release; the next press on a
+        // row is a press on that row.
+        grab(&mut app, &layout);
+        key(&mut app, &layout, KeyCode::F(1), KeyModifiers::NONE);
+        assert!(app.help);
+        let (help, _) = frame(&mut app, 80, 24);
+        mouse(
+            &mut app,
+            &help,
+            MouseEventKind::Up(MouseButton::Left),
+            40,
+            10,
+        );
+        key(&mut app, &help, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.help);
+        let (layout, _) = frame(&mut app, 80, 24);
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Down(MouseButton::Left),
+            3,
+            y,
+        );
+        mouse(&mut app, &layout, drag, 14, y);
+        assert_eq!(width(&app), before, "after a release taken by Help");
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Left),
+            14,
+            y,
+        );
+
+        // Help open over the panel ends the drag by itself.
+        grab(&mut app, &layout);
+        key(&mut app, &layout, KeyCode::F(1), KeyModifiers::NONE);
+        app.folder_tick(Duration::ZERO);
+        assert!(!app.folder.as_ref().unwrap().dragging);
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        // An ordinary drag still resizes and ends at its release.
+        let (layout, _) = frame(&mut app, 80, 24);
+        grab(&mut app, &layout);
+        mouse(&mut app, &layout, drag, 14, y);
+        assert_eq!(width(&app), Some(14));
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Left),
+            14,
+            y,
+        );
+        assert!(!app.folder.as_ref().unwrap().dragging);
     }
 
     /// P1. A press in the panel never reaches the document; the editor

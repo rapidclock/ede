@@ -1714,6 +1714,7 @@ impl AppState {
         let focused = self.editor_focused();
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
+            self.folder_end_drag();
         }
         let intent = self.input_inner(input, layout);
         if focused && !self.editor_focused() {
