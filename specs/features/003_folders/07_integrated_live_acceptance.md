@@ -121,7 +121,8 @@ echo "# then: ede $P"
 
 - **Version.** This stage finalizes as `0.3.0-stage7`. The feature becomes
   `0.3.0` on `feat/folders` in a separate step, after the human approves the
-  merge into `main` (overview, AGENTS.md).
+  merge into `main` (overview, AGENTS.md). That step was taken on
+  2026-12-18, at the human's request, after the final review below.
 - **Rename through another path** (review finding). Rename now moves every
   tab whose path reaches the renamed entry under another spelling, as Delete
   already matched them: a symlinked folder, a `..` component, or `/tmp` and
@@ -1012,3 +1013,15 @@ same pass before the last three fixes failed two of eight terminal runs
 (the paging race and the alert layout). Not run here: macOS (CI runs it),
 and real terminals; the hand checks on Terminal.app and iTerm2 stay
 deferred as recorded under Live acceptance.
+
+**CI and version.** With the fixes pushed at `5a01fce` (still
+`0.3.0-stage7`), the macOS job of the draft PR passed (run 50388716372).
+The Linux-only steps of the workflow were run in the container on the same
+revision, without the 256 MiB memory limit it cannot apply: the tmux and
+X11 integration tests, the release highlighting suite and heap-ceiling
+test, and the large highlighting-with-search, recovery-and-refresh,
+search-and-replace and interactive benchmarks (ordinary corpus) pass. The
+version was then finalized: `Cargo.toml` and the `ede` entry in
+`Cargo.lock` read `0.3.0`, `main` is still at `0.2.8`, and `ede --version`
+reports `ede 0.3.0`. The PR left draft after that, which starts the Ubuntu
+job beside the macOS one; their results are on the PR.
