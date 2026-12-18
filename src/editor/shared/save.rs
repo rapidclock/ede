@@ -138,6 +138,11 @@ impl Coordinator {
             && current != stale
         {
             self.retarget_tab(tab, stale, &current);
+            // An observation already in flight may predate the rename and
+            // would move the tab back for one poll: ask for a fresh one.
+            if let Some(shared) = &mut self.shared {
+                shared.refresh_after_publication();
+            }
         }
     }
 
