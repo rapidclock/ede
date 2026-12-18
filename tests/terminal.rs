@@ -3144,6 +3144,117 @@ fn folder_panel_follows_links_and_outside_changes() {
     process.assert_restored();
 }
 
+/// Current session in a folder session, in a real terminal: Find lists an
+/// open tab's unsaved match first and then the matches in files that are
+/// not open. Replace All counts the tabs and unopened files for its
+/// confirmation, opens each affected file as a tab, changes it there and
+/// writes nothing to disk.
+#[test]
+fn folder_session_search_lists_and_replaces_in_unopened_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let files = [
+        ("sub/deep.txt", "x needle needle\n"),
+        ("alpha.txt", "needle one\n"),
+        ("zeta.txt", "zzz\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    let unchanged = |when: &str| {
+        for (name, text) in files {
+            let disk = std::fs::read_to_string(folder.join(name)).unwrap();
+            assert_eq!(disk, text, "{name} {when}");
+        }
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zeta.txt");
+    // Ctrl+E focuses the panel; End selects zeta.txt and Enter opens it.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("zzz", support::timeout());
+    // A click puts the caret at the start of the document. The typed
+    // match exists only in the tab, not in the file.
+    process.click_label("zzz", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"needle ");
+    process.expect_body("needle zzz", support::timeout());
+    process.expect("* zeta.txt");
+
+    // Ctrl+H opens Find & Replace on its Find field. Three rows down are
+    // the options; Right expands them and the sixth is the scope.
+    process.send(b"\x08");
+    process.expect(">Find:");
+    process.send(&b"\x1b[B".repeat(3));
+    process.expect(">› Options");
+    process.send(b"\x1b[C");
+    process.send(&b"\x1b[B".repeat(6));
+    process.expect(">Current tab<");
+    process.send(b"\r");
+    process.expect(">Current session<");
+    process.send(&b"\x1b[A".repeat(8));
+    process.expect(">Replace:");
+    process.send(b"N");
+    process.expect("Replace: N");
+    process.send(b"\x1b[A");
+    process.expect(">Find:");
+    process.send(b"needle\r");
+
+    // The tab's unsaved match is listed first, then the unopened files in
+    // tree order (the fourth match, in alpha.txt, is below the list's rows).
+    process.expect("1 of 4 matches");
+    process.expect("1:1 zeta.txt");
+    process.expect("1:3 sub/deep.txt");
+    process.expect("1:10 sub/deep.txt");
+
+    // Find moved the focus to the results. Tab returns to the Find field;
+    // Replace All is two rows down, right of Replace Next.
+    process.expect_absent(">Find:");
+    process.send(b"\t");
+    process.expect(">Find:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace Next<");
+    process.send(b"\x1b[C");
+    process.expect(">Replace All<");
+    process.send(b"\r");
+    process.expect("Replace all — confirm scope");
+    process.expect("Replace 4 matches in 1 tab and 2 unopened files?");
+    process.expect("Unopened files open as tabs; one undo step each; no disk save.");
+    process.expect(">Cancel<");
+    unchanged("before the confirmation is accepted");
+    // Left moves from Cancel to Replace All.
+    process.send(b"\x1b[D\r");
+    process.expect("4 occurrences processed; 3 changed documents");
+    // Both files are open as modified tabs after the tab that was open.
+    process.expect("* zeta.txt ×│* deep.txt ×│* alpha.txt ×│");
+    process.expect_body("N zzz", support::timeout());
+    unchanged("after Replace All");
+
+    // Close the window and visit the opened tabs: F8 is the next tab.
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+    process.send(b"\x1b[19~");
+    process.expect_body("x N N", support::timeout());
+    process.send(b"\x1b[19~");
+    process.expect_body("N one", support::timeout());
+    unchanged("after visiting the tabs");
+
+    // Quit asks about each modified file; Tab, Tab, Enter discards it.
+    process.send(b"\x11");
+    for name in ["zeta.txt", "deep.txt", "alpha.txt"] {
+        process.expect_quit_confirmation(name);
+        process.send(b"\t\t\r");
+    }
+    assert!(process.wait().success());
+    process.assert_restored();
+    unchanged("after Quit");
+}
+
 /// T12: a dirty tab keeps its text, caret and history while its folder
 /// session root is missing and after Retry restores the expanded tree;
 /// the disk is untouched until Save.
