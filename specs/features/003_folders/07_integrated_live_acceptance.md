@@ -908,6 +908,9 @@ guard now fails the test) or *new* (added with the fix).
 | A create or rename the busy queue refused left the panel blocked | Low | The refusal is answered to the panel | `a_refused_folder_entry_request_is_answered_to_the_panel` |
 | Widening at the cap shrank the saved width | Nit | Stored only when the displayed width changes | `widening_at_the_cap_keeps_the_saved_width` |
 | Shift+F10 anchored on an off-screen selection; the wheel scrolled under the collapsed strip; three panel commands sat under "Other" in Settings; stale doc comments | Nit | Fixed | `the_keyboard_menu_follows_a_selection_scrolled_out_of_view` (*new*) |
+| (re-review) Panel request ids restarted with every panel: a late answer to a delete started in the panel that was left could be taken for the new panel's delete | Low | Ids continue across the window's panels | `request_ids_are_not_reused_across_panels` (`left: 1, right: 1`) |
+| (stress) An open failure's alert that arrived before the screen marking its tab `!` never showed **Close Tab**: the layout signature left the offer out, so the alert kept its first buttons (PTY `an_open_failure_alert_is_dismissed`, 3 in about 70 loaded runs) | Low | The signature of an alert and of Tab Details includes the Close Tab offer | `close_tab_appears_when_the_mark_follows_the_alert` |
+| (re-review) A paste on its way to a name field the panel closed itself stayed armed | Nit | Revoked with the field | — (by reading) |
 
 **Create, rename and delete**
 
@@ -948,6 +951,8 @@ guard now fails the test) or *new* (added with the fix).
 | In a folder session with no tabs, choosing a result by keyboard moved focus to the document | Low | Focus stays in the results list | `the_first_tab_opened_from_the_results_list_leaves_focus_there` |
 | Measuring the column of a match on a very long line could not be cancelled | Low | Checked every 4,096 graphemes | `column_measurement_stops_when_cancelled` |
 | `Searching 1 files…`; missing doc comments; no test for Replace Next on an unopened file's row; no PTY test of Current session in a folder session | Nit, test gap | Fixed; tests added | `scan_progress_uses_the_singular_for_one_file`, `replace_next_on_an_unopened_files_row_replaces_in_its_tab`, PTY `folder_session_search_lists_and_replaces_in_unopened_files` |
+| (re-review) The results list never showed unopened files' rows when they arrived while its first page was being prepared: the window's repeated request was dropped as a duplicate (present since stage 06; the new PTY test failed 4 in about 50 loaded runs) | Medium | A page in flight answers a request only if it was started with the same file rows | `a_page_in_flight_does_not_swallow_the_request_for_new_file_rows` (page held by a test gate; `left: 1, right: 4`) |
+| (re-review) A Replace All refused after its files opened kept what it expected of them, for a later Replace All to report | Low | Forgotten on refusal and on a failed run | — (by reading) |
 
 **Tests and CI reliability**
 
@@ -971,12 +976,19 @@ The retry added for the highlighting worker test (`94330a0`) was reviewed
 and judged sound: only an exact timeout reply from a cleanly exiting worker
 is retried.
 
-**Re-review of the fixes.** The rename and delete fixes: correct; one
-hardening taken (a Save that moves its tab asks for a fresh catalog
-observation, so an observation already in flight cannot move it back for
-one poll). The tree fixes: no finding; 40 runs of the panel's unit tests
-under load without a failure, where the old clock assertion failed about
-once in 20.
+**Re-review of the fixes.** Rows marked *(re-review)* above came from it.
+
+- Rename and delete: correct; one hardening taken (a Save that moves its
+  tab asks for a fresh catalog observation, so an observation already in
+  flight cannot move it back for one poll).
+- Tree: no finding; 40 runs of the panel's unit tests under load without
+  a failure, where the old clock assertion failed about once in 20.
+- Side panel: correct. The key map was checked against `main`'s as an
+  oracle over 150,000 generated configurations: all 73,869 that 0.2.8
+  accepts load, with the same dispatch in every 0.2.8 context, and the
+  default map is unchanged.
+- Session search: sound apart from the paging race, which its new PTY test
+  exposed under load.
 
 **README.** `folder` is listed as a workspace key context with its yielding
 rule; `.git` entries; the root's Rename and Delete; New on a loop link.
@@ -987,3 +999,16 @@ the next listing. The lossy-name length check can refuse a non-UTF-8 name
 near 255 bytes that would fit. `.gitignore` still ignores `.cargo`
 anywhere. `macos_ui_findings.md` and `macos_ui_plan.md` stay beside this
 file as working notes linked from it.
+
+**Checks** on the fixed revision, Linux x86_64 container (as root), Rust
+1.100.0, `ulimit -Sn 256`: `cargo fmt --all -- --check` and `cargo clippy
+--workspace --all-targets --locked -- -D warnings` clean; `cargo test
+--workspace --locked` passes: 720 unit tests (3 ignored), 145 terminal
+tests (13 ignored), and the cli (7), document (41), highlighting (21),
+prepared-edit (5) and search (6) suites. Under load: ten runs each of the
+unit and terminal binaries beside four busy loops, then six runs of the
+terminal binary pinned to one core beside three, without a failure; the
+same pass before the last three fixes failed two of eight terminal runs
+(the paging race and the alert layout). Not run here: macOS (CI runs it),
+and real terminals; the hand checks on Terminal.app and iTerm2 stay
+deferred as recorded under Live acceptance.
