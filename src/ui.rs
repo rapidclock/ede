@@ -653,12 +653,19 @@ impl LayoutSnapshot {
             Some(Modal::GoTo(_)) => (2, 0),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
-            Some(Modal::Details(..)) => (4, u64::from(app.details_refresh_target().is_some())),
+            // The buttons depend on the named tab's state, which can
+            // arrive after the dialog opened.
+            Some(Modal::Details(..)) => (
+                4,
+                u64::from(app.details_refresh_target().is_some())
+                    | u64::from(app.details_close_tab_target().is_some()) << 1,
+            ),
             Some(Modal::SearchDetails(_)) => (18, 0),
             Some(Modal::TabDetails { tab, .. }) => (
                 13,
-                tab.map_or(0, |tab| tab.0.wrapping_mul(2))
-                    | u64::from(app.details_refresh_target().is_some()),
+                tab.map_or(0, |tab| tab.0.wrapping_mul(4))
+                    | u64::from(app.details_refresh_target().is_some())
+                    | u64::from(app.details_close_tab_target().is_some()) << 1,
             ),
             Some(Modal::About { .. }) => (16, 0),
             Some(Modal::FolderOptions) => (24, 0),

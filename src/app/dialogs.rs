@@ -892,6 +892,50 @@ mod tests {
     use super::*;
     use ratatui::layout::Rect;
 
+    /// An open failure's alert can arrive before the screen that marks its
+    /// tab `!`. The mark arriving changes the layout's signature, so the
+    /// frame is laid out again and **Close Tab** appears; otherwise the
+    /// alert kept the buttons it was first drawn with. The same holds for
+    /// Tab Details.
+    #[test]
+    fn close_tab_appears_when_the_mark_follows_the_alert() {
+        let mut app = AppState::new();
+        let marked = |attention| {
+            [crate::editor::TabSummary {
+                attention,
+                ..crate::editor::TabSummary::sample(TabId(1), "t1.bin")
+            }]
+            .into_iter()
+            .collect()
+        };
+        app.screen.tabs = marked(false);
+        app.screen.tab = Some(TabId(1));
+        app.screen.path = Some("/tmp/t1.bin".into());
+        for modal in [
+            Modal::Details(
+                "Open t1.bin: Cannot open binary file".into(),
+                Some(TabId(1)),
+            ),
+            Modal::TabDetails {
+                tab: Some(TabId(1)),
+                from_tabs: false,
+                resolved: None,
+            },
+        ] {
+            app.screen.tabs = marked(false);
+            app.modal = Some(modal);
+            let before = LayoutSnapshot::signature(&app);
+            app.screen.tabs = marked(true);
+            assert!(
+                LayoutSnapshot::signature(&app) != before,
+                "the mark did not ask for a new layout: {:?}",
+                app.modal
+            );
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+            assert!(layout.contains(Control::DetailsCloseTab));
+        }
+    }
+
     /// An alert, or Tab Details, about a tab marked `!` offers **Close Tab**
     /// between Dismiss (or Close) and Retry refresh. It dismisses the dialog
     /// and closes that tab through the normal guard. Without the mark, or on
