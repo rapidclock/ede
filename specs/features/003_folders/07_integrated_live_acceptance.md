@@ -455,3 +455,7 @@ Each keeps at least 3:1 contrast on black, #1e1e1e, #f5f5f5 and white
 The colour tests and terminal tests now expect the new shades. The README
 describes them.
 
+
+Ptyxis on the Ubuntu guest at dev.17, dark and light styles: folder names and
+picker directories show blue, folder markers and path separators orange, all
+clearly legible in both. Pass.
