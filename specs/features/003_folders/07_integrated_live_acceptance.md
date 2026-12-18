@@ -362,3 +362,15 @@ driven through UTM with real keyboard and mouse events (2026-12-17):
 
 Pre-existing, not part of this feature: closing Find after a search leaves
 `Enter search text or press Find` in the status bar. `main` (0.2.8) does the same.
+
+Light-theme fixes at `de5747f` (dev.14), approved 2026-12-17: the rules, the
+folder divider and the status row use the terminal's default colors (they were
+gray on black), and every focused control is bold reverse video in the terminal's
+default colors (it was a cyan accent). Role colors stay on unfocused buttons.
+Tests: `chrome_and_focus_read_on_any_terminal_theme`,
+`focused_dialog_buttons_use_reverse_video`, and focus checks added to
+`search_action_colors_and_right_edge`; the terminal tests now expect default
+colors for the footer, the dividers and the focused header button. macOS fmt,
+clippy and `cargo test --locked` pass. Pending: a live Ptyxis retest in light
+and dark styles. Option 3 from the review (accent colors that read on light
+themes) remains with F9.
