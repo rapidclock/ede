@@ -307,27 +307,52 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let check_list = |process: &mut PtyChild, rows: usize, close: bool| {
         let last_result = format!("{rows}:1 apple");
         process.expect(&last_result);
-        // PTY reads may expose the result list before the rest of the pane arrives.
-        process.expect("Find: apple");
-        process.expect("─┘");
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
-        let form = screen.iter().position(|row| row.contains("Find:")).unwrap();
-        let last = screen
-            .iter()
-            .position(|row| row.contains(&last_result))
-            .unwrap();
-        assert!(
-            last + 1 < form,
-            "result list should be spaced above the form"
-        );
-        assert!(screen[last].find(&last_result).unwrap() >= 20);
-        assert!(screen[21].ends_with('┘'));
-        assert_eq!(screen[22], "─".repeat(80));
-        assert!(
-            !screen
+        // A PTY read can end part way through a frame: the list's rows are
+        // already new while the form below them is still the previous
+        // frame's. Wait for a screen on which the whole pane agrees.
+        let pane = |process: &PtyChild| -> Result<(), String> {
+            let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+            let form = screen
+                .iter()
+                .position(|row| row.contains("Find:"))
+                .ok_or("no Find form")?;
+            let last = screen
+                .iter()
+                .position(|row| row.contains(&last_result))
+                .ok_or("no last result")?;
+            if last + 1 >= form {
+                return Err("result list should be spaced above the form".into());
+            }
+            if screen[last].find(&last_result).unwrap() < 20 {
+                return Err("result list should be in the bottom-right window".into());
+            }
+            if !screen[21].ends_with('┘') {
+                return Err("the window's corner should close row 21".into());
+            }
+            if screen[22] != "─".repeat(80) {
+                return Err("the rule should fill row 22".into());
+            }
+            if screen
                 .iter()
                 .any(|row| row.contains(&format!("{}:1 apple", rows + 1)))
-        );
+            {
+                return Err("the list shows more rows than the setting".into());
+            }
+            Ok(())
+        };
+        let deadline = support::deadline();
+        loop {
+            process.drain();
+            match pane(process) {
+                Ok(()) => break,
+                Err(problem) => assert!(
+                    Instant::now() < deadline,
+                    "{problem}:\n{}",
+                    process.parser.screen().contents()
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         if close {
             process.send(b"\x1b");
             process.expect_absent("Options");

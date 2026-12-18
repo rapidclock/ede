@@ -972,6 +972,7 @@ binary pinned to one core beside three busy loops).
 | Two tests forced a write failure with directory permissions, which a privileged user ignores | Both inject the failure; they pass as root and unprivileged |
 | Two tree tests relied on directory timestamps finer than some file systems keep | The folder is aged first |
 | New unit tests used fixed 10 s and 20 s waits | `crate::test_support::deadline()` |
+| PTY `find_match_rows_settings_stepper_controls_both_windows` (from 0.2.x) asserted the Find window's layout on the first screen that showed its last result; a PTY read can end part way through a frame (seen in the macOS job of run 50390705336, and in 1 of 40 loaded local runs as a pane whose corner was not drawn yet) | Waits for a screen on which the whole pane agrees, and prints the screen if none comes |
 
 The retry added for the highlighting worker test (`94330a0`) was reviewed
 and judged sound: only an exact timeout reply from a cleanly exiting worker
@@ -1024,4 +1025,8 @@ search-and-replace and interactive benchmarks (ordinary corpus) pass. The
 version was then finalized: `Cargo.toml` and the `ede` entry in
 `Cargo.lock` read `0.3.0`, `main` is still at `0.2.8`, and `ede --version`
 reports `ede 0.3.0`. The PR left draft after that, which starts the Ubuntu
-job beside the macOS one; their results are on the PR.
+job beside the macOS one. On the finalized commit `ef502af` the Ubuntu job
+passed every step, the memory-limited benchmarks included (run
+50390705336), and the macOS job passed in the push's own run (50390705519)
+but failed in the other on the old Find match rows PTY test, whose race is
+fixed in the table above. Results for later commits are on the PR.
