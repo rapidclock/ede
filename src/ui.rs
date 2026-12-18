@@ -205,9 +205,9 @@ pub(crate) enum Control {
     DiscardScratchEdits,
     /// The side panel header's **⚙** button: open Folder Options.
     FolderOptions,
-    /// The side panel header's **‹** button: collapse the panel.
+    /// The orange **‹** tab on the open panel's divider: collapse the panel.
     FolderCollapse,
-    /// The collapsed panel's `›` strip: reopen the panel.
+    /// The collapsed panel's strip and its orange **›** tab: reopen the panel.
     FolderExpand,
     /// An action row button: 0 **+File**, 1 **+Dir**, 2 **Ren**, 3 **Del**.
     FolderAction(u8),

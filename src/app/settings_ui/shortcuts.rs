@@ -64,7 +64,12 @@ impl Category {
                 | C::RefreshRemote
                 | C::RetryFinish
                 | C::ExportRetained => Self::Streams,
-                C::ToggleFolderPanel | C::FocusFolderPanel | C::FolderOptions => Self::PanelActions,
+                C::ToggleFolderPanel
+                | C::FocusFolderPanel
+                | C::FolderOptions
+                | C::NewFolderFile
+                | C::NewFolderDirectory
+                | C::RefreshFolderPanel => Self::PanelActions,
                 _ => Self::Other,
             },
             Context::Editor => match command {

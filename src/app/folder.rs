@@ -1952,6 +1952,9 @@ impl AppState {
             return;
         }
         panel.menu_after_entry = false;
+        // A selection scrolled out of view comes back, so the menu opens
+        // beside the row it is for.
+        panel.keep_visible();
         let target = panel.selected_entry().map(|(path, kind, _)| (path, kind));
         let (x, y) = layout
             .folder
@@ -1961,7 +1964,7 @@ impl AppState {
                     .rows()
                     .get(panel.cursor)
                     .map_or(0, |row| row.depth);
-                let row = panel.cursor.saturating_sub(panel.top) as u16;
+                let row = u16::try_from(panel.cursor.saturating_sub(panel.top)).unwrap_or(u16::MAX);
                 (
                     geometry.tree.x + row_indent(depth, geometry.tree.width),
                     geometry.tree.y + row.min(geometry.tree.height) + 1,
@@ -2067,8 +2070,6 @@ impl AppState {
             Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
             Some(Command::Delete) => Edit::Delete,
             Some(Command::SelectAll) => Edit::SelectAll,
-            // The clipboard acts on the field where it is focused.
-            Some(Command::Copy | Command::Cut | Command::Paste) => return None,
             Some(_) => {
                 // Any other command leaves the field, as focus leaving the
                 // panel does; a name already sent keeps waiting for its answer.
@@ -2548,8 +2549,11 @@ impl AppState {
                         .search_bounds()
                         .is_some_and(|window| window.contains(point)) =>
             {
-                panel.scroll(mouse.kind == MouseEventKind::ScrollDown, WHEEL_ROWS);
-                self.dirty = true;
+                // Over the collapsed strip there is no tree to scroll.
+                if !geometry.collapsed {
+                    panel.scroll(mouse.kind == MouseEventKind::ScrollDown, WHEEL_ROWS);
+                    self.dirty = true;
+                }
                 return Some(None);
             }
             // While a save or quit confirmation is pending, the panel
@@ -5732,6 +5736,42 @@ mod tests {
                 "README.md"
             ]
         );
+    }
+
+    /// Shift+F10 with the selection scrolled out of view (the wheel) brings
+    /// its row back and opens the menu below it; the wheel over the
+    /// collapsed strip scrolls nothing.
+    #[test]
+    fn the_keyboard_menu_follows_a_selection_scrolled_out_of_view() {
+        let root = fixture();
+        for index in 0..60 {
+            fs::write(root.path().join(format!("f{index:02}")), "").unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 14);
+        select_entry(&mut app, "docs");
+        let tree = layout.folder.unwrap().tree;
+        let wheel = |app: &mut AppState, layout: &LayoutSnapshot, x| {
+            mouse(app, layout, MouseEventKind::ScrollDown, x, tree.y + 2);
+        };
+        for _ in 0..10 {
+            wheel(&mut app, &layout, tree.x + 2);
+        }
+        assert_eq!(app.folder.as_ref().unwrap().top, 30);
+        let (layout, _) = frame(&mut app, 80, 14);
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        assert_eq!(app.folder.as_ref().unwrap().top, 0);
+        assert_eq!(menu(&app).anchor.1, tree.y + 1, "below the first row");
+        assert_eq!(
+            menu(&app).target.map(|(path, _)| path),
+            Some(PathBuf::from("docs"))
+        );
+        app.modal = None;
+
+        app.folder.as_mut().unwrap().set_collapsed(true);
+        let (layout, _) = frame(&mut app, 80, 14);
+        wheel(&mut app, &layout, 0);
+        assert_eq!(app.folder.as_ref().unwrap().top, 0);
     }
 
     /// A created entry that never gets a row (it was removed outside before

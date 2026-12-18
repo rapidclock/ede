@@ -499,7 +499,7 @@ impl Tree {
             Some(Listing::Loaded(contents)) => contents
                 .entries
                 .iter()
-                .filter(|entry| keep(&entry.name))
+                .filter(|entry| entry.link.is_some() && keep(&entry.name))
                 .filter_map(|entry| {
                     let link = entry.link.clone()?;
                     Some((entry.name.clone(), entry.kind, link))
@@ -827,7 +827,12 @@ impl Tree {
                 for entry in contents
                     .entries
                     .iter()
-                    .filter(|entry| self.visible(entry, &folder.join(&entry.name)))
+                    // The joined path is only needed for a hidden name.
+                    .filter(|entry| {
+                        self.show_hidden
+                            || !entry.hidden()
+                            || self.revealed.contains(&folder.join(&entry.name))
+                    })
                 {
                     if shown == ENTRY_LIMIT {
                         more += 1;
