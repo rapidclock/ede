@@ -2318,7 +2318,6 @@ fn compact_width(control: Control, width: u16) -> u16 {
     compact_label(control).map_or(width, |label| label.width() as u16 + 2)
 }
 
-/// Button width for a label: the text plus its two bracket cells.
 /// After a folder session's name, show its folder dimmed, or in red with a
 /// `!` the reason it cannot be used. Clipped with `…` to the row.
 fn render_session_folder(
@@ -2352,6 +2351,7 @@ fn render_session_folder(
 const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
 const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
 
+/// Button width for a label: the text plus its two bracket cells.
 fn button(control: Control) -> (Control, u16) {
     (control, control.label().width() as u16 + 2)
 }

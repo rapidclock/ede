@@ -386,6 +386,7 @@ impl Action {
                             | Self::CloseSession(_)
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
+                            | Self::OpenFolder(_)
                             | Self::FocusConflictTab(_)
                             | Self::Follow(_)
                             | Self::CancelActiveOpen(_)
@@ -408,7 +409,13 @@ impl Action {
             Self::RenameSession(_, previous, name) => {
                 previous.as_ref().map_or(0, String::capacity) + name.capacity()
             }
+            Self::SaveFolderPanel(_, panel) => panel
+                .expanded
+                .iter()
+                .map(|path| path.capacity() + size_of::<PathBuf>())
+                .sum(),
             Self::Open(path)
+            | Self::OpenFolder(path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
@@ -765,12 +772,12 @@ impl Editor {
             .entries
             .store(if full { 256 } else { 0 }, Ordering::Release);
     }
-    /// Admit an ordered operation or visibly reject it without changing the document.
     /// Whether `count` more small actions fit the queue's entry budget now.
     pub(crate) fn has_room(&self, count: usize) -> bool {
         self.used.entries.load(Ordering::Acquire) + count <= 256
     }
 
+    /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
         let charge = action.bytes();
         if self

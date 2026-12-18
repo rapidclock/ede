@@ -412,6 +412,10 @@ impl AppState {
                 self.modal = None;
                 self.field_paste = None;
                 self.field_submit = None;
+                // Opening a folder switches sessions: Find and the paste
+                // target belong to the session being left.
+                self.close_search();
+                self.revoke_clipboard_target();
                 return self.tab_change(Action::OpenFolder(path));
             }
             Err(error) => {
@@ -1549,6 +1553,36 @@ mod tests {
             Some(Intent::Editor(Action::OpenFolder(path))) if path == std::path::Path::new("/var/data")
         ));
         assert!(app.modal.is_none());
+    }
+
+    /// Open Folder switches the window to another session, as Sessions >
+    /// Switch and New session do, so it closes Find and revokes the paste
+    /// target first: neither belongs to the session being opened.
+    #[test]
+    fn open_folder_closes_find_like_other_session_switches() {
+        let mut app = AppState::new();
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.command(Command::Find, &layout);
+        assert!(app.search.open, "Find opened");
+        app.open_picker(picker::Mode::Open, None, None);
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        dialog.accept(picker::Page::files("/tmp/project".into(), &[]), true);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 2);
+        app.focus = Some(Control::PickerOpenFolder);
+        let Some(Intent::Picker(request)) = app.command(Command::Activate, &layout) else {
+            panic!("Open Folder asks the picker to check the folder");
+        };
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::Folder("/tmp/project".into())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::OpenFolder(_)))
+        ));
+        assert!(!app.search.open, "Find stayed open over the new session");
     }
 
     /// Run a picker request on the real file system and deliver its reply.

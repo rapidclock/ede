@@ -39,7 +39,8 @@ pub(super) struct Claim {
 }
 
 impl Claim {
-    /// The Save As path this claim reserved, if any.
+    /// The path this claim reserved, if any: a Save As destination, or the
+    /// tab's own path while an in-place save is advertised.
     pub(super) fn destination(&self) -> Option<&Path> {
         self.destination.as_deref()
     }

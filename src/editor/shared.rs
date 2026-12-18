@@ -6,7 +6,7 @@ use crate::recovery::{
     catalog::{
         Binding, FolderPanel, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab,
         TabKind, folder,
-        registry::{CatalogView, Change, NewTab, TabAuthority, TabChange, Work},
+        registry::{CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, Work},
     },
     profile::{Profile, reap_streams, transact, transact_tab},
 };
@@ -276,13 +276,7 @@ impl Coordinator {
         } else {
             None
         };
-        for _ in 0..4 {
-            match self.attach_session(target) {
-                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return result,
-            }
-        }
-        self.attach_session(target)
+        self.attach_retrying(target)
     }
 
     pub(super) fn list_sessions(
@@ -358,13 +352,69 @@ impl Coordinator {
         self.create_and_attach(String::new(), Some(root))
     }
 
+    /// Create a session and switch this window to it.
+    ///
+    /// The session is created in one catalog commit and attached in a
+    /// second step. A request already cancelled creates nothing. An attach
+    /// that only lost a race with a peer's commit is retried, as at
+    /// startup. If the attach still fails, the new session is taken back
+    /// (see [`Self::discard_created`]) so a failed New session or Open
+    /// Folder leaves nothing behind.
     fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
+        self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let id = shared.profile.call(move |registry| {
             let generation = transact(registry, Change::Create { name, folder })?;
             registry.created_at(generation)
         })?;
-        self.attach_session(Some(id))
+        let result = self.attach_retrying(Some(id));
+        if result.is_err() {
+            self.discard_created(id);
+        }
+        result
+    }
+
+    /// Attach to `target`, retrying while a peer's commit between the
+    /// snapshot and the attach makes the catalog answer `WouldBlock`.
+    fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
+        for _ in 0..4 {
+            match self.attach_session(target) {
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+        self.attach_session(target)
+    }
+
+    /// Best-effort removal of a session this window just created and could
+    /// not attach to.
+    ///
+    /// Only a session that is still empty, unviewed and unblocked is
+    /// closed; the catalog also refuses the close if its membership moved
+    /// since the survey. Anything else keeps the session, which is then
+    /// visible in the Sessions pane.
+    fn discard_created(&mut self, id: Id) {
+        let Some(shared) = self.shared.as_ref() else {
+            return;
+        };
+        let _ = shared.profile.call(move |registry| {
+            let survey = registry.close_survey(id)?;
+            if !(survey.tabs.is_empty() && survey.viewers.is_empty() && survey.blockers.is_empty())
+            {
+                return Ok(());
+            }
+            transact(
+                registry,
+                Change::Close(CloseBatch {
+                    session: (survey.session.id, survey.session.membership),
+                    viewers: Vec::new(),
+                    tabs: Vec::new(),
+                    destination: None,
+                    checkpoints: Vec::new(),
+                }),
+            )
+            .map(|_| ())
+        });
     }
 
     pub(super) fn rename_session(
@@ -1732,7 +1782,11 @@ pub(in crate::editor) mod tests {
         };
         let folder = root.path().join("project");
         fs::create_dir(&folder).unwrap();
-        let mut first = window(&options);
+        let fault = std::sync::Arc::new(FailPublishOnce::default());
+        let mut first = window(&Options {
+            faults: Some(fault.clone()),
+            ..options.clone()
+        });
         let default = first.session_scope().unwrap();
         first.action(Action::OpenFolder(folder.clone())).unwrap();
         let row = first.session_row().unwrap();
@@ -1765,7 +1819,7 @@ pub(in crate::editor) mod tests {
         // A later launch (a fresh window) sees it too.
         let mut third = window(&options);
         third.action(Action::SelectSession(row.id)).unwrap();
-        assert_eq!(third.session_row().unwrap().panel, Some(later));
+        assert_eq!(third.session_row().unwrap().panel, Some(later.clone()));
         drop(third);
         // An ordinary session has no panel to save.
         assert!(
@@ -1777,20 +1831,114 @@ pub(in crate::editor) mod tests {
         // the state to save again.
         let (sender, events) = std::sync::mpsc::sync_channel(16);
         first.events = sender;
-        let state = &options.root;
-        let mode = |mode| {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(state, fs::Permissions::from_mode(mode)).unwrap();
-        };
-        mode(0o500);
+        fault.0.store(true, std::sync::atomic::Ordering::Release);
         let failed = first.action(Action::SaveFolderPanel(row.id, saved.clone()));
-        mode(0o700);
         assert!(failed.is_err());
         assert!(
             events
                 .try_iter()
                 .any(|event| matches!(event, Event::FolderPanelUnsaved(id) if id == row.id))
         );
+        // Nothing was published, and the retry the window makes succeeds.
+        let mut fourth = window(&options);
+        fourth.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(fourth.session_row().unwrap().panel, Some(later.clone()));
+        drop(fourth);
+        first
+            .action(Action::SaveFolderPanel(row.id, saved.clone()))
+            .unwrap();
+        let mut fifth = window(&options);
+        fifth.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(fifth.session_row().unwrap().panel, Some(saved));
+    }
+
+    /// Fails the next catalog publication once armed. Unlike a read-only
+    /// state directory, this also stops a privileged user's write.
+    #[derive(Debug, Default)]
+    struct FailPublishOnce(std::sync::atomic::AtomicBool);
+
+    impl crate::document::FaultInjector for FailPublishOnce {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Publish
+                && self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(io::Error::other("injected catalog failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Cancels a window's running action at the next catalog publication,
+    /// as Escape does while Open Folder's first commit is being written.
+    #[derive(Debug, Default)]
+    struct CancelOnPublish(std::sync::Mutex<Option<crate::document::Cancellation>>);
+
+    impl crate::document::FaultInjector for CancelOnPublish {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Publish
+                && let Some(cancel) = self.0.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    fn session_labels(local: &Coordinator) -> Vec<String> {
+        local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.page(None))
+            .unwrap()
+            .iter()
+            .map(Session::label)
+            .collect()
+    }
+
+    /// Open Folder creates its session in one catalog commit and attaches
+    /// in a second step. A request cancelled before it starts creates
+    /// nothing, and one cancelled between the two steps takes the new,
+    /// still empty session back, so a failed Open Folder leaves no session
+    /// behind and the window stays where it was.
+    #[test]
+    fn a_cancelled_open_folder_leaves_no_session_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = std::sync::Arc::new(CancelOnPublish::default());
+        let options = Options {
+            root: root.path().join("state"),
+            faults: Some(fault.clone()),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let mut local = window(&options);
+        let default = local.session_scope().unwrap();
+
+        // Cancelled before anything was written.
+        local.cancel.cancel();
+        let result = local.open_folder(&folder);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(local.session_scope(), Some(default));
+        assert_eq!(session_labels(&local), ["default"]);
+
+        // Cancelled while the session was being created.
+        local.cancel = crate::document::Cancellation::default();
+        *fault.0.lock().unwrap() = Some(local.cancel.clone());
+        let result = local.open_folder(&folder);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(local.session_scope(), Some(default));
+        assert_eq!(
+            session_labels(&local),
+            ["default"],
+            "the cancelled open left a session"
+        );
+
+        // The next Open Folder gets the plain name, not `project (2)`.
+        local.cancel = crate::document::Cancellation::default();
+        local.open_folder(&folder).unwrap();
+        assert_eq!(local.session_row().unwrap().label, "project");
     }
 
     /// `ede DIR` starts in a new folder session for that folder.
