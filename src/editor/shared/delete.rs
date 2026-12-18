@@ -9,8 +9,9 @@
 //! - [`DeleteReply::Unsaved`] when tabs in any window or session of the
 //!   profile have unsaved edits inside the target that the user has not yet
 //!   confirmed losing;
-//! - [`DeleteReply::Refused`] when a save of an affected file is in progress
-//!   or the entry is no longer the one the user confirmed;
+//! - [`DeleteReply::Refused`] when a save of an affected file is in progress,
+//!   the entry is no longer the one the user confirmed, or the entry is the
+//!   opened folder itself or a folder holding it (reached through a link);
 //! - otherwise [`DeleteReply::Started`], then [`DeleteReply::Progress`]
 //!   for long deletions, and finally [`DeleteReply::Done`].
 //!
@@ -486,7 +487,9 @@ impl Coordinator {
             confirmed,
         } = request;
         let name = super::entries::shown(path.file_name().unwrap_or_default());
-        if path.parent().is_none() || path == root {
+        // The opened folder, or a folder holding it, listed below a link
+        // that leads above the root, is the root under another spelling.
+        if path.parent().is_none() || super::entries::holds_root(&path, &root) {
             return DeleteReply::Refused("The folder root cannot be deleted.".into());
         }
         // Tabs at or under the path, by any spelling, including tabs opened
@@ -1424,5 +1427,48 @@ mod tests {
             "{reply:?}"
         );
         assert!(folder.join("a.txt").exists());
+    }
+
+    /// C-1: the opened folder reached through a link to its parent (the row
+    /// `to_parent/root` below `root/to_parent -> ..`), a folder that holds
+    /// it (`up/outer` below `root/up -> ../..`) and the root itself are
+    /// never deleted: the request is refused and nothing is removed. The
+    /// link is an ordinary entry: deleting it removes only the link.
+    #[test]
+    fn the_root_cannot_be_deleted_through_a_link() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let options = options(&base);
+        let root = base.join("outer/root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/a.txt");
+        fs::write(&file, "base").unwrap();
+        symlink("..", root.join("to_parent")).unwrap();
+        symlink("../..", root.join("up")).unwrap();
+        let mut local = window(&options);
+        local.action(Action::OpenFolder(root.clone())).unwrap();
+        for alias in [
+            root.join("to_parent/root"),
+            root.join("up/outer"),
+            root.clone(),
+        ] {
+            assert_eq!(
+                local.start_delete(request(&alias, &root, None)),
+                DeleteReply::Refused("The folder root cannot be deleted.".into()),
+                "{}",
+                alias.display()
+            );
+            assert!(local.deletions.is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "base");
+        }
+        let link = root.join("to_parent");
+        assert_eq!(
+            local.start_delete(request(&link, &root, None)),
+            DeleteReply::Started
+        );
+        wait_gone(&link);
+        settle(&mut local, |local| local.deletions.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "base");
+        assert!(base.join("outer").is_dir());
     }
 }

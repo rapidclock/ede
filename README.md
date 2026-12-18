@@ -100,7 +100,8 @@ deletion stops at the first error and reports how much was removed; a long one
 shows its progress in the status line. Tabs for deleted files stay open with
 the missing-file error, and unsaved edits are kept: Save reports a conflict
 rather than recreating the file, and Save As still works. The folder itself
-cannot be deleted from its panel.
+cannot be renamed or deleted from its panel, also where a link to a folder
+above it lists the folder again.
 
 Symlinks show an italic name followed by a dim `→`, colored by what they point
 to. A link chain is followed at most three links deep; a broken link, a longer

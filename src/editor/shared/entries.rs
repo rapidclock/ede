@@ -10,9 +10,16 @@
 //! generation, and this window's tabs and save baselines at once. Other
 //! windows follow when they next observe the catalog (see
 //! [`Coordinator::reconcile_existing`]).
+//!
+//! The opened folder itself is never renamed, however an entry's path
+//! reaches it ([`holds_root`]): a link to a folder above the root makes the
+//! panel list the root, and the folders holding it, as entries.
 
 use super::*;
-use crate::recovery::catalog::registry::{Renamed, rebase};
+use crate::recovery::{
+    catalog::registry::{Renamed, rebase},
+    profile::transact_request,
+};
 use nix::libc;
 use std::{
     ffi::{CString, OsStr, OsString},
@@ -79,6 +86,55 @@ fn single_component(name: &OsStr) -> bool {
         && !bytes.contains(&0)
 }
 
+/// Whether `path` is a symbolic link itself (its target is not looked at).
+/// A path that cannot be examined counts as a link: nothing is assumed
+/// about where it leads.
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or(true, |meta| meta.file_type().is_symlink())
+}
+
+/// Whether the entry at `path` is the opened folder `root` or a folder that
+/// holds it, under any spelling.
+///
+/// The panel lists what a link to a folder above the root leads to, so the
+/// root can appear as an entry of its own tree: with `root/to_parent -> ..`
+/// the row `to_parent/root` is the root, and with `root/up -> ../..` the row
+/// `up/NAME` can be the folder the root lives in. Rename and Delete are
+/// unavailable for the root, however it is reached. A symbolic link is never
+/// such an entry: renaming or deleting the link leaves what it points to.
+pub(crate) fn holds_root(path: &Path, root: &Path) -> bool {
+    if path == root {
+        return true;
+    }
+    if is_link(path) {
+        return false;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(root)) {
+        (Ok(entry), Ok(root)) => root.starts_with(entry),
+        _ => false,
+    }
+}
+
+/// Whether the path `from` leads through the entry it names: a folder
+/// above it in the path resolves to the entry or to somewhere inside it
+/// (`sub/out/root/sub` when `sub/out -> ../..`).
+///
+/// Renaming such an entry by this path cannot be followed: the new path is
+/// built from the same folders, so it would lead through the old name,
+/// which no longer exists. A symbolic link is renamed as itself and never
+/// counts.
+fn reached_through_itself(from: &Path) -> bool {
+    if is_link(from) {
+        return false;
+    }
+    let Ok(entry) = fs::canonicalize(from) else {
+        return false;
+    };
+    from.ancestors()
+        .skip(1)
+        .any(|above| fs::canonicalize(above).is_ok_and(|above| above.starts_with(&entry)))
+}
+
 /// Rename `from` to `to` without replacing an existing `to`.
 ///
 /// Uses `renameat2(RENAME_NOREPLACE)` on Linux and `renamex_np(RENAME_EXCL)`
@@ -122,10 +178,27 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(from)
 }
 
+/// Whether the folder holding `path` lists an entry spelled exactly like
+/// `path`'s name. An unreadable folder counts as listing it.
+fn listed_exactly(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    fs::read_dir(parent).map_or(true, |mut entries| {
+        entries.any(|entry| entry.map_or(true, |entry| entry.file_name() == name))
+    })
+}
+
 /// Rename allowing a change of letter case only: on a case-insensitive file
 /// system `to` already names `from`, so the no-replace rename reports that
-/// it exists. When both names are the same object, the plain rename only
-/// changes the stored case and cannot replace anything else.
+/// it exists. When both names are the same directory entry, the plain
+/// rename only changes the stored case and cannot replace anything else.
+///
+/// The same file under both names is not enough to tell: on a
+/// case-sensitive volume two hard links (`readme` and `README`) are one
+/// file with two entries, and renaming one onto the other does nothing
+/// while reporting success. So a file with several links is renamed only
+/// when its folder does not list the new spelling as an entry of its own.
 fn rename_entry(from: &Path, to: &Path) -> io::Result<()> {
     match rename_no_replace(from, to) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -138,7 +211,10 @@ fn rename_entry(from: &Path, to: &Path) -> io::Result<()> {
             let (Ok(old), Ok(new)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
                 return Err(error);
             };
-            if same_name && old.dev() == new.dev() && old.ino() == new.ino() {
+            let same_object = same_name && old.dev() == new.dev() && old.ino() == new.ino();
+            // A folder has one name; so has a file with a single link.
+            let other_entry = !old.is_dir() && old.nlink() > 1 && listed_exactly(to);
+            if same_object && !other_entry {
                 fs::rename(from, to)
             } else {
                 Err(error)
@@ -255,8 +331,23 @@ impl Coordinator {
         let parent = from.parent().ok_or("The root cannot be renamed.")?;
         let old_name = from.file_name().ok_or("The root cannot be renamed.")?;
         let to = parent.join(name);
+        // The opened folder, or a folder holding it, listed below a link
+        // that leads above the root.
+        if self
+            .session_row()
+            .and_then(|row| row.folder)
+            .is_some_and(|root| holds_root(from, &root))
+        {
+            return Err("The folder root cannot be renamed.".into());
+        }
         if to == from {
             return Ok(to);
+        }
+        if reached_through_itself(from) {
+            return Err(format!(
+                "{} cannot be renamed through a link that leads back to it.",
+                shown(old_name)
+            ));
         }
         // This window's tabs, under whichever spelling of `from` each uses:
         // nothing affected may be saving or opening.
@@ -337,20 +428,36 @@ impl Coordinator {
         if let Some(hook) = &mut self.after_disk_rename {
             hook();
         }
+        // Set when the catalog names the new paths but could not confirm it.
+        let mut unconfirmed = None;
         if let Some(shared) = &mut self.shared {
             let change = Change::RetargetPaths { spellings };
-            if let Err(error) = shared
-                .profile
-                .call(move |registry| transact(registry, change))
-            {
-                // Put the entry back so the tabs still match the disk.
-                let restored = rename_no_replace(&to, from);
-                return Err(match restored {
-                    Ok(()) => busy(error),
-                    Err(_) => format!(
-                        "Renamed, but open tabs could not follow: {error}. Rename it back to keep editing."
-                    ),
-                });
+            // The error of a failed update, and whether the update was
+            // published all the same: the catalog was replaced and only
+            // its confirmation (a directory sync) failed.
+            let outcome = shared.profile.call(move |registry| {
+                let request = Id::fresh()?;
+                Ok(transact_request(registry, request, change)
+                    .map(drop)
+                    .map_err(|error| (error, registry.pending() == Some(request))))
+            });
+            match outcome.unwrap_or_else(|error| Err((error, false))) {
+                Ok(()) => {}
+                // Every window reads the new paths from the catalog now.
+                // Undoing the rename on disk would leave them all pointing
+                // at names that do not exist, so the rename stands; the
+                // registry confirms the publication before its next change.
+                Err((error, true)) => unconfirmed = Some(error),
+                Err((error, false)) => {
+                    // Put the entry back so the tabs still match the disk.
+                    let restored = rename_no_replace(&to, from);
+                    return Err(match restored {
+                        Ok(()) => busy(error),
+                        Err(_) => format!(
+                            "Renamed, but open tabs could not follow: {error}. Rename it back to keep editing."
+                        ),
+                    });
+                }
             }
             shared.refresh_after_publication();
         }
@@ -359,12 +466,18 @@ impl Coordinator {
             self.retarget_tab(id, &from, &to);
         }
         self.search.invalidate_documents();
+        if let Some(error) = unconfirmed {
+            self.tab.screen.message =
+                format!("Renamed. The session update is not yet confirmed: {error}");
+        }
         Ok(to)
     }
 
     /// Point tab `id` at its path under `to` after `from` was renamed: its
-    /// catalog row copy, its document's save baseline, its label, and the
-    /// file monitor's state. Unsaved edits, history and caret are untouched.
+    /// catalog row copy, its document's save baseline (or, for a tab that
+    /// failed to open and has no document, the path it retries), its label,
+    /// and the file monitor's state. Unsaved edits, history and caret are
+    /// untouched.
     pub(in crate::editor) fn retarget_tab(&mut self, id: TabId, from: &Path, to: &Path) {
         if let Some(entry) = self.tabs.iter_mut().find(|tab| tab.id == id)
             && let Some(attached) = entry.shared.as_mut()
@@ -394,6 +507,13 @@ impl Coordinator {
                     }
                 }
             }
+        } else if let Some(state) = self.state_mut(id)
+            && let Some(path) = &mut state.screen.path
+            && let Some(rebased) = rebase(path, from, to)
+        {
+            // A tab that failed to open has no document to report its
+            // path: move the path it shows, and that Retry opens, here.
+            *path = rebased;
         }
         let path = self.tab_path(id);
         if let Some(state) = self.state_mut(id) {
@@ -808,9 +928,18 @@ pub(in crate::editor::shared) mod tests {
         options: &Options,
         gate: &std::sync::Arc<SaveGate>,
     ) -> Coordinator {
+        window_with_faults(options, gate.clone())
+    }
+
+    /// A window whose document service consults `faults`, attached to the
+    /// shared state at `options` and publishing under its file-save lock.
+    fn window_with_faults(
+        options: &Options,
+        faults: std::sync::Arc<dyn crate::document::FaultInjector>,
+    ) -> Coordinator {
         let mut local = coordinator_with_profile(
             crate::editor::OpenOptions {
-                faults: Some(gate.clone()),
+                faults: Some(faults),
                 ..Default::default()
             },
             Some(&options.root),
@@ -818,6 +947,73 @@ pub(in crate::editor::shared) mod tests {
         local.shared = Some(super::super::Shared::new(options.clone()).unwrap());
         local.attach_startup(false, None).unwrap();
         local
+    }
+
+    /// Holds the next read of a document open, once armed, until released:
+    /// the open has its file descriptor and has not finished loading.
+    #[derive(Debug)]
+    struct OpenGate {
+        armed: std::sync::atomic::AtomicBool,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl OpenGate {
+        /// The gate, the signal that an open is held, and its release.
+        #[allow(clippy::type_complexity)] // A one-off test fixture.
+        fn armed() -> (
+            std::sync::Arc<Self>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered, held) = std::sync::mpsc::sync_channel(1);
+            let (resume, release) = std::sync::mpsc::sync_channel(1);
+            let gate = std::sync::Arc::new(Self {
+                armed: std::sync::atomic::AtomicBool::new(true),
+                entered,
+                release: std::sync::Mutex::new(release),
+            });
+            (gate, held, resume)
+        }
+    }
+
+    impl crate::document::FaultInjector for OpenGate {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Read
+                && std::thread::current().name() == Some("ede-open")
+                && self.armed.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(crate::test_support::timeout())
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Poll `local` until the gated open is held at its first read.
+    fn wait_until_held(local: &mut Coordinator, held: &std::sync::mpsc::Receiver<()>) {
+        let deadline = crate::test_support::deadline();
+        while held.try_recv().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the open never reached its first read"
+            );
+            local.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The catalog row path this window holds for tab `id`.
+    fn row_path(local: &Coordinator, id: TabId) -> Option<PathBuf> {
+        let entry = local.tabs.iter().find(|entry| entry.id == id)?;
+        match &entry.shared.as_ref()?.row.kind {
+            TabKind::Named { path, .. } => Some(path.clone()),
+            _ => None,
+        }
     }
 
     /// A folder `docs` holding `a.txt`, open in a peer window whose saves
@@ -1312,8 +1508,8 @@ pub(in crate::editor::shared) mod tests {
     /// A save started while a rename is between the disk rename and the
     /// catalog update waits for the rename's file-save lock instead of
     /// failing on the half-moved folder. The rename then completes and the
-    /// save is refused as renamed, with no Save As advice; after the
-    /// peer's tab follows, Save writes the new path.
+    /// save is refused as renamed, with no Save As advice; the refusal
+    /// moves the peer's tab, so saving again writes the new path.
     ///
     /// T01: the save's first lock attempt is observed directly (the save
     /// is left waiting, not blocked), while the catalog still names `docs`;
@@ -1372,10 +1568,10 @@ pub(in crate::editor::shared) mod tests {
         );
         assert!(peer.tab.screen.modified, "the edits stay in the tab");
         assert!(!docs.exists(), "the save recreated the old folder");
+        // The refusal moved the tab to its row's path: saving again works
+        // whether or not the peer has observed the catalog since.
         let moved = notes.join("a.txt");
-        settle(&mut peer, |peer| {
-            peer.tab.screen.path.as_deref() == Some(moved.as_path())
-        });
+        assert_eq!(peer.tab.screen.path.as_deref(), Some(moved.as_path()));
         peer.action(Action::Save(None)).unwrap();
         saved(&mut peer);
         assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
@@ -1483,16 +1679,24 @@ pub(in crate::editor::shared) mod tests {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.is_dir())
             .collect();
-        let mode = |mode| {
-            use std::os::unix::fs::PermissionsExt;
+        // No window can replace its claims file while a folder has its
+        // name. Unlike a read-only mode, this stops every user, root too.
+        let block = |blocked: bool| {
             for directory in &instances {
-                fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
+                let (state, kept) = (directory.join("state"), directory.join("state.kept"));
+                if blocked {
+                    let _ = fs::rename(&state, &kept);
+                    fs::create_dir(&state).unwrap();
+                } else {
+                    fs::remove_dir(&state).unwrap();
+                    let _ = fs::rename(&kept, &state);
+                }
             }
         };
-        mode(0o500);
+        block(true);
         gate.release();
         saved(&mut local);
-        mode(0o700);
+        block(false);
         assert!(
             local
                 .tab
@@ -1688,6 +1892,617 @@ pub(in crate::editor::shared) mod tests {
         );
         assert!(!target.exists(), "the empty file was taken back");
         drop(guard);
+    }
+
+    /// C-1: the row `to_parent/root` below a link `root/to_parent -> ..` is
+    /// the opened folder under another spelling, and `up/outer` below
+    /// `root/up -> ../..` is a folder that holds it. Neither is renamed:
+    /// nothing moves on disk, in the tabs or in the session. The links
+    /// themselves are ordinary entries and can still be renamed.
+    #[test]
+    fn the_root_cannot_be_renamed_through_a_link() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let options = options(&base);
+        let root = base.join("outer/root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        symlink("..", root.join("to_parent")).unwrap();
+        symlink("../..", root.join("up")).unwrap();
+        let mut local = window(&options);
+        local.action(Action::OpenFolder(root.clone())).unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edit ".into())).unwrap();
+
+        for alias in [root.join("to_parent/root"), root.join("up/outer")] {
+            assert_eq!(
+                local.rename_entry(&alias, OsStr::new("new")),
+                Err("The folder root cannot be renamed.".into()),
+                "{}",
+                alias.display()
+            );
+            assert!(file.exists(), "the folder moved");
+            assert!(!base.join("outer/new").exists() && !base.join("new").exists());
+            assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+            assert_eq!(
+                local.session_row().unwrap().folder.as_deref(),
+                Some(root.as_path())
+            );
+        }
+        // The root itself, asked for directly, is refused the same way.
+        assert_eq!(
+            local.rename_entry(&root, OsStr::new("new")),
+            Err("The folder root cannot be renamed.".into())
+        );
+        assert!(file.exists());
+
+        // The link is renamed as itself; what it points to stays.
+        assert_eq!(
+            local.rename_entry(&root.join("to_parent"), OsStr::new("parent")),
+            Ok(root.join("parent"))
+        );
+        assert!(
+            fs::symlink_metadata(root.join("parent"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(file.exists());
+        assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edit base");
+    }
+
+    /// C-1: a folder inside the opened folder reached through a path that
+    /// leads back through it (`sub/out/root/sub` when `sub/out -> ../..`)
+    /// is not renamed there: the new path, built from the same folders,
+    /// would point nowhere and every tab below it would follow. Its own row
+    /// renames it as usual.
+    #[test]
+    fn an_entry_is_not_renamed_through_a_path_that_leads_back_to_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let options = options(&base);
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let file = root.join("sub/a.txt");
+        fs::write(&file, "base").unwrap();
+        symlink("../..", root.join("sub/out")).unwrap();
+        let mut local = window(&options);
+        local.action(Action::OpenFolder(root.clone())).unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+
+        assert_eq!(
+            local.rename_entry(&root.join("sub/out/root/sub"), OsStr::new("new")),
+            Err("sub cannot be renamed through a link that leads back to it.".into())
+        );
+        assert!(file.exists() && !root.join("new").exists());
+        assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+        // Its own row renames it, and the tab follows.
+        assert_eq!(
+            local.rename_entry(&root.join("sub"), OsStr::new("new")),
+            Ok(root.join("new"))
+        );
+        assert_eq!(
+            local.tab.screen.path.as_deref(),
+            Some(root.join("new/a.txt").as_path())
+        );
+        // A file reached through the same folders does not hold them: it
+        // is renamed, and the tab takes the path the rename was asked by.
+        let renamed = root.join("new/out/root/new/b.txt");
+        assert_eq!(
+            local.rename_entry(&root.join("new/out/root/new/a.txt"), OsStr::new("b.txt")),
+            Ok(renamed.clone())
+        );
+        assert_eq!(local.tab.screen.path.as_deref(), Some(renamed.as_path()));
+        assert_eq!(
+            fs::canonicalize(&renamed).unwrap(),
+            root.join("new/b.txt"),
+            "the tab's path leads to the renamed file"
+        );
+    }
+
+    /// C-2: a tab that failed to open (`!`, no document) follows a rename
+    /// made in its own window: its path and label move with its catalog
+    /// row, and Retry opens the new path.
+    #[test]
+    fn rename_moves_a_tab_that_failed_to_open() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("docs")).unwrap();
+        let blob = project.join("docs/blob.bin");
+        fs::write(&blob, b"\0\x01binary\0").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&blob).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        assert!(local.tab.screen.document.is_none(), "the open failed");
+
+        assert_eq!(
+            local.rename_entry(&project.join("docs"), OsStr::new("docz")),
+            Ok(project.join("docz"))
+        );
+        let moved = project.join("docz/blob.bin");
+        assert_eq!(row_path(&local, tab).as_deref(), Some(moved.as_path()));
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert_eq!(local.tab_path(tab).as_deref(), Some(moved.as_path()));
+
+        // The file becomes loadable: Retry reads it at its new path.
+        fs::write(&moved, "text now").unwrap();
+        local.action(Action::RetryRefresh(tab)).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert!(
+            local.tab.screen.document.is_some(),
+            "{}",
+            local.tab.screen.message
+        );
+        assert_eq!(contents(&mut local), "text now");
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert!(!project.join("docs").exists());
+    }
+
+    /// Two windows on `project/src/a.txt`; the peer edits it and then
+    /// switches to a new session, parking the dirty tab. Returns the
+    /// renaming window, the peer, the parked tab and `project`.
+    fn parked_dirty_tab(root: &Path) -> (Coordinator, Coordinator, TabId, PathBuf) {
+        let options = options(root);
+        let project = root.join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        let old = project.join("src/a.txt");
+        fs::write(&old, "base").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&old).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let mut peer = window(&options);
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(old.as_path()) && !peer.tab.screen.loading
+        });
+        let first = peer.session_scope();
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        let tab = peer.tab.screen.tab.unwrap();
+        peer.create_session("Second".into()).unwrap();
+        assert_ne!(peer.session_scope(), first, "the tab's session is parked");
+        (local, peer, tab, project)
+    }
+
+    /// C-3: a dirty tab in a session its window has parked follows a rename
+    /// made in another window when the window next observes the catalog.
+    /// Save (as Quit's Save does without attaching the session) then writes
+    /// the new path and does not recreate the old folder.
+    #[test]
+    fn a_parked_dirty_tab_follows_a_peer_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, mut peer, tab, project) = parked_dirty_tab(root.path());
+        let new = project.join("lib/a.txt");
+        assert_eq!(
+            local.rename_entry(&project.join("src"), OsStr::new("lib")),
+            Ok(project.join("lib"))
+        );
+        settle(&mut peer, |peer| {
+            peer.tab_path(tab).as_deref() == Some(new.as_path())
+        });
+        assert_eq!(row_path(&peer, tab).as_deref(), Some(new.as_path()));
+        peer.queue_save(tab, None).unwrap();
+        saved(&mut peer);
+        let state = peer.state(tab).unwrap();
+        assert!(!state.screen.modified, "{}", state.screen.message);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "peer base");
+        assert!(!project.join("src").exists(), "the save recreated src");
+    }
+
+    /// C-3: a Save that reaches the catalog before its window has observed
+    /// a peer's rename is refused and writes nothing under the old name,
+    /// but it leaves the tab on the row's new path, so saving again (as the
+    /// message says) writes the renamed file.
+    #[test]
+    fn a_save_refused_as_renamed_retargets_its_tab_for_the_next_save() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, mut peer, tab, project) = parked_dirty_tab(root.path());
+        let new = project.join("lib/a.txt");
+        assert_eq!(
+            local.rename_entry(&project.join("src"), OsStr::new("lib")),
+            Ok(project.join("lib"))
+        );
+        // No poll in the peer: it still names src/a.txt.
+        assert_eq!(
+            peer.tab_path(tab).as_deref(),
+            Some(project.join("src/a.txt").as_path())
+        );
+        peer.queue_save(tab, None).unwrap();
+        saved(&mut peer);
+        let state = peer.state(tab).unwrap();
+        assert!(
+            state
+                .screen
+                .message
+                .ends_with("Save failed: The file was renamed in another window; save again."),
+            "{}",
+            state.screen.message
+        );
+        assert!(state.screen.modified, "the edits stay in the tab");
+        assert!(!project.join("src").exists(), "the save recreated src");
+        assert_eq!(fs::read_to_string(&new).unwrap(), "base");
+        assert_eq!(peer.tab_path(tab).as_deref(), Some(new.as_path()));
+        assert_eq!(row_path(&peer, tab).as_deref(), Some(new.as_path()));
+
+        peer.queue_save(tab, None).unwrap();
+        saved(&mut peer);
+        let state = peer.state(tab).unwrap();
+        assert!(!state.screen.modified, "{}", state.screen.message);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "peer base");
+        assert!(!project.join("src").exists(), "the save recreated src");
+    }
+
+    /// C-5: two different files whose names differ only in letter case (a
+    /// case-sensitive volume) are never merged: the rename is refused and
+    /// both keep their contents.
+    #[test]
+    fn case_differing_names_of_two_files_are_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("readme");
+        let upper = root.path().join("README");
+        fs::write(&lower, "lower").unwrap();
+        fs::write(&upper, "upper").unwrap();
+        if fs::read_to_string(&lower).unwrap() != "lower" {
+            // A case-insensitive volume: one file, nothing to check.
+            return;
+        }
+        let error = rename_entry(&lower, &upper).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&lower).unwrap(), "lower");
+        assert_eq!(fs::read_to_string(&upper).unwrap(), "upper");
+    }
+
+    /// C-9: two hard links to one file whose names differ only in letter
+    /// case (a case-sensitive volume) are two entries: renaming one onto
+    /// the other would do nothing, so it is refused instead of reported as
+    /// done.
+    #[test]
+    fn case_rename_between_two_hard_links_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("readme");
+        let upper = root.path().join("README");
+        fs::write(&lower, "x").unwrap();
+        if fs::hard_link(&lower, &upper).is_err() {
+            // A case-insensitive volume: `README` already names `readme`.
+            return;
+        }
+        let error = rename_entry(&lower, &upper).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(lower.exists() && upper.exists());
+    }
+
+    /// C-9: a file with another hard link elsewhere still changes case on
+    /// either kind of volume; the other link is untouched.
+    #[test]
+    fn case_only_rename_of_a_hard_linked_file_works() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("readme");
+        let upper = root.path().join("README");
+        let other = root.path().join("other");
+        fs::write(&lower, "x").unwrap();
+        fs::hard_link(&lower, &other).unwrap();
+        rename_entry(&lower, &upper).unwrap();
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [OsString::from("README"), OsString::from("other")]);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "x");
+    }
+
+    /// C-6: a session that already has a tab at the new name (here a tab
+    /// with unsaved edits whose file is gone) refuses the rename before
+    /// anything moves, so one session never holds two tabs for one path.
+    #[test]
+    fn rename_onto_a_path_with_a_tab_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&b).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("kept ".into())).unwrap();
+        local.open_and_switch(&a).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(
+            local.rename_entry(&a, OsStr::new("b.txt")),
+            Err("A tab for b.txt is already open.".into())
+        );
+        assert!(a.exists() && !b.exists());
+        assert_eq!(local.tab.screen.path.as_deref(), Some(a.as_path()));
+    }
+
+    /// C-12: a tab opened through a link that has the new name is a tab at
+    /// the new name: the refusal says so.
+    #[test]
+    fn rename_onto_a_link_with_a_tab_says_the_tab_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "a").unwrap();
+        symlink("a.txt", &b).unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&b).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(
+            local.rename_entry(&a, OsStr::new("b.txt")),
+            Err("A tab for b.txt is already open.".into())
+        );
+        assert!(a.exists());
+        assert!(fs::symlink_metadata(&b).unwrap().file_type().is_symlink());
+        assert_eq!(local.tab.screen.path.as_deref(), Some(b.as_path()));
+    }
+
+    /// C-7: a tab that is still opening blocks a rename above it, and
+    /// nothing moves: it has no document to carry the new path yet. Once
+    /// it has loaded, the rename goes ahead and the tab follows.
+    #[test]
+    fn rename_waits_for_a_tab_that_is_still_opening() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let (gate, held, resume) = OpenGate::armed();
+        let mut local = window_with_faults(&options, gate);
+        local.add_named(&file, true).unwrap();
+        wait_until_held(&mut local, &held);
+        let tab = local.tab.screen.tab.unwrap();
+        assert!(local.tab.screen.loading);
+        assert_eq!(local.tab_path(tab).as_deref(), Some(file.as_path()));
+
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Err("Wait for a.txt to finish opening.".into())
+        );
+        assert!(docs.exists() && !notes.exists());
+        assert_eq!(local.tab_path(tab).as_deref(), Some(file.as_path()));
+        assert_eq!(row_path(&local, tab).as_deref(), Some(file.as_path()));
+
+        resume.send(()).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        assert_eq!(contents(&mut local), "base");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        assert_eq!(
+            local.tab.screen.path.as_deref(),
+            Some(notes.join("a.txt").as_path())
+        );
+    }
+
+    /// C-10: a rename that lands while a peer's open of the old path is
+    /// still reading fails that open (the path no longer leads to the
+    /// file), and the peer loads the tab again at its new path; Save then
+    /// writes the renamed file.
+    #[test]
+    fn a_peer_tab_opening_during_a_rename_loads_the_new_path() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let (gate, held, resume) = OpenGate::armed();
+        let mut peer = window_with_faults(&options, gate);
+        wait_until_held(&mut peer, &held);
+        let tab = peer.tab.screen.tab.unwrap();
+
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        let moved = notes.join("a.txt");
+        // The peer observes the rename while its open is still held.
+        settle(&mut peer, |peer| {
+            row_path(peer, tab).as_deref() == Some(moved.as_path())
+        });
+        resume.send(()).unwrap();
+        settle(&mut peer, |peer| {
+            peer.tab.screen.document.is_some() && !peer.tab.screen.loading
+        });
+        assert_eq!(peer.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert_eq!(contents(&mut peer), "base");
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        saved(&mut peer);
+        assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
+        assert!(!docs.exists(), "the save recreated docs");
+    }
+
+    /// C-10: an open of the old path that finished just before a rename,
+    /// and is received only after its window observed the rename, does not
+    /// leave the tab on the old path: the tab ends on its row's path and
+    /// Save writes the renamed file.
+    #[test]
+    fn an_open_finished_before_a_rename_does_not_restore_the_old_path() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let mut peer = window(&options);
+        let tab = peer.tab.screen.tab.unwrap();
+        // The peer's open of docs/a.txt runs to its end, unreceived.
+        peer.poll_opens().unwrap();
+        assert!(peer.opening.is_some(), "the open started");
+        let deadline = crate::test_support::deadline();
+        let completion = loop {
+            if let Some(completion) = peer.service.try_recv().unwrap() {
+                peer.route_completion(completion);
+            }
+            if let Some(finished) = peer.completed_open.take() {
+                break finished;
+            }
+            assert!(std::time::Instant::now() < deadline, "the open never ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let notes = root.path().join("notes");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        let moved = notes.join("a.txt");
+        // The peer observes the rename, then receives the finished open.
+        let deadline = crate::test_support::deadline();
+        while row_path(&peer, tab).as_deref() != Some(moved.as_path()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rename never arrived"
+            );
+            peer.poll_shared().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        peer.route_completion(completion);
+        peer.settle_completions().unwrap();
+        assert!(peer.tab.screen.document.is_some(), "the open installed");
+        assert_eq!(peer.tab.screen.path.as_deref(), Some(moved.as_path()));
+        // A load the row still owes reads the new path too.
+        peer.poll_opens().unwrap();
+        settle(&mut peer, |peer| {
+            !peer.tab.screen.loading && peer.opening.is_none()
+        });
+        assert_eq!(peer.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert!(
+            !peer.tab.screen.message.contains("Could not open"),
+            "{}",
+            peer.tab.screen.message
+        );
+        assert_eq!(contents(&mut peer), "base");
+        peer.action(Action::Insert("peer ".into())).unwrap();
+        peer.action(Action::Save(None)).unwrap();
+        saved(&mut peer);
+        assert!(!peer.tab.screen.modified, "{}", peer.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "peer base");
+        assert!(!docs.exists(), "the save recreated docs");
+    }
+
+    /// Fails the directory syncs that follow the next catalog publication,
+    /// once armed: the catalog is renamed into place but neither the
+    /// publication nor its recheck can confirm it.
+    #[derive(Debug, Default)]
+    struct FailSyncsAfterPublish {
+        armed: std::sync::atomic::AtomicBool,
+        failing: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::document::FaultInjector for FailSyncsAfterPublish {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            use std::sync::atomic::Ordering;
+            match point {
+                crate::document::IoPoint::Publish if self.armed.swap(false, Ordering::AcqRel) => {
+                    self.failing.store(2, Ordering::Release);
+                }
+                crate::document::IoPoint::DirectorySync
+                    if self
+                        .failing
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok() =>
+                {
+                    return Err(io::Error::other("injected directory sync failure"));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// C-11: when the catalog update after the disk rename was published
+    /// but could not be confirmed (its directory sync failed, twice), the
+    /// catalog already names the new path: the rename is kept, not rolled
+    /// back, so the disk, the catalog and the tabs of every window agree.
+    #[test]
+    fn an_unconfirmed_catalog_update_keeps_the_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("a.txt");
+        fs::write(&file, "base").unwrap();
+        let mut peer = window(&options);
+        peer.open_and_switch(&file).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        let fault = std::sync::Arc::new(FailSyncsAfterPublish::default());
+        let mut local = window(&Options {
+            faults: Some(fault.clone()),
+            ..options.clone()
+        });
+        settle(&mut local, |local| {
+            local.tab.screen.path.as_deref() == Some(file.as_path()) && !local.tab.screen.loading
+        });
+        local.action(Action::Insert("local ".into())).unwrap();
+        let arm = fault.clone();
+        local.after_disk_rename = Some(Box::new(move || {
+            arm.armed.store(true, std::sync::atomic::Ordering::Release);
+        }));
+
+        let notes = root.path().join("notes");
+        let moved = notes.join("a.txt");
+        assert_eq!(
+            local.rename_entry(&docs, OsStr::new("notes")),
+            Ok(notes.clone())
+        );
+        assert_eq!(
+            fault.failing.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "both directory syncs failed"
+        );
+        assert!(notes.exists() && !docs.exists(), "the rename was undone");
+        assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        assert!(
+            local.tab.screen.message.contains("not yet confirmed"),
+            "{}",
+            local.tab.screen.message
+        );
+        // The catalog names the new path: a peer and a new window follow.
+        settle(&mut peer, |peer| {
+            peer.tab.screen.path.as_deref() == Some(moved.as_path())
+        });
+        let fresh = window(&options);
+        assert!(
+            fresh
+                .tabs
+                .iter()
+                .any(|tab| row_path(&fresh, tab.id).as_deref() == Some(moved.as_path())),
+            "the catalog kept the old path"
+        );
+        // The window keeps working: Save writes the new path, and a later
+        // rename confirms the earlier publication first.
+        local.after_disk_rename = None;
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert!(!local.tab.screen.modified, "{}", local.tab.screen.message);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "local base");
+        assert_eq!(
+            local.rename_entry(&notes, OsStr::new("final")),
+            Ok(root.path().join("final"))
+        );
     }
 
     /// A file link named like its target (`mirror/a.txt -> ../foo/a.txt`)

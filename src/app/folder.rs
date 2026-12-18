@@ -16,7 +16,7 @@ use crate::{
     command::{Command, Movement},
     editor::{
         Action,
-        shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow},
+        shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
     },
     input::CLICK_INTERVAL,
     recovery::{
@@ -165,16 +165,19 @@ pub(crate) struct Menu {
     pub(crate) target: Option<(PathBuf, Kind)>,
     /// The cell its top-left corner is wanted at; the layout fits it on screen.
     pub(crate) anchor: (u16, u16),
+    /// The entry is the opened folder under another spelling, or a folder
+    /// holding it (listed below a link that leads above the root).
+    pub(crate) holds_root: bool,
 }
 
 impl Menu {
     /// Whether item `index` ([`Control::FolderMenuItem`] order) can be chosen.
     /// Rename and Delete need an entry: the root cannot be renamed or
-    /// deleted.
+    /// deleted, under any spelling.
     pub(crate) fn enabled(&self, index: u8) -> bool {
         match index {
             0 | 1 | 4 => true,
-            2 | 3 => self.target.is_some(),
+            2 | 3 => self.target.is_some() && !self.holds_root,
             _ => false,
         }
     }
@@ -1078,7 +1081,8 @@ impl AppState {
         }
     }
 
-    /// Start Rename for `target` (the menu's), or for the selected row.
+    /// Start Rename for `target` (the menu's), or for the selected row. The
+    /// root cannot be renamed, under any spelling.
     fn folder_begin_rename(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
         if self.folder_root_missing() {
             return;
@@ -1097,6 +1101,10 @@ impl AppState {
         let Some((path, kind)) = panel.target_or_selected(target) else {
             return;
         };
+        if holds_root(&panel.root.join(&path), &panel.root) {
+            self.message("The folder root cannot be renamed.");
+            return;
+        }
         panel.set_collapsed(false);
         let shown = path
             .file_name()
@@ -1125,7 +1133,7 @@ impl AppState {
 
     /// Start Delete for `target` (the menu's), or for the selected row: open
     /// the confirmation and start surveying the entry. The root cannot be
-    /// deleted.
+    /// deleted, under any spelling.
     fn folder_begin_delete(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
         if self.folder_root_missing() {
             return;
@@ -1147,9 +1155,13 @@ impl AppState {
         if relative.as_os_str().is_empty() {
             return;
         }
+        let path = panel.root.join(&relative);
+        if holds_root(&path, &panel.root) {
+            self.message("The folder root cannot be deleted.");
+            return;
+        }
         panel.requests += 1;
         let id = panel.requests;
-        let path = panel.root.join(&relative);
         panel.counter = Some(delete::Counter::start(id, path.clone()));
         let name = tree::display_name(relative.file_name().unwrap_or_default());
         let outside = outside_root(&path, &panel.root).map(|real| delete::Outside {
@@ -1620,8 +1632,17 @@ impl AppState {
         {
             return;
         }
+        let holds_root = self.folder.as_ref().is_some_and(|panel| {
+            target
+                .as_ref()
+                .is_some_and(|(path, _)| holds_root(&panel.root.join(path), &panel.root))
+        });
         self.opener = Some(Control::FolderTree);
-        self.modal = Some(Modal::FolderMenu(Menu { target, anchor }));
+        self.modal = Some(Modal::FolderMenu(Menu {
+            target,
+            anchor,
+            holds_root,
+        }));
         self.focus = Some(Control::FolderMenuItem(0));
         self.capture = None;
         self.dirty = true;
@@ -4345,6 +4366,52 @@ mod tests {
         assert!(!menu(&app).enabled(3));
         app.folder_begin_delete(Some(None));
         assert!(!matches!(app.modal, Some(Modal::FolderDelete(_))));
+    }
+
+    /// The opened folder listed below a link to its parent (`up/proj` when
+    /// `proj/up -> ..`) is the root under another spelling: its menu dims
+    /// Rename and Delete, and neither starts from the keyboard. The link
+    /// itself and ordinary entries keep both.
+    #[test]
+    fn the_root_reached_through_a_link_cannot_be_renamed_or_deleted() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("proj");
+        fs::create_dir_all(root.join("inner")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        let mut app = folder_app(&root, None);
+        app.folder
+            .as_mut()
+            .unwrap()
+            .set_expanded(Path::new("up"), true);
+        settle(&mut app);
+
+        select_entry(&mut app, "up/proj");
+        let (layout, _) = frame(&mut app, 120, 24);
+        app.folder_menu_for_selection(&layout);
+        let opened = menu(&app);
+        assert_eq!(
+            opened.target,
+            Some((PathBuf::from("up/proj"), Kind::Folder))
+        );
+        assert!(opened.enabled(0) && opened.enabled(1) && opened.enabled(4));
+        assert!(!opened.enabled(2), "Rename is offered for the root");
+        assert!(!opened.enabled(3), "Delete is offered for the root");
+        app.modal = None;
+        app.folder_begin_rename(None);
+        assert!(app.folder.as_ref().unwrap().edit.is_none());
+        assert_eq!(app.status.text(), "The folder root cannot be renamed.");
+        app.folder_begin_delete(None);
+        assert!(!matches!(app.modal, Some(Modal::FolderDelete(_))));
+        assert_eq!(app.status.text(), "The folder root cannot be deleted.");
+
+        for entry in ["up", "inner"] {
+            select_entry(&mut app, entry);
+            let (layout, _) = frame(&mut app, 120, 24);
+            app.folder_menu_for_selection(&layout);
+            let opened = menu(&app);
+            assert!(opened.enabled(2) && opened.enabled(3), "{entry}");
+            app.modal = None;
+        }
     }
 
     /// Entries reached through a link to a folder outside the opened folder

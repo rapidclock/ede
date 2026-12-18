@@ -97,11 +97,48 @@ impl Coordinator {
         // nothing the window does not know about.
         if let Some(path) = in_place {
             let shared = self.shared.as_ref().ok_or(Error::Closed)?;
-            shared
+            let stale = path.clone();
+            if let Err(error) = shared
                 .profile
-                .call(move |registry| registry.claim_save_in_place(at, path))?;
+                .call(move |registry| registry.claim_save_in_place(at, path))
+            {
+                // Refused as renamed: nothing is written under the old
+                // name. Follow the row now, so that saving again works.
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    self.follow_renamed_row(tab, at, &stale);
+                }
+                return Err(error.into());
+            }
         }
         Ok(Some((reservation, advertised.then_some(at))))
+    }
+
+    /// Point `tab`, which still names `stale`, at the path its catalog row
+    /// has now, after a save of it was refused because a peer renamed the
+    /// file.
+    ///
+    /// A window normally follows a rename when it next observes the
+    /// catalog. A save can get there first, and a tab can be left behind
+    /// (its retarget failed, or its session is one this window does not
+    /// poll); without this, every later Save would be refused the same way.
+    /// The caller holds the file-save lock, so no rename is part way
+    /// through: the row's path is where the file is.
+    fn follow_renamed_row(&mut self, tab: TabId, at: TabAuthority, stale: &Path) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let Ok((_, rows)) = shared
+            .profile
+            .call(move |registry| registry.departed(&[], &[at.id]))
+        else {
+            return;
+        };
+        if let Some(row) = rows.into_iter().find(|row| TabAuthority::from(row) == at)
+            && let TabKind::Named { path: current, .. } = row.kind
+            && current != stale
+        {
+            self.retarget_tab(tab, stale, &current);
+        }
     }
 
     /// End an in-place save's advertisement to peers.

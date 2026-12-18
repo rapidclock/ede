@@ -19,7 +19,7 @@ pub(crate) use delete::{
     UnsavedFile, count, identify, wait_for_delete,
 };
 mod entries;
-pub(crate) use entries::{EntryKind, EntryRequest};
+pub(crate) use entries::{EntryKind, EntryRequest, holds_root};
 mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
@@ -1062,6 +1062,22 @@ impl Coordinator {
             None => "Ready".into(),
         };
         self.acknowledge_shared_open(id);
+        // A rename this window observed while the open was under way: the
+        // open read the file at its old path, and the row names the new
+        // one. It is the same file, so the tab follows the row as a loaded
+        // tab does, instead of going back to a path that no longer exists.
+        let loaded = self.state(id).and_then(|state| state.screen.path.clone());
+        if let (Some(loaded), Some(TabKind::Named { path: current, .. })) = (
+            loaded,
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.shared.as_ref())
+                .map(|attached| attached.row.kind.clone()),
+        ) && loaded != current
+        {
+            self.retarget_tab(id, &loaded, &current);
+        }
         if old.is_some() {
             self.search.invalidate_documents();
         }
@@ -1324,6 +1340,7 @@ impl Coordinator {
                     departed: (absent, rows),
                 }) => {
                     shared.failures = 0;
+                    changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
@@ -1436,6 +1453,38 @@ impl Coordinator {
             .filter_map(|tab| Some(tab.shared.as_ref()?.row.id))
             .collect();
         (parked, rows)
+    }
+
+    /// Follow renames, made in another window, of files open in sessions
+    /// this window has parked. `rows` are the current catalog rows of its
+    /// parked tabs.
+    ///
+    /// Only the viewed session is reconciled on a poll, so without this a
+    /// parked tab would keep its old path until its session is viewed
+    /// again, and a Save of it meanwhile (Quit saves parked tabs without
+    /// attaching their sessions) would be refused as renamed every time. A
+    /// row whose membership changed is left for the next attach, as before.
+    /// Returns whether any tab moved.
+    fn follow_parked_renames(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
+        let mut changed = false;
+        for row in rows {
+            let renamed = self.tabs.iter().find_map(|tab| {
+                let current = &tab.shared.as_ref()?.row;
+                (current.id == row.id
+                    && current.membership == row.membership
+                    && matches!(
+                        (&current.kind, &row.kind),
+                        (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. })
+                            if old != new
+                    ))
+                .then_some(tab.id)
+            });
+            if let Some(id) = renamed {
+                self.reconcile_existing(id, row.clone())?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// Release what this window kept of parked sessions another window closed.
