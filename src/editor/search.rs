@@ -82,6 +82,8 @@ pub(crate) const IDLE_MESSAGE: &str = "Enter search text or press Find";
 /// Small prepared UI data; no snapshot, matcher, or document text crosses this boundary.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Status {
+    /// A tab search, a replacement, a Replace All opening its files or the
+    /// folder scan is in progress. A highlight pass alone is not.
     pub busy: bool,
     pub replacing: bool,
     pub message: String,
@@ -310,6 +312,10 @@ struct FolderSearch {
     /// When progress was last published without new results.
     published: Option<std::time::Instant>,
     examined: u64,
+    /// No poll has seen the walk end yet. This, not the walk's own state,
+    /// keeps the window busy, so the status never says idle before the
+    /// scan's final message and count are in place.
+    walking: bool,
 }
 
 /// An unopened file's result being opened.
@@ -596,15 +602,32 @@ impl State {
             .is_some_and(|run| run.request.operation != Operation::Decorate)
     }
 
+    /// Whether the Find window has work in progress: a tab search or
+    /// replacement, a Replace All opening its files, or the folder scan
+    /// until a poll has seen it end. A highlight pass is not such work.
+    fn working(&self) -> bool {
+        self.searching_tabs()
+            || self.opening.is_some()
+            || self.folder.as_ref().is_some_and(|search| search.walking)
+    }
+
+    /// Publish [`Self::working`] as [`Status::busy`]. Every change to the
+    /// work in progress ends here instead of setting the flag itself, so
+    /// one kind of work starting or finishing (a highlight pass, a refused
+    /// Replace All) cannot hide another that is still running.
+    fn refresh_busy(&mut self) {
+        self.status.busy = self.working();
+    }
+
     /// Drop a Replace All that is still opening its files. Files that
     /// already opened stay open, unchanged.
     fn drop_opening(&mut self) {
         if self.opening.take().is_some() {
             self.expect.clear();
             if !self.searching_tabs() {
-                self.status.busy = false;
                 self.status.replacing = false;
             }
+            self.refresh_busy();
             self.status.message = "Replace All cancelled; opened files are unchanged".into();
         }
     }
@@ -618,9 +641,7 @@ impl State {
         self.status.folder = None;
         self.file_selection = None;
         // Only the scan may have kept the window busy.
-        if !self.searching_tabs() && self.opening.is_none() {
-            self.status.busy = false;
-        }
+        self.refresh_busy();
     }
 
     /// Revoke a document-dependent search without creating idle status text.
@@ -893,7 +914,6 @@ impl State {
             Operation::ReplaceNext | Operation::ReplaceAll
         );
         if run.request.operation == Operation::Decorate {
-            self.status.busy = false;
             self.status.replacing = false;
         } else {
             self.update_folder(owner, &run.request)?;
@@ -927,7 +947,6 @@ impl State {
             rows.feedback_incomplete &= !fresh;
             self.results.reset_page(&mut rows);
             self.status = Status {
-                busy: !run.request.query.literal.is_empty(),
                 replacing,
                 message: "Searching".into(),
                 rows,
@@ -937,6 +956,7 @@ impl State {
         self.query = Some(run.request.query.clone());
         if run.request.query.literal.is_empty() {
             self.status.message = "Enter search text".into();
+            self.refresh_busy();
             return Ok(());
         }
         run._permit = permit;
@@ -951,6 +971,7 @@ impl State {
             .lock()
             .map_err(|_| Error::CorruptStorage)? = run.cancel.clone();
         self.run = Some(run);
+        self.refresh_busy();
         Ok(())
     }
     fn finish(
@@ -959,8 +980,10 @@ impl State {
         mut run: Run,
         reason: Option<String>,
     ) -> Result<(), Error> {
-        self.status.busy = false;
-        self.status.replacing = false;
+        // The folder scan, or a Replace All that cancelled this run to open
+        // its files, may still be in progress.
+        self.refresh_busy();
+        self.status.replacing = self.opening.is_some();
         owner
             .view_cancel
             .search_replacing
@@ -1108,6 +1131,11 @@ impl State {
                     });
                 match replaced {
                     Some(count) if count == expected => {}
+                    // A run that was cancelled or stopped never reached
+                    // the file: nothing says it changed.
+                    Some(0) if !successful => self
+                        .notices
+                        .push(format!("{label} was not changed: Replace All stopped")),
                     Some(count) => self.notices.push(format!(
                         "{label} changed since the search: replaced {count} of {expected} {}",
                         plural(expected, "match", "matches")
@@ -1410,7 +1438,8 @@ impl Coordinator {
         if let Err(error) = &result {
             let decorating = state.operation == Some(Operation::Decorate);
             state.cancel(false);
-            state.status.busy = false;
+            // The folder scan goes on; a cancelled run is still to be reaped.
+            state.refresh_busy();
             state.status.replacing = false;
             self.view_cancel
                 .search_replacing
@@ -1439,6 +1468,9 @@ impl Coordinator {
                         });
                     }
                 }
+                // Kept for the final message once the folder scan ends, so
+                // the reason is not lost behind the scan's progress.
+                state.tab_message = Some(state.status.message.clone());
             }
             if let Some((action, sequence)) = state.deferred.take() {
                 let previous = self.active_sequence;
@@ -2176,6 +2208,15 @@ fn target_is_stream(owner: &Coordinator, tab: TabId) -> bool {
 /// How long folder scan progress may wait before it is published again.
 const FOLDER_PUBLISH: Duration = Duration::from_millis(100);
 
+/// The status line while only the folder scan runs.
+fn progress_message(examined: u64) -> String {
+    format!(
+        "Searching {} {}…",
+        grouped(examined),
+        plural(examined, "file", "files")
+    )
+}
+
 /// Current session search of a folder session's unopened files.
 impl State {
     /// Start, keep or drop the folder scan for a newly admitted search.
@@ -2219,6 +2260,7 @@ impl State {
                 seen: 0,
                 published: None,
                 examined: 0,
+                walking: true,
             });
         } else if same {
             let open = owner.session_identities();
@@ -2267,6 +2309,9 @@ impl State {
         });
         let (done, cancelled, examined, skipped, limited, truncated, error) = progress;
         search.seen += new.len();
+        // This poll is the first to see the walk end.
+        let finished = search.walking && done;
+        search.walking = !done;
         let mut changed = false;
         let open = if new.is_empty() {
             std::collections::HashSet::new()
@@ -2291,7 +2336,6 @@ impl State {
             changed = true;
         }
         let now = std::time::Instant::now();
-        let was_scanning = self.status.folder.as_ref().is_some_and(|f| f.scanning);
         if examined != search.examined
             && search
                 .published
@@ -2301,15 +2345,18 @@ impl State {
             search.published = Some(now);
             changed = true;
         }
-        changed |= self.status.folder.is_none() || (was_scanning && done);
-        let idle = self.run.is_none() && self.opening.is_none();
+        changed |= self.status.folder.is_none() || finished;
+        let shown = search.examined.max(if done { examined } else { 0 });
+        // A highlight pass does not hold the status line or the count.
+        let idle = !self.searching_tabs() && self.opening.is_none();
         // The tab search finished: show the scan's progress, or complete the
         // message and count if the scan finished first.
+        let searching = (idle && !done).then(|| progress_message(shown));
         changed |= idle
             && if done {
                 self.tab_message.is_some() || self.count.is_some()
             } else {
-                !self.status.busy
+                searching.as_ref() != Some(&self.status.message)
             };
         if !changed {
             return false;
@@ -2317,7 +2364,7 @@ impl State {
         let status = FolderStatus {
             scanning: !done,
             cancelled,
-            examined: search.examined.max(if done { examined } else { 0 }),
+            examined: shown,
             files: self
                 .results
                 .files
@@ -2331,11 +2378,9 @@ impl State {
             error,
         };
         if idle {
-            if !done {
-                self.status.busy = true;
-                self.status.message = format!("Searching {} files…", grouped(status.examined));
+            if let Some(searching) = searching {
+                self.status.message = searching;
             } else if let Some(base) = self.tab_message.take() {
-                self.status.busy = false;
                 self.status.message = if cancelled {
                     format!(
                         "{base}; Folder search cancelled; {} so far",
@@ -2350,8 +2395,9 @@ impl State {
             }
         }
         self.status.folder = Some(status);
+        self.refresh_busy();
         if done
-            && self.run.is_none()
+            && idle
             && let Some(token) = self.count.take()
         {
             // A failed scan (the folder is gone or unreadable) did not count
@@ -2367,13 +2413,25 @@ impl State {
     }
 
     /// What a Replace All of the current results would change.
+    ///
+    /// The count is complete when the folder scan was (`complete`) and every
+    /// tab Replace All can change was searched to its end. Replace All
+    /// skips a tab whose load failed (`!`), a read-only tab (a stream, a web
+    /// page, a saved-version comparison) and a tab closed since, so their
+    /// outcomes do not make the count incomplete: a failed tab, or a log
+    /// that keeps growing, would otherwise block every Replace All of the
+    /// session. A tab that is still loading does: it may hold matches.
     fn counts(&self, owner: &Coordinator, complete: bool) -> Counts {
-        let tabs = self.status.outcomes.iter().filter(|outcome| {
-            outcome.count != 0
-                && owner
-                    .state(outcome.tab)
-                    .is_some_and(|state| state.capability != crate::search::Capability::ReadOnly)
-        });
+        let replaceable = |tab| {
+            owner.state(tab).is_some_and(|state| {
+                !state.open_failed && state.capability != crate::search::Capability::ReadOnly
+            })
+        };
+        let tabs = self
+            .status
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.count != 0 && replaceable(outcome.tab));
         Counts {
             tabs: tabs.clone().count() as u64,
             tab_matches: tabs.map(|outcome| outcome.count).sum(),
@@ -2384,7 +2442,7 @@ impl State {
                     .status
                     .outcomes
                     .iter()
-                    .all(|outcome| outcome.message == "Complete"),
+                    .all(|outcome| outcome.message == "Complete" || !replaceable(outcome.tab)),
             limited: self
                 .status
                 .folder
@@ -2397,22 +2455,27 @@ impl State {
     /// whether the request was taken (opening, or refused); false means no
     /// unopened files are involved and the replacement runs on tabs now.
     ///
-    /// The new tabs must fit in the session's free tabs, or nothing is
-    /// opened or changed.
+    /// The request must match the folder search whose count was confirmed:
+    /// when that search is gone (invalidated since) or is for another query
+    /// or folder, the request is refused rather than run on the open tabs
+    /// alone. The new tabs must fit in the session's free tabs, or nothing
+    /// is opened or changed.
     fn open_for_replace(
         &mut self,
         owner: &mut Coordinator,
         request: &SearchRequest,
     ) -> Result<bool, Error> {
         let refuse = |state: &mut Self, message: String| {
-            state.status.busy = false;
+            state.refresh_busy();
             state.status.replacing = false;
             state.status.rows.error = Some(message.clone());
             state.status.message = message;
             Ok(true)
         };
         let Some(search) = &self.folder else {
-            return Ok(false);
+            // The counted results were invalidated after the confirmation
+            // was shown; only the tabs would be replaced.
+            return refuse(self, "Results changed; press Replace All again".into());
         };
         if search.query != request.query || Some(&search.scope) != request.folder.as_ref() {
             return refuse(self, "Results changed; press Replace All again".into());
@@ -2461,7 +2524,7 @@ impl State {
             request: request.clone(),
             paths: files.iter().map(|file| file.path.clone()).collect(),
         });
-        self.status.busy = true;
+        self.refresh_busy();
         self.status.replacing = true;
         self.status.message = format!(
             "Opening {} {} for Replace All",
@@ -2872,6 +2935,11 @@ mod tests {
         worker.action(Action::Search(current)).unwrap();
         settle(&mut worker);
         assert!(contents(&mut worker).ends_with(" 1\n"));
+        // Current session counts before it replaces, as the window does.
+        let mut session = find(root, Operation::List);
+        session.count = Some(2);
+        worker.action(Action::Search(session)).unwrap();
+        settle(&mut worker);
         worker
             .action(Action::Search(find(root, Operation::ReplaceAll)))
             .unwrap();
@@ -3469,5 +3537,426 @@ mod tests {
         let (token, counts) = worker.search.status.counted.unwrap();
         assert_eq!(token, 3);
         assert!(!counts.complete);
+    }
+
+    // ---- review repros (area-e) ----
+
+    /// Poll until the tab search is done and the status line shows the
+    /// folder scan's progress, with the walk held by its step channel.
+    fn wait_for_scan_progress(worker: &mut Coordinator) {
+        let deadline = crate::test_support::deadline();
+        while worker.search.run.is_some()
+            || !(worker.search.status.message.starts_with("Searching ")
+                && worker.search.status.message.ends_with('…'))
+        {
+            assert!(Instant::now() < deadline, "scan progress was not shown");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        assert!(worker.search.scanning(), "the walk is held");
+    }
+
+    /// E-5: `busy` stays set while the folder scan runs, also while a
+    /// highlight pass for the active tab starts and finishes (the user
+    /// scrolls). Otherwise the window shows its idle layout and Escape
+    /// closes Find instead of stopping the walk.
+    #[test]
+    fn busy_stays_set_while_the_scan_runs_through_a_highlight_pass() {
+        let dir = sample();
+        let root = dir.path();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        let mut worker = coordinator(OpenOptions::default());
+        fs::write(root.join("c.txt"), "zzz\n".repeat(400)).unwrap();
+        worker.open_and_switch(&root.join("c.txt")).unwrap();
+        worker
+            .action(Action::Size {
+                width: 80,
+                height: 24,
+                generation: 1,
+                search_cover: 0,
+            })
+            .unwrap();
+        assert!(worker.tab.screen.view.is_some(), "fixture needs a view");
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        wait_for_scan_progress(&mut worker);
+        assert!(worker.search.status.busy);
+        let highlighted = worker.search.status.decorated;
+        // The user scrolls the long file while the walk is held: the new
+        // viewport needs a highlight pass.
+        worker.action(Action::Scroll(5, 0)).unwrap();
+        let mut passes = 0;
+        let mut idle = Vec::new();
+        let deadline = crate::test_support::deadline();
+        while worker.search.status.decorated == highlighted || worker.search.run.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the viewport was not highlighted"
+            );
+            worker.poll_background();
+            let pass = worker
+                .search
+                .run
+                .as_ref()
+                .is_some_and(|run| run.request.operation == Operation::Decorate);
+            passes += u32::from(pass);
+            if !worker.search.status.busy {
+                idle.push((pass, worker.search.status.message.clone()));
+            }
+            thread::yield_now();
+        }
+        assert_ne!(passes, 0, "fixture: a highlight pass was seen running");
+        assert!(worker.search.scanning(), "the walk is still held");
+        assert!(
+            idle.is_empty(),
+            "busy was cleared during the scan: {idle:?}"
+        );
+        assert!(worker.search.status.busy);
+        drop(step);
+        settle(&mut worker);
+        assert!(!worker.search.status.busy);
+        assert_eq!(
+            worker.search.status.message,
+            "3 matches in 2 unopened files; none in open tabs"
+        );
+    }
+
+    /// E-6: a Replace All cancelled after its files opened, before any was
+    /// reached, says it stopped. It must not say the files changed since
+    /// the search: they did not.
+    #[test]
+    fn a_cancelled_replace_all_does_not_say_its_files_changed() {
+        let dir = sample();
+        let root = dir.path();
+        let (mut worker, _) = start_opening(root);
+        let deadline = crate::test_support::deadline();
+        while worker.search.opening.is_some() {
+            assert!(Instant::now() < deadline, "files did not open");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        assert!(
+            worker.search.run.is_some() && worker.search.status.replacing,
+            "fixture: the replacement run is in flight"
+        );
+        worker.action(Action::CancelSearch).unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.notices,
+            [
+                "sub/b.txt was not changed: Replace All stopped",
+                "a.txt was not changed: Replace All stopped"
+            ]
+        );
+        for (name, text) in [("sub/b.txt", "x one one\n"), ("a.txt", "one\n")] {
+            worker.open_and_switch(&root.join(name)).unwrap();
+            assert_eq!(contents(&mut worker), text);
+        }
+    }
+
+    /// E-7: a confirmed folder Replace All that arrives after the search
+    /// was invalidated (a peer refreshed a tab, a rename finished) is
+    /// refused. Running it on the open tabs alone would change fewer
+    /// documents than the confirmation counted, without saying so.
+    #[test]
+    fn a_replace_all_after_the_search_was_invalidated_is_refused() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(7);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let (_, counts) = worker.search.status.counted.unwrap();
+        assert_eq!((counts.files, counts.complete), (2, true));
+        let tabs = worker.tabs.len();
+        worker.search.invalidate_documents();
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            contents(&mut worker),
+            "one",
+            "a partial Replace All ran on the tabs only"
+        );
+        assert_eq!(worker.tabs.len(), tabs, "no file was opened");
+        assert_eq!(
+            worker.search.status.rows.error.as_deref(),
+            Some("Results changed; press Replace All again")
+        );
+        assert!(!worker.search.status.busy && !worker.search.status.replacing);
+        // Counting again, as pressing Replace All does, makes it work.
+        let mut count = find(root, Operation::List);
+        count.count = Some(8);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(contents(&mut worker), "1");
+        assert_eq!(worker.tabs.len(), tabs + 2);
+    }
+
+    /// E-1: a read-only stream tab that receives data while the folder is
+    /// still being scanned goes stale, but Replace All skips it anyway: it
+    /// must not make the count incomplete, or a log being followed would
+    /// block every Replace All of the session.
+    #[test]
+    fn a_growing_stream_does_not_make_the_count_incomplete() {
+        use std::io::Write;
+        let dir = sample();
+        let root = dir.path();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.action(Action::Insert("one".into())).unwrap();
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = fs::File::from(write);
+        worker
+            .add_stream(crate::stream::Source::Stdin(fs::File::from(read)), false)
+            .unwrap();
+        let stream = worker.tabs.last().unwrap().id;
+        let wait_len = |worker: &mut Coordinator, len: u64| {
+            let deadline = crate::test_support::deadline();
+            while worker
+                .state(stream)
+                .and_then(|state| state.info.as_ref())
+                .is_none_or(|info| info.len != len)
+            {
+                assert!(Instant::now() < deadline, "stream did not reach {len}");
+                worker.poll_background();
+                thread::yield_now();
+            }
+        };
+        writer.write_all(b"one log\n").unwrap();
+        wait_len(&mut worker, 8);
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        let mut count = find(root, Operation::List);
+        count.count = Some(1);
+        worker.action(Action::Search(count)).unwrap();
+        wait_for_scan_progress(&mut worker);
+        // The stream grows after its tab was searched, before the scan ends.
+        writer.write_all(b"more\n").unwrap();
+        wait_len(&mut worker, 13);
+        drop(step);
+        settle(&mut worker);
+        let outcomes = &worker.search.status.outcomes;
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| outcome.tab == stream && outcome.message == "Stale; search again"),
+            "fixture: the stream went stale: {outcomes:?}"
+        );
+        assert_eq!(
+            worker.search.status.counted,
+            Some((
+                1,
+                Counts {
+                    tabs: 1,
+                    tab_matches: 1,
+                    files: 2,
+                    file_matches: 3,
+                    complete: true,
+                    limited: false,
+                }
+            )),
+            "{outcomes:?}"
+        );
+    }
+
+    /// E-1: a tab whose load failed (`!`) holds nothing Replace All could
+    /// change. It must not make every count of the session incomplete,
+    /// which only closing the tab would cure.
+    #[test]
+    fn a_failed_tab_does_not_make_the_count_incomplete() {
+        let dir = sample();
+        let root = dir.path();
+        fs::write(root.join("blob.bin"), b"\0one\0").unwrap();
+        let options = crate::recovery::Options {
+            root: root.join(".state"),
+            ..Default::default()
+        };
+        let mut worker = crate::editor::shared::tests::window(&options);
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        worker.add_named(&root.join("blob.bin"), false).unwrap();
+        let failed = worker.tabs.last().unwrap().id;
+        let deadline = crate::test_support::deadline();
+        while !worker.state(failed).is_some_and(|state| state.open_failed) {
+            assert!(
+                Instant::now() < deadline,
+                "the binary file's tab did not fail"
+            );
+            worker.poll_background();
+            thread::yield_now();
+        }
+        let mut count = find(root, Operation::List);
+        count.count = Some(2);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let outcomes = &worker.search.status.outcomes;
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| outcome.tab == failed && outcome.message != "Complete"),
+            "fixture: the failed tab was not searched: {outcomes:?}"
+        );
+        let (_, counts) = worker.search.status.counted.unwrap();
+        assert!(counts.complete, "{counts:?} {outcomes:?}");
+        assert_eq!((counts.tabs, counts.files), (1, 2));
+    }
+
+    /// E-1: a tab that is still loading may hold matches that Replace All
+    /// would change, so a count that skipped it stays incomplete and cannot
+    /// be confirmed. Counting again once it has loaded is complete.
+    #[test]
+    fn a_tab_still_loading_keeps_the_count_incomplete() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.action(Action::Insert("one".into())).unwrap();
+        worker.add_named(&root.join("a.txt"), false).unwrap();
+        let loading = worker.tabs.last().unwrap().id;
+        let is_loading = |worker: &Coordinator| {
+            worker
+                .state(loading)
+                .is_some_and(|state| state.info.is_none() && !state.open_failed)
+        };
+        assert!(is_loading(&worker), "fixture: the tab has not loaded");
+        let mut count = find(root, Operation::List);
+        count.count = Some(5);
+        worker.action(Action::Search(count)).unwrap();
+        // Only the search is polled, so the tab's load makes no progress.
+        let deadline = crate::test_support::deadline();
+        while worker.search.status.counted.is_none() {
+            assert!(Instant::now() < deadline, "the count did not finish");
+            worker.poll_search().unwrap();
+            thread::yield_now();
+        }
+        assert!(is_loading(&worker), "fixture: the tab is still loading");
+        let (token, counts) = worker.search.status.counted.unwrap();
+        assert_eq!(token, 5);
+        assert!(!counts.complete, "{counts:?}");
+
+        settle(&mut worker);
+        let deadline = crate::test_support::deadline();
+        while is_loading(&worker) {
+            assert!(Instant::now() < deadline, "the tab did not load");
+            worker.poll_background();
+            thread::yield_now();
+        }
+        let mut count = find(root, Operation::List);
+        count.count = Some(6);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.counted,
+            Some((
+                6,
+                Counts {
+                    tabs: 2,
+                    tab_matches: 2,
+                    files: 1,
+                    file_matches: 2,
+                    complete: true,
+                    limited: false,
+                }
+            ))
+        );
+    }
+
+    /// E-2: a tab search stopped by an error while the folder scan still
+    /// runs leaves the window busy only until the scan ends, and the final
+    /// message keeps the reason it stopped.
+    #[test]
+    fn a_stopped_tab_search_ends_with_the_scan_and_keeps_its_reason() {
+        let dir = sample();
+        let root = dir.path();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        let mut options = OpenOptions::default();
+        options.limits.leases = 1;
+        let mut worker = coordinator(options);
+        worker.action(Action::Insert("one".into())).unwrap();
+        // The tab search cannot take its snapshot while this one is held.
+        let held = worker.snapshot().unwrap();
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        let mut count = find(root, Operation::First);
+        count.count = Some(4);
+        worker.action(Action::Search(count)).unwrap();
+        assert!(matches!(worker.poll_search(), Err(Error::Busy)));
+        drop(held);
+        let stopped = worker.search.status.message.clone();
+        assert!(stopped.starts_with("Stopped: "), "{stopped}");
+        assert!(worker.search.status.busy, "the scan is still running");
+        wait_for_scan_progress(&mut worker);
+        assert!(worker.search.status.busy);
+        drop(step);
+        settle(&mut worker);
+        assert!(
+            !worker.search.status.busy,
+            "still busy: {:?}",
+            worker.search.status.message
+        );
+        assert_eq!(
+            worker.search.status.message,
+            format!("{stopped}; 3 matches in 2 unopened files")
+        );
+        // The stopped tab search did not count the scratch tab.
+        let (token, counts) = worker.search.status.counted.unwrap();
+        assert_eq!(token, 4);
+        assert!(!counts.complete, "{counts:?}");
+    }
+
+    /// Replace Next on the selected row of an unopened file's match
+    /// replaces that match in the tab the row opened, leaving it unsaved
+    /// and the file on disk as it was.
+    #[test]
+    fn replace_next_on_an_unopened_files_row_replaces_in_its_tab() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.search.status.rows.count, 3);
+        // Row 1 is the second match of sub/b.txt ("x one one").
+        select(&mut worker, 1);
+        assert_eq!(active_path(&worker), Some(root.join("sub/b.txt")));
+        let rows = &worker.search.status.rows;
+        let mut replace = find(root, Operation::ReplaceNext);
+        replace.expected = Some((rows.generation, 1));
+        worker.action(Action::Search(replace)).unwrap();
+        settle(&mut worker);
+        assert_eq!(contents(&mut worker), "x one 1\n");
+        assert!(worker.tab.info.as_ref().unwrap().dirty);
+        assert_eq!(
+            fs::read_to_string(root.join("sub/b.txt")).unwrap(),
+            "x one one\n"
+        );
+        assert_eq!(folder_files(&worker), [("a.txt".to_owned(), 1)]);
+    }
+
+    /// The scan's progress line counts one file as `1 file`.
+    #[test]
+    fn scan_progress_uses_the_singular_for_one_file() {
+        assert_eq!(progress_message(0), "Searching 0 files…");
+        assert_eq!(progress_message(1), "Searching 1 file…");
+        assert_eq!(progress_message(1_240), "Searching 1,240 files…");
     }
 }
