@@ -6082,6 +6082,7 @@ mod tests {
             app.modal = Some(Modal::FolderMenu(Menu {
                 target: Some(("docs".into(), Kind::Folder)),
                 anchor: (2, 6),
+                holds_root: false,
             }));
             app.focus = Some(Control::FolderMenuItem(item));
             poll_until(&mut app, &mut clock, |app| !has(app, "docs"));
