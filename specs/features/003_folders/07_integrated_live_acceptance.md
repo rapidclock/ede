@@ -225,7 +225,9 @@ echo "# then: ede $P"
     Close Tab; Retry refresh also uses the alert's tab when it names one.
     Tab Details names its own tab; `!` there also covers failed saves,
     which the guard keeps safe. Opened from Tabs, Close Tab closes as Tabs'
-    own Close does and returns to Tabs. Close Tab is left out first when
+    own Close does: when the close stops (Cancel at the unsaved prompt, or a
+    failed save) it returns to Tabs; a completed close leaves Tabs closed,
+    as Tabs' own Close does. Close Tab is left out first when
     the frame is too narrow for it and what follows (Retry refresh, or a
     live tab's Poll and Refresh); the tab's × still closes it. A deleted file raises no alert by
     itself: the tab shows `!` and the status line reports the refresh
@@ -316,7 +318,9 @@ At the human's request, a second review of everything since `0.2.8`
 
 ### Live acceptance
 
-Pending: macOS Terminal (run by the human).
+Pending: macOS Terminal.app and iTerm2, run by the human. On 2026-12-18 the
+human deferred them and approved finalizing the stage version after the
+dev.25 Ubuntu pass below; the version is `0.3.0-stage7` from then on.
 
 #### Ubuntu 26.10 Ptyxis (UTM) — 2026-12-16
 
@@ -750,4 +754,57 @@ Remaining limitations and open questions from the review:
 - `click_label_until` repeats its click after 500 ms; on a heavily loaded
   runner a late redraw could make the repeat land on the new screen. It
   passed six runs under a CPU hog on every core.
+
+### Ubuntu 26.10 Ptyxis (UTM), dev.25 — 2026-12-18
+
+- Revision `66209b6` (`0.3.0-stage7.dev.25`), `cargo build --release
+  --locked`. Ptyxis 50.1 (VTE 0.84.1), Noto Mono at sizes giving 161×47,
+  105×31, 104×31, 96×28, 82×24 and 41×12, plus 39×11 for the size notice.
+  Dark and light interface styles. Fixtures from `fixtures.sh`; extra files
+  and "another terminal" changes over SSH. Run by a local Claude session
+  with keys, clicks, double-clicks, right-clicks and a divider drag sent
+  into the UTM window by macOS computer use; terminal input was logged with
+  `script -I` to tell ede behavior from input-injection faults.
+- Suite on the guest (4 cores, Rust 1.100.0): `cargo fmt --check` and
+  `cargo clippy --locked --all-targets -- -D warnings` clean; `cargo test
+  --locked` 883 passed, 0 failed, three runs in a row and once more with
+  `--test-threads=8` under four busy-loop CPU hogs. Ignored probes in
+  release: `interactive_resource_and_incorporation_measurements` passed;
+  `large_refresh_storage_measurements` passed with `TMPDIR` on disk (on the
+  4.6 GB `/tmp` tmpfs it stops with `insufficient working disk space`, by
+  design); `legacy_executable_refuses_upgraded_profile` passed against an
+  0.1.8 build from `f94760d`.
+
+| Check | Result |
+| --- | --- |
+| Panel tabs (dev.21–23) | Pass. Clicking the blank orange cell of the open tab collapses; the collapsed strip's blank cell and its `›` cell each reopen; Ctrl+B toggles; the tab follows a divider drag; in the light style the tabs and the unfocused selection (white on dark grey) read clearly. |
+| Sizes | Pass. 161×47, 105×31, 82×24 and 41×12 lay out; 39×11 shows `Resize to 40x8`. At the default panel width the action row drops **Del** (stage 02 design); Delete, the menu and the forward-Delete key still reach it. |
+| Right-click and menu rename (dev.20, dev.24) | Pass. The menu opens at the pointer on press; Rename from it edits the stem; typed text and Backspace edit the field; Enter commits without opening the file. A right-press during an edit only commits it; the next right-press opens the menu. |
+| Delete (A5) | Pass. Folder count line (`3 files and 0 subfolders`, `1 file and 1 subfolder`), Cancel and Escape back out, **Delete** by click and by keyboard removes the folder; a folder holding a dirty tab asks **Unsaved edits**, **Delete Anyway** removes it, and the tab keeps `*!` and its edits. |
+| Alerts and Close Tab (dev.21–24) | Pass. Opening `blob.bin` shows `[Dismiss] [Close Tab] [Retry refresh]`; Close Tab closes the `!` tab. A file deleted from outside marks its tab `!`; Tabs → Details offers Close Tab, which closes it. |
+| A3 | Pass. Click and double-click open; Enter on an open file switches to its tab; the panel keeps focus after opening from it. |
+| A4 rename with a dirty tab | Pass. `docs` → `docz` with `mynotes.md` open: the tab stays clean of `!` and Save writes `docz/mynotes.md`. |
+| A6 | Pass. Links in italics with `→`, `self`/`up` as `→ loop`, broken link red. Moving the root away shows `Folder not found: …` and **Retry**; moving it back restores the tree with `links` still expanded. |
+| A7/A8 | Pass. Quit asks Save / Discard / Cancel for each of six unsaved tabs. With `vanish` moved away, Sessions shows `! Folder not found`, Rename and Close Session but no Switch, and Enter explains; after it is restored the mark is gone on reopening Sessions. Switching to `proj (3)` restores its tabs and expanded folders. |
+| A9 and the limit notice (dev.25) | Pass. Current session Replace All with 100,050 extra files: `Replace 4 matches in 0 tabs and 4 unopened files?` then `Searched the first 100,000 files; later files are not changed.`; without them, 6 matches and no notice. Confirming opens six unsaved tabs (the readme through its first tree-order path, `links/c1`, as stage 06 specifies); disk unchanged. |
+
+No ede defect was found. Input-injection faults, confirmed in the `script
+-I` log and not ede behavior: a click without a preceding pointer move
+reports the guest pointer's previous cell (an early "Delete click closes the
+dialog" was such a click landing outside it); pointer moves to the right
+part of the screen did not reach the guest, so controls there were used by
+keyboard; Shift+minus produced no character in any program (`showkey -a`
+saw only `-`), so underscores were not typed live (the PTY test
+`folder_panel_menu_rename_edits_and_commits` covers them); the tool's
+"Delete" key sends DEL (Backspace); an Escape sent immediately before
+Ctrl+H arrives within 40 ms and reads as Alt+Ctrl+H, as designed.
+
+Notes for the human (pre-existing wording, not changed):
+
+- The folder count reads `0 subfolders` when there are none (asserted by
+  existing tests).
+- **Unsaved edits** says the edits "will be lost", yet the tabs keep them
+  after the delete (marked `!`); only the files on disk are gone.
+- After **Delete Anyway**, the tab's refresh error replaces `Deleted …` in
+  the status line at once.
 
