@@ -7,10 +7,13 @@
 //!
 //! The walk follows the side panel's rules: symlinks resolve at most
 //! [`HOP_LIMIT`](crate::app::folder::tree::HOP_LIMIT) links deep and may
-//! lead outside the folder, a symlinked folder that leads back to a folder
-//! being walked is skipped, and hidden names (starting with `.`) are skipped
-//! when **Show hidden files** is off. `.git` folders are always skipped,
-//! also when a link with another name leads into one.
+//! lead outside the folder, and hidden names (starting with `.`) are skipped
+//! when **Show hidden files** is off. A folder is walked once, at its first
+//! path in tree order: a link that leads back to a folder being walked (a
+//! loop) or to one already walked is skipped. Entries named `.git` (the
+//! folder, or the pointer file of a linked worktree or a submodule) are
+//! always skipped, also when a link with another name leads into a `.git`
+//! folder.
 //!
 //! Each file is read once, at most [`Limits::size`] bytes, and matched in
 //! memory with [`Literal::find_in`]. Only the match positions and short
@@ -41,6 +44,9 @@ use unicode_width::UnicodeWidthStr;
 /// Bytes at the start of a file checked for a NUL byte, which marks it as binary.
 const SNIFF: usize = 8 << 10;
 
+/// Characters measured for a match's column between checks for cancellation.
+const CANCEL_INTERVAL: usize = 4096;
+
 /// The folder a Current session search covers and how its tree is shown.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Scope {
@@ -53,7 +59,8 @@ pub(crate) struct Scope {
 /// Bounds of one scan. Production uses [`Limits::default`]; tests shrink them.
 #[derive(Clone, Debug)]
 pub(crate) struct Limits {
-    /// Files examined before the walk stops (100,000).
+    /// Files examined before the walk stops (100,000). A file left to its
+    /// tab or reached a second time through a link is not counted.
     pub(crate) files: u64,
     /// Largest file searched, in bytes (16 MiB).
     pub(crate) size: u64,
@@ -158,8 +165,9 @@ impl Skipped {
 pub(crate) struct Progress {
     /// Files with at least one match, in tree order.
     pub(crate) files: Vec<Arc<FileMatches>>,
-    /// Files examined so far (searched or skipped).
+    /// Files examined so far (searched or skipped), each counted once.
     pub(crate) examined: u64,
+    /// The files and folders left out so far, by reason.
     pub(crate) skipped: Skipped,
     /// The walk stopped at [`Limits::files`].
     pub(crate) limited: bool,
@@ -177,6 +185,8 @@ pub(crate) struct Progress {
 
 /// A running or finished scan of one folder for one query.
 pub(crate) struct Scan {
+    /// Stops the walk at its next folder entry, match candidate or stretch
+    /// of column measurement; shared with the walk's thread.
     pub(crate) cancel: Cancellation,
     progress: Arc<Mutex<Progress>>,
     handle: Option<JoinHandle<()>>,
@@ -249,6 +259,8 @@ impl Scan {
     }
 }
 
+/// Lock the shared progress. A poisoned lock is still read: the walk only
+/// appends to it, so what a panicked walk left behind is consistent.
 fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
     progress.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -281,21 +293,28 @@ pub(crate) fn plural(count: u64, one: &'static str, many: &'static str) -> &'sta
     if count == 1 { one } else { many }
 }
 
-/// One folder being walked: its path, root-relative path, remaining entries,
-/// and whether it pushed an identity onto the loop guard.
+/// One folder being walked: its path, root-relative path and remaining entries.
 struct Level {
     path: PathBuf,
     relative: PathBuf,
     entries: std::vec::IntoIter<tree::Entry>,
-    identity: bool,
 }
 
+/// The state of one scan on its thread: what to look for, where, within
+/// which bounds, and where to report. [`Scan::start`] builds it and calls
+/// [`Walk::run`] once.
 struct Walk {
+    /// The compiled query.
     literal: Literal,
+    /// The folder to walk and whether hidden names are included.
     scope: Scope,
+    /// Paths of the session's tabs, which the tab search covers. Taken by
+    /// [`Walk::run`].
     open: Vec<PathBuf>,
     limits: Limits,
+    /// Set by [`Scan::stop`] and [`Scan::join`].
     cancel: Cancellation,
+    /// Results and counters, read by the coordinator while the walk runs.
     progress: Arc<Mutex<Progress>>,
     /// Hits kept so far against [`Limits::rows`].
     rows: usize,
@@ -308,9 +327,12 @@ type Searched = HashSet<Identity>;
 /// What reading one file found.
 enum Outcome {
     Searched(Option<FileMatches>),
+    /// Not searched; the function picks the reason's counter.
     Skipped(fn(&mut Skipped) -> &mut u64),
-    /// Open in a tab: the tab search covers it.
-    Open,
+    /// Open in a tab, where the tab search covers it, or already searched
+    /// at an earlier path. Not counted as examined.
+    Covered,
+    /// The scan was cancelled while the file was being searched.
     Cancelled,
 }
 
@@ -334,6 +356,14 @@ fn into_git(path: &Path, root_real: Option<&Path>) -> bool {
 }
 
 impl Walk {
+    /// Walk the folder in tree order and search every file not covered by
+    /// a tab, publishing each file's matches to [`Progress`] as it finishes.
+    ///
+    /// Returns when the folder is exhausted or the file limit is reached
+    /// (both set [`Progress::complete`]), when the root cannot be listed
+    /// ([`Progress::error`]), or when the scan is cancelled. `searched`
+    /// collects the identity of every file read, so one reached again
+    /// through a link is searched once.
     fn run(&mut self, searched: &mut Searched) {
         let root = match tree::list_contents(&self.scope.root) {
             Ok(contents) => contents,
@@ -352,12 +382,16 @@ impl Walk {
             .collect();
         let open_paths: HashSet<PathBuf> = open.into_iter().collect();
         let root_real = std::fs::canonicalize(&self.scope.root).ok();
-        let mut ancestors: Vec<Identity> = root.stamp.iter().map(|s| s.identity).collect();
+        // Every folder listed so far, by identity. A link back to a folder
+        // still being walked would loop, and one to a folder already walked
+        // would only find files that were searched at their first path, so
+        // neither is listed again. Without this, a folder linked from many
+        // places is walked once for every path that leads to it.
+        let mut walked: HashSet<Identity> = root.stamp.iter().map(|s| s.identity).collect();
         let mut stack = vec![Level {
             path: self.scope.root.clone(),
             relative: PathBuf::new(),
             entries: root.entries.into_iter(),
-            identity: !ancestors.is_empty(),
         }];
         let mut examined = 0u64;
         while let Some(level) = stack.last_mut() {
@@ -365,40 +399,42 @@ impl Walk {
                 return;
             }
             let Some(entry) = level.entries.next() else {
-                if level.identity {
-                    ancestors.pop();
-                }
                 stack.pop();
                 continue;
             };
             if !self.scope.show_hidden && entry.name.as_bytes().first() == Some(&b'.') {
                 continue;
             }
+            // Git metadata, whatever its kind: the folder of a repository,
+            // or the file that points a linked worktree or a submodule at
+            // one. Replace All must never rewrite either.
+            if entry.name == OsStr::new(".git") {
+                continue;
+            }
             let path = level.path.join(&entry.name);
             let relative = level.relative.join(&entry.name);
             match entry.kind {
                 Kind::Folder => {
-                    if entry.name == OsStr::new(".git")
-                        || entry.link.is_some() && into_git(&path, root_real.as_deref())
-                    {
+                    if entry.link.is_some() && into_git(&path, root_real.as_deref()) {
                         continue;
                     }
-                    if matches!(&entry.link, Some(Link::Resolved(Some(id))) if ancestors.contains(id))
+                    if matches!(&entry.link, Some(Link::Resolved(Some(id))) if walked.contains(id))
                     {
                         continue;
                     }
                     match tree::list_contents(&path) {
                         Ok(contents) => {
+                            // The identity read with the listing decides: a
+                            // folder without one cannot be recognized and is
+                            // walked wherever it is met.
                             let identity = contents.stamp.map(|stamp| stamp.identity);
-                            if identity.is_some_and(|id| ancestors.contains(&id)) {
+                            if identity.is_some_and(|id| !walked.insert(id)) {
                                 continue;
                             }
-                            ancestors.extend(identity);
                             stack.push(Level {
                                 path,
                                 relative,
                                 entries: contents.entries.into_iter(),
-                                identity: identity.is_some(),
                             });
                         }
                         Err(_) => lock(&self.progress).skipped.unreadable += 1,
@@ -414,7 +450,6 @@ impl Walk {
                         progress.complete = true;
                         return;
                     }
-                    examined += 1;
                     #[cfg(test)]
                     if let Some(step) = &self.limits.step {
                         let _ = step.lock().map(|step| step.recv());
@@ -424,13 +459,15 @@ impl Walk {
                             Outcome::Skipped(|s| &mut s.unreadable)
                         }
                         (Kind::Special, _) => Outcome::Skipped(|s| &mut s.special),
-                        _ if open_paths.contains(path.as_path()) => Outcome::Open,
+                        _ if open_paths.contains(path.as_path()) => Outcome::Covered,
                         _ => self.search(&path, &relative, &open_files, searched),
                     };
                     let mut progress = lock(&self.progress);
                     match outcome {
                         Outcome::Cancelled => return,
-                        Outcome::Open => {}
+                        // Counting these would let links to files already
+                        // searched use up the file limit.
+                        Outcome::Covered => continue,
                         Outcome::Skipped(reason) => *reason(&mut progress.skipped) += 1,
                         Outcome::Searched(found) => {
                             if let Some(found) = found {
@@ -439,6 +476,7 @@ impl Walk {
                             }
                         }
                     }
+                    examined += 1;
                     progress.examined = examined;
                 }
             }
@@ -471,7 +509,7 @@ impl Walk {
         }
         let identity = (metadata.dev(), metadata.ino());
         if open.contains(&identity) || !searched.insert(identity) {
-            return Outcome::Open;
+            return Outcome::Covered;
         }
         if metadata.len() > self.limits.size {
             return Outcome::Skipped(|s| &mut s.large);
@@ -512,14 +550,19 @@ impl Walk {
         let mut hits = Vec::new();
         let mut lines = Lines::default();
         let budget = self.limits.rows - self.rows;
-        let count = match self.literal.find_in(text, &self.cancel, |range| {
+        let mut cancelled = false;
+        let count = self.literal.find_in(text, &self.cancel, |range| {
             if hits.len() < budget {
-                hits.push(hit(text, range, &mut lines));
+                match hit(text, range, &mut lines, &self.cancel) {
+                    Some(hit) => hits.push(hit),
+                    None => cancelled = true,
+                }
             }
-            true
-        }) {
-            Ok(count) => count,
-            Err(_) => return Outcome::Cancelled,
+            !cancelled
+        });
+        let count = match count {
+            Ok(count) if !cancelled => count,
+            _ => return Outcome::Cancelled,
         };
         self.rows += hits.len();
         Outcome::Searched((count != 0).then(|| FileMatches {
@@ -549,7 +592,11 @@ struct Lines {
 }
 
 /// Describe the match at `range` in `text` as a results row would.
-fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
+///
+/// Returns `None` when `cancel` is set while the column is being measured:
+/// the column of a match far along one very long line takes a walk over
+/// every character before it, which Quit and Cancel must not wait for.
+fn hit(text: &str, range: Range<usize>, lines: &mut Lines, cancel: &Cancellation) -> Option<Hit> {
     let between = &text.as_bytes()[lines.offset..range.start];
     let mut from = lines.offset;
     if let Some(last) = memchr::memrchr(b'\n', between) {
@@ -572,7 +619,10 @@ fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
         line_end
     };
     let mut column = lines.column;
-    for grapheme in text[from..range.start].graphemes(true) {
+    for (index, grapheme) in text[from..range.start].graphemes(true).enumerate() {
+        if index % CANCEL_INTERVAL == CANCEL_INTERVAL - 1 && cancel.is_cancelled() {
+            return None;
+        }
         column += if grapheme == "\t" {
             4 - column % 4
         } else {
@@ -588,7 +638,7 @@ fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
     let match_end = text.floor_char_boundary(range.end.min(window_end));
     let preview_end = match_end.max(line_end.min(window_end));
     let display = crate::app::search::display;
-    Hit {
+    Some(Hit {
         range: range.start as u64..range.end as u64,
         line: lines.line + 1,
         column: column + 1,
@@ -612,7 +662,7 @@ fn hit(text: &str, range: Range<usize>, lines: &mut Lines) -> Hit {
             }
         ),
         exact: text[range.clone()].into(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -817,8 +867,9 @@ mod tests {
         let mut lines = Lines::default();
         for start in starts {
             let range = start..start + 1;
-            let incremental = hit(text, range.clone(), &mut lines);
-            let fresh = hit(text, range, &mut Lines::default());
+            let cancel = Cancellation::default();
+            let incremental = hit(text, range.clone(), &mut lines, &cancel).unwrap();
+            let fresh = hit(text, range, &mut Lines::default(), &cancel).unwrap();
             assert_eq!(
                 (
                     incremental.line,
@@ -890,5 +941,102 @@ mod tests {
         assert_eq!(grouped(1_240), "1,240");
         assert_eq!(grouped(100_000), "100,000");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    /// A `.git` file (the pointer of a linked worktree or a submodule) is
+    /// Git metadata like the `.git` folder: it is not searched or listed, so
+    /// Replace All cannot rewrite it. Its neighbours are still searched.
+    #[test]
+    fn git_pointer_files_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("wt/deep")).unwrap();
+        fs::write(root.join("wt/.git"), "gitdir: /needle/.git/worktrees/wt\n").unwrap();
+        fs::write(
+            root.join("wt/deep/.git"),
+            "gitdir: /needle/.git/modules/m\n",
+        )
+        .unwrap();
+        fs::write(root.join("wt/a.txt"), "needle").unwrap();
+        fs::write(root.join("wt/deep/b.txt"), "needle").unwrap();
+        for hidden in [false, true] {
+            let progress = scan(root, hidden, Vec::new(), Limits::default());
+            assert_eq!(
+                labels(&progress),
+                [("wt/deep/b.txt", 1), ("wt/a.txt", 1)],
+                "hidden {hidden}"
+            );
+            assert_eq!(progress.examined, 2, "the pointers are not examined");
+        }
+    }
+
+    /// A folder reached again through links is walked once, at its first
+    /// path in tree order, and files reached again do not count towards the
+    /// file limit: later files are still searched.
+    #[test]
+    fn link_duplicates_do_not_use_up_the_file_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("a")).unwrap();
+        for index in 0..3 {
+            fs::write(root.join(format!("a/f{index}")), "needle").unwrap();
+        }
+        symlink("a", root.join("l1")).unwrap();
+        symlink("a", root.join("l2")).unwrap();
+        symlink("a/f0", root.join("y-alias")).unwrap();
+        fs::write(root.join("z.txt"), "needle").unwrap();
+        let progress = scan(
+            root,
+            true,
+            Vec::new(),
+            Limits {
+                files: 5,
+                ..Limits::default()
+            },
+        );
+        assert!(!progress.limited, "four distinct files, limit five");
+        assert_eq!(
+            labels(&progress),
+            [("a/f0", 1), ("a/f1", 1), ("a/f2", 1), ("z.txt", 1)]
+        );
+        assert_eq!(progress.examined, 4);
+    }
+
+    /// A folder first reached through a link that sorts before its own name
+    /// is listed under the link, as it was before walked folders were
+    /// remembered: the first path in tree order wins, later ones are skipped.
+    #[test]
+    fn a_folder_is_walked_at_its_first_tree_order_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("m/inner")).unwrap();
+        fs::write(root.join("m/inner/x.txt"), "needle").unwrap();
+        fs::write(root.join("m/y.txt"), "needle").unwrap();
+        symlink("m", root.join("b")).unwrap();
+        symlink("m/inner", root.join("z")).unwrap();
+        let progress = scan(root, true, Vec::new(), Limits::default());
+        assert_eq!(labels(&progress), [("b/inner/x.txt", 1), ("b/y.txt", 1)]);
+        assert_eq!(progress.examined, 2);
+        assert_eq!(progress.skipped, Skipped::default());
+    }
+
+    /// Measuring the column of a match far along one very long line stops
+    /// when the scan is cancelled, so Quit and Cancel do not wait for it.
+    #[test]
+    fn column_measurement_stops_when_cancelled() {
+        let mut text = "x".repeat(100_000);
+        text.push_str("needle");
+        let range = 100_000..100_006;
+        let cancel = Cancellation::default();
+        let measured = hit(&text, range.clone(), &mut Lines::default(), &cancel);
+        assert_eq!(
+            measured.map(|hit| (hit.line, hit.column)),
+            Some((1, 100_001))
+        );
+        cancel.cancel();
+        assert!(
+            hit(&text, range, &mut Lines::default(), &cancel).is_none(),
+            "the measurement ignored cancellation"
+        );
     }
 }

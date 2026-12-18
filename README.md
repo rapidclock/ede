@@ -344,8 +344,9 @@ focus the results. Expand **Options** with a click, Enter, or Right to change
 scope. **Current tab** searches the active tab. **Current session** searches
 every tab in the session, on its unsaved text. In a folder session it also
 searches the folder's files that are not open, in tree order after the tabs:
-`.git` folders, binary files, files over 16 MiB, files that are not UTF-8 text
-and, while **Show hidden files** is off, hidden files are skipped, and the walk
+anything named `.git` (the folder, or the pointer file of a linked worktree or
+submodule), binary files, files over 16 MiB, files that are not UTF-8 text and,
+while **Show hidden files** is off, hidden files are skipped, and the walk
 stops after 100,000 files. Results appear as they are found; the status shows
 `Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
 what it found. Selecting a result from an unopened file opens it in the session
