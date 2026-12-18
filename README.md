@@ -74,7 +74,10 @@ and restored after Quit. Closing the session discards them.
 
 Right-click a row, or press Shift+F10 in the panel, for **New File**, **New
 Folder**, **Rename** and **Delete**; right-click empty space below the tree to
-create in the folder itself. The **+File**, **+Dir**, **Ren** and **Del**
+create in the folder itself. iTerm2 keeps right-clicks for its own menu
+unless Settings › Pointer › **Right click reported to apps, does not open
+menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
+works either way. The **+File**, **+Dir**, **Ren** and **Del**
 buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
