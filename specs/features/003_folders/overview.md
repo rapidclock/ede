@@ -1,8 +1,11 @@
 # Folders
 
 Target release `0.3.0`, approved by the user. Project name `folders`, branch
-`feat/folders`, based on `main` at `e095149` (`0.2.8`). Overview and stage
-specifications are drafts awaiting approval. Implementation has not started.
+`feat/folders`, based on `main` at `e095149` (`0.2.8`). All seven stages are
+implemented and merged into `feat/folders`, and the feature is finalized as
+`0.3.0`. Where a later stage changed something written here, the stage's
+record governs; the amendments are listed under
+[Amendments](#amendments).
 
 ## Requirements
 
@@ -202,9 +205,10 @@ repeatable manual check where automation is impractical. Each stage lists the
 checks that need a live terminal; record them as pending until they run on the
 macOS host or the Ubuntu UTM guest.
 
-## Decisions to confirm
+## Decisions
 
-These follow the agreed direction but were not spelled out in review.
+These follow the agreed direction but were not spelled out in the first
+review. All six were implemented as written.
 
 1. A directory mixed with files, two directories, stdin or `--follow` is a
    usage error rather than opening several sessions.
@@ -224,7 +228,37 @@ These follow the agreed direction but were not spelled out in review.
    undone and saved; it is refused if those tabs would exceed the session's
    64-tab limit. See [stage 06](06_session_search.md).
 
+## Amendments
+
+Later stages changed these points of the design above. Each stage's
+specification and the
+[stage 07 decisions](07_integrated_live_acceptance.md#decisions) hold the
+detail.
+
+- **Colors.** Folder names and markers no longer use the palette's cyan and
+  yellow, which were unreadable on light themes. They use fixed shades from
+  the 256-color cube: blue 32 for folder names and orange 166 for folder
+  markers, the change role and the session accent.
+- **Collapse control.** The header has no collapse button. A two-cell orange
+  tab on the divider collapses the panel, and the same tab on the collapsed
+  strip reopens it.
+- **Gutter.** Two blank columns separate the divider from the document.
+- **Missing folder.** A session whose folder is missing can be renamed as
+  well as closed; only Switch is unavailable.
+- **Rename and Delete keys.** Ctrl+R renames and Delete deletes in the panel;
+  F2 stays the global Actions key.
+- **Links outside the folder.** New, Rename and Delete act on entries reached
+  through a followed link, with a warning that the location is outside the
+  opened folder.
+- **Session path placement.** The Sessions pane shows a folder session's
+  path after its name on the same row, clipped with `…`.
+
 ## Validation record
 
-- Design reviewed against `main` at `e095149` (`0.2.8`). No checks have run.
-- Stage results: pending.
+- Design reviewed against `main` at `e095149` (`0.2.8`).
+- Stage results: each stage's validation record, linked from the
+  [stage table](#stages). Live checks that stages 01–06 list as pending ran
+  in stage 07 on Ubuntu Ptyxis. The hand checks on macOS Terminal.app and
+  iTerm2 are deferred by the human, as stage 07 records.
+- Final review, CI and the `0.3.0` version:
+  [stage 07, final review](07_integrated_live_acceptance.md#final-review-and-030--2026-12-18).
