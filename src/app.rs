@@ -924,7 +924,20 @@ impl AppState {
         {
             self.capture = None;
         }
-        if self.screen.tab.is_none() && screen.tab.is_some() && self.modal.is_none() && !self.help {
+        // The first tab of an empty session takes the focus, unless the
+        // search window holds it: choosing an unopened file's result opens
+        // that tab, and the keys must keep moving through the results.
+        let searching = self.search.open
+            && matches!(
+                self.focus,
+                Some(Control::Search(_) | Control::SearchList | Control::SearchResult(_))
+            );
+        if self.screen.tab.is_none()
+            && screen.tab.is_some()
+            && self.modal.is_none()
+            && !self.help
+            && !searching
+        {
             self.focus = Some(Control::Content);
         }
         if self

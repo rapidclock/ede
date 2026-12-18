@@ -1043,6 +1043,44 @@ mod tests {
         assert_eq!(asked(app.search_fetch(&geometry)), None, "still pending");
     }
 
+    /// In a folder session with no tabs, choosing an unopened file's row in
+    /// the results list by keyboard opens the session's first tab. The
+    /// focus stays in the search window, so the next arrow key moves to the
+    /// next result instead of the editor's caret. A first tab that appears
+    /// while the focus is elsewhere still takes it.
+    #[test]
+    fn the_first_tab_opened_from_the_results_list_leaves_focus_there() {
+        let first_tab = |app: &mut AppState, focus: Option<Control>| {
+            app.screen.tab = None;
+            app.focus = focus;
+            let mut screen = app.screen.clone();
+            screen.tab = Some(crate::editor::TabId(1));
+            app.update(screen, false);
+            app.focus
+        };
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.search.open = true;
+        for focus in [
+            Control::SearchList,
+            Control::SearchResult(0),
+            Control::Search(0),
+        ] {
+            assert_eq!(first_tab(&mut app, Some(focus)), Some(focus));
+        }
+        assert_eq!(
+            first_tab(&mut app, Some(Control::FolderTree)),
+            Some(Control::Content),
+            "outside the search window the first tab takes the focus"
+        );
+        // A closed window cannot hold the focus, whatever it last was.
+        app.search.open = false;
+        assert_eq!(
+            first_tab(&mut app, Some(Control::SearchList)),
+            Some(Control::Content)
+        );
+    }
+
     #[test]
     fn field_paste_remains_bound_to_original_search_field() {
         let mut app = AppState::new();
