@@ -236,7 +236,8 @@ pub(crate) struct Panel {
     /// The selected row's entry path, kept across tree changes.
     selected: Option<PathBuf>,
     /// An entry to select as soon as it is shown (a new or renamed entry
-    /// whose folder is being listed again).
+    /// whose folder is being listed again). Given up when that listing
+    /// arrives without it.
     wanted: Option<PathBuf>,
     /// The selected row's index.
     pub(crate) cursor: usize,
@@ -294,6 +295,9 @@ pub(crate) struct Panel {
     /// An answer numbered at or below it may have been read before the
     /// change and is ignored; see [`Panel::relist_changed`].
     stale: HashMap<PathBuf, u64>,
+    /// The number of the last listing request sent before the latest
+    /// create or rename here: only a later one can show its result.
+    changed_after: u64,
 }
 
 /// The rows before listings were applied, to keep the selection and the
@@ -349,6 +353,7 @@ impl Panel {
             notice: None,
             announced: None,
             stale: HashMap::new(),
+            changed_after: 0,
         };
         panel.request_wanted();
         Some(panel)
@@ -396,6 +401,8 @@ impl Panel {
     /// listing.
     pub(crate) fn poll(&mut self) -> bool {
         let mut listed = false;
+        // The folder of the entry awaited for selection was listed.
+        let mut awaited = false;
         for _ in 0..REPLY_LIMIT {
             let Some(reply) = self.lister.poll() else {
                 break;
@@ -414,6 +421,8 @@ impl Panel {
                         }
                         self.stale.remove(&folder);
                     }
+                    awaited |= request > self.changed_after
+                        && self.wanted.as_deref().and_then(Path::parent) == Some(&*folder);
                     // A restored or shown folder that vanished leaves the
                     // saved state.
                     if self.tree.install(folder, result) {
@@ -438,6 +447,18 @@ impl Panel {
         let changed = self.tree.revision() != revision;
         if changed {
             self.settle(before);
+        }
+        // A new or renamed entry that a listing of its folder asked for
+        // since does not show (removed outside meanwhile, or past the entry
+        // limit) will not be selected: stop waiting, or the selection would
+        // jump to that name whenever it appeared later.
+        if awaited
+            && self
+                .wanted
+                .as_deref()
+                .is_some_and(|path| self.tree.index_of(path).is_none())
+        {
+            self.wanted = None;
         }
         changed
     }
@@ -817,8 +838,9 @@ impl Panel {
     ///
     /// Nothing is ignored unless a new listing is on its way to replace it.
     fn relist_changed(&mut self, folder: &Path) {
+        self.changed_after = self.lister.sent();
         if self.tree.listed(folder) {
-            self.stale.insert(folder.to_path_buf(), self.lister.sent());
+            self.stale.insert(folder.to_path_buf(), self.changed_after);
         }
         self.relist(folder);
     }
@@ -5710,6 +5732,36 @@ mod tests {
                 "README.md"
             ]
         );
+    }
+
+    /// A created entry that never gets a row (it was removed outside before
+    /// its folder was listed again) is not awaited for ever: once that
+    /// listing arrives without it, the selection is no longer waiting to
+    /// jump to it should the name appear later.
+    #[test]
+    fn an_awaited_entry_missing_from_its_listing_is_given_up() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        select_entry(&mut app, "b.txt");
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        type_text(&mut app, &layout, "ghost.txt");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+            panic!("expected a create request: {intent:?}");
+        };
+        // The editor created it, and something removed it at once.
+        app.event(crate::editor::Event::FolderEntry(
+            request.id,
+            Ok(root.path().join("ghost.txt")),
+        ));
+        assert!(app.folder.as_ref().unwrap().wanted.is_some());
+        answered(&app);
+        app.folder_tick(Duration::ZERO);
+        assert!(app.folder.as_ref().unwrap().wanted.is_none());
+        assert_eq!(selected(&app), "b.txt");
     }
 
     /// A listing of the parent read before a rename, and applied after its
