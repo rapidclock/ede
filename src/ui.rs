@@ -2796,7 +2796,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             app.modal,
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
         ) {
-            block = block.border_style(Style::default().fg(Color::Blue));
+            block = block.border_style(Style::default().fg(ACCENT_ORANGE));
         }
         frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
@@ -3645,7 +3645,9 @@ fn button_label(app: &AppState, target: &Target) -> String {
 /// Role colors for buttons; `None` keeps the terminal's default foreground.
 fn button_color(app: &AppState, control: Control) -> Option<Color> {
     Some(match control {
-        Control::Sessions => Color::Blue,
+        // The theme's blue is unreadably dark on some profiles (Terminal.app's
+        // default dark); Tabs already takes the fixed blue.
+        Control::Sessions => ACCENT_ORANGE,
         Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => ACCENT_BLUE,
         Control::Menu => Color::Magenta,
         Control::Quit
@@ -5069,7 +5071,9 @@ mod tests {
         let mut app = workspace("Work", &["a.txt", "b.txt"]);
         let (layout, buffer) = draw(&mut app, WIDE);
         for (control, color) in [
-            (Control::Sessions, Color::Blue),
+            // Orange, not the theme's blue, which is too dark to read on
+            // some dark profiles (Terminal.app's default).
+            (Control::Sessions, ACCENT_ORANGE),
             (Control::Tabs, ACCENT_BLUE),
             (Control::Menu, Color::Magenta),
             (Control::Quit, Color::Red),

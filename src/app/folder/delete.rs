@@ -184,7 +184,9 @@ impl Dialog {
             format!(
                 "{} and {}",
                 plural(count.files, "file", "files"),
-                plural(count.folders, "folder", "folders")
+                // Every file inside, at any depth, and the folders inside
+                // it: "subfolders", so the folder itself is not counted.
+                plural(count.folders, "subfolder", "subfolders")
             )
         };
         if !self.survey.done {
@@ -293,11 +295,11 @@ mod tests {
         };
         assert_eq!(
             d.text(),
-            "Delete folder src and everything in it permanently?\nCounting… 3 files and 1 folder"
+            "Delete folder src and everything in it permanently?\nCounting… 3 files and 1 subfolder"
         );
         assert_eq!(d.ready(), None, "Delete waits for the count");
         d.survey.done = true;
-        assert!(d.text().ends_with("\n3 files and 1 folder"));
+        assert!(d.text().ends_with("\n3 files and 1 subfolder"));
         assert!(d.ready().is_some());
         d.survey.count.over = true;
         assert!(d.text().ends_with("\nmore than 100,000 items"));

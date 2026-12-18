@@ -691,7 +691,11 @@ mod tests {
                     .draw(|frame| crate::ui::render(frame, &app, &layout))
                     .unwrap();
                 let buffer = terminal.backend().buffer();
-                assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+                assert_eq!(
+                    buffer[(overlay.x, overlay.y)].fg,
+                    crate::ui::ACCENT_ORANGE,
+                    "border"
+                );
                 if confirm {
                     assert_eq!(buffer[(overlay.right() - 9, bottom)].fg, Color::Red);
                 }

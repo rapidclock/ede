@@ -173,6 +173,30 @@ echo "# then: ede $P"
     marker (or an empty directory), and restores write access before
     removing an earlier run.
 
+- Terminal.app / iTerm2 feedback decisions (dev.20). These supersede the
+  stage 04 panel appearance and right-click rules where they differ.
+  - *Sessions accent.* The Sessions button and its dialogs (Sessions,
+    session name, Close Session) use the fixed orange accent (256-colour
+    166), so they stay readable next to blue Tabs on light and dark
+    backgrounds.
+  - *Unfocused selection.* The selected row keeps reverse video while the
+    panel has focus; otherwise it is white on dark grey (231 on 240)
+    instead of dim, which was low contrast on Terminal.app.
+  - *Collapsed strip.* Bold orange `›` markers at the strip's top and middle
+    replace the single plain arrow.
+  - *Gutter.* Two blank columns separate the panel's divider from the
+    document (`GUTTER`); the panel's maximum width and the hide threshold
+    account for them.
+  - *Name field drawing.* The field clears its cells before drawing, so the
+    row label never shows through after a deletion, and only the empty
+    cells after the text are underlined, so `_` stays visible.
+  - *Right-click opens on the press*, as native menus do, so a terminal that
+    reports the release late or after motion still opens the menu. When the
+    press ends a name edit by sending it, the menu waits for a release on
+    the same target.
+  - *Delete count wording.* A folder's confirmation says "N files and M
+    subfolders"; the counts include everything inside it.
+
 ## Validation record
 
 ### Cloud pass — 2026-12-16
@@ -596,3 +620,23 @@ well as dev.18 (runs 50199636656, 50211011252, 50214090032, 50219785768,
   soft-wrapped row from a frame drawn at the old width, so no single row
   held the label. Fix (test harness): `label_position` waits for the label
   in one row, and the test repeats its click until Settings Details opens.
+
+### Terminal.app / iTerm2 feedback (dev.20) — 2026-12-18
+
+Findings from a hand check on Terminal.app, iTerm2 and Ubuntu Ptyxis.
+
+| # | Finding | Outcome | Check |
+| --- | --- | --- | --- |
+| 1 | Sessions button dark blue, unreadable | Orange accent | `buttons_borders_and_highlights_use_role_colors`, Sessions and Close Session border tests, PTY `workspace_header_buttons_are_spaced_colored_and_reachable` |
+| 2 | Unfocused selection dim, low contrast | 231 on 240 | `an_unfocused_selection_stays_readable` |
+| 3 | Collapsed reopen arrow too small | Bold orange markers | collapsed strip layout test |
+| 4 | No space between panel and text | Two-column gutter | `layout_reserves_the_panel_columns_at_each_size`, `width_rules_follow_the_terminal`, `pointer_presses_in_the_panel_never_move_the_caret` |
+| 5 | Right-click does nothing in iTerm2 | Menu opens on the press | `the_context_menu_opens_on_the_right_press`; `context_menu_opens_by_right_click_and_shift_f10` updated |
+| 6, 7, 9 | Rename Backspace left stale characters (`abcd.txtx`); `_` invisible | Field clears its cells; text not underlined | `a_rename_from_the_menu_edits_and_commits_the_field`, PTY `folder_panel_menu_rename_edits_and_commits` (saw `- a_b.txttxt` before the fix) |
+| 8 | Enter after a rename opened the file | Not reproduced: Enter commits and opens nothing. Most likely the stale drawing (6, 7) made the rename look unconfirmed, and a second Enter opened the renamed file from the tree | PTY test renames by menu and by `[Ren]` and checks no tab opens; `editing_keys_stay_in_the_name_field`, `the_ren_button_renames_the_clicked_row` |
+| 10 | "4 files and 1 folder" | "subfolder(s)" | delete unit tests and PTY delete test |
+
+Each new or changed test failed against the old code for the expected
+reason before the fix. macOS: `cargo fmt`, `cargo clippy --all-targets -D warnings`
+clean; `cargo test --locked --no-fail-fast` all passed (lib 643, terminal 141,
+13 ignored as before). Pending: a hand recheck on Terminal.app and iTerm2.

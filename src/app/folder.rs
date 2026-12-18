@@ -70,6 +70,9 @@ pub(crate) const MIN_WIDTH: u16 = 12;
 pub(crate) const DEFAULT_WIDTH: u16 = 30;
 /// Below this many document columns the panel is hidden for display.
 pub(crate) const MIN_DOCUMENT: u16 = 20;
+/// Columns between an open panel and the document: the divider and one
+/// blank column, so text does not run into the divider.
+pub(crate) const GUTTER: u16 = 2;
 /// Cells a tree row keeps after its indentation: the indicator, a gap and
 /// two label cells (a clipped name shows its first cell and `…`).
 const ROW_MIN_CELLS: usize = 4;
@@ -118,7 +121,8 @@ struct Due {
 pub(crate) enum Geometry {
     /// The panel is `width` columns, followed by a one-column divider.
     Open(u16),
-    /// The one-column `›` strip.
+    /// The one-column strip with its `›` reopen markers, then a blank
+    /// column before the document.
     Collapsed,
     /// The terminal is too narrow; the saved state is unchanged.
     Hidden,
@@ -133,7 +137,7 @@ pub(crate) enum Geometry {
 /// hidden case only guards smaller geometry.)
 pub(crate) fn geometry(columns: u16, width: u16, collapsed: bool) -> Geometry {
     if collapsed {
-        return if columns > MIN_DOCUMENT {
+        return if columns >= MIN_DOCUMENT + 2 {
             Geometry::Collapsed
         } else {
             Geometry::Hidden
@@ -144,9 +148,9 @@ pub(crate) fn geometry(columns: u16, width: u16, collapsed: bool) -> Geometry {
     } else {
         width
     };
-    let widest = (columns - columns.div_ceil(2)).saturating_sub(1);
+    let widest = (columns - columns.div_ceil(2)).saturating_sub(GUTTER);
     let width = chosen.min(widest).max(MIN_WIDTH);
-    if columns.saturating_sub(width + 1) < MIN_DOCUMENT {
+    if columns.saturating_sub(width + GUTTER) < MIN_DOCUMENT {
         Geometry::Hidden
     } else {
         Geometry::Open(width)
@@ -1626,6 +1630,24 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Open the context menu for the tree target `hit` at `anchor`: a row
+    /// (selected first), the name field's entry, or the root for empty space.
+    fn folder_menu_at(&mut self, hit: Option<Control>, anchor: (u16, u16)) {
+        let Some(panel) = self.folder.as_mut() else {
+            return;
+        };
+        let target = match hit {
+            Some(Control::FolderRow(index)) => {
+                panel.select(index);
+                panel.selected_entry().map(|(path, kind, _)| (path, kind))
+            }
+            Some(Control::FolderName) => panel.selected_entry().map(|(path, kind, _)| (path, kind)),
+            _ => None,
+        };
+        self.focus = Some(Control::FolderTree);
+        self.folder_open_menu(target, anchor);
+    }
+
     /// Any later key press or click supersedes a deferred Shift+F10.
     pub(crate) fn folder_drop_deferred_menu(&mut self) {
         if let Some(panel) = &mut self.folder {
@@ -2152,10 +2174,12 @@ impl AppState {
             hit,
             Some(Control::FolderRow(_) | Control::FolderTree | Control::FolderName)
         );
-        // Right-click: a press and release on the same target of the same
-        // layout opens the context menu at the pointer. Elsewhere in the
-        // panel it does nothing; outside the panel the ordinary handlers
-        // ignore the right button.
+        // Right-click: the press opens the context menu at the pointer, as
+        // native menus do, so a terminal that reports the release late (after
+        // pointer motion) or not at all still gets it. If the press ends a
+        // name edit by sending it, the menu waits for the release on the same
+        // target instead. Elsewhere in the panel the right button does
+        // nothing; outside the panel the ordinary handlers ignore it.
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) => {
                 let panel = self.folder.as_mut()?;
@@ -2163,10 +2187,15 @@ impl AppState {
                 if !tree_hit || guarded {
                     return None;
                 }
-                panel.right_press = hit.map(|control| (control, layout.generation));
                 let intent = self.folder_commit_or_cancel();
                 self.dirty = true;
-                return Some(intent);
+                if intent.is_some() {
+                    let panel = self.folder.as_mut()?;
+                    panel.right_press = hit.map(|control| (control, layout.generation));
+                    return Some(intent);
+                }
+                self.folder_menu_at(hit, (mouse.column, mouse.row));
+                return Some(None);
             }
             MouseEventKind::Up(MouseButton::Right) => {
                 let panel = self.folder.as_mut()?;
@@ -2175,18 +2204,7 @@ impl AppState {
                 {
                     return None;
                 }
-                let target = match hit {
-                    Some(Control::FolderRow(index)) => {
-                        panel.select(index);
-                        panel.selected_entry().map(|(path, kind, _)| (path, kind))
-                    }
-                    Some(Control::FolderName) => {
-                        panel.selected_entry().map(|(path, kind, _)| (path, kind))
-                    }
-                    _ => None,
-                };
-                self.focus = Some(Control::FolderTree);
-                self.folder_open_menu(target, (mouse.column, mouse.row));
+                self.folder_menu_at(hit, (mouse.column, mouse.row));
                 return Some(None);
             }
             MouseEventKind::Down(MouseButton::Left) if hit == Some(Control::FolderName) => {
@@ -2578,7 +2596,9 @@ mod tests {
             assert_eq!(folder.panel.y, 2);
             assert_eq!(folder.panel.bottom(), height - 2);
             let content = layout.content();
-            assert_eq!((content.x, content.width), (panel + 1, width - panel - 1));
+            // The divider, a blank gutter column, then the document.
+            assert_eq!((content.x, content.width), (panel + 2, width - panel - 2));
+            assert_eq!(buffer[(panel + 1, 3)].symbol(), " ", "gutter");
             assert_eq!(layout.target_area(Control::Content), Some(content));
             assert_eq!(buffer[(panel, 3)].symbol(), "│", "divider");
             if width >= 80 {
@@ -2613,11 +2633,18 @@ mod tests {
             layout.target_area(Control::WelcomeOpen).unwrap().x,
             layout.content().x + 2
         );
-        // Collapsed: a one-column strip with `›` on the first content row.
+        // Collapsed: a one-column strip with bold `›` markers in orange
+        // cells at its top and middle, then a blank column.
         app.folder.as_mut().unwrap().set_collapsed(true);
         let (layout, buffer) = frame(&mut app, 80, 24);
-        assert_eq!(layout.content().x, 1);
-        assert_eq!(buffer[(0, 2)].symbol(), "›");
+        assert_eq!(layout.content().x, 2);
+        let strip = layout.folder.unwrap().panel;
+        for y in [strip.y, strip.y + strip.height / 2] {
+            let marker = &buffer[(0, y)];
+            assert_eq!(marker.symbol(), "›");
+            assert_eq!(marker.bg, crate::ui::ACCENT_ORANGE);
+            assert!(marker.modifier.contains(Modifier::BOLD));
+        }
         assert_eq!(layout.hit(0, 10), Some(Control::FolderExpand));
         // Sessions without a folder are unchanged.
         let mut plain = AppState::new();
@@ -2642,7 +2669,8 @@ mod tests {
         for x in [0, 5, 19] {
             assert!(press(&mut app, &layout, x, 12).is_none());
         }
-        assert_eq!(layout.hit(21, 12), Some(Control::Content));
+        assert_eq!(layout.hit(22, 12), Some(Control::Content));
+        assert_eq!(layout.hit(21, 12), None, "the gutter");
         assert_eq!(layout.hit(20, 12), Some(Control::FolderDivider));
     }
 
@@ -2836,7 +2864,7 @@ mod tests {
         ));
         assert_eq!(
             app.folder.as_ref().unwrap().width,
-            39,
+            38,
             "the document keeps half"
         );
         intents.push(mouse(
@@ -3179,13 +3207,15 @@ mod tests {
         assert_eq!(geometry(200, 0, false), Geometry::Open(30));
         assert_eq!(geometry(40, 0, false), Geometry::Open(12));
         // The document keeps at least half.
-        assert_eq!(geometry(80, 70, false), Geometry::Open(39));
-        assert_eq!(geometry(40, 30, false), Geometry::Open(19));
+        // (Panel, divider and gutter leave the document at least half.)
+        assert_eq!(geometry(80, 70, false), Geometry::Open(38));
+        assert_eq!(geometry(40, 30, false), Geometry::Open(18));
         assert_eq!(geometry(200, 5, false), Geometry::Open(12));
         // Too narrow for a 20-column document beside the minimum panel.
         assert_eq!(geometry(32, 0, false), Geometry::Hidden);
         assert_eq!(geometry(80, 30, true), Geometry::Collapsed);
-        assert_eq!(geometry(20, 30, true), Geometry::Hidden);
+        assert_eq!(geometry(22, 30, true), Geometry::Collapsed);
+        assert_eq!(geometry(21, 30, true), Geometry::Hidden);
     }
 
     /// Press and release the right button at a cell.
@@ -3357,23 +3387,30 @@ mod tests {
         );
         key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
 
-        // Press and release on different rows, the header, or the document
-        // open nothing, and the document caret does not move.
+        // The press opens the menu for its own row; a release on another
+        // row does not change it. The header and the document open
+        // nothing, and the document caret does not move.
         let (layout, _) = frame(&mut app, 80, 24);
+        let (third, fourth) = (row_y(&layout, 3), row_y(&layout, 4));
         mouse(
             &mut app,
             &layout,
             MouseEventKind::Down(MouseButton::Right),
             4,
-            row_y(&layout, 3),
+            third,
         );
+        let pressed = menu(&app).target;
         mouse(
             &mut app,
             &layout,
             MouseEventKind::Up(MouseButton::Right),
             4,
-            row_y(&layout, 4),
+            fourth,
         );
+        assert_eq!(menu(&app).target, pressed);
+        assert_eq!(menu(&app).anchor, (4, third));
+        let (open, _) = frame(&mut app, 80, 24);
+        key(&mut app, &open, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.modal.is_none());
         let header = layout.folder.unwrap().panel.y;
         assert!(right_click(&mut app, &layout, 2, header).is_none());
@@ -3724,6 +3761,202 @@ mod tests {
     /// C3, C4 (panel side). Rename starts with the stem selected, renames
     /// in place, keeps a renamed folder expanded with its children, and
     /// leaves an unchanged name alone.
+    /// Every editing key stays in the name field: none reaches the tree
+    /// (where Delete would delete the entry and Enter open it).
+    #[test]
+    fn editing_keys_stay_in_the_name_field() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("README.md"))
+            .unwrap();
+        app.folder.as_mut().unwrap().select(index);
+        app.focus = Some(Control::FolderTree);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let text = |app: &AppState| draft(app).map(|(_, text, _)| text);
+        for (code, modifiers, expected) in [
+            (KeyCode::End, KeyModifiers::NONE, "README.md"),
+            (KeyCode::Backspace, KeyModifiers::NONE, "README.m"),
+            (KeyCode::Home, KeyModifiers::NONE, "README.m"),
+            (KeyCode::Delete, KeyModifiers::NONE, "EADME.m"),
+            (KeyCode::End, KeyModifiers::NONE, "EADME.m"),
+            (KeyCode::Left, KeyModifiers::NONE, "EADME.m"),
+            (KeyCode::Backspace, KeyModifiers::NONE, "EADMEm"),
+            (KeyCode::Char('_'), KeyModifiers::SHIFT, "EADME_m"),
+        ] {
+            let (layout, _) = frame(&mut app, 80, 24);
+            let intent = key(&mut app, &layout, code, modifiers);
+            assert!(intent.is_none(), "{code:?}: {intent:?}");
+            assert!(app.modal.is_none(), "{code:?} opened {:?}", app.modal);
+            assert_eq!(app.focus, Some(Control::FolderName), "{code:?}");
+            assert_eq!(text(&app).as_deref(), Some(expected), "{code:?}");
+        }
+    }
+
+    /// The Ren button renames the row selected by a click.
+    #[test]
+    fn the_ren_button_renames_the_clicked_row() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("b.txt"))
+            .unwrap();
+        press(&mut app, &layout, 4, row_y(&layout, index));
+        let (layout, _) = frame(&mut app, 80, 24);
+        let ren = layout.target_area(Control::FolderAction(2)).unwrap();
+        press(&mut app, &layout, ren.x, ren.y);
+        assert_eq!(
+            draft(&app).map(|(draft, _, _)| draft),
+            Some(Draft::Rename("b.txt".into()))
+        );
+        assert_eq!(app.focus, Some(Control::FolderName));
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "c");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("c.txt")));
+    }
+
+    /// The context menu opens on the right button's press, as native menus
+    /// do; a terminal that never reports the release (or reports it after
+    /// pointer motion elsewhere) still gets the menu, and the release that
+    /// follows the press leaves it open.
+    #[test]
+    fn the_context_menu_opens_on_the_right_press() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("b.txt"))
+            .unwrap();
+        let y = row_y(&layout, index);
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Down(MouseButton::Right),
+            6,
+            y,
+        );
+        assert_eq!(
+            menu(&app).target,
+            Some((PathBuf::from("b.txt"), Kind::File))
+        );
+        let (layout, _) = frame(&mut app, 80, 24);
+        mouse(
+            &mut app,
+            &layout,
+            MouseEventKind::Up(MouseButton::Right),
+            6,
+            y,
+        );
+        assert!(matches!(app.modal, Some(Modal::FolderMenu(_))));
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
+    }
+
+    /// The selected row is reverse video while the panel has focus, and
+    /// white on a fixed dark grey (not dim reverse video) while it does not.
+    #[test]
+    fn an_unfocused_selection_stays_readable() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("src"))
+            .unwrap();
+        app.folder.as_mut().unwrap().select(index);
+        app.focus = Some(Control::FolderTree);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let y = row_y(&layout, index);
+        let name = &buffer[(layout.folder.unwrap().tree.x + 2, y)];
+        assert!(name.modifier.contains(Modifier::REVERSED));
+        app.focus = Some(Control::Content);
+        let (_, buffer) = frame(&mut app, 80, 24);
+        let tree = layout.folder.unwrap().tree;
+        for x in [tree.x, tree.x + 2, tree.right() - 1] {
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Indexed(231), Color::Indexed(240)),
+                "{x}"
+            );
+            assert!(!cell.modifier.contains(Modifier::DIM), "{x}");
+            assert!(!cell.modifier.contains(Modifier::REVERSED), "{x}");
+        }
+    }
+
+    /// A rename started from the context menu with the mouse edits the
+    /// field: Backspace deletes, the row shows only the field's text (no
+    /// leftover characters from the old name), and Enter renames rather
+    /// than opening the file.
+    #[test]
+    fn a_rename_from_the_menu_edits_and_commits_the_field() {
+        let root = fixture();
+        fs::write(root.path().join("abcdef.txt"), "body").unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let index = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .tree
+            .index_of(Path::new("abcdef.txt"))
+            .unwrap();
+        let y = row_y(&layout, index);
+        right_click(&mut app, &layout, 6, y);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let rename = layout.target_area(Control::FolderMenuItem(2)).unwrap();
+        assert!(press(&mut app, &layout, rename.x + 1, rename.y).is_none());
+        assert_eq!(app.focus, Some(Control::FolderName));
+        let (layout, _) = frame(&mut app, 80, 24);
+        // The stem is selected: Backspace removes it, then one more
+        // Backspace does nothing at the start.
+        key(&mut app, &layout, KeyCode::Backspace, KeyModifiers::NONE);
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let field = layout.target_area(Control::FolderName).unwrap();
+        let shown = (field.x..field.x + field.width)
+            .map(|x| buffer[(x, field.y)].symbol())
+            .collect::<String>();
+        assert_eq!(shown.trim_end(), ".txt", "{shown:?}");
+        type_text(&mut app, &layout, "a_b");
+        let (layout, buffer) = frame(&mut app, 80, 24);
+        let shown = (field.x..field.x + field.width)
+            .map(|x| buffer[(x, field.y)].symbol())
+            .collect::<String>();
+        assert_eq!(shown.trim_end(), "a_b.txt", "{shown:?}");
+        // The text is not underlined, so the underscore stays visible; the
+        // empty rest of the field is.
+        assert!(
+            !buffer[(field.x + 1, field.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert!(
+            buffer[(field.x + 8, field.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(answer(&mut app, intent), Ok(root.path().join("a_b.txt")));
+    }
+
     #[test]
     fn rename_edits_in_place_and_follows_the_entry() {
         let root = fixture();
@@ -3891,7 +4124,7 @@ mod tests {
         wait_ready(&mut app);
         assert_eq!(
             delete_dialog(&app).text(),
-            "Delete folder src and everything in it permanently?\n2 files and 1 folder"
+            "Delete folder src and everything in it permanently?\n2 files and 1 subfolder"
         );
         // Both buttons fit the smallest supported terminal.
         let (small, _) = frame(&mut app, 40, 8);
@@ -4027,7 +4260,7 @@ mod tests {
             delete_dialog(&app).text(),
             format!(
                 "Delete folder docs and everything in it permanently?\n\
-                 It is outside proj, at {}\n0 files and 0 folders",
+                 It is outside proj, at {}\n0 files and 0 subfolders",
                 real.join("docs").display()
             )
         );

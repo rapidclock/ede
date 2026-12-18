@@ -63,7 +63,8 @@ first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
 double-click it to expand or collapse it, and double-click a file to open it
 (or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
 the panel, or press Alt+Left / Alt+Right in the panel. **‹** (Ctrl+B) collapses
-the panel to a `›` strip that reopens it. Ctrl+E moves focus to the panel and
+the panel to a narrow strip with orange `›` markers; click the strip to reopen
+it. Ctrl+E moves focus to the panel and
 back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
 Right and Left expand, collapse or move to a child or parent, Enter opens, and
 Escape returns to the document. **⚙** opens Folder Options: **Show hidden
@@ -85,8 +86,8 @@ or folder moves every tab open on it, in every window and session, unsaved
 edits included; a file that is still saving must finish first.
 
 Delete removes a file, or a folder with everything in it, permanently; there is
-no trash. The confirmation focuses **Cancel** and, for a folder, counts its
-files and folders first (**Delete** is offered once counting has finished). If
+no trash. The confirmation focuses **Cancel** and, for a folder, counts all the
+files and subfolders inside it first (**Delete** is offered once counting has finished). If
 open tabs in any window or session have unsaved edits inside it, a second
 confirmation lists them and asks for **Delete Anyway**; a file that is still
 saving must finish first. Escape, **Cancel** or a click outside backs out.

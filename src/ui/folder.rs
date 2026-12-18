@@ -68,7 +68,8 @@ pub(crate) fn place(area: Rect, top: u16, bottom: u16, panel: &Panel) -> Option<
             tree: Rect::new(area.x, top, 0, 0),
             divider: None,
             collapsed: true,
-            left: 1,
+            // The strip, then a blank column before the document.
+            left: 2,
         }),
         Geometry::Open(width) => {
             let header = 1 + u16::from(panel.show_buttons);
@@ -78,7 +79,7 @@ pub(crate) fn place(area: Rect, top: u16, bottom: u16, panel: &Panel) -> Option<
                 tree: Rect::new(area.x, tree_top, width, bottom - tree_top),
                 divider: Some(Rect::new(area.x + width, top, 1, height)),
                 collapsed: false,
-                left: width + 1,
+                left: width + crate::app::folder::GUTTER,
             })
         }
     }
@@ -241,6 +242,11 @@ pub(super) fn render_menu(
     }
 }
 
+/// The selected row while the panel does not have focus: white (231) on
+/// dark grey (240), about 7:1, whatever the terminal's palette.
+pub(crate) const UNFOCUSED_SELECTION: Style =
+    Style::new().fg(Color::Indexed(231)).bg(Color::Indexed(240));
+
 /// Role colors of the context menu items and action buttons: create, create,
 /// change, destroy, neutral.
 const MENU_COLORS: [Color; 5] = [
@@ -261,10 +267,23 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             Block::new().borders(Borders::LEFT).style(STATUS_BAR_STYLE),
             folder.panel,
         );
-        frame.render_widget(
-            Paragraph::new("›").style(STATUS_BAR_STYLE.add_modifier(Modifier::BOLD)),
-            Rect::new(folder.panel.x, folder.panel.y, 1, 1),
-        );
+        // Bold `›` markers in an orange cell, at the top and the middle of
+        // the strip, so the way back is easy to see; the whole strip reopens
+        // the panel.
+        let marker = Style::default()
+            .fg(Color::Indexed(16))
+            .bg(ACCENT_ORANGE)
+            .add_modifier(Modifier::BOLD);
+        let strip = folder.panel;
+        let middle = strip.y + strip.height / 2;
+        for y in [strip.y, middle] {
+            if y < strip.bottom() {
+                frame.render_widget(
+                    Paragraph::new("›").style(marker),
+                    Rect::new(strip.x, y, 1, 1),
+                );
+            }
+        }
         return;
     }
     if let Some(divider) = folder.divider {
@@ -434,10 +453,14 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
             }
         }
         if selected && panel.edit.is_none() {
-            let mut style = Style::default().add_modifier(Modifier::REVERSED);
-            if !focused {
-                style = style.add_modifier(Modifier::DIM);
-            }
+            // Focused: reverse video. Unfocused: white on a fixed dark grey,
+            // which reads on light and dark profiles alike (dim reverse
+            // video did not on some).
+            let style = if focused {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                UNFOCUSED_SELECTION
+            };
             frame
                 .buffer_mut()
                 .set_style(Rect::new(area.x, y, area.width, 1), style);
@@ -446,9 +469,13 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     render_name_field(frame, app, layout, panel);
 }
 
-/// Draw the inline name field: underlined text scrolled to keep the caret in
+/// Draw the inline name field: its text scrolled to keep the caret in
 /// view, the selection in reverse video, and the terminal cursor at the
-/// caret while it has focus. The field is dim while its request runs.
+/// caret while it has focus. The field first clears its cells, so nothing
+/// of the entry's old name shows past a shorter one. Only the empty cells
+/// after the text are underlined, marking the field's extent without
+/// hiding an underscore in the name. The field is dim while its request
+/// runs.
 fn render_name_field(
     frame: &mut Frame<'_>,
     app: &AppState,
@@ -462,7 +489,7 @@ fn render_name_field(
     let width = usize::from(rect.width);
     let start = field.scroll(width);
     let selection = field.selection();
-    let mut base = Style::default().add_modifier(Modifier::UNDERLINED);
+    let mut base = Style::default();
     if !app.folder_naming() {
         base = base.add_modifier(Modifier::DIM);
     }
@@ -475,7 +502,14 @@ fn render_name_field(
         ),
         Span::styled(part(selection.end.max(start)..field.text.len()), base),
     ];
-    frame.buffer_mut().set_style(rect, base);
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    let shown = part(start..field.text.len()).width().min(width) as u16;
+    if shown < rect.width {
+        frame.buffer_mut().set_style(
+            Rect::new(rect.x + shown, rect.y, rect.width - shown, 1),
+            base.add_modifier(Modifier::UNDERLINED),
+        );
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     if app.folder_naming() {
         let column = part(start..field.caret.max(start)).width() as u16;

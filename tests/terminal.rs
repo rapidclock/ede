@@ -2888,6 +2888,78 @@ fn folder_panel_renames_and_creates_entries() {
     process.assert_restored();
 }
 
+/// A rename chosen from the right-click menu edits the field as typed:
+/// Backspace deletes the selected stem, the row shows only the new name,
+/// and Enter renames the file without opening it.
+#[test]
+fn folder_panel_menu_rename_edits_and_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("abcdef.txt");
+    // Pointer motion, then a right press and release, as terminals send them.
+    process.send(
+        format!("\x1b[<35;{column};{row}M\x1b[<2;{column};{row}M\x1b[<2;{column};{row}m")
+            .as_bytes(),
+    );
+    process.expect("New Folder");
+    process.click_label("Rename", 1);
+    process.expect_absent("New Folder");
+    process.send(b"\x7f");
+    process.expect_absent("abcdef");
+    process.send(b"a_b");
+    process.expect("- a_b.txt");
+    // Nothing of the old name is left on the row.
+    let screen = process.parser.screen().contents();
+    let row = screen
+        .lines()
+        .find(|row| row.contains("- a_b.txt"))
+        .unwrap();
+    let shown = row.split('│').next().unwrap().trim();
+    assert_eq!(shown, "- a_b.txt", "{screen}");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("a_b.txt").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "rename did not reach the disk: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("abcdef.txt").exists());
+    process.expect("No open tabs");
+    // Select the file with a click, then Ren: Enter renames it, and a
+    // second Enter (now in the tree) is what opens it.
+    process.click_label("a_b.txt", 1);
+    // Let the selection's redraw land: a press made on the layout before
+    // it is (rightly) ignored as stale.
+    thread::sleep(Duration::from_millis(200));
+    process.click_label("[Ren]", 1);
+    process.send(b"\x7fc");
+    process.expect("- c.txt");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("c.txt").exists() {
+        assert!(Instant::now() < deadline, "second rename did not land");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    process.drain();
+    assert!(
+        process.parser.screen().contents().contains("No open tabs"),
+        "{}",
+        process.parser.screen().contents()
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// D1 (terminal): Delete in the panel confirms with a count, Escape backs
 /// out, and Delete removes the folder and its row.
 #[test]
@@ -2905,15 +2977,15 @@ fn folder_panel_deletes_after_confirmation() {
     process.send(b"\x05");
     process.send(b"\x1b[H");
     process.send(b"\x1b[3~");
-    process.expect("2 files and 1 folder");
+    process.expect("2 files and 1 subfolder");
     process.expect(">Cancel<");
     // Escape backs out; nothing changes.
     process.send(b"\x1b");
-    process.expect_absent("2 files and 1 folder");
+    process.expect_absent("2 files and 1 subfolder");
     assert!(folder.join("build/obj/out.o").exists());
     // Delete again, move to Delete and confirm.
     process.send(b"\x1b[3~");
-    process.expect("2 files and 1 folder");
+    process.expect("2 files and 1 subfolder");
     process.send(b"\t");
     process.expect(">Delete<");
     process.send(b"\r");
@@ -3694,7 +3766,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         // The active heading starts after its left divider.
         assert_eq!(process.parser.screen().cell(0, 0).unwrap().contents(), "│");
         assert!(process.parser.screen().cell(0, 1).unwrap().inverse());
-        for (label, color) in [(session, 4), ("[Tabs]", 32), ("[Menu]", 5), ("[Quit]", 1)] {
+        for (label, color) in [(session, 166), ("[Tabs]", 32), ("[Menu]", 5), ("[Quit]", 1)] {
             let x = start + column(label);
             assert_eq!(
                 process.parser.screen().cell(0, x).unwrap().fgcolor(),

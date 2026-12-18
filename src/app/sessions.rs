@@ -477,7 +477,11 @@ mod tests {
                 .collect();
             assert_eq!(shown, format!("[{close}]"));
             assert!(layout.list_rows() >= 1, "a list row stays at {area:?}");
-            assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue, "border");
+            assert_eq!(
+                buffer[(overlay.x, overlay.y)].fg,
+                crate::ui::ACCENT_ORANGE,
+                "border"
+            );
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
@@ -702,7 +706,7 @@ mod tests {
             assert_eq!(buffer[(here.x + 1, bottom)].fg, Color::Green);
             assert_eq!(
                 buffer[(overlay.x, overlay.y)].fg,
-                Color::Blue,
+                crate::ui::ACCENT_ORANGE,
                 "chooser border"
             );
             let row = layout.target_area(Control::SessionList).unwrap();
@@ -733,7 +737,7 @@ mod tests {
         let ok = layout.target_area(Control::PathSubmit).unwrap();
         assert_eq!(ok, Rect::new(overlay.right() - 5, bottom, 4, 1));
         assert_eq!(buffer[(ok.x + 1, bottom)].fg, Color::Green);
-        assert_eq!(buffer[(overlay.x, overlay.y)].fg, Color::Blue);
+        assert_eq!(buffer[(overlay.x, overlay.y)].fg, crate::ui::ACCENT_ORANGE);
     }
 
     /// A deleted destination and a replacement with the same name have different IDs.
