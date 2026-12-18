@@ -371,6 +371,7 @@ Tests: `chrome_and_focus_read_on_any_terminal_theme`,
 `focused_dialog_buttons_use_reverse_video`, and focus checks added to
 `search_action_colors_and_right_edge`; the terminal tests now expect default
 colors for the footer, the dividers and the focused header button. macOS fmt,
-clippy and `cargo test --locked` pass. Pending: a live Ptyxis retest in light
-and dark styles. Option 3 from the review (accent colors that read on light
+clippy and `cargo test --locked` pass. Ptyxis on the Ubuntu guest at dev.14,
+light and dark styles: the rules draw as thin lines, and the focused `>Cancel<`
+in the Open picker shows as clear reverse video. Pass. Option 3 from the review (accent colors that read on light
 themes) remains with F9.
