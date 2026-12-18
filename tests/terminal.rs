@@ -70,7 +70,17 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.send(b"\x1b[1;5F");
         process.expect_status("Ln 9, Col 10");
         process.expect_body("last line", support::timeout());
-        assert!(process.parser.screen().cursor_position().0 < 6);
+        // The caret's frame can follow the text's: wait for it.
+        let deadline = support::deadline();
+        while process.parser.screen().cursor_position().0 >= 6 {
+            assert!(
+                Instant::now() < deadline,
+                "the caret stayed under the search window: {:?}",
+                process.parser.screen().cursor_position()
+            );
+            thread::sleep(Duration::from_millis(5));
+            process.drain();
+        }
         process.click_label("[+]", 1);
         process.expect(">Find: apple");
         process.expect_absent("[+]");
@@ -2280,14 +2290,11 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            if self
-                .parser
-                .screen()
-                .rows(0, 80)
-                .last()
-                .unwrap()
-                .contains(text)
-            {
+            let row = self.parser.screen().rows(0, 80).last().unwrap();
+            // While settings are still starting, the row also holds the
+            // "Use defaults" button and keys other than Escape are dropped:
+            // the editor is not ready for the caller's next input yet.
+            if row.contains(text) && !row.contains("Use defaults") {
                 return;
             }
             assert!(
@@ -2385,28 +2392,32 @@ impl PtyChild {
         self.output.clear();
     }
 
+    /// The one-based terminal coordinates of `label` on the screen as it
+    /// is now, or `None` when no single row holds it.
+    fn find_label(&self, label: &str) -> Option<(usize, usize)> {
+        self.parser
+            .screen()
+            .rows(0, 80)
+            .enumerate()
+            .find_map(|(row, text)| {
+                text.find(label).map(|start| {
+                    let column = unicode_width::UnicodeWidthStr::width(&text[..start]);
+                    (row + 1, column + 1)
+                })
+            })
+    }
+
     /// Locate a visible label in one-based terminal coordinates.
-    #[track_caller]
     ///
     /// Waits for the label within one row: the screen's text can also match
     /// across a soft-wrapped row, for example in a frame drawn for the old
     /// width while a resize is still reaching the editor.
+    #[track_caller]
     fn label_position(&mut self, label: &str) -> (usize, usize) {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let found = self
-                .parser
-                .screen()
-                .rows(0, 80)
-                .enumerate()
-                .find_map(|(row, text)| {
-                    text.find(label).map(|start| {
-                        let column = unicode_width::UnicodeWidthStr::width(&text[..start]);
-                        (row + 1, column + 1)
-                    })
-                });
-            if let Some(position) = found {
+            if let Some(position) = self.find_label(label) {
                 return position;
             }
             assert!(
@@ -2460,19 +2471,36 @@ impl PtyChild {
     /// Use this while background loads can still reflow the row under the
     /// pointer: a release that lands after the layout changed is ignored as
     /// stale, as it should be, so the click is repeated on the new layout.
+    ///
+    /// `text` is checked before every click and the label is looked up on
+    /// the current screen without waiting, so a first click that only took
+    /// effect late is not followed by a wait for a label that is gone.
     #[track_caller]
     fn click_label_until(&mut self, label: &str, text: &str) {
         let deadline = support::deadline();
+        let mut retry = Instant::now();
         loop {
-            self.click_label(label, 1);
-            let retry = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < retry {
-                self.drain();
-                if self.parser.screen().contents().contains(text) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
+            self.drain();
+            if self.parser.screen().contents().contains(text) {
+                return;
             }
+            // A press whose release was dropped as stale leaves the button
+            // focused, drawn as `>Label<` in the same cells.
+            let focused = label
+                .strip_prefix('[')
+                .and_then(|label| label.strip_suffix(']'))
+                .map(|label| format!(">{label}<"));
+            let target = self
+                .find_label(label)
+                .or_else(|| focused.as_deref().and_then(|label| self.find_label(label)));
+            if Instant::now() >= retry
+                && let Some((row, column)) = target
+            {
+                let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
+                self.send(click.as_bytes());
+                retry = Instant::now() + Duration::from_millis(500);
+            }
+            thread::sleep(Duration::from_millis(5));
             assert!(
                 Instant::now() < deadline,
                 "missing {text:?} after clicking {label:?}: {}",
@@ -2888,9 +2916,6 @@ fn folder_panel_renames_and_creates_entries() {
     process.assert_restored();
 }
 
-/// A rename chosen from the right-click menu edits the field as typed:
-/// Backspace deletes the selected stem, the row shows only the new name,
-/// and Enter renames the file without opening it.
 /// A file that cannot open shows an alert whose button says **Dismiss**,
 /// highlighted over exactly its label; dismissing leaves the failed tab,
 /// and **Close Tab** closes it.
@@ -2927,6 +2952,8 @@ fn an_open_failure_alert_is_dismissed() {
     process.expect("! blob.bin ×");
     process.expect_absent("other.bin ×");
     process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// The orange tab on the divider collapses the panel, and the tab on the
@@ -2961,8 +2988,13 @@ fn folder_panel_tabs_collapse_and_reopen() {
     process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
     process.expect("- abcdef.txt");
     process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
+/// A rename chosen from the right-click menu edits the field as typed:
+/// Backspace deletes the selected stem, the row shows only the new name,
+/// and Enter renames the file without opening it.
 #[test]
 fn folder_panel_menu_rename_edits_and_commits() {
     let root = tempfile::tempdir().unwrap();
@@ -3144,7 +3176,10 @@ fn folder_root_loss_preserves_a_dirty_tab() {
     process.expect("Folder not found:");
     process.expect("[Retry]");
     process.expect_body("abfn main() {}", support::timeout());
-    process.expect_status("Ln 1, Col 3");
+    // The caret stays after "ab". The status row cannot show it here: the
+    // tab's refresh error takes the row while the file is gone.
+    let (row, column) = process.label_position("abfn main");
+    process.expect_visible_cursor((row as u16 - 1, column as u16 + 1));
     // Still modified (*), and marked for attention (!) while its file is gone.
     process.expect("*! main.rs");
     assert_eq!(
@@ -3153,10 +3188,11 @@ fn folder_root_loss_preserves_a_dirty_tab() {
     );
 
     std::fs::rename(&moved, &folder).unwrap();
-    // Retry (polling may restore the panel first; either way it returns).
+    // Retry, if it is still offered: polling may restore the panel first,
+    // so the button is looked up on the current screen without waiting.
     process.drain();
-    if process.parser.screen().contents().contains("[Retry]") {
-        process.click_label("[Retry]", 1);
+    if let Some((row, column)) = process.find_label("[Retry]") {
+        process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
     }
     process.expect_absent("Folder not found:");
     process.expect("v src");
@@ -4272,8 +4308,10 @@ fn sessions_new_and_rename_clicks_open_their_forms_at_80x24() {
     editor.expect("New session");
     editor.send(b"Planning\r");
     editor.expect_absent("New session");
-    editor.choose_session("Planning");
+    // New attaches this window to the session. Wait for its button and for
+    // the switch to finish: a click sent meanwhile is dropped as stale.
     editor.expect("Planning<");
+    editor.expect_absent("| working");
     let native_click = |editor: &mut PtyChild, label: &str| {
         let (row, column) = editor.label_position(label);
         let click = format!(
@@ -4299,16 +4337,10 @@ fn sessions_new_and_rename_clicks_open_their_forms_at_80x24() {
                 "{screen}"
             );
         }
-        // Escape leaves the form, and the pane if it returns to it.
+        // Escape leaves the form and the pane with it.
         editor.send(b"\x1b");
         editor.expect_absent(form);
-        thread::sleep(Duration::from_millis(100));
-        editor.drain();
-        if editor.parser.screen().contents().contains("┌ Sessions") {
-            editor.send(b"\x1b");
-            editor.expect_absent("┌ Sessions");
-            thread::sleep(Duration::from_millis(100));
-        }
+        editor.expect_absent("┌ Sessions");
     }
     editor.send(b"\x11");
     assert!(editor.wait().success());

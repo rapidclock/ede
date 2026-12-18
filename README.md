@@ -605,9 +605,10 @@ the next time Settings saves. Setting a key in both layouts is rejected.
 Every binding list replaces that command's defaults in its context. Leave the
 entry out to inherit defaults or set it to `[]` to unbind it. Each entry accepts
 up to eight chords. Unrecognized fields, conflicting chords and settings larger
-than 64 KiB are rejected together. Workspace contexts are `editor`, `controls`
-and `search`. They share eligible `global` bindings. The `picker`, `dialog`
-and `settings` contexts own input while they are on top. Keep portable routes
+than 64 KiB are rejected together. Workspace contexts are `editor`, `controls`,
+`search` and `folder` (the folder panel). They share eligible `global`
+bindings. The `picker`, `dialog` and `settings` contexts own input while they
+are on top. Keep portable routes
 to Actions and Quit, and through each surface's focus, Activate and Cancel.
 
 Modifiers are Ctrl, Alt, Shift and Cmd in canonical display order. Modifier and

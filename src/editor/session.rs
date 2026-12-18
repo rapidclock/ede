@@ -246,6 +246,9 @@ impl Coordinator {
         self.poll_opens()?;
         let deadline = crate::test_support::deadline();
         while self.opening.is_some() {
+            // A foreground service wait may already hold this job's
+            // completion; `receive` settles only when another one arrives.
+            self.settle_completions()?;
             self.receive()?;
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
