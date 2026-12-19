@@ -87,6 +87,17 @@ jobs:
           cargo test --locked --test desktop_clipboard -- --ignored
           cargo test --locked --test terminal -- --ignored tmux --skip tmux_mouse_copy_reaches_attached_client
 
+      # PTY tests quote only the end of the raw output in a failure and save
+      # the full transcript; keep those transcripts when any step fails.
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pty-transcripts-${{ matrix.os }}
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Build storage benchmark (Linux)
         if: runner.os == 'Linux'
         shell: bash

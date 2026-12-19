@@ -25,6 +25,14 @@ use nix::{
     unistd::{Pid, setsid},
 };
 
+/// Width argument for `vt100::Screen::rows` that reads every column of the
+/// current screen, whatever its width; `rows` stops at the last column.
+const ALL_COLUMNS: u16 = u16::MAX;
+
+/// Bytes of raw output quoted in a failure message. The full transcript is
+/// saved to a file named in the message; see [`PtyChild::transcript`].
+const TRANSCRIPT_TAIL: usize = 4096;
+
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
 fn search_minimize_restores_results_and_keeps_editor_focus() {
@@ -206,7 +214,7 @@ fn search_details_use_separate_lines_and_a_soft_divider() {
     process.click_label("[Find]", 1);
     process.expect("2 matches");
     process.expect("2:1 apple tree");
-    let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+    let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
     let result = screen
         .iter()
         .position(|row| row.contains("2:1 apple tree"))
@@ -311,7 +319,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         // already new while the form below them is still the previous
         // frame's. Wait for a screen on which the whole pane agrees.
         let pane = |process: &PtyChild| -> Result<(), String> {
-            let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+            let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
             let form = screen
                 .iter()
                 .position(|row| row.contains("Find:"))
@@ -407,7 +415,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let row = restarted
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("1:1 apple"))
         .unwrap()
         + 1;
@@ -440,7 +448,7 @@ fn search_window_pages_and_replaces_a_deep_match() {
     let row = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("60:1"))
         .unwrap()
         + 1;
@@ -547,7 +555,7 @@ fn search_window_compact_results_survive_resize() {
     let last = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("3:1 apple"))
         .unwrap()
         + 1;
@@ -613,7 +621,7 @@ fn search_jump_reveals_match_above_anchored_window() {
     let deadline = support::deadline();
     loop {
         process.drain();
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+        let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
         if let Some(window) = screen.iter().position(|row| row.contains("┌ Find "))
             && screen[..window].iter().any(|row| {
                 row.get(60..)
@@ -1359,7 +1367,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .next()
             .unwrap()
             // Every heading ends in `×│` (the last one's divider may be the
@@ -1391,7 +1399,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_body("second document", support::timeout());
     process.send(b"\x1b[C\x1b[C");
     process.expect_status("Col 3");
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let first_close = strip.find('×').unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&strip[..first_close]) + 1;
     process.send(b"\x1bOQ");
@@ -1444,7 +1452,7 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\x1b[C");
     process.expect_status("Col 2");
     // The first × belongs to the active file. The second belongs to the parked scratch.
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let offset = strip.match_indices('×').nth(1).unwrap().0;
     let column = unicode_width::UnicodeWidthStr::width(&strip[..offset]) + 1;
     process.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
@@ -2050,6 +2058,13 @@ impl PtyChild {
 
     /// Attach a separate producer descriptor while keeping the PTY as the controlling tty.
     fn spawn_with_input(command: &mut Command, input: Option<Stdio>) -> Self {
+        Self::spawn_sized(command, input, 80, 24)
+    }
+
+    /// Spawn on a PTY of `width` columns and `height` rows; either may be
+    /// zero, as a terminal reports before its window is laid out. The screen
+    /// model keeps at least one row and column.
+    fn spawn_sized(command: &mut Command, input: Option<Stdio>, width: u16, height: u16) -> Self {
         let state_root = if command
             .get_envs()
             .any(|(name, value)| name == "EDE_STATE_DIR" && value.is_some())
@@ -2062,8 +2077,8 @@ impl PtyChild {
         };
         let pty = openpty(
             Some(&Winsize {
-                ws_row: 24,
-                ws_col: 80,
+                ws_row: height,
+                ws_col: width,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
@@ -2101,11 +2116,7 @@ impl PtyChild {
             slave,
             original,
             output: Vec::new(),
-            parser: vt100::Parser::new(
-                NonZeroU16::new(24).unwrap(),
-                NonZeroU16::new(80).unwrap(),
-                0,
-            ),
+            parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
         }
@@ -2143,7 +2154,7 @@ impl PtyChild {
         let (row, column) = self
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .skip(1)
             .find_map(|(row, text)| {
@@ -2165,7 +2176,11 @@ impl PtyChild {
                 Ok(count) => {
                     self.parser.process(&bytes[..count]);
                     self.output.extend_from_slice(&bytes[..count]);
-                    assert!(self.output.len() < 1024 * 1024, "runaway terminal output");
+                    assert!(
+                        self.output.len() < 1024 * 1024,
+                        "runaway terminal output\n{}",
+                        self.transcript()
+                    );
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -2218,7 +2233,7 @@ impl PtyChild {
                 Instant::now() < deadline,
                 "missing {text:?} on screen:\n{}\nraw output: {}",
                 self.parser.screen().contents(),
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2251,7 +2266,7 @@ impl PtyChild {
             if self
                 .parser
                 .screen()
-                .rows(0, 80)
+                .rows(0, ALL_COLUMNS)
                 .skip(2)
                 .take(height.saturating_sub(4) as usize)
                 .any(|row| row.contains(text))
@@ -2277,7 +2292,12 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let top = self.parser.screen().rows(0, 80).nth(2).unwrap_or_default();
+            let top = self
+                .parser
+                .screen()
+                .rows(0, ALL_COLUMNS)
+                .nth(2)
+                .unwrap_or_default();
             if top.starts_with(text) {
                 return;
             }
@@ -2304,7 +2324,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "missing raw {text:?}: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2316,7 +2336,7 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let row = self.parser.screen().rows(0, 80).last().unwrap();
+            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
             // While settings are still starting, the row also holds the
             // "Use defaults" button and keys other than Escape are dropped:
             // the editor is not ready for the caller's next input yet.
@@ -2349,7 +2369,7 @@ impl PtyChild {
                 if self
                     .parser
                     .screen()
-                    .rows(0, 80)
+                    .rows(0, ALL_COLUMNS)
                     .last()
                     .unwrap()
                     .contains(text)
@@ -2393,7 +2413,7 @@ impl PtyChild {
         loop {
             self.drain();
             let screen = self.parser.screen();
-            let strip = screen.rows(0, 80).next().unwrap();
+            let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(start) = strip.find(label)
                 && screen
                     .cell(
@@ -2423,7 +2443,7 @@ impl PtyChild {
     fn find_label(&self, label: &str) -> Option<(usize, usize)> {
         self.parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -2465,7 +2485,7 @@ impl PtyChild {
         let deadline = support::deadline();
         let column = loop {
             self.drain();
-            let header = self.parser.screen().rows(0, 80).next().unwrap();
+            let header = self.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(tabs) = header.find("Tabs")
                 && let Some(before) = header[..tabs].strip_suffix(|c| c == '[' || c == '>')
                 && let Some(button) = before.strip_suffix(' ')
@@ -2537,7 +2557,7 @@ impl PtyChild {
 
     /// Send actual bytes a conventional terminal would transmit.
     fn send(&mut self, bytes: &[u8]) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = support::deadline();
         let mut remaining = bytes;
         while !remaining.is_empty() {
             match self.master.write(&remaining[..remaining.len().min(8192)]) {
@@ -2549,7 +2569,11 @@ impl PtyChild {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => panic!("PTY write: {error}"),
             }
-            assert!(Instant::now() < deadline, "terminal input stalled");
+            assert!(
+                Instant::now() < deadline,
+                "terminal input stalled\n{}",
+                self.transcript()
+            );
         }
     }
 
@@ -2595,11 +2619,12 @@ impl PtyChild {
     }
 
     /// Change kernel dimensions and notify the foreground application.
+    ///
+    /// Either dimension may be zero; the screen model keeps at least one row
+    /// and column.
     fn resize(&mut self, width: u16, height: u16) {
-        self.parser.set_size(
-            NonZeroU16::new(height).unwrap(),
-            NonZeroU16::new(width).unwrap(),
-        );
+        self.parser
+            .set_size(screen_extent(height), screen_extent(width));
         let size = Winsize {
             ws_row: height,
             ws_col: width,
@@ -2632,7 +2657,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "process did not exit: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2661,10 +2686,169 @@ impl PtyChild {
                 self.output
                     .windows(sequence.len())
                     .any(|window| window == sequence.as_bytes()),
-                "missing restoration sequence {sequence:?}"
+                "missing restoration sequence {sequence:?}\n{}",
+                self.transcript()
             );
         }
+        // The sequences above prove only that each reset was sent once; the
+        // final terminal state shows that nothing enabled them again later.
+        let screen = self.parser.screen();
+        let modes = [
+            (screen.alternate_screen(), "alternate screen still active"),
+            (screen.hide_cursor(), "cursor left hidden"),
+            (
+                screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+                "mouse reporting left on",
+            ),
+            (screen.bracketed_paste(), "bracketed paste left on"),
+        ];
+        for (left_on, problem) in modes {
+            assert!(!left_on, "{problem}\n{}", self.transcript());
+        }
+        // The screen model does not track focus reporting or the keyboard
+        // protocol stack, so check that each last enable was undone after it.
+        for (enable, disable) in [("\x1b[?1004h", "\x1b[?1004l"), ("\x1b[>1u", "\x1b[<1u")] {
+            let last = |sequence: &str| {
+                self.output
+                    .windows(sequence.len())
+                    .rposition(|window| window == sequence.as_bytes())
+            };
+            if let Some(enabled) = last(enable) {
+                assert!(
+                    last(disable).is_some_and(|disabled| disabled > enabled),
+                    "{disable:?} does not follow the last {enable:?}\n{}",
+                    self.transcript()
+                );
+            }
+        }
     }
+
+    /// Save the whole raw output and return its tail for a failure message.
+    ///
+    /// The full transcript is written to
+    /// `CARGO_TARGET_TMPDIR/pty-transcripts/<test>-<pid>.log`, named after
+    /// libtest's thread name and the child's process id, and CI uploads that
+    /// folder when a job fails. Only the last [`TRANSCRIPT_TAIL`] bytes are
+    /// quoted, so a failure does not bury the panic under a megabyte of
+    /// escape sequences.
+    fn transcript(&self) -> String {
+        let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pty-transcripts");
+        let test = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace("::", "-");
+        let path = directory.join(format!("{test}-{}.log", self.child.id()));
+        let saved =
+            std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&path, &self.output));
+        let tail = &self.output[self.output.len().saturating_sub(TRANSCRIPT_TAIL)..];
+        let note = match saved {
+            Ok(()) => format!("full transcript: {}", path.display()),
+            Err(error) => format!("transcript not saved: {error}"),
+        };
+        format!(
+            "...{}\n[{} bytes of output; {note}]",
+            String::from_utf8_lossy(tail),
+            self.output.len()
+        )
+    }
+
+    /// Return once the editor has handled all input sent before this call.
+    ///
+    /// Use it before asserting that input had no visible effect: without it
+    /// such an assertion can pass only because the input was not read yet.
+    ///
+    /// The editor's single terminal reader reads input bytes, decodes them
+    /// and checks the terminal size in turn, queuing each event in order. Once
+    /// the kernel's input queue is empty, a size change is queued behind
+    /// every event already sent. The barrier makes the terminal one row
+    /// taller, waits for the frame drawn at that size, then restores the
+    /// height and waits for that frame too.
+    ///
+    /// Limits: a bare Escape is held for 40 ms in case more bytes follow and
+    /// can be decoded after the resize, so wait for its visible effect with
+    /// [`Self::expect_absent`] instead. The resize redraws the screen and
+    /// ends a pending shortcut capture, so use the barrier only where that
+    /// does not change what the test checks.
+    #[track_caller]
+    fn barrier(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let mut queued: libc::c_int = 0;
+            // SAFETY: slave is an open terminal descriptor and queued is a
+            // valid c_int for FIONREAD to store the input queue length in.
+            let result =
+                unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+            assert_ne!(result, -1, "FIONREAD: {}", io::Error::last_os_error());
+            if queued == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor stopped reading input\n{}",
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let size = self.parser.screen().size();
+        let (height, width) = (size.0.get(), size.1.get());
+        for rows in [height + 1, height] {
+            let start = self.output.len();
+            self.resize(width, rows);
+            self.expect_redraw_since(start);
+        }
+    }
+
+    /// Wait for a complete frame drawn after a resize, in output after `start`.
+    ///
+    /// A resize makes the editor clear the screen (`ESC [ J`) before drawing
+    /// at the new size, and every frame ends by hiding the cursor or by
+    /// showing it and moving it into place.
+    #[track_caller]
+    fn expect_redraw_since(&mut self, start: usize) {
+        fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+            bytes
+                .windows(sequence.len())
+                .position(|window| window == sequence)
+                .map(|at| at + sequence.len())
+        }
+        let complete = |output: &[u8]| {
+            let Some(cleared) = find(output, b"\x1b[J") else {
+                return false;
+            };
+            let frame = &output[cleared..];
+            find(frame, b"\x1b[?25l").is_some()
+                || find(frame, b"\x1b[?25h").is_some_and(|shown| {
+                    // The move ends in `H` after `ESC [ row ; column`.
+                    let after = &frame[shown..];
+                    find(after, b"\x1b[").is_some_and(|at| {
+                        after[at..]
+                            .iter()
+                            .find(|byte| !byte.is_ascii_digit() && **byte != b';')
+                            == Some(&b'H')
+                    })
+                })
+        };
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if complete(&self.output[start.min(self.output.len())..]) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame after the resize: {}\n{}",
+                self.parser.screen().contents(),
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A vt100 screen dimension for a terminal dimension, which may be zero.
+fn screen_extent(cells: u16) -> NonZeroU16 {
+    NonZeroU16::new(cells).unwrap_or(NonZeroU16::MIN)
 }
 
 /// A delayed producer is visible before EOF and the same tab saves exact bytes after EOF.
@@ -2874,7 +3058,7 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
         let divider = process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .nth(5)
             .and_then(|row| row.chars().nth(22));
         if divider == Some('│') {
@@ -3160,8 +3344,7 @@ fn folder_panel_menu_rename_edits_and_commits() {
         assert!(Instant::now() < deadline, "second rename did not land");
         thread::sleep(Duration::from_millis(5));
     }
-    thread::sleep(Duration::from_millis(200));
-    process.drain();
+    process.barrier();
     assert!(
         process.parser.screen().contents().contains("No open tabs"),
         "{}",
@@ -4019,6 +4202,13 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 impl Drop for PtyChild {
     /// Terminate the owned child and give it a bounded chance to reap.
     fn drop(&mut self) {
+        // The wrapper shell leads its own session and process group, and the
+        // editor runs in that group, so one signal also ends an editor that a
+        // failed test left running. The unreaped wrapper keeps the group id
+        // from being reused.
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
         let _ = self.child.kill();
         // A killed Darwin session leader can remain in tty revocation until
         // this fixture's slave handle closes. Never block a failed test here.
@@ -4043,7 +4233,7 @@ fn real_shortcuts_paste_and_cleanup() {
     process.send(b"\x13");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x03");
     process.expect_status("No selection");
     process.send(b"\x1b[200~\x11\x13secret\x1b[201~");
@@ -4215,7 +4405,7 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
 fn real_mouse_overlay_and_resize() {
     let mut process = PtyChild::editor();
     process.expect("Ready");
-    let header = process.parser.screen().rows(0, 80).next().unwrap();
+    let header = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let quit = header.rfind("[Quit]").unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&header[..quit]) + 1;
     process.reset_output();
@@ -4427,8 +4617,7 @@ fn replace_all_confirmation_home_and_end_keep_fitting_text() {
         b"\x1b[1;5F",
     ] {
         process.send(key);
-        thread::sleep(Duration::from_millis(150));
-        process.drain();
+        process.barrier();
         let screen = process.parser.screen().contents();
         assert!(
             screen.contains("Current tab"),
@@ -4974,7 +5163,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     let (row, col) = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .enumerate()
         .find_map(|(row, line)| {
             line.contains("Path a/bogus").then(|| {
@@ -5101,10 +5290,10 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.resize(38, 7);
     process.expect_absent("Open file");
     process.send(b"\r");
-    // An ignored Enter changes nothing on screen, and terminal input and the
-    // resize signal are delivered separately. Give the editor time to read the
-    // Enter at 38×7; read after the resize below, it would open the file.
-    thread::sleep(Duration::from_millis(300));
+    // An ignored Enter changes nothing on screen. The barrier makes sure the
+    // editor handled it at 38×7; read after the resize below, it would open
+    // the file.
+    process.barrier();
     process.resize(40, 8);
     process.expect("> entry-139");
     process.click_label("[Cancel]", 1);
@@ -6098,7 +6287,7 @@ fn enhanced_cmd_delivery_and_restoration() {
     process.send(b"\x1b[115;10u");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x1b[113;9u");
     assert!(process.wait().success());
     process.assert_restored();
@@ -7184,7 +7373,7 @@ fi"#,
     let deadline = support::deadline();
     let status = loop {
         client.drain();
-        let status = client.parser.screen().rows(0, 80).last().unwrap();
+        let status = client.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
         if status.contains("tmux clipboard target changed") || status.contains("Terminal copy sent")
         {
             break status;
@@ -8235,7 +8424,7 @@ fn picker_mismatched_release_interrupts_double_click() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -8800,7 +8989,7 @@ fn parse_until_status(process: &mut PtyChild, text: &str) {
             Ok(count) if count > 0 => process.parser.process(&bytes[..count]),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let row = process.parser.screen().rows(0, 80).last().unwrap();
+                let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
                 if row.contains(text) {
                     return;
                 }
@@ -8831,7 +9020,7 @@ fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
         &mut process,
         "Terminal copy failed: terminal stopped reading",
     );
-    let row = process.parser.screen().rows(0, 80).last().unwrap();
+    let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
     assert!(row.contains("Copied internally"), "{row}");
     process.reset_output();
     process.send(b"\x13");
