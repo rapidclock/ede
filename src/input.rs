@@ -36,3 +36,47 @@ pub(crate) fn text(key: KeyEvent) -> Option<char> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventState;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    /// Only a pressed or repeated printable character with no modifier
+    /// other than Shift types text.
+    #[test]
+    fn only_printable_presses_type_text() {
+        use KeyEventKind::{Press, Release, Repeat};
+        let none = KeyModifiers::NONE;
+        assert_eq!(text(key(KeyCode::Char('a'), none, Press)), Some('a'));
+        assert_eq!(text(key(KeyCode::Char('a'), none, Repeat)), Some('a'));
+        assert_eq!(
+            text(key(KeyCode::Char('A'), KeyModifiers::SHIFT, Press)),
+            Some('A')
+        );
+        assert_eq!(text(key(KeyCode::Char('界'), none, Press)), Some('界'));
+        assert_eq!(text(key(KeyCode::Char('a'), none, Release)), None);
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            assert_eq!(text(key(KeyCode::Char('a'), modifiers, Press)), None);
+        }
+        for ch in ['\u{7}', '\u{1b}', '\t', '\u{7f}'] {
+            assert_eq!(text(key(KeyCode::Char(ch), none, Press)), None, "{ch:?}");
+        }
+        assert_eq!(text(key(KeyCode::Enter, none, Press)), None);
+        assert_eq!(text(key(KeyCode::F(2), none, Press)), None);
+    }
+}

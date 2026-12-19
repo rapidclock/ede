@@ -1198,4 +1198,54 @@ mod tests {
         app.open_picker(picker::Mode::Save, None, None);
         assert!(app.search_submit_field.is_none());
     }
+
+    /// Replace Next replaces only the match the window shows as selected:
+    /// while the selection is still being revealed, or after the results
+    /// changed, it is refused with a reason. Read-only retained history
+    /// refuses replacement.
+    #[test]
+    fn replace_next_refuses_a_changed_or_unrevealed_selection() {
+        let mut app = AppState::new();
+        app.command(Command::Replace, &layout(&app));
+        app.search.query.literal = "a".into();
+        app.screen.can_replace = true;
+        let set_rows = |app: &mut AppState, generation, current| {
+            let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+            rows.generation = generation;
+            rows.current = current;
+        };
+        app.search.expected = Some((5, 2));
+        set_rows(&mut app, 5, Some(1));
+        assert!(app.command(Command::ReplaceNext, &layout(&app)).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Wait for the selected match to be revealed")
+        );
+        set_rows(&mut app, 6, Some(2));
+        assert!(app.command(Command::ReplaceNext, &layout(&app)).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Results changed; select a match again")
+        );
+        set_rows(&mut app, 5, Some(2));
+        assert!(matches!(
+            app.command(Command::ReplaceNext, &layout(&app)),
+            Some(Intent::Editor(Action::Search(_)))
+        ));
+        assert!(app.field_error.is_none());
+        // Find Next forgets the expected selection.
+        set_rows(&mut app, 9, None);
+        assert!(app.command(Command::FindNext, &layout(&app)).is_some());
+        assert!(app.search.expected.is_none());
+
+        app.screen.can_replace = false;
+        for command in [Command::ReplaceNext, Command::ReplaceAll] {
+            assert!(app.command(command, &layout(&app)).is_none());
+            assert_eq!(
+                app.field_error.as_deref(),
+                Some("Replacement unavailable for read-only retained history")
+            );
+            assert!(app.modal.is_none());
+        }
+    }
 }

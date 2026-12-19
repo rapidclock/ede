@@ -5076,4 +5076,46 @@ mod coverage_tests {
         let intent = app.input(Input::Command(Command::Activate), &wide);
         assert!(intent.is_none(), "{intent:?}");
     }
+
+    /// Escape while a document is still being prepared cancels that open:
+    /// the active open while switching or before any tab exists, otherwise
+    /// the loading tab's open. Escape during a slow settings load uses the
+    /// defaults instead.
+    #[test]
+    fn escape_cancels_preparation_and_bypasses_a_slow_settings_load() {
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(TabId(1))))
+        ));
+        app.switching = Some(4);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(Some(4))))
+        ));
+        app.switching = None;
+        app.screen.tab = None;
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(None)))
+        ));
+        // A stream tab still receiving data is not an open to cancel.
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        app.screen.stream = Some(Default::default());
+        let wide = layout(&mut app, WIDE);
+        assert!(!matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(_)))
+        ));
+
+        let mut app = AppState::new();
+        app.settings.starting = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(app.command(Command::Cancel, &wide).is_none());
+        assert!(!app.settings.starting);
+        assert!(app.settings.base.is_none());
+    }
 }
