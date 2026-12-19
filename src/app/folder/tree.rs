@@ -1600,6 +1600,73 @@ mod tests {
         );
     }
 
+    /// A link whose target passes through a file (`f.txt/..`, `f.txt/x`)
+    /// cannot be followed, as the kernel says "Not a directory": it is an
+    /// unopenable entry, never a folder to expand. A link to a FIFO is
+    /// resolved but not a file.
+    #[test]
+    fn links_through_a_file_component_or_to_a_fifo_cannot_be_opened() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::write(root.join("f.txt"), "x").unwrap();
+        nix::unistd::mkfifo(&root.join("fifo"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        symlink("f.txt/..", root.join("up")).unwrap();
+        symlink("f.txt/x", root.join("into")).unwrap();
+        symlink("fifo", root.join("pipe")).unwrap();
+        for name in ["up", "into"] {
+            let (kind, link) = resolve(&root.join(name));
+            assert_eq!(kind, Kind::Special, "{name}");
+            assert!(matches!(link, Link::Unreadable(_)), "{name}: {link:?}");
+            assert!(
+                link.problem()
+                    .unwrap()
+                    .starts_with("Cannot read link target: "),
+                "{name}: {link:?}"
+            );
+        }
+        assert_eq!(
+            resolve(&root.join("pipe")),
+            (Kind::Special, Link::Resolved(None))
+        );
+        let entries = list(root).unwrap();
+        assert_eq!(entry(&entries, "up").kind, Kind::Special);
+        assert_eq!(entry(&entries, "pipe").kind, Kind::Special);
+    }
+
+    /// Without permission, a folder that cannot be listed says so in short
+    /// (the row text is tested with `Tree::apply` above), and a link into it
+    /// reports the reason. (A privileged user can read
+    /// them, so this runs only without privileges, as in CI.)
+    #[test]
+    fn a_permission_denied_folder_and_link_show_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("inside"), "x").unwrap();
+        symlink("locked/inside", root.join("link")).unwrap();
+        let _restore = Restore(locked.clone());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(list(&locked), Err("Permission denied".into()));
+        let (kind, link) = resolve(&root.join("link"));
+        assert_eq!(kind, Kind::Special);
+        assert_eq!(link, Link::Unreadable("Permission denied".into()));
+        assert_eq!(
+            link.problem().as_deref(),
+            Some("Cannot read link target: Permission denied")
+        );
+    }
+
     /// L2: links to the root, to the folder holding them and to a parent
     /// are loops only when they lead to a folder in the displayed path.
     #[test]
