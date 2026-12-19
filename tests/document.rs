@@ -2192,3 +2192,121 @@ fn undo_byte_budget_prunes_oldest_transactions_first() {
     assert_eq!(undone as u64 + pruned, 4);
     assert!(undone >= 1);
 }
+
+/// Save As stages on its destination's file system, so that file system's
+/// free space is what the headroom is checked against: a Save As there is
+/// refused before anything is written, while the source opened elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_refuses_without_headroom_on_its_destination_filesystem() {
+    use nix::sys::statvfs::statvfs;
+    let free = |path: &Path| {
+        let stat = statvfs(path).unwrap();
+        stat.blocks_available() * stat.fragment_size()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let Ok(destinations) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    // Leave 64 MiB of slack for the source's file system; skip unless the
+    // destination has clearly less free space than the headroom.
+    let headroom = free(directory.path()).saturating_sub(64 << 20);
+    if free(destinations.path()) + (64 << 20) >= headroom {
+        return;
+    }
+    let path = directory.path().join("source");
+    fs::write(&path, b"kept").unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.disk_reserve_bytes = headroom;
+    let mut document =
+        Document::open(&path, configuration, &Cancellation::default(), |_| {}).unwrap();
+    let destination = destinations.path().join("copy");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::New(destination.clone()),
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(
+            report.error,
+            Some(Error::ResourceLimit("insufficient working disk space"))
+        ),
+        "{:?}",
+        report.error
+    );
+    assert_eq!(fs::read_dir(destinations.path()).unwrap().count(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"kept");
+}
+
+/// A file with setuid, setgid or the sticky bit cannot be replaced in place
+/// without losing them, so Save asks for Save As and leaves it untouched.
+#[test]
+fn save_requires_save_as_for_special_mode_bits() {
+    for mode in [0o4755, 0o2755, 0o1755] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source");
+        fs::write(&path, b"special").unwrap();
+        // BSD refuses or silently clears some bits for an unprivileged user
+        // (sticky on a file, setgid for a group the user is not in).
+        if fs::set_permissions(&path, fs::Permissions::from_mode(mode)).is_err()
+            || fs::metadata(&path).unwrap().mode() & 0o7777 != mode
+        {
+            continue;
+        }
+        let mut document = Document::open(
+            &path,
+            options(directory.path()),
+            &Cancellation::default(),
+            |_| {},
+        )
+        .unwrap();
+        replace(&mut document, 0, 7, "changed");
+        let report = document.save(
+            &document.snapshot().unwrap(),
+            SaveTarget::Current,
+            &Cancellation::default(),
+        );
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{mode:o}");
+        assert!(
+            matches!(report.error, Some(Error::SaveAsRequired(_))),
+            "{mode:o}: {:?}",
+            report.error
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"special");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
+        assert!(document.is_dirty());
+    }
+}
+
+/// As root, Save keeps a file another user owns owned by them, with its
+/// mode. (An unprivileged user cannot make such a file to test with.)
+#[test]
+fn save_preserves_a_foreign_owner_as_root() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let (directory, document) = fixture(b"owned");
+    drop(document);
+    let path = directory.path().join("source");
+    std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut document = Document::open(
+        &path,
+        options(directory.path()),
+        &Cancellation::default(),
+        |_| {},
+    )
+    .unwrap();
+    replace(&mut document, 0, 5, "saved");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::Current,
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!((metadata.uid(), metadata.gid()), (65534, 65534));
+    assert_eq!(metadata.mode() & 0o7777, 0o640);
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+}
