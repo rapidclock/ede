@@ -656,3 +656,535 @@ impl Coordinator {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{FaultInjector, IoPoint};
+    use crate::editor::shared::closing::tests::{profile, window};
+    use crate::editor::tests::contents;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+        mpsc::Receiver,
+    };
+
+    /// Run background work, with checkpoints due at once, until `done`.
+    fn pump(local: &mut Coordinator, mut done: impl FnMut(&mut Coordinator) -> bool) {
+        let deadline = crate::test_support::deadline();
+        while !done(local) {
+            assert!(
+                Instant::now() < deadline,
+                "did not settle: {}",
+                local.tab.screen.message
+            );
+            if let Some(shared) = local.shared.as_mut() {
+                shared.checkpoint_due = Instant::now();
+            }
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Poll for a while without forcing checkpoints, collecting events.
+    fn idle(local: &mut Coordinator, inbox: &Receiver<Event>, for_: Duration) -> Vec<Event> {
+        let end = Instant::now() + for_;
+        let mut events = Vec::new();
+        while Instant::now() < end {
+            local.poll_background();
+            events.extend(inbox.try_iter());
+            thread::sleep(Duration::from_millis(5));
+        }
+        events.extend(inbox.try_iter());
+        events
+    }
+
+    fn attached(local: &Coordinator, tab: TabId) -> &AttachedTab {
+        local
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .expect("an attached tab")
+    }
+
+    /// The tab's checkpoint was published and its claim released.
+    fn checkpointed(local: &mut Coordinator, tab: TabId) {
+        pump(local, |local| {
+            !attached(local, tab).claim
+                && local.shared.as_ref().is_some_and(|shared| {
+                    shared.checkpoint.is_none() && shared.checkpoint_ack.is_none()
+                })
+        });
+    }
+
+    /// Hold scratch checkpoints far in the future so the test decides when they run.
+    fn hold_checkpoints(local: &mut Coordinator) {
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+    }
+
+    /// Window A holds a checkpointed scratch "base"; window B shows it.
+    fn shared_base(
+        options: &Options,
+    ) -> (
+        Coordinator,
+        Receiver<Event>,
+        TabId,
+        Coordinator,
+        Receiver<Event>,
+        TabId,
+    ) {
+        let (mut a, ia) = window(options, false);
+        a.action(Action::New).unwrap();
+        a.action(Action::Insert("base".into())).unwrap();
+        let atab = a.tab.screen.tab.unwrap();
+        checkpointed(&mut a, atab);
+        let (mut b, ib) = window(options, false);
+        pump(&mut b, |b| {
+            b.tab.screen.document.is_some() && !b.tab.screen.loading && contents(b) == "base"
+        });
+        let btab = b.tab.screen.tab.unwrap();
+        (a, ia, atab, b, ib, btab)
+    }
+
+    /// Both windows edit the same base; A checkpoints first, so B is conflicted.
+    fn conflicted(
+        options: &Options,
+    ) -> (
+        Coordinator,
+        Receiver<Event>,
+        TabId,
+        Coordinator,
+        Receiver<Event>,
+        TabId,
+        NamedConflict,
+    ) {
+        let (mut a, ia, atab, mut b, ib, btab) = shared_base(options);
+        hold_checkpoints(&mut a);
+        hold_checkpoints(&mut b);
+        a.action(Action::Insert("-a".into())).unwrap();
+        b.action(Action::Insert("-b".into())).unwrap();
+        checkpointed(&mut a, atab);
+        pump(&mut b, |b| attached(b, btab).conflicted);
+        let conflict = ib
+            .try_iter()
+            .find_map(|event| match event {
+                Event::ScratchConflict(conflict, _) => Some(conflict),
+                _ => None,
+            })
+            .expect("a scratch conflict event");
+        (a, ia, atab, b, ib, btab, conflict)
+    }
+
+    /// F1: Quit with a dismissed scratch conflict shows the conflict again
+    /// and does not quit, so the window's edits are not lost.
+    #[test]
+    fn quit_with_unresolved_scratch_conflict_reshows_it() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (_a, _ia, _atab, mut b, ib, btab, _) = conflicted(&options);
+        b.action(Action::FinishQuit).unwrap();
+        let events = idle(&mut b, &ib, Duration::from_millis(300));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::QuitReady(_))),
+            "quit with an unresolved conflict"
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, Event::ScratchConflict(conflict, _) if conflict.tab == btab)
+            ),
+            "the conflict was not shown again"
+        );
+        assert!(b.shared.as_ref().unwrap().quitting.is_none());
+        assert!(attached(&b, btab).conflicted);
+        assert_eq!(contents(&mut b), "base-b");
+    }
+
+    /// Fails `point` once after it is armed; later checks pass.
+    #[derive(Debug, Default)]
+    struct FailOnce {
+        point: Option<IoPoint>,
+        armed: AtomicBool,
+        failures: AtomicUsize,
+    }
+
+    impl FailOnce {
+        fn at(point: IoPoint) -> Arc<Self> {
+            Arc::new(Self {
+                point: Some(point),
+                ..Self::default()
+            })
+        }
+    }
+
+    impl FaultInjector for FailOnce {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            if Some(point) == self.point && self.armed.swap(false, Ordering::AcqRel) {
+                self.failures.fetch_add(1, Ordering::AcqRel);
+                return Err(io::Error::other(format!("injected {point:?} failure")));
+            }
+            Ok(())
+        }
+    }
+
+    /// Fails every directory sync after an armed catalog rename until
+    /// released, so the publication is in place but unconfirmed.
+    #[derive(Debug, Default)]
+    struct UnconfirmedSync {
+        armed: AtomicBool,
+        renamed: AtomicBool,
+        release: AtomicBool,
+    }
+
+    impl FaultInjector for UnconfirmedSync {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            match point {
+                IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
+                    self.renamed.store(true, Ordering::Release);
+                }
+                IoPoint::DirectorySync
+                    if self.renamed.load(Ordering::Acquire)
+                        && !self.release.load(Ordering::Acquire) =>
+                {
+                    return Err(io::Error::other("injected directory sync failure"));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// Holds scratch object preparation at its sync until released.
+    #[derive(Debug, Default)]
+    struct HoldPrepare {
+        armed: AtomicBool,
+        held: AtomicBool,
+        release: AtomicBool,
+    }
+
+    impl FaultInjector for HoldPrepare {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            if point == IoPoint::Sync && self.armed.swap(false, Ordering::AcqRel) {
+                self.held.store(true, Ordering::Release);
+                let deadline = crate::test_support::deadline();
+                while !self.release.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "prepare was never released");
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn with_faults(root: &tempfile::TempDir, faults: Arc<dyn FaultInjector>) -> Options {
+        Options {
+            faults: Some(faults),
+            ..profile(root)
+        }
+    }
+
+    /// F4: the first keystroke on a scratch that a peer has checkpointed
+    /// since this window last looked is refused before it changes the
+    /// text, and the window then shows the peer's text without a conflict.
+    #[test]
+    fn first_edit_after_peer_checkpoint_is_refused_and_refreshes() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut a, _ia, atab, mut b, ib, btab) = shared_base(&options);
+        a.action(Action::Insert("-a".into())).unwrap();
+        checkpointed(&mut a, atab);
+        // B has not polled since A's checkpoint.
+        let error = b.action(Action::Insert("-b".into())).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(error) if error.kind() == io::ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        assert_eq!(contents(&mut b), "base");
+        assert!(!attached(&b, btab).claim);
+        pump(&mut b, |b| contents(b) == "base-a");
+        let events = idle(&mut b, &ib, Duration::from_millis(100));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ScratchConflict(..))),
+            "a refused first edit raised a conflict"
+        );
+        assert!(!attached(&b, btab).conflicted);
+    }
+
+    /// F3a: a checkpoint whose catalog publication is in place but whose
+    /// directory sync failed keeps its receipt protected: the tab says so,
+    /// other catalog changes wait, and the next successful sync resolves it.
+    #[test]
+    fn uncertain_checkpoint_ack_resolves_after_sync_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(UnconfirmedSync::default());
+        let options = with_faults(&root, gate.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("uncertain".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        gate.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+        let state = local.state(tab).unwrap();
+        assert!(
+            state
+                .screen
+                .message
+                .starts_with("Scratch checkpoint acknowledgement pending: "),
+            "{}",
+            state.screen.message
+        );
+        assert!(state.attention);
+        // Another catalog change waits for the protected receipt.
+        let error = local.action(Action::New).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock
+                && error.to_string().contains("Awaiting acknowledgement")),
+            "{error:?}"
+        );
+        gate.release.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_none()
+        });
+        let state = local.state(tab).unwrap();
+        assert_eq!(state.screen.message, "Scratch checkpoint retained");
+        assert!(!state.attention);
+        // The text is durable for a fresh window.
+        let (mut fresh, _) = window(&options, false);
+        pump(&mut fresh, |fresh| {
+            fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
+        });
+        assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// F3b: an unconfirmed checkpoint during Quit cancels the quit and
+    /// reports it; nothing quits once the acknowledgement resolves.
+    #[test]
+    fn an_unconfirmed_checkpoint_cancels_quit() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(UnconfirmedSync::default());
+        let options = with_faults(&root, gate.clone());
+        let (mut local, inbox) = window(&options, true);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("quitting".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        gate.armed.store(true, Ordering::Release);
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+        let events: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(event,
+                Event::PersistenceFailed(id, After::Quit, message)
+                    if *id == tab && message.contains("acknowledgement pending"))),
+            "quit was not stopped: {events:?}"
+        );
+        assert!(local.shared.as_ref().unwrap().quitting.is_none());
+        gate.release.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_none()
+        });
+        let events = idle(&mut local, &inbox, Duration::from_millis(100));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::QuitReady(_))),
+            "quit resumed by itself"
+        );
+        assert!(!local.quit_ready);
+    }
+
+    /// F3c: a checkpoint that fails before publication reports it, keeps
+    /// the claim, and the next checkpoint publishes the text.
+    #[test]
+    fn failed_checkpoint_reports_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let fail = FailOnce::at(IoPoint::Sync);
+        let options = with_faults(&root, fail.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("retry me".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        fail.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            fail.failures.load(Ordering::Acquire) == 1
+                && local.shared.as_ref().unwrap().checkpoint.is_none()
+        });
+        let state = local.state(tab).unwrap();
+        assert!(
+            state
+                .screen
+                .message
+                .starts_with("Scratch checkpoint failed: "),
+            "{}",
+            state.screen.message
+        );
+        assert!(state.attention);
+        assert!(attached(&local, tab).claim, "the claim was released");
+        checkpointed(&mut local, tab);
+        assert_eq!(
+            local.state(tab).unwrap().screen.message,
+            "Scratch checkpoint retained"
+        );
+        let (mut fresh, _) = window(&options, false);
+        pump(&mut fresh, |fresh| {
+            fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
+        });
+        assert_eq!(contents(&mut fresh), "retry me");
+    }
+
+    /// F3d: a failed stream promotion marks the stream "Finish failed"
+    /// with Retry, and Retry then makes it an editable scratch.
+    #[test]
+    fn a_failed_stream_promotion_offers_retry() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let fail = FailOnce::at(IoPoint::Sync);
+        let options = with_faults(&root, fail.clone());
+        let (mut local, _inbox) = window(&options, true);
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = std::fs::File::from(write);
+        local
+            .add_stream(crate::stream::Source::Stdin(read.into()), true)
+            .unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        writer.write_all(b"streamed").unwrap();
+        fail.armed.store(true, Ordering::Release);
+        drop(writer);
+        pump(&mut local, |local| {
+            local
+                .state(tab)
+                .and_then(|state| state.screen.stream.as_ref())
+                .is_some_and(|stream| stream.retry)
+        });
+        let stream = local.state(tab).unwrap().screen.stream.clone().unwrap();
+        assert_eq!(stream.phase, "Finish failed");
+        assert!(stream.stopped);
+        assert!(
+            stream
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("Scratch checkpoint failed")),
+            "{:?}",
+            stream.detail
+        );
+        local.action(Action::RetryFinish(tab)).unwrap();
+        pump(&mut local, |local| {
+            local
+                .state(tab)
+                .is_some_and(|state| state.screen.stream.is_none())
+        });
+        assert_eq!(local.state(tab).unwrap().screen.message, "Editable scratch");
+        assert_eq!(contents(&mut local), "streamed");
+    }
+
+    /// F6: Discard in the scratch conflict drops this window's edits,
+    /// shows the winner, and Quit then proceeds with one scratch row.
+    #[test]
+    fn discard_scratch_edits_reloads_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (_a, _ia, _atab, mut b, ib, btab, conflict) = conflicted(&options);
+        b.action(Action::DiscardScratchEdits(conflict)).unwrap();
+        pump(&mut b, |b| contents(b) == "base-a");
+        assert!(!attached(&b, btab).conflicted);
+        assert!(!attached(&b, btab).claim);
+        b.action(Action::FinishQuit).unwrap();
+        let mut quit = false;
+        pump(&mut b, |b| {
+            quit |= ib
+                .try_iter()
+                .any(|event| matches!(event, Event::QuitReady(_)));
+            quit || b.quit_ready
+        });
+        let view = b
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.snapshot(None, None))
+            .unwrap()
+            .unwrap();
+        let scratches: Vec<_> = view
+            .tabs
+            .iter()
+            .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
+            .collect();
+        assert_eq!(scratches.len(), 1, "{scratches:?}");
+    }
+
+    /// F6: a conflict answered after a later edit is refused as stale and
+    /// keeps the edits.
+    #[test]
+    fn stale_conflict_token_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (_a, _ia, _atab, mut b, _ib, btab, conflict) = conflicted(&options);
+        b.action(Action::Insert("!".into())).unwrap();
+        let error = b.action(Action::DiscardScratchEdits(conflict)).unwrap_err();
+        assert!(matches!(error, Error::StaleRevision), "{error:?}");
+        assert_eq!(contents(&mut b), "base-b!");
+        assert!(attached(&b, btab).conflicted);
+        let error = b.action(Action::KeepSeparateScratch(conflict)).unwrap_err();
+        assert!(matches!(error, Error::StaleRevision), "{error:?}");
+    }
+
+    /// F6: while Keep as Separate is writing the copy, an edit waits; an
+    /// edit after it completes protects the new row.
+    #[test]
+    fn keep_separate_with_later_edit_keeps_protection() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = Arc::new(HoldPrepare::default());
+        let options = with_faults(&root, hold.clone());
+        let (_a, _ia, _atab, mut b, _ib, btab, conflict) = conflicted(&options);
+        let original = attached(&b, btab).row.id;
+        hold.armed.store(true, Ordering::Release);
+        b.action(Action::KeepSeparateScratch(conflict)).unwrap();
+        let deadline = crate::test_support::deadline();
+        while !hold.held.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the copy never started");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let error = b.action(Action::Insert("?".into())).unwrap_err();
+        assert!(matches!(error, Error::Busy), "{error:?}");
+        assert_eq!(contents(&mut b), "base-b");
+        hold.release.store(true, Ordering::Release);
+        pump(&mut b, |b| {
+            !attached(b, btab).conflicted && b.shared.as_ref().unwrap().checkpoint.is_none()
+        });
+        assert_ne!(attached(&b, btab).row.id, original, "the copy is a new row");
+        assert!(!attached(&b, btab).claim);
+        b.action(Action::Insert("+".into())).unwrap();
+        assert!(attached(&b, btab).claim, "a later edit is not protected");
+        assert!(b.state(btab).unwrap().screen.modified);
+        assert_eq!(contents(&mut b), "base-b+");
+    }
+
+    /// F6: Save Copy for a scratch conflict writes this window's text to
+    /// the chosen file, reloads the winner in the tab, and opens the copy.
+    #[test]
+    fn save_copy_of_a_scratch_conflict_reloads_the_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (_a, _ia, _atab, mut b, _ib, btab, conflict) = conflicted(&options);
+        let copy = root.path().join("mine.txt");
+        b.action(Action::SaveConflictCopy(conflict, copy.clone()))
+            .unwrap();
+        pump(&mut b, |b| {
+            std::fs::read(&copy).is_ok_and(|bytes| bytes == b"base-b")
+                && !attached(b, btab).conflicted
+                && b.tabs.iter().any(|tab| {
+                    tab.id != btab && b.tab_path(tab.id).as_deref() == Some(copy.as_path())
+                })
+        });
+        b.switch_tab(btab).unwrap();
+        pump(&mut b, |b| contents(b) == "base-a");
+        assert!(!attached(&b, btab).claim);
+    }
+}
