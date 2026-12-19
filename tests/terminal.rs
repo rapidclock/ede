@@ -8765,3 +8765,42 @@ fn damaged_catalog_is_refused_and_retained() {
     restored.send(b"\x11");
     assert!(restored.wait().success());
 }
+
+/// Editor-core F8: a window killed by SIGKILL or stopped by SIGTERM after a
+/// scratch checkpoint is restored with the checkpointed text on relaunch.
+#[test]
+fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
+    use nix::sys::signal::{Signal, kill};
+    for signal in [Signal::SIGKILL, Signal::SIGTERM] {
+        let state = tempfile::tempdir().unwrap();
+        let profile = state.path().join("state");
+        let config = state.path().join("config");
+        std::fs::create_dir_all(config.join("ede")).unwrap();
+        std::fs::write(
+            config.join("ede/config.toml"),
+            "[recovery]\ncheckpoint_interval_seconds = 1",
+        )
+        .unwrap();
+        let mut first = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+            Some(&config),
+            None,
+        );
+        first.new_scratch();
+        first.send(b"checkpointed before exit");
+        first.expect_body("checkpointed before exit", support::timeout());
+        first.expect_status("Scratch checkpoint retained");
+        kill(first.editor_pid(), signal).unwrap();
+        assert_eq!(first.wait().code(), Some(128 + signal as i32), "{signal}");
+        if signal == Signal::SIGTERM {
+            first.assert_restored();
+        }
+        let mut second = recovery_editor(&profile);
+        second.expect_body("checkpointed before exit", support::timeout());
+        second.send(b"\x11");
+        assert!(second.wait().success(), "{signal}");
+        second.assert_restored();
+    }
+}
