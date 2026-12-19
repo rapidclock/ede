@@ -1684,4 +1684,128 @@ mod tests {
             owner.search.status.outcomes
         );
     }
+
+    /// Holds the next remote-cache write before it syncs, once armed.
+    #[derive(Debug, Default)]
+    struct CacheGate {
+        armed: AtomicBool,
+        /// (a write is held, the test released it)
+        state: std::sync::Mutex<(bool, bool)>,
+        wake: std::sync::Condvar,
+    }
+
+    impl CacheGate {
+        fn arm(&self) {
+            *self.state.lock().unwrap() = (false, false);
+            self.armed.store(true, Ordering::Release);
+        }
+
+        fn wait_until_held(&self) {
+            let (state, wait) = self
+                .wake
+                .wait_timeout_while(
+                    self.state.lock().unwrap(),
+                    crate::test_support::timeout(),
+                    |state| !state.0,
+                )
+                .unwrap();
+            assert!(!wait.timed_out() && state.0, "no cache write was held");
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.wake.notify_all();
+        }
+    }
+
+    impl document::FaultInjector for CacheGate {
+        fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+            if point != document::IoPoint::Sync
+                || thread::current().name() != Some("ede-remote-cache")
+                || !self.armed.swap(false, Ordering::AcqRel)
+            {
+                return Ok(());
+            }
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            self.wake.notify_all();
+            let (_state, wait) = self
+                .wake
+                .wait_timeout_while(state, crate::test_support::timeout(), |state| !state.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "the test never released the cache write");
+            Ok(())
+        }
+    }
+
+    /// F14: text that arrives while the cache is being written is written
+    /// again once that write ends, both when the window polls it and when
+    /// Quit flushes the writes, so the cache never keeps the older text.
+    #[test]
+    fn text_arriving_during_a_cache_write_is_saved_again() {
+        let (server, version) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(CacheGate::default());
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            faults: Some(gate.clone()),
+            ..Default::default()
+        };
+        let mut owner = shared_window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let poll = |owner: &Coordinator| {
+            owner
+                .state(tab)
+                .and_then(|state| state.live.as_ref())
+                .and_then(|live| live.poll.as_deref())
+                .map(|poll| (poll.save.is_some(), poll.save_again))
+                .unwrap()
+        };
+        let cached = |options: &crate::recovery::Options| {
+            let objects = objects(options);
+            (objects.len() == 1).then(|| std::fs::read_to_string(&objects[0]).unwrap())
+        };
+        let body = |version: u64| format!("line one\nversion {version}\n");
+        wait(&mut owner, "the first cache write", |owner| {
+            poll(owner) == (false, false) && cached(&options).as_deref() == Some(&body(1))
+        });
+        // Fetch `version` and wait until the tab shows it.
+        let update = |owner: &mut Coordinator, to: u64| {
+            version.store(to, Ordering::Release);
+            owner.refresh_remote(tab);
+            wait(owner, "the update", |owner| text(owner, tab) == body(to));
+        };
+
+        // Polled: the write of version 2 is held while version 3 arrives.
+        gate.arm();
+        update(&mut owner, 2);
+        gate.wait_until_held();
+        update(&mut owner, 3);
+        assert_eq!(poll(&owner), (true, true), "the newer text waits its turn");
+        gate.release();
+        wait(&mut owner, "the newer text to be cached", |owner| {
+            poll(owner) == (false, false) && cached(&options).as_deref() == Some(&body(3))
+        });
+
+        // Quit: the same, finished by the flush alone.
+        gate.arm();
+        update(&mut owner, 4);
+        gate.wait_until_held();
+        update(&mut owner, 5);
+        assert_eq!(poll(&owner), (true, true));
+        gate.release();
+        owner.guard(After::Quit).unwrap();
+        assert_eq!(poll(&owner), (false, false));
+        assert_eq!(cached(&options).as_deref(), Some(body(5).as_str()));
+        assert!(owner.remote_cache_saved(tab));
+    }
 }

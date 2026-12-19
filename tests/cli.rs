@@ -132,6 +132,36 @@ fn incompatible_stream_startup_leaves_input_unread() {
     }
 }
 
+/// F12: a pipe takes one of the 64 startup slots. 63 files with a pipe
+/// pass the startup limit (and stop later, at the redirected stdout); 64
+/// are a usage error. Neither reads the pipe.
+#[test]
+fn pipe_takes_one_of_the_startup_slots() {
+    for (count, code, message) in [
+        (63, 1, "requires terminal"),
+        (64, 2, "Maximum 64 startup tabs, including Stdin"),
+    ] {
+        let (read, write_end) = pipe().unwrap();
+        write(&write_end, b"retain me").unwrap();
+        drop(write_end);
+        let output = command()
+            .args(vec!["file"; count])
+            .stdin(Stdio::from(read.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{count} files");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{count} files: {stderr}");
+        assert_plain(&output.stderr);
+        let mut retained = String::new();
+        std::fs::File::from(read)
+            .read_to_string(&mut retained)
+            .unwrap();
+        assert_eq!(retained, "retain me");
+    }
+}
+
 /// Reject a pipe before consuming any bytes; retain a duplicate reader to prove this.
 #[test]
 fn non_tty_input_is_not_consumed() {

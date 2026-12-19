@@ -2136,6 +2136,54 @@ mod tests {
         assert_eq!(host.keyboards, 0);
     }
 
+    /// F15: a producer that keeps the status mailbox full cannot hold off
+    /// input or termination. Quit still exits 0 and an idle loop still stops
+    /// at termination, and the flood's messages do reach the status line.
+    #[test]
+    fn a_flooded_status_mailbox_does_not_starve_input_or_signals() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for quit in [true, false] {
+            let (sender, inbox) = status::mailbox();
+            let message = |n: u64| StatusMessage::new(Severity::Info, &format!("flood {n}"));
+            for n in 0..64 {
+                sender.try_send(message(n)).unwrap();
+            }
+            assert!(sender.try_send(message(64)).is_err(), "the mailbox is full");
+            let stop = Arc::new(AtomicBool::new(false));
+            let producer = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut n = 64;
+                    while !stop.load(Ordering::Acquire) {
+                        if sender.try_send(message(n)).is_ok() {
+                            n += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            };
+            let mut host = Fake::new(if quit {
+                vec![Input::Command(Command::Quit)]
+            } else {
+                vec![]
+            });
+            let mut app = AppState::new();
+            let exit = event_loop_impl(&mut host, inbox, None, None, &mut app).unwrap();
+            stop.store(true, Ordering::Release);
+            producer.join().unwrap();
+            assert_eq!(exit.code, if quit { 0 } else { 143 });
+            assert!(
+                app.status.text().starts_with("flood "),
+                "{}",
+                app.status.text()
+            );
+        }
+    }
+
     /// Backend failures propagate out of the event loop to the terminal cleanup boundary.
     #[test]
     fn draw_error_is_not_swallowed() {

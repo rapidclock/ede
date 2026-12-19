@@ -143,6 +143,16 @@ jobs:
             "$EDE_REFRESH_PROBE" --ignored --exact \
             document::refresh::tests::large_refresh_storage_measurements --nocapture
 
+      # Ignored for its size: the editor's managed-resource and incorporation
+      # bounds over 64 MiB of each corpus, with the release lib test binary.
+      - name: Measure editor resources and incorporation (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EDE_RESOURCE_MIB: "64"
+        run: |
+          "$EDE_REFRESH_PROBE" --ignored --exact \
+            editor::tests::interactive_resource_and_incorporation_measurements --nocapture
+
       - name: Validate search and replacement with constrained memory (Linux)
         if: runner.os == 'Linux'
         run: |

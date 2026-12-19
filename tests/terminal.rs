@@ -9347,3 +9347,229 @@ fn folder_panel_explains_loops_and_broken_links() {
     assert!(process.wait().success());
     process.assert_restored();
 }
+
+// ---- Coverage review: editor-core ----
+
+/// F5: Discard in a shared-scratch conflict drops this window's edits and
+/// shows the winner's text; after a relaunch only the winner's text exists.
+#[test]
+fn shared_scratch_conflict_discard_keeps_only_the_winner() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut seed = launch();
+    seed.new_scratch();
+    seed.send(b"base");
+    seed.expect_body("base", support::timeout());
+    seed.send(b"\x11");
+    assert!(seed.wait().success());
+    let mut winner = launch();
+    let mut peer = launch();
+    for editor in [&mut winner, &mut peer] {
+        editor.expect_body("base", support::timeout());
+        editor.expect_status("Ready");
+    }
+    winner.send(b"-winner");
+    winner.expect_body("base-winner", support::timeout());
+    peer.send(b"-private");
+    peer.expect_body("base-private", support::timeout());
+    winner.send(b"\x11");
+    assert!(winner.wait().success());
+    peer.send(b"\x11");
+    peer.expect("Keep as Separate Scratch");
+    peer.click_label("[Discard]", 1);
+    peer.expect_body("base-winner", support::timeout());
+    peer.expect_absent("base-private");
+    peer.send(b"\x11");
+    assert!(peer.wait().success());
+    peer.assert_restored();
+
+    let mut reopened = launch();
+    reopened.expect_body("base-winner", support::timeout());
+    reopened.expect_absent("base-private");
+    reopened.expect_absent("Untitled 2");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+}
+
+/// F12: `--follow` of a missing file reports the file, opens no tab and
+/// still exits cleanly; nothing is created at the path.
+#[test]
+fn follow_of_a_missing_file_reports_it_and_opens_no_tab() {
+    // A short parent keeps the whole path on one dialog row (a macOS
+    // temporary directory is long).
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let missing = directory.path().join("missing.log");
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), missing.as_os_str()],
+    );
+    process.expect("No such file");
+    process.expect("missing.log");
+    process.send(b"\r");
+    process.expect_absent("No such file");
+    process.expect_status("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert!(!missing.exists(), "following a missing file created it");
+}
+
+/// F12: stdin that is neither a terminal, a pipe nor a regular file
+/// (`ede < /dev/null`) is refused with exit 1 before the terminal is
+/// touched.
+#[test]
+fn null_device_stdin_is_refused_before_terminal_setup() {
+    let mut process = redirected_editor(Stdio::from(File::open("/dev/null").unwrap()));
+    process.expect_raw("interactive mode requires terminal, pipe, or regular-file stdin");
+    assert_eq!(process.wait().code(), Some(1));
+    assert_eq!(process.restored.clone().unwrap(), process.original);
+    assert!(
+        !process
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "the refused launch entered the alternate screen"
+    );
+}
+
+/// Run this test binary's `library_entry_point_child` under a PTY, in
+/// `mode`, behind a shell that stays until the test has read the terminal
+/// modes (macOS revokes a PTY once its session leader exits).
+fn library_child(mode: &str, paths: &[&std::path::Path]) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"
+"$@"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#,
+            "ede-library-test",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "library_entry_point_child",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("EDE_LIBRARY_CHILD", mode)
+        .env("EDE_LIBRARY_PATHS", std::env::join_paths(paths).unwrap());
+    let mut process = PtyChild::spawn(command);
+    process.keep_alive = true;
+    process
+}
+
+/// F15: the library's public entry points run a whole session on the
+/// caller's terminal and give it back as they found it: `run` starts with
+/// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
+/// and `run_with_paths` open their files in order, and more than 64 paths
+/// are refused with exit status 2 before the terminal is touched.
+#[test]
+fn library_entry_points_run_a_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.txt");
+    let second = directory.path().join("second.txt");
+    std::fs::write(&first, b"first text").unwrap();
+    std::fs::write(&second, b"second text").unwrap();
+
+    let mut process = library_child("run", &[]);
+    process.expect_status("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let trigger = directory.path().join("send-status");
+    let mut process = library_child("status", &[&trigger]);
+    process.expect_status("No open tabs");
+    std::fs::write(&trigger, b"").unwrap();
+    process.expect_status("Warning: hello from the caller");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("path", &[&first]);
+    process.expect_body("first text", support::timeout());
+    process.expect_active_tab("first.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("paths", &[&first, &second]);
+    process.expect_body("first text", support::timeout());
+    process.expect_active_tab("first.txt");
+    process.expect("second.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("too-many", &[]);
+    process.expect_raw("Expected at most 64 startup paths");
+    assert_eq!(process.wait().code(), Some(2));
+    assert_eq!(process.restored.clone().unwrap(), process.original);
+    assert!(
+        !process
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "the refused session entered the alternate screen"
+    );
+}
+
+/// The child half of `library_entry_points_run_a_session`: runs one entry
+/// point and exits with its status. In `status` mode the one path is a
+/// file whose creation tells it to send its message. Without `EDE_LIBRARY_CHILD` it does
+/// nothing, so the ordinary suite passes over it.
+#[test]
+fn library_entry_point_child() {
+    let Ok(mode) = std::env::var("EDE_LIBRARY_CHILD") else {
+        return;
+    };
+    let paths: Vec<std::path::PathBuf> =
+        std::env::split_paths(&std::env::var_os("EDE_LIBRARY_PATHS").unwrap_or_default())
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+    let result = match mode.as_str() {
+        "run" => ede::run(),
+        "status" => {
+            // Send once the parent has seen the first screen, so the
+            // editor's own startup status does not replace the message.
+            let (sender, inbox) = ede::status::mailbox();
+            let trigger = paths[0].clone();
+            thread::spawn(move || {
+                while !trigger.exists() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                sender
+                    .try_send(ede::status::StatusMessage::new(
+                        ede::status::Severity::Warning,
+                        "hello from the caller",
+                    ))
+                    .unwrap();
+            });
+            ede::run_with_status(inbox)
+        }
+        "path" => ede::run_with_path(paths.into_iter().next()),
+        "paths" => ede::run_with_paths(paths),
+        "too-many" => ede::run_with_paths(vec!["file".into(); 65]),
+        other => panic!("unknown mode {other}"),
+    };
+    let code = match result {
+        Ok(exit) => i32::from(exit.code),
+        Err(failure) => {
+            eprintln!("{failure}");
+            i32::from(failure.code())
+        }
+    };
+    std::process::exit(code);
+}

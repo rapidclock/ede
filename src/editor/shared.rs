@@ -1651,6 +1651,9 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod discard_tests;
+
+#[cfg(test)]
 pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{coordinator, saved};

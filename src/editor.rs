@@ -425,6 +425,51 @@ impl Action {
             + crate::TAB_LIMIT * std::mem::size_of::<Arc<InputEpoch>>()
     }
 }
+/// Whether queued `next` can replace the adjacent, not yet run `current`.
+///
+/// Only disposable view requests merge: repeated resizes, wheel scrolls
+/// that move the same way, and drag updates of one gesture over the same
+/// view of the same document revision. When two scrolls merge, `next`
+/// takes their summed delta. A vertical scroll does not merge while the
+/// view is scrolled sideways (`left` != 0), because its clamping depends on
+/// the horizontal offset. Text, mutations, navigation and lifecycle
+/// requests never merge, so their exact order is kept.
+fn coalesce(current: &Action, next: &mut Action, left: u64) -> bool {
+    match (current, next) {
+        (Action::Size { .. }, Action::Size { .. }) => true,
+        (Action::Scroll(v, h), Action::Scroll(nv, nh))
+            if scrolls_combine(*v, *h, *nv, *nh) && (*v == 0 || left == 0) =>
+        {
+            *nv = nv.saturating_add(*v);
+            *nh = nh.saturating_add(*h);
+            true
+        }
+        (
+            Action::Hit {
+                extend: true,
+                generation: a,
+                document: ad,
+                revision: ar,
+                top: at,
+                left: al,
+                gesture: PointerGesture::Drag(ag),
+                ..
+            },
+            Action::Hit {
+                extend: true,
+                generation: b,
+                document: bd,
+                revision: br,
+                top: bt,
+                left: bl,
+                gesture: PointerGesture::Drag(bg),
+                ..
+            },
+        ) => a == b && ad == bd && ar == br && at == bt && al == bl && ag == bg,
+        _ => false,
+    }
+}
+
 /// Only combine collinear wheel deltas with the same direction: clamping is order-dependent.
 fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
     (h == 0 && next_h == 0 && v.signum() == next_v.signum())
@@ -1197,46 +1242,9 @@ impl Coordinator {
                     // Coalesce only adjacent disposable view requests. Text, mutations,
                     // navigation, and lifecycle intentions retain their exact ordering.
                     while let Ok(mut next) = self.inbox.try_recv() {
-                        match (&envelope.action, &mut next.action) {
-                            (Action::Size { .. }, Action::Size { .. }) => {}
-                            (Action::Scroll(v, h), Action::Scroll(nv, nh))
-                                if scrolls_combine(*v, *h, *nv, *nh)
-                                    && (*v == 0 || self.tab.left == 0) =>
-                            {
-                                *nv = nv.saturating_add(*v);
-                                *nh = nh.saturating_add(*h);
-                            }
-                            (
-                                Action::Hit {
-                                    extend: true,
-                                    generation: a,
-                                    document: ad,
-                                    revision: ar,
-                                    top: at,
-                                    left: al,
-                                    gesture: PointerGesture::Drag(ag),
-                                    ..
-                                },
-                                Action::Hit {
-                                    extend: true,
-                                    generation: b,
-                                    document: bd,
-                                    revision: br,
-                                    top: bt,
-                                    left: bl,
-                                    gesture: PointerGesture::Drag(bg),
-                                    ..
-                                },
-                            ) if a == b
-                                && ad == bd
-                                && ar == br
-                                && at == bt
-                                && al == bl
-                                && ag == bg => {}
-                            _ => {
-                                pending = Some(next);
-                                break;
-                            }
+                        if !coalesce(&envelope.action, &mut next.action, self.tab.left) {
+                            pending = Some(next);
+                            break;
                         }
                         envelope = next;
                     }
@@ -2420,6 +2428,178 @@ mod tests {
             offset += window.text().len() as u64;
         }
         result
+    }
+
+    /// F14: a paste into a path field is read whole up to 4096 bytes; a
+    /// longer one, one with a NUL, invalid UTF-8, or a cancelled one is
+    /// refused with its reason, each answered under its own generation.
+    #[test]
+    fn field_paste_limits_length_nul_and_cancellation() {
+        let mut worker = coordinator(OpenOptions::default());
+        let (events, inbox) = mpsc::sync_channel(16);
+        worker.events = events;
+        let paste = |worker: &mut Coordinator, bytes: &[u8], generation| {
+            let mut spool = crate::spool::Spool::new().unwrap();
+            spool.append(bytes).unwrap();
+            worker
+                .action(Action::FieldPaste(Arc::new(spool), generation))
+                .unwrap();
+            match inbox.try_recv().unwrap() {
+                Event::FieldPaste(answered, result) => {
+                    assert_eq!(answered, generation);
+                    result
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let longest = "界".repeat(1365) + "a";
+        assert_eq!(longest.len(), 4096);
+        assert_eq!(
+            paste(&mut worker, longest.as_bytes(), 1),
+            Ok(longest.clone())
+        );
+        assert_eq!(
+            paste(&mut worker, (longest + "b").as_bytes(), 2),
+            Err(Error::ResourceLimit("path field length (4096 bytes)").to_string())
+        );
+        assert_eq!(
+            paste(&mut worker, b"/tmp/a\0b", 3),
+            Err(Error::InvalidRange.to_string())
+        );
+        assert!(paste(&mut worker, b"/tmp/\xff", 4).is_err(), "not UTF-8");
+        worker.cancel.cancel();
+        assert_eq!(
+            paste(&mut worker, b"/tmp/a", 5),
+            Err(Error::Cancelled.to_string())
+        );
+    }
+
+    /// F11: only adjacent disposable view requests merge. A drag update
+    /// merges only within one gesture over the same view of the same
+    /// revision; scrolls merge only in one direction, and a vertical scroll
+    /// not while the view is scrolled sideways.
+    #[test]
+    fn coalesce_merges_only_matching_view_requests() {
+        let mut worker = coordinator(OpenOptions::default());
+        let document = worker.document().unwrap();
+        let revision = worker.tab.info.as_ref().unwrap().revision;
+        worker.action(Action::Insert("x".into())).unwrap();
+        let later = worker.tab.info.as_ref().unwrap().revision;
+        assert_ne!(revision, later);
+        worker.add_new().unwrap();
+        let other = worker.document().unwrap();
+        assert_ne!(document, other);
+
+        let drag = |extend, generation, document, revision, top, left, gesture| Action::Hit {
+            caret: 0,
+            extend,
+            generation,
+            document,
+            revision,
+            top,
+            left,
+            gesture,
+        };
+        let base = drag(true, 1, document, revision, 2, 3, PointerGesture::Drag(4));
+        let drags = [
+            ("same gesture", base.clone(), true),
+            (
+                "generation",
+                drag(true, 2, document, revision, 2, 3, PointerGesture::Drag(4)),
+                false,
+            ),
+            (
+                "document",
+                drag(true, 1, other, revision, 2, 3, PointerGesture::Drag(4)),
+                false,
+            ),
+            (
+                "revision",
+                drag(true, 1, document, later, 2, 3, PointerGesture::Drag(4)),
+                false,
+            ),
+            (
+                "top",
+                drag(true, 1, document, revision, 9, 3, PointerGesture::Drag(4)),
+                false,
+            ),
+            (
+                "left",
+                drag(true, 1, document, revision, 2, 9, PointerGesture::Drag(4)),
+                false,
+            ),
+            (
+                "gesture",
+                drag(true, 1, document, revision, 2, 3, PointerGesture::Drag(5)),
+                false,
+            ),
+            (
+                "press",
+                drag(true, 1, document, revision, 2, 3, PointerGesture::Press(4)),
+                false,
+            ),
+            (
+                "not extending",
+                drag(false, 1, document, revision, 2, 3, PointerGesture::Drag(4)),
+                false,
+            ),
+        ];
+        for (name, mut next, merges) in drags {
+            assert_eq!(coalesce(&base, &mut next, 0), merges, "drag: {name}");
+        }
+        let mut next = base.clone();
+        assert!(!coalesce(
+            &drag(false, 1, document, revision, 2, 3, PointerGesture::Drag(4)),
+            &mut next,
+            0
+        ));
+
+        // (current, next, left, merged next or None)
+        let scrolls = [
+            ((1, 0), (2, 0), 0, Some((3, 0))),
+            ((-1, 0), (-2, 0), 0, Some((-3, 0))),
+            ((0, 1), (0, 2), 0, Some((0, 3))),
+            ((0, 1), (0, 2), 5, Some((0, 3))),
+            ((1, 0), (-1, 0), 0, None),
+            ((0, 1), (0, -1), 0, None),
+            ((1, 0), (0, 1), 0, None),
+            ((1, 1), (1, 1), 0, None),
+            ((1, 0), (2, 0), 5, None),
+            ((i64::MAX, 0), (1, 0), 0, Some((i64::MAX, 0))),
+        ];
+        for ((v, h), (nv, nh), left, merged) in scrolls {
+            let mut next = Action::Scroll(nv, nh);
+            assert_eq!(
+                coalesce(&Action::Scroll(v, h), &mut next, left),
+                merged.is_some(),
+                "scroll ({v}, {h}) then ({nv}, {nh}) at left {left}"
+            );
+            let (ev, eh) = merged.unwrap_or((nv, nh));
+            assert!(
+                matches!(next, Action::Scroll(a, b) if a == ev && b == eh),
+                "{next:?}"
+            );
+        }
+
+        let size = |width| Action::Size {
+            width,
+            height: 10,
+            generation: 0,
+            search_cover: 0,
+        };
+        assert!(coalesce(&size(80), &mut size(100), 0));
+        for (current, mut next) in [
+            (Action::Insert("a".into()), Action::Insert("b".into())),
+            (Action::Scroll(1, 0), size(80)),
+            (size(80), Action::Scroll(1, 0)),
+            (base.clone(), Action::Scroll(1, 0)),
+            (Action::Scroll(1, 0), base.clone()),
+        ] {
+            assert!(
+                !coalesce(&current, &mut next, 0),
+                "{current:?} then {next:?}"
+            );
+        }
     }
 
     /// A new internal copy cannot commit between authorization and the first tty byte.
