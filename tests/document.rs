@@ -2768,3 +2768,86 @@ fn large_saves_sync_periodically_and_fail_atomically() {
     assert!(saved[1..].iter().all(|byte| *byte == b'a'));
     assert!(!document.is_dirty());
 }
+
+/// Compaction of a document with more text pages and tree pages than the bitmap keeps
+/// resident (4-byte pages, >128 KiB) preserves the current text and every undo and redo state.
+#[test]
+fn compaction_with_small_pages_preserves_every_history_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    let initial: String = (0..15_000)
+        .map(|line| format!("line {line:05}\n"))
+        .collect();
+    assert!(
+        initial.len() > 128 << 10,
+        "more text pages than eight resident bitmap blocks"
+    );
+    fs::write(&path, &initial).unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.text_page_bytes = 4;
+    configuration.limits.undo_transactions = 8;
+    let cancel = Cancellation::default();
+    let mut document = Document::open(&path, configuration, &cancel, |_| {}).unwrap();
+    let mut states = vec![initial];
+    let mut random = 0x5eed_u64;
+    let mut next = |bound: usize| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (random >> 33) as usize % bound
+    };
+    for step in 0..40 {
+        let current = states.last().unwrap().clone();
+        let (start, end, insertion) = match step % 4 {
+            // A large insertion that the next step deletes leaves unreachable text pages.
+            0 => {
+                let at = next(current.len());
+                (at, at, "big ".repeat(2048))
+            }
+            1 => {
+                let at = current.find("big ").unwrap();
+                (at, at + 4 * 2048, String::new())
+            }
+            _ => {
+                let start = next(current.len());
+                let end = (start + next(64)).min(current.len());
+                (start, end, format!("[edit {step}]"))
+            }
+        };
+        replace(&mut document, start as u64, end as u64, &insertion);
+        let mut updated = current;
+        updated.replace_range(start..end, &insertion);
+        states.push(updated);
+    }
+    let before = document.stats().unwrap();
+    document.compact(&cancel).unwrap();
+    let after = document.stats().unwrap();
+    assert!(
+        after.text_bytes < before.text_bytes,
+        "unreachable text was reclaimed: {before:?} -> {after:?}"
+    );
+    let current = |document: &Document| text(&document.snapshot().unwrap());
+    let newest = states.len() - 1;
+    assert!(current(&document) == states[newest], "current text differs");
+    let mut undone = 0;
+    loop {
+        let revision = document.revision();
+        if document.undo(revision).unwrap() == revision {
+            break;
+        }
+        undone += 1;
+        assert!(
+            current(&document) == states[newest - undone],
+            "undo state {undone} differs"
+        );
+    }
+    assert_eq!(
+        undone, 8,
+        "the configured undo transactions survive compaction"
+    );
+    for state in &states[newest - undone + 1..] {
+        document.redo(document.revision()).unwrap();
+        assert!(current(&document) == *state, "redo state differs");
+    }
+    let report = document.save(&document.snapshot().unwrap(), SaveTarget::Current, &cancel);
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    assert!(fs::read(&path).unwrap() == states[newest].as_bytes());
+}
