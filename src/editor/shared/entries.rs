@@ -252,6 +252,14 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     if !unsupported {
         return Err(error);
     }
+    rename_by_link(from, to)
+}
+
+/// The no-replace rename for a file system without one: link the new name,
+/// which fails if it exists, then unlink the old one. A folder cannot be
+/// linked, and a plain rename could replace an existing folder, so it is
+/// refused.
+fn rename_by_link(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(from)?.is_dir() {
         return Err(io::Error::other(
             "This file system cannot rename a folder without risking an overwrite.",
@@ -2879,5 +2887,38 @@ pub(in crate::editor::shared) mod tests {
             Err("Path too long.".into())
         );
         assert!(!deep.join("x").exists());
+    }
+
+    /// The rename used where the file system has no no-replace rename moves
+    /// a file by link and unlink, never replaces an existing name, and
+    /// refuses a folder, leaving everything as it was.
+    #[test]
+    fn the_link_fallback_moves_files_and_never_replaces_or_moves_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            root.path().join("a.txt"),
+            root.path().join("b.txt"),
+            root.path().join("c.txt"),
+        );
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        rename_by_link(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&c).unwrap(), "a");
+        assert_eq!(fs::metadata(&c).unwrap().nlink(), 1, "the old name is gone");
+        let refused = rename_by_link(&c, &b).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "a");
+        let folder = root.path().join("dir");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside"), "x").unwrap();
+        let refused = rename_by_link(&folder, &root.path().join("moved")).unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot rename a folder"),
+            "{refused}"
+        );
+        assert!(folder.join("inside").exists());
+        assert!(!root.path().join("moved").exists());
     }
 }
