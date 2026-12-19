@@ -3160,12 +3160,15 @@ fn folder_panel_menu_rename_edits_and_commits() {
         assert!(Instant::now() < deadline, "second rename did not land");
         thread::sleep(Duration::from_millis(5));
     }
-    thread::sleep(Duration::from_millis(200));
+    // Ctrl+N is handled after the rename's Enter: once its scratch tab
+    // shows, a tab the rename had opened would show too.
+    process.send(b"\x0e");
+    process.expect("Untitled 1");
     process.drain();
+    let screen = process.parser.screen().contents();
     assert!(
-        process.parser.screen().contents().contains("No open tabs"),
-        "{}",
-        process.parser.screen().contents()
+        !screen.contains("c.txt ×") && !screen.contains("a_b.txt ×"),
+        "the rename opened a tab:\n{screen}"
     );
     process.send(b"\x11");
     assert!(process.wait().success());
