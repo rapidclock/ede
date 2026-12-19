@@ -1887,4 +1887,131 @@ mod tests {
         app.command(Command::Cancel, &layout);
         assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
     }
+    /// A Save As that reserves the chosen path while its check was in
+    /// flight still refuses it: the picker stays open and says why.
+    #[test]
+    fn reservation_made_while_the_check_ran_refuses_the_reply() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        let path = PathBuf::from("/tmp/pending-save");
+        let mut dialog = picker::Dialog::new(PathBuf::from("/tmp"), picker::Mode::Open);
+        dialog.field.text = "pending-save".into();
+        app.modal = Some(Modal::Open(Box::new(dialog)));
+        app.focus = Some(Control::PathField);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        let Some(Intent::Picker(request)) = app.request_picker(picker::Operation::Activate(
+            path.clone(),
+            picker::Mode::Open,
+        )) else {
+            panic!("the path is checked first");
+        };
+        app.screen.reserved_paths = vec![Arc::from(path.as_path())].into();
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::File(path.clone())),
+        });
+        assert!(app.finish_picker(&layout).is_none());
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "pending-save")
+        );
+        assert!(
+            app.field_error
+                .as_deref()
+                .is_some_and(|error| error.contains("busy with Save As")),
+            "{:?}",
+            app.field_error
+        );
+
+        app.screen.reserved_paths = Arc::default();
+        let Some(Intent::Picker(request)) = app.request_picker(picker::Operation::Activate(
+            path.clone(),
+            picker::Mode::Open,
+        )) else {
+            panic!("the path is checked again");
+        };
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::File(path.clone())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::Open(opened))) if opened == path
+        ));
+    }
+    /// The picker list moves its highlight by a row, a page or three rows
+    /// per wheel step, stops at its ends, and asks for the next listing page
+    /// only when paging past the last row.
+    #[test]
+    fn picker_list_moves_by_rows_pages_and_wheel() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.open_picker(picker::Mode::Open, None, None);
+        let names: Vec<String> = (0..30).map(|i| format!("{i:02}.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        let mut page = picker::Page::files("/tmp/project".into(), &names);
+        page.next = true;
+        dialog.accept(page, true);
+        app.focus = Some(Control::PickerList);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        let rows = layout.list_rows() as usize;
+        assert!(rows > 3, "several rows are visible");
+        let highlight = |app: &AppState| match &app.modal {
+            Some(Modal::Open(dialog)) => dialog.highlight,
+            _ => panic!("picker closed"),
+        };
+        let step = |app: &mut AppState, movement| {
+            app.command(Command::Move(movement, false), &layout);
+            highlight(app)
+        };
+        assert_eq!(step(&mut app, Movement::Down), 1);
+        assert_eq!(step(&mut app, Movement::PageDown), 1 + rows);
+        assert_eq!(step(&mut app, Movement::Up), rows);
+        assert_eq!(step(&mut app, Movement::PageUp), 0);
+        assert_eq!(step(&mut app, Movement::Up), 0, "stops at the top");
+        assert_eq!(step(&mut app, Movement::PageUp), 0);
+        let wheel = |app: &mut AppState, kind| {
+            let area = layout.target_area(Control::PickerList).unwrap();
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column: area.x + 1,
+                    row: area.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            highlight(app)
+        };
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollDown), 3);
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollUp), 0);
+        // Down stops at the last row; PageDown there asks for the next page.
+        let browses = |intent: Option<Intent>| {
+            matches!(
+                intent,
+                Some(Intent::Picker(picker::Request {
+                    operation: picker::Operation::Browse { .. },
+                    ..
+                }))
+            )
+        };
+        if let Some(Modal::Open(dialog)) = &mut app.modal {
+            dialog.highlight = 28;
+        }
+        let intent = app.command(Command::Move(Movement::PageDown, false), &layout);
+        assert!(!browses(intent), "the last row is reached first");
+        assert_eq!(highlight(&app), 29);
+        let intent = app.command(Command::Move(Movement::Down, false), &layout);
+        assert!(!browses(intent), "Down never pages");
+        assert_eq!(highlight(&app), 29);
+        assert!(matches!(
+            app.command(Command::Move(Movement::PageDown, false), &layout),
+            Some(Intent::Picker(picker::Request {
+                operation: picker::Operation::Browse { .. },
+                ..
+            }))
+        ));
+    }
 }

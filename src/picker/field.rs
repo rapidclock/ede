@@ -162,3 +162,87 @@ impl Field {
         self.text.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    fn typed(text: &str) -> Field {
+        let mut field = Field::from_path(Path::new(""), false);
+        field.edit(FieldEdit::Text(text.into())).unwrap();
+        field
+    }
+
+    /// The caret, Backspace, Delete and clicks move over whole graphemes,
+    /// whether wide or built from a base and a combining mark.
+    #[test]
+    fn caret_and_deletion_keep_wide_and_combining_graphemes_whole() {
+        let accent = "e\u{301}";
+        let mut field = typed(&format!("a{accent}界b"));
+        let text = field.text.clone();
+        let after_accent = 1 + accent.len();
+        field.edit(FieldEdit::Left).unwrap();
+        field.edit(FieldEdit::Left).unwrap();
+        assert_eq!(field.caret, after_accent, "the wide character is one step");
+        field.edit(FieldEdit::Left).unwrap();
+        assert_eq!(field.caret, 1, "the accented e is one step");
+        field.edit(FieldEdit::Right).unwrap();
+        assert_eq!(field.caret, after_accent);
+        // A click inside the accented e lands on its start.
+        field.edit(FieldEdit::Click(2)).unwrap();
+        assert_eq!(field.caret, 1);
+        assert_eq!(field.edit(FieldEdit::Delete), Ok(true));
+        assert_eq!(field.text, "a界b");
+        field.text = text;
+        field.caret = after_accent;
+        assert_eq!(field.edit(FieldEdit::Backspace), Ok(true));
+        assert_eq!(field.text, "a界b");
+        assert_eq!(field.caret, 1);
+        // Two cells for the wide character: a click on its second cell
+        // selects its start, and the window counts it as two cells.
+        field.caret = field.text.len();
+        assert_eq!(field.window(80), (0, 4));
+        assert_eq!(field.hit(2, 80), 1);
+        assert_eq!(field.hit(9, 80), field.text.len());
+    }
+
+    /// NUL and input past 4096 bytes are refused and the draft is kept.
+    #[test]
+    fn nul_and_oversized_input_keep_the_draft() {
+        let mut field = typed("keep");
+        for text in ["a\0b".to_owned(), "x".repeat(MAX_BYTES - 3)] {
+            assert_eq!(
+                field.edit(FieldEdit::Text(text)),
+                Err("Invalid or oversized field paste/input")
+            );
+            assert_eq!((field.text.as_str(), field.caret), ("keep", 4));
+        }
+        assert_eq!(
+            field.edit(FieldEdit::Text("x".repeat(MAX_BYTES - 4))),
+            Ok(true)
+        );
+        assert_eq!(field.text.len(), MAX_BYTES);
+    }
+
+    /// A path that is not UTF-8 is shown lossily and cannot be edited in
+    /// place: Backspace or typing replaces all of it.
+    #[test]
+    fn native_only_path_is_replaced_whole() {
+        let path = Path::new(OsStr::from_bytes(b"/tmp/bad\xff"));
+        let mut field = Field::from_path(path, false);
+        assert!(field.native_only);
+        assert_eq!(field.edit(FieldEdit::Backspace), Ok(true));
+        assert_eq!(field.text, "");
+        assert!(!field.native_only);
+        let mut field = Field::from_path(path, false);
+        field.edit(FieldEdit::Left).unwrap();
+        assert_eq!(field.edit(FieldEdit::Text("new".into())), Ok(true));
+        assert_eq!(field.text, "new");
+        let long = Field::from_path(Path::new(&"/a".repeat(MAX_BYTES)), true);
+        assert!(
+            long.native_only,
+            "an over-long path is not editable in place"
+        );
+    }
+}

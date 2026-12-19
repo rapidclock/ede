@@ -1008,4 +1008,29 @@ mod tests {
             assert_eq!(error, format!("{name} is not a folder"));
         }
     }
+    /// The Up button's request lists the parent and enters it.
+    #[test]
+    fn parent_operation_lists_and_enters_the_parent() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::create_dir(fixture.path().join("child")).unwrap();
+        fs::write(fixture.path().join("sibling.txt"), "").unwrap();
+        let reply = read(
+            &Request {
+                generation: 1,
+                operation: Operation::Parent(fixture.path().join("child")),
+            },
+            &Cancellation::default(),
+        );
+        let Ok(Outcome::Page { page, enter: true }) = reply else {
+            panic!("expected the parent's page: {reply:?}");
+        };
+        assert_eq!(page.directory, fixture.path());
+        let names: Vec<_> = page
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        assert!(names.contains(&"sibling.txt".into()), "{names:?}");
+        assert!(names.contains(&"child".into()), "{names:?}");
+    }
 }
