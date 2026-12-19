@@ -8686,3 +8686,48 @@ fn close_session_compact_save_individually_moves_peer() {
     peer.send(b"\x11");
     assert!(peer.wait().success());
 }
+
+// ---- Coverage review: document ----
+
+/// copytruncate keeps the retained text, starts the rewritten file's text on its own line
+/// after an unterminated one, and Tab Details names the boundary.
+#[test]
+fn follow_survives_copytruncate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    std::fs::write(&path, b"kept line\nunterminated tail").unwrap();
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+    );
+    process.expect_body("unterminated tail", support::timeout());
+    process.expect_status("Waiting for more");
+    // copytruncate: the rotated copy is made elsewhere, then the followed file is
+    // truncated in place and the writer continues from offset zero.
+    let mut file = File::options().write(true).open(&path).unwrap();
+    file.set_len(0).unwrap();
+    file.write_all(b"fresh\n").unwrap();
+    drop(file);
+    process.expect_body("fresh", support::timeout());
+    let rows: Vec<String> = process.parser.screen().rows(0, 80).collect();
+    assert!(
+        !rows.iter().any(|row| row.contains("tailfresh")),
+        "new text was joined to the retained partial line:\n{}",
+        rows.join("\n")
+    );
+    process.expect_body("kept line", support::timeout());
+    process.expect_body("unterminated tail", support::timeout());
+    process.click_label("[Tabs]", 1);
+    process.click_label("[Details]", 1);
+    process.expect("Latest boundary: File truncated or rewritten");
+    process.send(b"\x1b");
+    process.expect(">Details<");
+    process.send(b"\x1b");
+    process.expect_absent("Tabs — Enter to switch");
+    assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
