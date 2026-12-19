@@ -6656,4 +6656,65 @@ mod coverage_tests {
             assert!(fit_cells(text, width).width() <= usize::from(width));
         }
     }
+    /// The Replace All confirmation's first line names the scope, and for a
+    /// folder session's count it refuses an incomplete or empty count.
+    #[test]
+    fn replace_all_scope_names_scope_and_count_state() {
+        use crate::editor::search::{Counts, Operation};
+        let mut app = AppState::new();
+        app.search.query.literal = "a".into();
+        let mut request = app.search_request(Operation::ReplaceAll);
+        request.count = None;
+        request.all = false;
+        assert_eq!(replace_all_scope(&app, &request), "Current tab");
+        request.all = true;
+        assert_eq!(replace_all_scope(&app, &request), "Current session");
+
+        request.count = Some(5);
+        let counted = |app: &mut AppState, token, counts| {
+            std::sync::Arc::make_mut(&mut app.screen.search).counted = Some((token, counts));
+        };
+        let found = Counts {
+            tabs: 1,
+            tab_matches: 2,
+            files: 1,
+            file_matches: 1,
+            complete: true,
+            limited: false,
+        };
+        counted(
+            &mut app,
+            5,
+            Counts {
+                complete: false,
+                ..found
+            },
+        );
+        assert_eq!(
+            replace_all_scope(&app, &request),
+            "Counting stopped; search again before replacing"
+        );
+        counted(
+            &mut app,
+            5,
+            Counts {
+                tab_matches: 0,
+                file_matches: 0,
+                ..found
+            },
+        );
+        assert_eq!(replace_all_scope(&app, &request), "No matches to replace");
+        counted(&mut app, 5, found);
+        assert!(
+            replace_all_scope(&app, &request)
+                .starts_with("Replace 3 matches in 1 tab and 1 unopened file?"),
+            "{}",
+            replace_all_scope(&app, &request)
+        );
+        counted(&mut app, 4, found);
+        assert!(
+            !replace_all_scope(&app, &request).starts_with("Replace"),
+            "a count for an earlier request is not shown"
+        );
+    }
 }

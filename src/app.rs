@@ -5144,7 +5144,7 @@ mod coverage_tests {
         let mut app = two_tabs();
         app.help = true;
         let wide = layout(&mut app, WIDE);
-        let mut scroll = |app: &mut AppState, movement| {
+        let scroll = |app: &mut AppState, movement| {
             app.input(Input::Command(Command::Move(movement, false)), &wide);
             app.help_scroll
         };
@@ -5194,5 +5194,63 @@ mod coverage_tests {
         assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(4))))));
         wheel(&mut app, &wide, true);
         assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+    }
+
+    fn screen(app: &AppState, layout: &LayoutSnapshot) -> Vec<String> {
+        let area = layout.area;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, layout))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Syntax Theme opens on the active theme and marks it current; moving
+    /// and Enter apply the highlighted theme and return focus to the opener.
+    #[test]
+    fn syntax_theme_picker_opens_on_current_and_applies_choice() {
+        let mut app = two_tabs();
+        let themes: Vec<String> = app
+            .screen
+            .syntax_config
+            .themes()
+            .map(str::to_owned)
+            .collect();
+        assert!(themes.len() >= 2, "bundled themes: {themes:?}");
+        app.screen.syntax_theme = Arc::from(themes[1].as_str());
+        let wide = layout(&mut app, WIDE);
+        assert!(
+            app.input(Input::Command(Command::SyntaxTheme), &wide)
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 1, .. })));
+        assert_eq!(app.focus, Some(Control::LanguageRow(1)));
+        let wide = layout(&mut app, WIDE);
+        let rows = screen(&app, &wide);
+        let current = format!("{} (current)", themes[1]);
+        assert!(rows.iter().any(|row| row.contains(&current)), "{rows:#?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains(&format!("{} (current)", themes[0]))),
+            "only the active theme is current"
+        );
+
+        app.input(Input::Command(Command::Move(Movement::Up, false)), &wide);
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 0, .. })));
+        let intent = app.input(Input::Command(Command::Newline), &wide);
+        match intent {
+            Some(Intent::Editor(Action::SyntaxTheme(name))) => {
+                assert_eq!(name.as_ref(), themes[0]);
+            }
+            other => panic!("expected a theme change: {other:?}"),
+        }
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::Content));
     }
 }
