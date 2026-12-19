@@ -2310,3 +2310,300 @@ fn save_preserves_a_foreign_owner_as_root() {
     assert_eq!(metadata.mode() & 0o7777, 0o640);
     assert_eq!(fs::read(&path).unwrap(), b"saved");
 }
+
+/// Holds every I/O check at its point while armed, and reports when one is
+/// waiting.
+#[derive(Debug)]
+struct PointGate {
+    point: IoPoint,
+    state: Mutex<(bool, usize)>,
+    changed: std::sync::Condvar,
+}
+impl PointGate {
+    fn new(point: IoPoint) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            state: Mutex::default(),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+    fn arm(&self) {
+        self.state.lock().unwrap().0 = true;
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.changed.notify_all();
+    }
+    /// Wait until `count` checks have reached the gate in all.
+    fn wait_for(&self, count: usize) {
+        let deadline = support::deadline();
+        let mut state = self.state.lock().unwrap();
+        while state.1 < count {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            assert!(!timeout.is_zero(), "no check reached the gate");
+            state = self.changed.wait_timeout(state, timeout).unwrap().0;
+        }
+    }
+}
+impl FaultInjector for PointGate {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point == self.point {
+            let mut state = self.state.lock().unwrap();
+            state.1 += 1;
+            self.changed.notify_all();
+            while state.0 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Open `path` through `service` and return its document.
+fn open_in(service: &mut StorageService, path: &Path) -> DocumentId {
+    service.submit(1, Request::Open(path.to_owned())).unwrap();
+    match receive(service).result {
+        Ok(Response::Ready { document, .. }) => document,
+        other => panic!("open failed: {:?}", other.err()),
+    }
+}
+
+/// Prepare an unverified refresh of `document` from its file on disk.
+fn prepare_in(service: &mut StorageService, document: DocumentId) -> Box<PreparedRefresh> {
+    service
+        .submit(2, Request::PrepareRefresh(document))
+        .unwrap();
+    let task = match receive(service).result {
+        Ok(Response::RefreshTask(task)) => task,
+        other => panic!("prepare failed: {:?}", other.err()),
+    };
+    Box::new(task.run(&Cancellation::default()).unwrap())
+}
+
+/// A refresh prepared outside the editor is validated off the owner thread:
+/// a second one while the first validates is Busy; the first then
+/// publishes; a file changed after preparation is SourceChanged; a refresh
+/// whose document closes or whose job is cancelled while validating
+/// publishes nothing.
+#[test]
+fn service_validates_an_unverified_refresh_off_thread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"one").unwrap();
+    let gate = PointGate::new(IoPoint::Verify);
+    let mut configuration = options(directory.path());
+    configuration.faults = Some(gate.clone());
+    let mut service = StorageService::new(configuration).unwrap();
+    let document = open_in(&mut service, &path);
+    let text_of = |service: &mut StorageService| {
+        service.submit(9, Request::Snapshot(document)).unwrap();
+        match receive(service).result {
+            Ok(Response::Snapshot(snapshot)) => text(&snapshot),
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+
+    // Busy while another validation is running; the first then publishes.
+    fs::write(&path, b"two").unwrap();
+    let first = prepare_in(&mut service, document);
+    let second = prepare_in(&mut service, document);
+    gate.arm();
+    service
+        .submit(
+            3,
+            Request::Refresh {
+                document,
+                prepared: first,
+            },
+        )
+        .unwrap();
+    gate.wait_for(1);
+    service
+        .submit(
+            4,
+            Request::Refresh {
+                document,
+                prepared: second,
+            },
+        )
+        .unwrap();
+    let busy = receive(&mut service);
+    assert_eq!(busy.request, 4);
+    assert!(
+        matches!(busy.result, Err(Error::Busy)),
+        "{:?}",
+        busy.result.as_ref().err()
+    );
+    gate.release();
+    let done = receive(&mut service);
+    assert_eq!(done.request, 3);
+    match done.result {
+        Ok(Response::Refreshed(report)) => assert!(report.changed),
+        other => panic!("refresh failed: {:?}", other.err()),
+    }
+    assert_eq!(text_of(&mut service), "two");
+
+    // The file changed again after preparation.
+    fs::write(&path, b"three").unwrap();
+    let stale = prepare_in(&mut service, document);
+    fs::write(&path, b"four!").unwrap();
+    service
+        .submit(
+            5,
+            Request::Refresh {
+                document,
+                prepared: stale,
+            },
+        )
+        .unwrap();
+    let changed = receive(&mut service);
+    assert!(
+        matches!(changed.result, Err(Error::SourceChanged)),
+        "{:?}",
+        changed.result.as_ref().err()
+    );
+    assert_eq!(text_of(&mut service), "two");
+
+    // The job is cancelled while its source is checked.
+    let prepared = prepare_in(&mut service, document);
+    gate.arm();
+    let job = service
+        .submit(6, Request::Refresh { document, prepared })
+        .unwrap();
+    gate.wait_for(3);
+    job.cancel();
+    gate.release();
+    let cancelled = receive(&mut service);
+    assert!(
+        cancelled.result.is_err(),
+        "{:?}",
+        cancelled.result.as_ref().err()
+    );
+    assert_eq!(text_of(&mut service), "two");
+
+    // The document closes while its source is checked.
+    let prepared = prepare_in(&mut service, document);
+    gate.arm();
+    service
+        .submit(7, Request::Refresh { document, prepared })
+        .unwrap();
+    gate.wait_for(4);
+    service.close(document);
+    gate.release();
+    let closed = receive(&mut service);
+    assert!(
+        matches!(closed.result, Err(Error::Closed)),
+        "{:?}",
+        closed.result.as_ref().err()
+    );
+    service.shutdown().wait().unwrap();
+}
+
+/// Only one save runs at a time: a second Save while one is in flight is
+/// Busy and leaves the first to finish. Shutting the service down while a
+/// save waits before publishing cancels it and leaves the file untouched.
+#[test]
+fn service_runs_one_save_at_a_time_and_shutdown_cancels_a_pending_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"original").unwrap();
+    let gate = PointGate::new(IoPoint::Publish);
+    let mut configuration = options(directory.path());
+    configuration.faults = Some(gate.clone());
+    let mut service = StorageService::new(configuration).unwrap();
+    let document = open_in(&mut service, &path);
+    let mut edit = |service: &mut StorageService, revision: u64, text: &str| {
+        service
+            .submit(
+                10,
+                Request::Replace {
+                    document,
+                    expected: Revision(revision),
+                    range: TextRange::new(0, 8).unwrap(),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
+        assert!(receive(service).result.is_ok());
+        service.submit(11, Request::Snapshot(document)).unwrap();
+        match receive(service).result {
+            Ok(Response::Snapshot(snapshot)) => snapshot,
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+    let snapshot = edit(&mut service, 0, "replaced");
+    let second = {
+        service.submit(15, Request::Snapshot(document)).unwrap();
+        match receive(&mut service).result {
+            Ok(Response::Snapshot(snapshot)) => snapshot,
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+    gate.arm();
+    service
+        .submit(
+            12,
+            Request::Save {
+                snapshot,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    gate.wait_for(1);
+    service
+        .submit(
+            13,
+            Request::Save {
+                snapshot: second,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    let busy = receive(&mut service);
+    assert_eq!(busy.request, 13);
+    assert!(
+        matches!(busy.result, Err(Error::Busy)),
+        "{:?}",
+        busy.result.as_ref().err()
+    );
+    gate.release();
+    let saved = receive(&mut service);
+    assert_eq!(saved.request, 12);
+    match saved.result {
+        Ok(Response::Saved(report)) => {
+            assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error)
+        }
+        other => panic!("save failed: {:?}", other.err()),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"replaced");
+
+    let snapshot = edit(&mut service, 1, "shutdown");
+    gate.arm();
+    service
+        .submit(
+            14,
+            Request::Save {
+                snapshot,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    gate.wait_for(2);
+    let shutdown = service.shutdown();
+    gate.release();
+    shutdown.wait().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replaced");
+    assert_eq!(
+        fs::read_dir(directory.path())
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ede-save"))
+            .count(),
+        0,
+        "no staged save is left behind"
+    );
+}
