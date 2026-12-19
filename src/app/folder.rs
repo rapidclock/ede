@@ -1679,6 +1679,19 @@ impl AppState {
         if edit.request.is_some() {
             return None;
         }
+        // The shown name left exactly as it was renames nothing. This is
+        // checked on the text before trimming and validation: an entry named
+        // with surrounding spaces or with characters a typed name may not
+        // use keeps its name, as does a name shown lossily because it is
+        // not UTF-8.
+        if let Draft::Rename(path) = &edit.draft
+            && path
+                .file_name()
+                .is_some_and(|old| old.to_string_lossy() == edit.field.text.as_str())
+        {
+            self.folder_cancel_edit();
+            return None;
+        }
         let name = match name::validate(&edit.field.text) {
             Ok(name) => name,
             Err(error) => {
@@ -1747,13 +1760,8 @@ impl AppState {
                 },
             ),
             Draft::Rename(path) => {
-                // An unchanged name, including a name shown lossily because
-                // it is not UTF-8, renames nothing.
-                if path.file_name() == Some(name.as_os_str())
-                    || path.file_name().map(|old| old.to_string_lossy())
-                        == Some(edit.field.text.trim().into())
-                        && path.file_name().and_then(|old| old.to_str()).is_none()
-                {
+                // An edit that trims back to the same name renames nothing.
+                if path.file_name() == Some(name.as_os_str()) {
                     self.folder_cancel_edit();
                     return None;
                 }
@@ -3490,6 +3498,59 @@ mod tests {
             panic!("no field paste: {intent:?}");
         };
         generation
+    }
+
+    /// Rename with the shown name left exactly as it was renames nothing,
+    /// by Enter or by a click elsewhere, even when the name has leading or
+    /// trailing spaces that an edited name would lose to trimming.
+    #[test]
+    fn unchanged_name_with_surrounding_spaces_renames_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["notes ", " lead.txt", "other.txt"] {
+            fs::write(root.path().join(name), "x").unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        for name in ["notes ", " lead.txt"] {
+            for click in [false, true] {
+                select_entry(&mut app, name);
+                let (layout, _) = frame(&mut app, 80, 24);
+                app.input(Input::Command(Command::RenameFolderEntry), &layout);
+                let (_, text, _) = draft(&app).expect("the name field is open");
+                assert_eq!(text, name);
+                let (layout, _) = frame(&mut app, 80, 24);
+                let intent = if click {
+                    let other = app
+                        .folder
+                        .as_ref()
+                        .unwrap()
+                        .tree
+                        .index_of(Path::new("other.txt"))
+                        .unwrap();
+                    press(&mut app, &layout, 4, row_y(&layout, other))
+                } else {
+                    key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE)
+                };
+                assert!(
+                    !matches!(intent, Some(Intent::Editor(Action::FolderEntry(_)))),
+                    "{name:?} (click {click}) sent {intent:?}"
+                );
+                assert!(draft(&app).is_none(), "the field closes");
+                assert!(root.path().join(name).exists(), "{name:?} kept its name");
+            }
+        }
+        // An edit is still trimmed.
+        select_entry(&mut app, "notes ");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::End, KeyModifiers::NONE);
+        type_text(&mut app, &layout, "x ");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&intent, Some(Intent::Editor(Action::FolderEntry(request)))
+                if matches!(&request.kind, EntryKind::Rename { name, .. } if name == "notes x")),
+            "{intent:?}"
+        );
     }
 
     /// A name that is not UTF-8 shows each invalid sequence as U+FFFD,
@@ -5439,6 +5500,70 @@ mod tests {
         assert!(!outside.join("extra.txt").exists() && !inside.join("extra.txt").exists());
     }
 
+    /// F9: while a delete runs, New File, New Folder and another Delete are
+    /// refused with the reason and open nothing; while a rename waits for
+    /// its answer, they do nothing at all, so no second request races it.
+    #[test]
+    fn new_and_delete_wait_for_a_running_delete_or_an_unanswered_request() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "src");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Started,
+        ));
+        select_entry(&mut app, "docs");
+        for (label, begin) in [
+            (
+                "New File",
+                (|app: &mut AppState| app.folder_begin_new(None, false)) as fn(&mut AppState),
+            ),
+            ("New Folder", |app| app.folder_begin_new(None, true)),
+            ("Delete", |app| app.folder_begin_delete(None)),
+        ] {
+            app.message("cleared");
+            begin(&mut app);
+            assert_eq!(app.status.text(), WAIT_FOR_DELETE, "{label}");
+            assert!(draft(&app).is_none(), "{label} opened a name field");
+            assert!(app.modal.is_none(), "{label} opened a dialog");
+        }
+        fs::remove_dir_all(root.path().join("src")).unwrap();
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Done(Ok(5)),
+        ));
+        assert!(app.folder.as_ref().unwrap().deleting.is_none());
+        settle(&mut app);
+
+        // A rename sent and not yet answered.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "x");
+        let sent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(sent, Some(Intent::Editor(Action::FolderEntry(_)))));
+        app.message("cleared");
+        app.folder_begin_new(None, false);
+        app.folder_begin_new(None, true);
+        app.folder_begin_delete(None);
+        assert_eq!(app.status.text(), "cleared");
+        assert!(app.modal.is_none(), "no delete confirmation opened");
+        let edit = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .edit
+            .as_ref()
+            .expect("the rename");
+        assert!(edit.request.is_some() && matches!(edit.draft, Draft::Rename(_)));
+    }
+
     /// After a delete the rows go and the next sibling, else the previous
     /// one, else the parent is selected. Panel changes wait while a delete
     /// runs.
@@ -5907,6 +6032,106 @@ mod tests {
         });
         fs::rename(&moved, &root).unwrap();
         poll_until(&mut app, &mut clock, |app| labels(app) == tree);
+    }
+
+    /// Enter on each of the panel's own controls does what a click does:
+    /// Folder Options opens its window, Retry lists the folder again without
+    /// waiting for a poll, the orange tab collapses the panel and returns
+    /// focus to the document, and the action buttons start New File, New
+    /// Folder, Rename and Delete for the selection.
+    #[test]
+    fn enter_on_the_panel_controls_acts_like_a_click() {
+        fn enter(app: &mut AppState, control: Control) -> Option<Intent> {
+            app.focus = Some(control);
+            let (layout, _) = frame(app, 120, 24);
+            key(app, &layout, KeyCode::Enter, KeyModifiers::NONE)
+        }
+        fn escape(app: &mut AppState) {
+            let (layout, _) = frame(app, 120, 24);
+            key(app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        let root = fixture();
+        // At 120 columns the panel is wide enough for all four buttons.
+        let mut app = folder_app(root.path(), None);
+
+        assert!(enter(&mut app, Control::FolderOptions).is_none());
+        assert!(matches!(app.modal, Some(Modal::FolderOptions)));
+        assert_eq!(app.focus, Some(Control::FolderOptionHidden));
+        escape(&mut app);
+        assert!(app.modal.is_none());
+
+        // Retry shows while the root is missing. Once it is back the clock
+        // stops, so only Retry can list it again.
+        let moved = root.path().with_extension("moved");
+        fs::rename(root.path(), &moved).unwrap();
+        let mut clock = Duration::ZERO;
+        poll_until(&mut app, &mut clock, |app| {
+            app.folder.as_ref().unwrap().root_message().is_some()
+        });
+        // Every listing asked for has been answered and applied: the root
+        // is still reported missing, and nothing else will list it.
+        loop {
+            answered(&app);
+            app.folder_tick(clock);
+            if !app.folder.as_ref().unwrap().root_listing {
+                break;
+            }
+        }
+        assert!(app.folder.as_ref().unwrap().root_message().is_some());
+        fs::rename(&moved, root.path()).unwrap();
+        fs::write(root.path().join("added.txt"), "").unwrap();
+        assert!(frame(&mut app, 120, 24).0.contains(Control::FolderRetry));
+        assert!(enter(&mut app, Control::FolderRetry).is_none());
+        let deadline = crate::test_support::deadline();
+        while !labels(&app).contains(&"added.txt".to_owned()) {
+            assert!(Instant::now() < deadline, "{:?}", labels(&app));
+            app.folder_tick(clock);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(enter(&mut app, Control::FolderCollapse).is_none());
+        assert!(app.folder.as_ref().unwrap().collapsed);
+        assert_eq!(app.focus, Some(Control::Content));
+        app.folder.as_mut().unwrap().set_collapsed(false);
+
+        select_entry(&mut app, "README.md");
+        assert!(enter(&mut app, Control::FolderAction(0)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, ..)| draft),
+            Some(Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::File
+            })
+        );
+        escape(&mut app);
+        assert!(draft(&app).is_none());
+        select_entry(&mut app, "README.md");
+        assert!(enter(&mut app, Control::FolderAction(1)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, ..)| draft),
+            Some(Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::Folder
+            })
+        );
+        escape(&mut app);
+        select_entry(&mut app, "b.txt");
+        assert!(enter(&mut app, Control::FolderAction(2)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, field, _)| (draft, field)),
+            Some((Draft::Rename("b.txt".into()), "b.txt".to_owned()))
+        );
+        escape(&mut app);
+        select_entry(&mut app, "b.txt");
+        assert!(enter(&mut app, Control::FolderAction(3)).is_none());
+        wait_ready(&mut app);
+        assert!(matches!(
+            delete_dialog(&app).survey.identity,
+            Some(Ok(ref identity)) if !identity.folder
+        ));
+        escape(&mut app);
+        assert!(app.modal.is_none());
+        assert!(root.path().join("b.txt").exists());
     }
 
     /// Block until the lister has answered everything asked so far. The

@@ -1039,4 +1039,100 @@ mod tests {
             "the measurement ignored cancellation"
         );
     }
+
+    /// A NUL past the first 8 KiB, in a file within the size limit, makes
+    /// it binary: it is skipped like a file a tab could not open, not listed
+    /// or counted for Replace All.
+    #[test]
+    fn a_late_nul_under_the_size_limit_is_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = [b"needle".repeat(2000), vec![0]].concat();
+        assert!(late.len() > SNIFF);
+        fs::write(dir.path().join("late"), late).unwrap();
+        let progress = scan(dir.path(), false, Vec::new(), Limits::default());
+        assert_eq!(labels(&progress), []);
+        assert_eq!(
+            progress.skipped,
+            Skipped {
+                binary: 1,
+                ..Skipped::default()
+            }
+        );
+    }
+
+    /// Previews of matches longer than the preview window end in `…` while
+    /// the exact text is kept whole. Columns count cells as the document
+    /// shows them: a control character as `<U+0007>` (eight cells), and a
+    /// zero-width character as six.
+    #[test]
+    fn previews_cut_long_matches_and_measure_hidden_characters() {
+        let text = format!("pre {} post", "m".repeat(200));
+        let long = hit(
+            &text,
+            4..204,
+            &mut Lines::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert!(long.after.ends_with('…'), "{long:?}");
+        assert!(long.matched.len() < 200, "{long:?}");
+        assert_eq!(long.exact.len(), 200);
+        assert_eq!((long.line, long.column), (1, 5));
+        // A match past the end of its line, longer than the window.
+        let text = format!("{}\n{}", "a".repeat(10), "b".repeat(200));
+        let across = hit(
+            &text,
+            0..211,
+            &mut Lines::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert!(across.after.ends_with('…'), "{across:?}");
+        assert_eq!(across.exact.len(), 211);
+
+        let text = "\u{7}needle";
+        let bell = hit(text, 1..7, &mut Lines::default(), &Cancellation::default()).unwrap();
+        assert_eq!((bell.line, bell.column), (1, 9), "{bell:?}");
+        let text = "a\u{200b}needle";
+        let zero = hit(text, 4..10, &mut Lines::default(), &Cancellation::default()).unwrap();
+        assert_eq!(zero.column, 8, "{zero:?}");
+    }
+
+    /// Without permission, a folder that cannot be listed and a file that
+    /// cannot be opened are counted as unreadable, the rest is still
+    /// searched and the scan completes. (A privileged user can read them,
+    /// so this runs only without privileges, as in CI.)
+    #[test]
+    fn unreadable_entries_are_skipped_and_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        struct Restore(Vec<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("locked")).unwrap();
+        fs::write(root.join("locked/inside.txt"), "needle").unwrap();
+        fs::write(root.join("secret.txt"), "needle").unwrap();
+        fs::write(root.join("open.txt"), "needle").unwrap();
+        let _restore = Restore(vec![root.join("locked"), root.join("secret.txt")]);
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(root.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        let progress = scan(root, false, Vec::new(), Limits::default());
+        assert_eq!(labels(&progress), [("open.txt", 1)]);
+        assert_eq!(progress.skipped.unreadable, 2, "{:?}", progress.skipped);
+        assert!(progress.complete && progress.error.is_none());
+        let lines = progress.skipped.lines();
+        assert!(
+            lines.contains(&"Skipped 2 files: unreadable".to_owned()),
+            "{lines:?}"
+        );
+    }
 }

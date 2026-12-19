@@ -2809,6 +2809,59 @@ mod tests {
         }
     }
 
+    /// Search Details for a folder search lists each unopened file with its
+    /// count, then every folder notice in order: the scan error, a
+    /// cancellation, the file limit, the truncated list, and one line per
+    /// skip reason.
+    #[test]
+    fn summary_lists_unopened_files_and_every_folder_notice() {
+        let status = Status {
+            folder: Some(FolderStatus {
+                examined: 1234,
+                files: vec![("a.txt".into(), 1), ("sub/b.txt".into(), 2)],
+                matches: 3,
+                cancelled: true,
+                limited: true,
+                truncated: true,
+                error: Some("Folder unreadable".into()),
+                skipped: folder::Skipped {
+                    binary: 1,
+                    large: 2,
+                    encoding: 3,
+                    special: 4,
+                    unreadable: 5,
+                },
+                ..FolderStatus::default()
+            }),
+            ..Status::default()
+        };
+        let summary = status.summary(&[]);
+        assert_eq!(summary.files, ["a.txt · 1 match", "sub/b.txt · 2 matches"]);
+        assert_eq!(
+            summary.notices,
+            [
+                "Folder unreadable".to_owned(),
+                "Folder search cancelled after 1,234 files".into(),
+                limit_notice(),
+                format!(
+                    "The list shows the first {} matches in unopened files",
+                    folder::grouped(folder::Limits::default().rows as u64)
+                ),
+                "Skipped 1 file: binary".into(),
+                "Skipped 2 files: larger than 16 MiB".into(),
+                "Skipped 3 files: not UTF-8 text".into(),
+                "Skipped 4 files: not regular files".into(),
+                "Skipped 5 files: unreadable".into(),
+            ]
+        );
+        // Nothing to report: no notices.
+        let quiet = Status {
+            folder: Some(FolderStatus::default()),
+            ..Status::default()
+        };
+        assert!(quiet.summary(&[]).notices.is_empty());
+    }
+
     /// Poll until the tab search, the folder scan, any Replace All opening
     /// and any result being revealed have all finished.
     fn settle(worker: &mut Coordinator) {
@@ -3228,6 +3281,266 @@ mod tests {
         worker.switch_tab(first).unwrap();
         assert_eq!(contents(&mut worker), "one", "open tabs are unchanged too");
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+    }
+
+    /// F5: Replace All that needs exactly the free tabs opens both files
+    /// and replaces in them, writing nothing.
+    #[test]
+    fn replace_all_fits_exactly_the_free_tabs() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        while worker.tab_slots_used() < crate::TAB_LIMIT - 2 {
+            worker.add_new().unwrap();
+        }
+        let mut count = find(root, Operation::List);
+        count.count = Some(1);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let tabs = worker.tabs.len();
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.search.status.rows.error, None);
+        assert_eq!(worker.tabs.len(), tabs + 2, "both files opened");
+        assert_eq!(worker.tab_slots_used(), crate::TAB_LIMIT);
+        for (name, after) in [("sub/b.txt", "x 1 1\n"), ("a.txt", "1\n")] {
+            let path = root.join(name);
+            worker.open_and_switch(&path).unwrap();
+            assert_eq!(contents(&mut worker), after);
+        }
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+    }
+
+    /// F11: a confirmed count applies only to the search it counted: a
+    /// Replace All with another query or folder is refused, and one sent
+    /// while the counted scan is still walking waits for it.
+    #[test]
+    fn replace_all_refuses_another_query_or_an_unfinished_scan() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(1);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let tabs = worker.tabs.len();
+        let mut other = find(root, Operation::ReplaceAll);
+        other.query.literal = "zzz".into();
+        worker.action(Action::Search(other)).unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.rows.error.as_deref(),
+            Some("Results changed; press Replace All again")
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut moved = find(root, Operation::ReplaceAll);
+        moved.folder = Some(Scope {
+            root: elsewhere.path().to_path_buf(),
+            show_hidden: false,
+        });
+        worker.action(Action::Search(moved)).unwrap();
+        settle(&mut worker);
+        assert_eq!(
+            worker.search.status.rows.error.as_deref(),
+            Some("Results changed; press Replace All again")
+        );
+        assert_eq!(worker.tabs.len(), tabs, "no file was opened");
+
+        // A count whose walk is held: Replace All waits for it.
+        let (step, steps) = std::sync::mpsc::channel();
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        let mut count = find(root, Operation::List);
+        count.count = Some(2);
+        worker.action(Action::Search(count)).unwrap();
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        let deadline = crate::test_support::deadline();
+        while worker.search.status.rows.error.as_deref() != Some("Wait for the search to finish") {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                worker.search.status.rows.error
+            );
+            worker.poll_background();
+            thread::yield_now();
+        }
+        drop(step);
+        settle(&mut worker);
+        assert_eq!(worker.tabs.len(), tabs, "no file was opened");
+        for (name, before) in [("sub/b.txt", "x one one\n"), ("a.txt", "one\n")] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), before);
+        }
+    }
+
+    /// F12: choosing an unopened file's result with no tab free reports why
+    /// under the list and leaves the active tab; a result whose tab is
+    /// closed before it loads is dropped quietly.
+    #[test]
+    fn opening_a_result_without_a_free_tab_or_after_its_tab_closed() {
+        let dir = sample();
+        let root = dir.path();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        while worker.tab_slots_used() < crate::TAB_LIMIT {
+            worker.add_new().unwrap();
+        }
+        let active = worker.tab.screen.tab;
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        settle(&mut worker);
+        select(&mut worker, 0);
+        let error = worker.search.status.rows.error.clone().unwrap_or_default();
+        assert!(error.starts_with("Cannot open sub/b.txt: "), "{error:?}");
+        assert_eq!(worker.tab.screen.tab, active, "the active tab stays");
+        assert_eq!(worker.search.status.rows.current, None);
+
+        // With a tab free, close the result's tab before it is revealed.
+        let last = worker.tabs.last().unwrap().id;
+        worker.action(Action::RemoveTab(last)).unwrap();
+        worker
+            .action(Action::Search(find(root, Operation::First)))
+            .unwrap();
+        settle(&mut worker);
+        let generation = worker.search.status.rows.generation;
+        let navigation = worker
+            .view_cancel
+            .search_navigation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        worker
+            .action(Action::SearchPage(PageRequest {
+                generation,
+                start: 0,
+                jump: Some(0),
+                navigation: Some(navigation),
+            }))
+            .unwrap();
+        let deadline = crate::test_support::deadline();
+        let opened = loop {
+            if let Some(tab) = worker.session_tab_at(&root.join("sub/b.txt")) {
+                break tab;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the result's file was not opened"
+            );
+            worker.poll_background();
+            thread::yield_now();
+        };
+        assert!(
+            worker.search.reveal.is_some(),
+            "the reveal waits for the load"
+        );
+        worker.action(Action::RemoveTab(opened)).unwrap();
+        settle(&mut worker);
+        assert!(worker.search.reveal.is_none());
+        assert_eq!(worker.search.status.rows.error, None);
+        assert_eq!(worker.search.status.rows.current, None);
+    }
+
+    /// F7: shutting down (Quit) while the folder scan walks stops the walk
+    /// and waits for its thread, rather than for the rest of the folder.
+    /// The walk takes one file per step from a rendezvous channel, so the
+    /// steps taken count the files it examined.
+    #[test]
+    fn shutdown_during_a_folder_scan_stops_the_walk() {
+        use std::sync::atomic::AtomicU64;
+        let dir = tempfile::tempdir().unwrap();
+        let total = 3000;
+        for index in 0..total {
+            fs::write(dir.path().join(format!("f{index:04}.txt")), "one\n").unwrap();
+        }
+        let (step, steps) = std::sync::mpsc::sync_channel(0);
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        worker.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        let taken = Arc::new(AtomicU64::new(0));
+        let pacer = {
+            let taken = taken.clone();
+            thread::spawn(move || {
+                while step.send(()).is_ok() {
+                    taken.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+        };
+        worker
+            .action(Action::Search(find(dir.path(), Operation::First)))
+            .unwrap();
+        let deadline = crate::test_support::deadline();
+        while taken.load(Ordering::Acquire) < 3 {
+            assert!(Instant::now() < deadline, "the walk did not start");
+            thread::yield_now();
+        }
+        worker.search.shutdown();
+        let at_shutdown = taken.load(Ordering::Acquire);
+        assert!(
+            at_shutdown < total,
+            "shutdown waited for the whole walk: {at_shutdown} files"
+        );
+        assert!(worker.search.folder.is_none());
+        // The receiver goes with the coordinator; the pacer then stops.
+        drop(worker);
+        pacer.join().unwrap();
+    }
+
+    /// F13: unopened files whose names are not UTF-8, or hold a control
+    /// character, are listed by a safe label and replaced in a tab opened at
+    /// their exact path. (macOS does not allow such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_and_control_names_are_listed_safely_and_replaced_at_their_path() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let latin = root.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        let tab = root.join("a\tb.txt");
+        fs::write(&latin, "one\n").unwrap();
+        fs::write(&tab, "one one\n").unwrap();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(3);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let mut files = folder_files(&worker);
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("a\u{fffd}b.txt".to_owned(), 2),
+                ("caf\u{fffd}.txt".to_owned(), 1)
+            ]
+        );
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.search.status.rows.error, None);
+        for (path, before, after) in [(&latin, "one\n", "1\n"), (&tab, "one one\n", "1 1\n")] {
+            let opened = worker
+                .session_tab_at(path)
+                .expect("opened at its exact path");
+            worker.switch_tab(opened).unwrap();
+            assert_eq!(active_path(&worker).as_deref(), Some(path.as_path()));
+            assert_eq!(contents(&mut worker), after);
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                before,
+                "nothing is saved"
+            );
+        }
     }
 
     /// S6: the scan runs beside the editor, shows progress, and Cancel stops
