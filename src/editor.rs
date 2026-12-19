@@ -2424,6 +2424,50 @@ mod tests {
         result
     }
 
+    /// F14: a paste into a path field is read whole up to 4096 bytes; a
+    /// longer one, one with a NUL, invalid UTF-8, or a cancelled one is
+    /// refused with its reason, each answered under its own generation.
+    #[test]
+    fn field_paste_limits_length_nul_and_cancellation() {
+        let mut worker = coordinator(OpenOptions::default());
+        let (events, inbox) = mpsc::sync_channel(16);
+        worker.events = events;
+        let paste = |worker: &mut Coordinator, bytes: &[u8], generation| {
+            let mut spool = crate::spool::Spool::new().unwrap();
+            spool.append(bytes).unwrap();
+            worker
+                .action(Action::FieldPaste(Arc::new(spool), generation))
+                .unwrap();
+            match inbox.try_recv().unwrap() {
+                Event::FieldPaste(answered, result) => {
+                    assert_eq!(answered, generation);
+                    result
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let longest = "界".repeat(1365) + "a";
+        assert_eq!(longest.len(), 4096);
+        assert_eq!(
+            paste(&mut worker, longest.as_bytes(), 1),
+            Ok(longest.clone())
+        );
+        assert_eq!(
+            paste(&mut worker, (longest + "b").as_bytes(), 2),
+            Err(Error::ResourceLimit("path field length (4096 bytes)").to_string())
+        );
+        assert_eq!(
+            paste(&mut worker, b"/tmp/a\0b", 3),
+            Err(Error::InvalidRange.to_string())
+        );
+        assert!(paste(&mut worker, b"/tmp/\xff", 4).is_err(), "not UTF-8");
+        worker.cancel.cancel();
+        assert_eq!(
+            paste(&mut worker, b"/tmp/a", 5),
+            Err(Error::Cancelled.to_string())
+        );
+    }
+
     /// F11: only adjacent disposable view requests merge. A drag update
     /// merges only within one gesture over the same view of the same
     /// revision; scrolls merge only in one direction, and a vertical scroll

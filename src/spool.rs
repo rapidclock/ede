@@ -6,6 +6,26 @@ use std::{
     os::unix::fs::FileExt,
 };
 
+/// Free space a spool leaves for the rest of the system: an append that
+/// would leave less fails.
+const RESERVE: u128 = 512 << 20;
+
+/// The error an append reports when it would cut into [`RESERVE`].
+pub(crate) const INSUFFICIENT_SPACE: &str = "Insufficient temporary disk space";
+
+/// Bytes available to unprivileged writers on `file`'s file system.
+///
+/// Tests on this thread can replace the answer with
+/// [`tests::with_available`].
+fn available(file: &File) -> io::Result<u128> {
+    #[cfg(test)]
+    if let Some(bytes) = tests::AVAILABLE.with(std::cell::Cell::get) {
+        return Ok(bytes);
+    }
+    let space = nix::sys::statvfs::fstatvfs(file)?;
+    Ok((space.blocks_available() as u128) * (space.fragment_size() as u128))
+}
+
 /// Immutable paste/clipboard after staging; dropping the last owner removes its file.
 #[derive(Debug)]
 pub(crate) struct Spool {
@@ -21,12 +41,12 @@ impl Spool {
         })
     }
     /// Append a bounded chunk after checking available disk space and the reserve.
+    ///
+    /// The chunk is refused, and nothing is written, when it would leave
+    /// less than [`RESERVE`] bytes free on the spool's file system.
     pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let space = nix::sys::statvfs::fstatvfs(&self.file)?;
-        if (space.blocks_available() as u128) * (space.fragment_size() as u128)
-            < (512 << 20) + bytes.len() as u128
-        {
-            return Err(io::Error::other("Insufficient temporary disk space"));
+        if available(&self.file)? < RESERVE + bytes.len() as u128 {
+            return Err(io::Error::other(INSUFFICIENT_SPACE));
         }
         self.file.write_all(bytes)?;
         self.len = self
@@ -112,8 +132,50 @@ impl<R: BufRead> Read for PasteReader<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Free space reported to spools appended on this thread, if set.
+        pub(super) static AVAILABLE: Cell<Option<u128>> = const { Cell::new(None) };
+    }
+
+    /// Run `f` with spools on this thread seeing `bytes` of free space.
+    pub(crate) fn with_available<T>(bytes: u128, f: impl FnOnce() -> T) -> T {
+        /// Clears the override even if `f` panics.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AVAILABLE.with(|available| available.set(None));
+            }
+        }
+        AVAILABLE.with(|available| available.set(Some(bytes)));
+        let _reset = Reset;
+        f()
+    }
+
+    /// F14: an append succeeds while it leaves the 512 MiB reserve free and
+    /// fails, writing nothing, once it would cut into it. (The override is a
+    /// fixed answer: it does not shrink as the spool grows.)
+    #[test]
+    fn append_keeps_the_disk_reserve() {
+        let mut spool = Spool::new().unwrap();
+        with_available(RESERVE + 4, || {
+            spool.append(b"abcd").unwrap();
+            let error = spool.append(b"abcde").unwrap_err();
+            assert_eq!(error.to_string(), INSUFFICIENT_SPACE);
+        });
+        with_available(RESERVE - 1, || {
+            assert!(spool.append(b"").is_err(), "already inside the reserve");
+        });
+        assert_eq!(spool.len, 4);
+        let mut text = String::new();
+        spool.reader().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "abcd", "a refused chunk writes nothing");
+        // Without the override the real file system answers.
+        assert_eq!(AVAILABLE.with(Cell::get), None);
+    }
 
     /// Both staged input and transaction output can split a line ending.
     #[test]

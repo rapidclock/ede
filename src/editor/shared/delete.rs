@@ -702,6 +702,21 @@ impl Deletion {
 }
 
 #[cfg(test)]
+impl Coordinator {
+    /// Mark `folder` as being deleted, with no thread behind it, until the
+    /// test clears `deletions`. Saves and copies into it then wait.
+    pub(in crate::editor) fn hold_test_deletion(&mut self, folder: &Path) {
+        self.deletions.push(Deletion {
+            id: 9,
+            target: Target::new(folder, identify(folder).unwrap()),
+            name: folder.display().to_string(),
+            running: Arc::new(Running::default()),
+            next: Instant::now() + Duration::from_secs(3600),
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

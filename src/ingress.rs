@@ -771,6 +771,34 @@ mod tests {
             "an unchanged size must not produce a startup resize"
         );
     }
+    /// F14: a paste that would cut into the temporary-disk reserve is
+    /// rejected with the reason, none of it becomes input, and the bytes
+    /// after its terminator are decoded normally.
+    #[test]
+    fn paste_over_the_disk_reserve_is_rejected_whole() {
+        let mut parser = Parser::default();
+        let events = crate::spool::tests::with_available(0, || {
+            feed(&mut parser, b"\x1b[200~kept out\x11\x1b[201~a")
+        });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Input::PasteStarted(_),
+                    Input::PasteRejected(reason),
+                    Input::Key(key),
+                ] if reason == crate::spool::INSUFFICIENT_SPACE && key.code == KeyCode::Char('a')
+            ),
+            "{events:?}"
+        );
+        // The next paste, with room, is staged.
+        let events = feed(&mut parser, b"\x1b[200~fits\x1b[201~");
+        assert!(
+            matches!(events.as_slice(), [Input::PasteStarted(_), Input::Paste(spool)] if spool.len == 4),
+            "{events:?}"
+        );
+    }
+
     /// Completed paste files cannot fill the input queue; rejected payload controls remain data.
     #[test]
     fn one_outstanding_paste_and_reader_owned_cleanup() {
