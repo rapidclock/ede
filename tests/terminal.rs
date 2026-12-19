@@ -8741,7 +8741,9 @@ fn shared_scratch_conflict_discard_keeps_only_the_winner() {
 /// still exits cleanly; nothing is created at the path.
 #[test]
 fn follow_of_a_missing_file_reports_it_and_opens_no_tab() {
-    let directory = tempfile::tempdir().unwrap();
+    // A short parent keeps the whole path on one dialog row (a macOS
+    // temporary directory is long).
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
     let missing = directory.path().join("missing.log");
     let mut process = PtyChild::editor_with_args(
         Some("xterm-256color"),
