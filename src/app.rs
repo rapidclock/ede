@@ -5118,4 +5118,81 @@ mod coverage_tests {
         assert!(!app.settings.starting);
         assert!(app.settings.base.is_none());
     }
+
+    fn wheel(app: &mut AppState, layout: &LayoutSnapshot, up: bool) {
+        let area = layout.overlay.unwrap_or(layout.area);
+        app.input(
+            Input::Pointer(MouseEvent {
+                kind: if up {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                },
+                column: area.x + area.width / 2,
+                row: area.y + area.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            layout,
+        );
+    }
+
+    /// Help scrolls a line per arrow or page key and three per wheel step,
+    /// up to its cap; Details scrolls by the wheel; Replace All's text stops
+    /// at its end.
+    #[test]
+    fn help_and_dialog_text_scroll_with_keys_and_wheel() {
+        let mut app = two_tabs();
+        app.help = true;
+        let wide = layout(&mut app, WIDE);
+        let mut scroll = |app: &mut AppState, movement| {
+            app.input(Input::Command(Command::Move(movement, false)), &wide);
+            app.help_scroll
+        };
+        assert_eq!(scroll(&mut app, Movement::Down), 1);
+        assert_eq!(scroll(&mut app, Movement::PageDown), 2);
+        assert_eq!(scroll(&mut app, Movement::Up), 1);
+        assert_eq!(scroll(&mut app, Movement::Home), 0);
+        assert_eq!(scroll(&mut app, Movement::Up), 0);
+        app.help_scroll = 2048;
+        assert_eq!(scroll(&mut app, Movement::Down), 2048, "capped");
+        app.help_scroll = 0;
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 3);
+        wheel(&mut app, &wide, true);
+        wheel(&mut app, &wide, true);
+        assert_eq!(app.help_scroll, 0);
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("line\n".repeat(200), None));
+        app.focus = Some(Control::DetailsClose);
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 6);
+
+        let mut app = two_tabs();
+        app.search.query.literal = "a".into();
+        let request = app.search_request(crate::editor::search::Operation::ReplaceAll);
+        app.modal = Some(Modal::ReplaceAll(request));
+        let small = layout(&mut app, Rect::new(0, 0, 40, 10));
+        let limit = small.dialog_scroll_limit;
+        assert!(limit > 0, "the Replace All text overflows a 40x10 screen");
+        for _ in 0..(limit / 3 + 4) {
+            wheel(&mut app, &small, false);
+        }
+        assert_eq!(app.help_scroll, limit, "clamped to the text's end");
+
+        // The tab list moves its highlight three rows per wheel step.
+        let mut app = two_tabs();
+        app.screen.tabs = (1..=6)
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("{id}.txt")))
+            .collect::<Vec<_>>()
+            .into();
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(4))))));
+        wheel(&mut app, &wide, true);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+    }
 }
