@@ -4419,16 +4419,29 @@ fn replace_all_confirmation_home_and_end_keep_fitting_text() {
     process.click_label("[Replace All]", 1);
     process.expect("Replace all — confirm scope");
     process.expect("Current tab");
-    for key in [
+    // Left and Right move the focus between the two buttons, a visible change
+    // that does not scroll. Each key is followed by the opposite one, so the
+    // focus marker flips only after the editor has read the key before it.
+    process.send(b"\x1b[C");
+    process.expect(">Cancel<");
+    for (index, key) in [
         &b"\x1b[F"[..],
         b"\x1b[H",
         b"\x1bOF",
         b"\x1bOH",
         b"\x1b[1;5F",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         process.send(key);
-        thread::sleep(Duration::from_millis(150));
-        process.drain();
+        if index % 2 == 0 {
+            process.send(b"\x1b[D");
+            process.expect(">Replace All<");
+        } else {
+            process.send(b"\x1b[C");
+            process.expect(">Cancel<");
+        }
         let screen = process.parser.screen().contents();
         assert!(
             screen.contains("Current tab"),
@@ -5098,19 +5111,30 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.click_label("entry-128", 1);
     process.send(b"\x1b[17~\x01entry-139");
     process.expect("> entry-139");
+    // The hidden picker keeps its highlighted row through a tiny size.
     process.resize(38, 7);
     process.expect_absent("Open file");
-    process.send(b"\r");
-    // An ignored Enter changes nothing on screen, and terminal input and the
-    // resize signal are delivered separately. Give the editor time to read the
-    // Enter at 38×7; read after the resize below, it would open the file.
-    thread::sleep(Duration::from_millis(300));
+    process.expect("Escape Cancel");
     process.resize(40, 8);
     process.expect("> entry-139");
-    process.click_label("[Cancel]", 1);
+    // An ignored Enter changes nothing on screen, and terminal input and the
+    // resize signal are delivered separately. Escape after it is the one key a
+    // hidden picker obeys: once the tiny screen's hint changes from Cancel to
+    // Quit, the editor has read the Enter before it at 38×7.
+    process.resize(38, 7);
+    process.expect("Escape Cancel");
+    process.send(b"\r\x1b");
+    process.expect_absent("Escape Cancel");
+    process.expect("Quit");
+    process.resize(40, 8);
     process.expect_absent("Open file");
-    process.expect_body("original document", support::timeout());
+    // Typing reaches the editor after any open the Enter might have asked
+    // for, so the text lands in original.txt only if Enter opened nothing.
+    process.send(b"X");
+    process.expect_body("Xoriginal document", support::timeout());
     process.send(b"\x11");
+    process.expect_quit_confirmation("original.txt");
+    process.send(b"\t\t\r");
     assert!(process.wait().success());
     process.assert_restored();
 }
