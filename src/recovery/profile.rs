@@ -157,3 +157,53 @@ pub(crate) fn transact_request(
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "Sessions profile worker stopped")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    /// F12: the profile worker queues a bounded number of jobs behind the
+    /// running one; more are refused at once as busy rather than blocking
+    /// the editor, queued work still completes, and a shut-down worker
+    /// reports that it is closed.
+    #[test]
+    fn a_full_worker_queue_is_refused_as_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::new(Options {
+            root: directory.path().join("state"),
+            reserve_bytes: 0,
+            ..Options::default()
+        })
+        .unwrap();
+        let (started, running) = sync_channel(1);
+        let (release, held) = sync_channel::<()>(1);
+        let first = profile
+            .submit(move |_| {
+                started.send(()).unwrap();
+                held.recv().unwrap();
+                Ok(1)
+            })
+            .unwrap();
+        running.recv().unwrap();
+        let queued: Vec<_> = (2..=3)
+            .map(|n| profile.submit(move |_| Ok(n)).unwrap())
+            .collect();
+        let error = profile.submit(|_| Ok(4)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), "Profile worker is busy");
+        release.send(()).unwrap();
+        assert_eq!(first.recv().unwrap().unwrap(), 1);
+        let results: Vec<_> = queued
+            .into_iter()
+            .map(|reply| reply.recv().unwrap().unwrap())
+            .collect();
+        assert_eq!(results, [2, 3]);
+        assert_eq!(profile.call(|_| Ok(5)).unwrap(), 5);
+        let mut profile = profile;
+        profile.inbox.take();
+        let error = profile.submit(|_| Ok(6)).unwrap_err();
+        assert_eq!(error.to_string(), closed().to_string());
+        profile.shutdown();
+    }
+}

@@ -554,3 +554,159 @@ impl Registry {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::{
+        Options,
+        catalog::registry::{NewTab, TabChange},
+        profile::transact_tab,
+    };
+
+    /// A registry on a fresh profile and one named row in its default session.
+    fn fixture(directory: &Path) -> (Registry, TabAuthority) {
+        let mut registry = Registry::open(Options {
+            root: directory.join("state"),
+            reserve_bytes: 0,
+            ..Options::default()
+        })
+        .unwrap();
+        let session = registry.page(None).unwrap()[0].id;
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Named(directory.join("a.txt")),
+            },
+        )
+        .unwrap();
+        (registry, TabAuthority::from(&row))
+    }
+
+    /// The claims this registry has published for its window.
+    fn published(registry: &Registry) -> usize {
+        registry.state.claims.len()
+    }
+
+    /// F12: a Save As reservation needs an absolute destination within the
+    /// path limit, and a refused one records nothing.
+    #[test]
+    fn save_as_reservations_need_a_bounded_absolute_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        let long = directory.path().join("x".repeat(MAX_PATH_BYTES));
+        for destination in [PathBuf::from("relative.txt"), long] {
+            let error = registry
+                .reserve_save_as(at, None, Id::fresh().unwrap(), destination)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Save As path exceeds the profile reservation limit"
+            );
+            assert_eq!(published(&registry), 0);
+        }
+        let mut limit = directory.path().as_os_str().to_owned();
+        limit.push("/");
+        let room = MAX_PATH_BYTES - limit.len();
+        limit.push("y".repeat(room));
+        registry
+            .reserve_save_as(at, None, Id::fresh().unwrap(), PathBuf::from(limit))
+            .unwrap();
+        assert_eq!(published(&registry), 1);
+    }
+
+    /// F12: a window can protect at most `MAX_CLAIMS` tabs; a tab it
+    /// already protects can still take more work at the limit.
+    #[test]
+    fn a_window_protects_a_bounded_number_of_tabs() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        registry.claim(at, None, Work::Dirty).unwrap();
+        // Fill the rest of the table in memory; only the limit is under test.
+        while registry.state.claims.len() < MAX_CLAIMS {
+            let id = Id::fresh().unwrap();
+            registry.state.claims.insert(
+                id,
+                Claim {
+                    at: TabAuthority { id, ..at },
+                    dirty: true,
+                    transition: None,
+                    destination: None,
+                },
+            );
+        }
+        let session = at.session;
+        let other = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Named(directory.path().join("b.txt")),
+            },
+        )
+        .unwrap();
+        let error = registry
+            .claim(TabAuthority::from(&other), None, Work::Dirty)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Too many protected tabs in this window");
+        assert_eq!(published(&registry), MAX_CLAIMS);
+        registry
+            .claim(at, None, Work::Transition(Id::fresh().unwrap()))
+            .unwrap();
+    }
+
+    /// F12 (M18): work held for an earlier membership of a tab is not
+    /// silently carried over to the tab's new membership.
+    #[test]
+    fn work_from_an_earlier_membership_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        registry.claim(at, None, Work::Dirty).unwrap();
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Convert {
+                at,
+                kind: NewTab::Named(directory.path().join("converted.txt")),
+            },
+        )
+        .unwrap();
+        let now = TabAuthority::from(&row);
+        assert_ne!(now.membership, at.membership);
+        let error = registry.claim(now, None, Work::Dirty).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Existing work belongs to an earlier membership revision"
+        );
+        assert_eq!(registry.state.claims[&at.id].at, at);
+    }
+
+    /// F12: one transition at a time per tab; repeating the running one is
+    /// accepted.
+    #[test]
+    fn a_second_transition_waits_for_the_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        let first = Id::fresh().unwrap();
+        let destination = directory.path().join("first.txt");
+        registry
+            .reserve_save_as(at, None, first, destination.clone())
+            .unwrap();
+        let error = registry
+            .reserve_save_as(
+                at,
+                None,
+                Id::fresh().unwrap(),
+                directory.path().join("second.txt"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "A tab transition is already in progress");
+        let claim = &registry.state.claims[&at.id];
+        assert_eq!(claim.transition, Some(first));
+        assert_eq!(claim.destination(), Some(destination.as_path()));
+        registry
+            .reserve_save_as(at, None, first, destination)
+            .unwrap();
+    }
+}
