@@ -1123,8 +1123,8 @@ mod tests {
         fs::write(root.join("secret.txt"), "needle").unwrap();
         fs::write(root.join("open.txt"), "needle").unwrap();
         let _restore = Restore(vec![root.join("locked"), root.join("secret.txt")]);
-        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0)).unwrap();
-        fs::set_permissions(root.join("secret.txt"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(root.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
         let progress = scan(root, false, Vec::new(), Limits::default());
         assert_eq!(labels(&progress), [("open.txt", 1)]);
         assert_eq!(progress.skipped.unreadable, 2, "{:?}", progress.skipped);
