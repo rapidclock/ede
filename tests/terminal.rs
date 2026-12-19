@@ -8686,3 +8686,133 @@ fn close_session_compact_save_individually_moves_peer() {
     peer.send(b"\x11");
     assert!(peer.wait().success());
 }
+
+// ---- Coverage review: platform ----
+
+/// An editor on a large file with system copy on, with an OSC 52 frame for the
+/// whole file started and nothing read since its first bytes. The file starts
+/// with an unsaved `dirty ` edit.
+fn large_copy_stalled_mid_frame(
+    directory: &std::path::Path,
+) -> (PtyChild, std::path::PathBuf, Pid) {
+    let config = directory.join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n",
+    )
+    .unwrap();
+    let file = directory.join("clip.txt");
+    // 2 MiB: far more than a PTY buffers, so the frame blocks.
+    std::fs::write(&file, format!("{}\n", "x".repeat(1023)).repeat(2048)).unwrap();
+    let mut process =
+        PtyChild::editor_with_options(Some("xterm-256color"), [&file], None, Some(directory), None);
+    process.expect_status("Ready");
+    let pid = process.editor_pid();
+    process.send(b"dirty ");
+    process.expect_body("dirty xxx", support::timeout());
+    process.send(b"\x01");
+    process.expect_status("Ln 2049");
+    process.reset_output();
+    process.send(b"\x03");
+    let deadline = support::deadline();
+    let mut prefix = Vec::new();
+    while !prefix.ends_with(b"\x1b]52;") {
+        let mut byte = [0];
+        match process.master.read(&mut byte) {
+            Ok(1) => prefix.push(byte[0]),
+            Ok(_) => thread::sleep(Duration::from_millis(1)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(Instant::now() < deadline, "clipboard frame did not begin");
+    }
+    process.parser.process(&prefix);
+    (process, file, pid)
+}
+
+/// Read and parse terminal output without keeping it, until the status row
+/// shows `text`. Large clipboard frames exceed what `PtyChild::drain` keeps.
+fn parse_until_status(process: &mut PtyChild, text: &str) {
+    let deadline = support::deadline();
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        match process.master.read(&mut bytes) {
+            Ok(count) if count > 0 => process.parser.process(&bytes[..count]),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let row = process.parser.screen().rows(0, 80).last().unwrap();
+                if row.contains(text) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing status {text:?}: {}",
+            process.parser.screen().contents()
+        );
+    }
+}
+
+/// D5: a terminal that stops reading in the middle of a system copy does not
+/// end ede. The copy is cancelled, the screen comes back when the terminal
+/// reads again, the status says why, and unsaved edits are kept and saved.
+#[test]
+fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut process, file, pid) = large_copy_stalled_mid_frame(directory.path());
+    // The terminal reads nothing for longer than ede's stall limit (1 s).
+    thread::sleep(Duration::from_millis(2500));
+    assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+    parse_until_status(
+        &mut process,
+        "Terminal copy failed: terminal stopped reading",
+    );
+    let row = process.parser.screen().rows(0, 80).last().unwrap();
+    assert!(row.contains("Copied internally"), "{row}");
+    process.reset_output();
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"dirty xxx"));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// D5: a termination signal that arrives while the terminal is stalled in the
+/// middle of a system copy still ends ede with the signal's status and
+/// restores the terminal settings, once the terminal reads again. (Whether ede
+/// was still waiting to cancel the frame or already drawing is up to the
+/// kernel's buffering; both must end the same way.)
+#[test]
+fn a_stalled_terminal_copy_still_honours_termination_signals() {
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut process, _, pid) = large_copy_stalled_mid_frame(directory.path());
+        // Past the stall limit, so the frame has been given up.
+        thread::sleep(Duration::from_millis(1500));
+        assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+        kill(pid, signal).unwrap();
+        let deadline = support::deadline();
+        let mut bytes = vec![0; 64 * 1024];
+        while kill(pid, None).is_ok() {
+            assert!(Instant::now() < deadline, "signal did not stop the editor");
+            match process.master.read(&mut bytes) {
+                Ok(count) => process.parser.process(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        assert_eq!(process.wait().code(), Some(128 + signal as i32));
+        assert_eq!(process.restored.as_ref().unwrap(), &process.original);
+    }
+}

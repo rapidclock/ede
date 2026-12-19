@@ -347,11 +347,20 @@ fn event_loop_impl(
         }
         if let Some(bridge) = editor.as_deref()
             && let Some(transfer) = bridge.take_clipboard(app.screen.acknowledged)
-            && deliver_clipboard(host, app, transfer) == ClipboardWrite::Lost
         {
-            return Ok(Exit {
-                code: host.termination().map_or(1, |signal| 128 + signal),
-            });
+            match deliver_clipboard(host, app, transfer) {
+                ClipboardWrite::Lost => {
+                    return Ok(Exit {
+                        code: host.termination().map_or(1, |signal| 128 + signal),
+                    });
+                }
+                // The terminal held part of a cancelled frame: draw everything again.
+                ClipboardWrite::Cancelled => {
+                    host.clear()?;
+                    rendered_generation = None;
+                }
+                _ => {}
+            }
         }
         // Follow the attached session's side panel: listings, and debounced
         // saves of its state.
@@ -496,6 +505,9 @@ fn deliver_clipboard(
                 "{retained} | tmux sent {sent}/{total} | {}",
                 failure.message()
             )
+        }
+        ClipboardWrite::Cancelled => {
+            format!("{retained} | Terminal copy failed: terminal stopped reading")
         }
         ClipboardWrite::Lost => return outcome,
     };
@@ -1254,6 +1266,44 @@ mod tests {
         assert!(host.clipboard_frames.is_empty());
     }
 
+    /// D5: a copy the terminal stopped reading part way is reported as failed,
+    /// with the text kept for Paste in ede.
+    #[test]
+    fn a_cancelled_terminal_copy_is_reported() {
+        for (cut, retained) in [
+            (false, crate::editor::COPIED_INTERNALLY),
+            (true, crate::editor::CUT_INTERNALLY),
+        ] {
+            let mut host = Fake::new(Vec::new());
+            host.clipboard_outcome = Some(ClipboardWrite::Cancelled);
+            let mut app = AppState::new();
+            app.settings.applied.values.clipboard_override =
+                Some(crate::settings::ClipboardMode::Automatic);
+            let mut copied = app.screen.clone();
+            copied.message = retained.into();
+            copied.acknowledged = 12;
+            copied.clipboard_sequence = Some(11);
+            app.update(copied, false);
+            let transfer = ClipboardTransfer {
+                epoch: app.system_clipboard_epoch().unwrap(),
+                cut,
+                sequence: 11,
+                spool: test_spool(b"test frame"),
+                settings: crate::settings::Values::default(),
+                generation: 0,
+                authority: std::sync::Arc::default(),
+            };
+            assert_eq!(
+                deliver_clipboard(&mut host, &mut app, transfer),
+                ClipboardWrite::Cancelled
+            );
+            assert_eq!(
+                app.status.text(),
+                format!("{retained} | Terminal copy failed: terminal stopped reading")
+            );
+        }
+    }
+
     /// A size acknowledgement can coalesce away the older copy acknowledgement.
     #[test]
     fn clipboard_feedback_survives_newer_layout_ack() {
@@ -1656,6 +1706,8 @@ mod tests {
         fail_draw: bool,
         keyboards: usize,
         clipboard_frames: Vec<Vec<u8>>,
+        /// What the fake tty reports for a copy instead of taking it.
+        clipboard_outcome: Option<ClipboardWrite>,
         terminate_at: Duration,
     }
 
@@ -1669,6 +1721,7 @@ mod tests {
                 fail_draw: false,
                 keyboards: 0,
                 clipboard_frames: Vec::new(),
+                clipboard_outcome: None,
                 terminate_at: Duration::from_millis(100),
             }
         }
@@ -1683,6 +1736,9 @@ mod tests {
 
     impl Host for Fake {
         fn clipboard(&mut self, transfer: &ClipboardTransfer) -> ClipboardWrite {
+            if let Some(outcome) = self.clipboard_outcome {
+                return outcome;
+            }
             match transfer.admit(|| {
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut transfer.spool.reader(), &mut bytes)?;
