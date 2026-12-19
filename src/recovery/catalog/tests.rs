@@ -1328,3 +1328,208 @@ fn non_private_profile_parts_are_refused_and_left_unchanged() {
     drop(Registry::open(options.clone()).unwrap());
     assert_eq!(fs::read(&catalog).unwrap(), bytes);
 }
+
+/// Parks the thread that reaches `point` once armed, after leaving a
+/// marker. A directory sync is only the post-rename one: the registry also
+/// syncs the directory before it publishes.
+#[derive(Debug)]
+struct ProfileCrashGate {
+    point: IoPoint,
+    armed: std::sync::atomic::AtomicBool,
+    renamed: std::sync::atomic::AtomicBool,
+    marker: PathBuf,
+}
+
+impl crate::document::FaultInjector for ProfileCrashGate {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.armed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if point == IoPoint::Publish {
+            self.renamed.store(true, Ordering::Release);
+        }
+        if point == self.point
+            && (point != IoPoint::DirectorySync || self.renamed.load(Ordering::Acquire))
+        {
+            fs::write(&self.marker, b"blocked at checkpoint boundary")?;
+            loop {
+                std::thread::park();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A scratch object holding `text`, prepared by `registry`'s writer.
+fn scratch_object(registry: &Registry, text: &str) -> registry::ScratchCheckpoint {
+    let mut document = Document::new(OpenOptions::default()).unwrap();
+    let cancel = Cancellation::default();
+    document
+        .apply(
+            document.revision(),
+            [Edit {
+                range: TextRange::new(0, 0).unwrap(),
+                text,
+            }],
+            &cancel,
+        )
+        .unwrap();
+    registry
+        .writer()
+        .prepare(Some(&document.snapshot().unwrap()), &cancel)
+        .unwrap()
+}
+
+/// Test-only child for F5: publishes scratch "complete A" through the
+/// production Registry and ObjectWriter, then parks inside the checkpoint
+/// to "complete B" at the requested I/O point. Without the isolated test
+/// variables it does nothing.
+#[test]
+fn profile_crash_checkpoint_child() {
+    use registry::{NewTab, TabAuthority, TabChange};
+    let Some(root) = std::env::var_os("EDE_PROFILE_CRASH_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let point = match std::env::var("EDE_PROFILE_CRASH_POINT").unwrap().as_str() {
+        "write" => IoPoint::Write,
+        "sync" => IoPoint::Sync,
+        "publish" => IoPoint::Publish,
+        "directory" => IoPoint::DirectorySync,
+        _ => panic!("invalid test-only crash point"),
+    };
+    let gate = Arc::new(ProfileCrashGate {
+        point,
+        armed: Default::default(),
+        renamed: Default::default(),
+        marker: root.join("blocked"),
+    });
+    let mut registry = Registry::open(Options {
+        faults: Some(gate.clone()),
+        ..options(&root)
+    })
+    .unwrap();
+    let session = registry.page(None).unwrap()[0].id;
+    let object = scratch_object(&registry, "complete A");
+    let row = crate::recovery::profile::transact_tab(
+        &mut registry,
+        TabChange::Add {
+            session,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Scratch(object, View::default()),
+        },
+    )
+    .unwrap();
+    let TabKind::Scratch { content, .. } = row.kind else {
+        panic!("a scratch row")
+    };
+    let at = TabAuthority::from(&row);
+    registry
+        .claim(at, Some(content), registry::Work::Dirty)
+        .unwrap();
+    gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let object = scratch_object(&registry, "complete B");
+    crate::recovery::profile::transact_tab(
+        &mut registry,
+        TabChange::Checkpoint {
+            at,
+            base: content,
+            object: Some(object),
+            view: View::default(),
+        },
+    )
+    .unwrap();
+    panic!("the parent must terminate the blocked checkpoint");
+}
+
+/// Kill and reap a crash child if a parent-side assertion fails.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// F5: a window killed at any boundary of a profile scratch checkpoint
+/// leaves a complete catalog holding either the old or the new text, whose
+/// object exists, and the next open removes every stage the crash left.
+#[test]
+fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
+    for point in ["write", "sync", "publish", "directory"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recovery::catalog::tests::profile_crash_checkpoint_child",
+                "--nocapture",
+            ])
+            .env("EDE_PROFILE_CRASH_ROOT", root)
+            .env("EDE_PROFILE_CRASH_POINT", point)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let deadline = crate::test_support::deadline();
+        while !root.join("blocked").try_exists().unwrap() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "the checkpoint child stopped before {point}"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the checkpoint never reached {point}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+
+        let options = options(root);
+        let registry = Registry::open(options.clone()).unwrap();
+        let view = registry.snapshot(None, None).unwrap().unwrap();
+        assert_eq!(view.tabs.len(), 1, "{point}: {:?}", view.tabs);
+        let row = &view.tabs[0];
+        let TabKind::Scratch { content, .. } = row.kind else {
+            panic!("{point}: not a scratch row")
+        };
+        let (mut file, object) = registry
+            .pin_scratch(registry::TabAuthority::from(row), content)
+            .unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let expected = if point == "directory" {
+            "complete B"
+        } else {
+            "complete A"
+        };
+        assert_eq!(text, expected, "{point}");
+        let leftovers = |directory: &Path, prefix: &str| {
+            fs::read_dir(directory)
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name.starts_with(prefix))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            leftovers(&options.root, "sessions-catalog-stage-"),
+            Vec::<String>::new(),
+            "{point}"
+        );
+        assert_eq!(
+            leftovers(&options.root.join("objects"), "session-object-stage-"),
+            Vec::<String>::new(),
+            "{point}"
+        );
+        // Only the published object remains: an unpublished one is reclaimed.
+        assert_eq!(
+            leftovers(&options.root.join("objects"), ""),
+            [object.file_name().unwrap().to_str().unwrap()],
+            "{point}"
+        );
+    }
+}
