@@ -1253,3 +1253,78 @@ fn migration_reports_changed_or_unreadable_objects_and_refuses_incomplete_catalo
         diagnostics[1].1
     );
 }
+
+/// F11: a profile whose directories or catalog are not private to this
+/// user is refused before anything is read or written, and neither the
+/// modes nor the bytes (nor a symlink's target) are changed. These are
+/// mode and type checks, so they also hold for root.
+#[test]
+fn non_private_profile_parts_are_refused_and_left_unchanged() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    let refused = |expected: io::ErrorKind, message: &str| {
+        let error = Registry::open(options.clone()).err().expect("refused");
+        assert_eq!(error.kind(), expected, "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    };
+
+    for directory in [options.root.clone(), options.root.join("objects")] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        refused(
+            io::ErrorKind::PermissionDenied,
+            "must be owned by this user with mode 0700",
+        );
+        assert_eq!(mode(&directory), 0o755, "the mode was repaired");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let catalog = options.root.join("catalog");
+    let bytes = fs::read(&catalog).unwrap();
+    fs::set_permissions(&catalog, fs::Permissions::from_mode(0o644)).unwrap();
+    refused(
+        io::ErrorKind::InvalidData,
+        "Recovery metadata must be a private regular file",
+    );
+    assert_eq!(mode(&catalog), 0o644);
+    assert_eq!(fs::read(&catalog).unwrap(), bytes);
+    fs::set_permissions(&catalog, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A catalog that is a symlink is never followed, even to a private file.
+    let target = fixture.path().join("elsewhere");
+    fs::rename(&catalog, &target).unwrap();
+    symlink(&target, &catalog).unwrap();
+    let error = Registry::open(options.clone()).err().expect("refused");
+    assert_eq!(error.raw_os_error(), Some(nix::libc::ELOOP), "{error}");
+    assert!(
+        fs::symlink_metadata(&catalog)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    fs::remove_file(&catalog).unwrap();
+    fs::rename(&target, &catalog).unwrap();
+
+    // An objects directory replaced by a symlink to a private directory.
+    let objects = options.root.join("objects");
+    let moved = fixture.path().join("objects-elsewhere");
+    fs::rename(&objects, &moved).unwrap();
+    symlink(&moved, &objects).unwrap();
+    refused(
+        io::ErrorKind::PermissionDenied,
+        "must be owned by this user with mode 0700",
+    );
+    assert!(
+        fs::symlink_metadata(&objects)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fs::remove_file(&objects).unwrap();
+    fs::rename(&moved, &objects).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&catalog).unwrap(), bytes);
+}
