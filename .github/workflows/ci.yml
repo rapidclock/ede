@@ -237,7 +237,7 @@ jobs:
           rustup component add llvm-tools
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
 
       - name: Install tmux and Xvfb
         run: |
@@ -279,14 +279,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # tmux from Homebrew on macOS. Not yet verified on a runner, so it stays a
-  # separate job and does not hold up the check job.
+  # The tmux clipboard route on macOS, with tmux from Homebrew.
   tmux-macos:
     name: tmux integration tests (macOS)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 20
-    continue-on-error: true
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
