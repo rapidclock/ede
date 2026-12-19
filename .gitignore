@@ -16,10 +16,12 @@ target
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
 
-# Rustup
-.rustup
-.cargo
-.bash_history
+# A toolchain, Cargo home and shell history kept in the checkout (root only).
+# A project's own .cargo/config.toml is not ignored.
+/.rustup/
+/.bash_history
+/.cargo/*
+!/.cargo/config.toml
 
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can

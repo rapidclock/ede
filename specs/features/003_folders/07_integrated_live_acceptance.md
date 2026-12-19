@@ -1103,3 +1103,14 @@ of the new PTY test with the stage 03 rename test, and twenty of the new
 unit tests, without a failure; the deep temporary folders are removed.
 Not verified: file systems other than ext4 and APFS, and the hand checks
 on Terminal.app and iTerm2, which stay deferred.
+
+### `.gitignore` — 2026-12-19
+
+The `.rustup`, `.cargo` and `.bash_history` entries added in this stage
+matched those names at any depth, so a project's own `.cargo/config.toml`
+would have been ignored without notice. At the human's request they stay,
+anchored to the repository root: `/.rustup/`, `/.bash_history`, and
+`/.cargo/*` with `!/.cargo/config.toml`. Checked with `git check-ignore
+--no-index`: a root `.rustup/…`, `.bash_history` and `.cargo/registry`,
+`git`, `bin` and `env` are ignored; `.cargo/config.toml` and the same
+names in a subfolder are not. No application code changed.
