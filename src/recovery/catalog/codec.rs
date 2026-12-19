@@ -22,6 +22,18 @@ const MAX_RECORD_BYTES: usize = 64 << 10;
 /// panel state after it. Both are read; layout 2 is written.
 const FOLDER_LAYOUT: u8 = 2;
 
+/// The error for a catalog that ends before its header or a record does.
+///
+/// Only a whole, synchronized catalog is ever renamed into place, so a short
+/// one is damage, not a write in progress. It is refused and left as it is.
+pub(super) fn truncated(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        invalid("Recovery catalog is truncated; existing data retained")
+    } else {
+        error
+    }
+}
+
 /// A reader retains the open catalog inode and allocates at most one record payload.
 pub(super) struct Reader {
     input: BufReader<File>,
@@ -36,7 +48,7 @@ impl Reader {
         let length = file.metadata()?.len();
         let mut input = BufReader::with_capacity(64 << 10, file);
         let mut header = [0; HEADER_BYTES as usize];
-        input.read_exact(&mut header)?;
+        input.read_exact(&mut header).map_err(truncated)?;
         if &header[..8] != MAGIC {
             return Err(invalid("Unsupported session catalog"));
         }
@@ -55,14 +67,23 @@ impl Reader {
     }
 
     fn record(&mut self) -> io::Result<Record> {
-        let length = read_u32(&mut self.input)? as usize;
-        if !(1..=MAX_RECORD_BYTES).contains(&length) || length as u64 + 4 > self.bytes_remaining {
+        let length = read_u32(&mut self.input).map_err(truncated)? as usize;
+        if !(1..=MAX_RECORD_BYTES).contains(&length) {
             return Err(invalid("Invalid session record length"));
+        }
+        if length as u64 + 4 > self.bytes_remaining {
+            return Err(truncated(io::ErrorKind::UnexpectedEof.into()));
         }
         self.bytes_remaining -= length as u64 + 4;
         let mut buffer = vec![0; length];
-        self.input.read_exact(&mut buffer)?;
-        decode(&buffer)
+        self.input.read_exact(&mut buffer).map_err(truncated)?;
+        decode(&buffer).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                invalid("Invalid session record")
+            } else {
+                error
+            }
+        })
     }
 }
 

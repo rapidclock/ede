@@ -8731,3 +8731,121 @@ fn follow_survives_copytruncate() {
     assert!(process.wait().success());
     process.assert_restored();
 }
+
+// ---- Coverage review: recovery ----
+
+/// Start the editor in a PTY with only `profile` as its recovery state directory.
+fn recovery_editor(profile: &std::path::Path) -> PtyChild {
+    PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(profile),
+    )
+}
+
+/// Assert that `process` exited with status 1 after restoring the terminal and that the
+/// diagnostic containing every `needle` follows the alternate-screen exit.
+fn assert_profile_refused(process: &mut PtyChild, needles: &[&str]) {
+    assert_eq!(process.wait().code(), Some(1));
+    process.assert_restored();
+    let output = String::from_utf8_lossy(&process.output).into_owned();
+    let restored = output.rfind("\x1b[?1049l").unwrap_or(0);
+    for needle in needles {
+        let found = output.rfind(needle);
+        assert!(
+            found.is_some_and(|at| at >= restored),
+            "missing {needle:?} after restoration in {output:?}"
+        );
+    }
+}
+
+/// D7: a profile root beneath a regular file names that root and changes nothing.
+#[test]
+fn unusable_profile_root_is_reported_after_restoration() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("regular");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let profile = file.join("state");
+    let mut process = recovery_editor(&profile);
+    let expected = format!("Recovery profile at {} is unusable", profile.display());
+    assert_profile_refused(&mut process, &["ede: ", &expected]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a directory");
+}
+
+/// D7: a torn or newer catalog is refused at startup and every byte is retained.
+#[test]
+fn damaged_catalog_is_refused_and_retained() {
+    let state = tempfile::tempdir().unwrap();
+    let profile = state.path().join("state");
+    let mut first = recovery_editor(&profile);
+    first.new_scratch();
+    first.send(b"retained");
+    first.expect_body("retained", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    let catalog = profile.join("catalog");
+    let original = std::fs::read(&catalog).unwrap();
+    let mut future = original.clone();
+    future[..8].copy_from_slice(b"EDECAT03");
+    let truncated = original[..original.len() - 1].to_vec();
+    for (bytes, message) in [
+        (
+            truncated,
+            "Recovery catalog is truncated; existing data retained",
+        ),
+        (
+            future,
+            "Unsupported recovery catalog; existing data retained",
+        ),
+    ] {
+        std::fs::write(&catalog, &bytes).unwrap();
+        let mut process = recovery_editor(&profile);
+        let root = format!("Recovery profile at {} is unusable", profile.display());
+        assert_profile_refused(&mut process, &[&root, message]);
+        assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+    }
+    std::fs::write(&catalog, &original).unwrap();
+    let mut restored = recovery_editor(&profile);
+    restored.expect_body("retained", support::timeout());
+    restored.send(b"\x11");
+    assert!(restored.wait().success());
+}
+
+/// Editor-core F8: a window killed by SIGKILL or stopped by SIGTERM after a
+/// scratch checkpoint is restored with the checkpointed text on relaunch.
+#[test]
+fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
+    use nix::sys::signal::{Signal, kill};
+    for signal in [Signal::SIGKILL, Signal::SIGTERM] {
+        let state = tempfile::tempdir().unwrap();
+        let profile = state.path().join("state");
+        let config = state.path().join("config");
+        std::fs::create_dir_all(config.join("ede")).unwrap();
+        std::fs::write(
+            config.join("ede/config.toml"),
+            "[recovery]\ncheckpoint_interval_seconds = 1",
+        )
+        .unwrap();
+        let mut first = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+            Some(&config),
+            None,
+        );
+        first.new_scratch();
+        first.send(b"checkpointed before exit");
+        first.expect_body("checkpointed before exit", support::timeout());
+        first.expect_status("Scratch checkpoint retained");
+        kill(first.editor_pid(), signal).unwrap();
+        assert_eq!(first.wait().code(), Some(128 + signal as i32), "{signal}");
+        if signal == Signal::SIGTERM {
+            first.assert_restored();
+        }
+        let mut second = recovery_editor(&profile);
+        second.expect_body("checkpointed before exit", support::timeout());
+        second.send(b"\x11");
+        assert!(second.wait().success(), "{signal}");
+        second.assert_restored();
+    }
+}

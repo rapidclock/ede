@@ -55,9 +55,23 @@ pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()>
 }
 
 /// The startup sweep can discard abandoned staging and finalized unpublished objects.
+///
+/// It runs under the registry lock. Every catalog publication stages under
+/// that lock too, so a catalog stage found here was left by a process that
+/// stopped part way through publishing, and is removed.
 pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
     let instances = options.root.join("instances");
     let catalog = options.root.join("catalog");
+    for entry in fs::read_dir(&options.root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("sessions-catalog-stage-"))
+        {
+            remove_file(&entry.path())?;
+        }
+    }
     for entry in fs::read_dir(options.root.join("objects"))? {
         let entry = entry?;
         let name = entry.file_name();

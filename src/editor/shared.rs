@@ -2007,4 +2007,122 @@ pub(in crate::editor) mod tests {
         assert!(!row.default);
         assert_eq!(row.folder.as_deref(), Some(root.path()));
     }
+
+    /// A peer refresh that completes while keystrokes for the tab are still
+    /// queued is set aside: the queued input meets the text it was typed
+    /// against, and the refresh is retried once the input has drained.
+    #[test]
+    fn peer_refresh_waits_for_pending_input() {
+        use crate::recovery::{
+            catalog::registry::{Change, NewTab, Registry, TabAuthority, TabChange},
+            profile::transact,
+        };
+        use std::sync::{Condvar, Mutex, atomic::AtomicBool};
+
+        /// Hold the first armed read on the open worker until released.
+        #[derive(Debug, Default)]
+        struct OpenGate {
+            armed: AtomicBool,
+            state: Mutex<(bool, bool)>,
+            wake: Condvar,
+        }
+        impl document::FaultInjector for OpenGate {
+            fn check(&self, point: document::IoPoint) -> io::Result<()> {
+                if point != document::IoPoint::Read
+                    || thread::current().name() != Some("ede-open")
+                    || !self.armed.swap(false, Ordering::AcqRel)
+                {
+                    return Ok(());
+                }
+                let mut state = self.state.lock().unwrap();
+                state.0 = true;
+                self.wake.notify_all();
+                let (_state, wait) = self
+                    .wake
+                    .wait_timeout_while(state, crate::test_support::timeout(), |state| !state.1)
+                    .unwrap();
+                assert!(!wait.timed_out(), "the test never released the open");
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut peer = Registry::open(options.clone()).unwrap();
+        let session = peer.snapshot(None, None).unwrap().unwrap().session.id;
+        let scratch = |registry: &Registry, text: &str| {
+            let mut doc = document::Document::new(OpenOptions::default()).unwrap();
+            let cancel = Cancellation::default();
+            doc.apply(
+                doc.revision(),
+                [document::Edit {
+                    range: document::TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &cancel,
+            )
+            .unwrap();
+            registry
+                .writer()
+                .prepare(Some(&doc.snapshot().unwrap()), &cancel)
+                .unwrap()
+        };
+        let base = scratch(&peer, "base");
+        transact(
+            &mut peer,
+            Change::Tab(TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Scratch(base, Default::default()),
+            }),
+        )
+        .unwrap();
+        let at = TabAuthority::from(&peer.snapshot(Some(session), None).unwrap().unwrap().tabs[0]);
+        let gate = Arc::new(OpenGate::default());
+        let mut local = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..Default::default()
+        });
+        local.shared = Some(Shared::new(options).unwrap());
+        local.attach_startup(false, None).unwrap();
+        settle(&mut local, |local| local.tab.screen.document.is_some());
+        assert_eq!(crate::editor::tests::contents(&mut local), "base");
+        let tab = local.tab.screen.tab.unwrap();
+
+        // A peer saves the scratch as a file, so this window reloads the tab.
+        gate.armed.store(true, Ordering::Release);
+        let path = root.path().join("saved.txt");
+        fs::write(&path, "peer").unwrap();
+        transact(
+            &mut peer,
+            Change::Tab(TabChange::Convert {
+                at,
+                kind: NewTab::Named(path),
+            }),
+        )
+        .unwrap();
+        settle(&mut local, |_| gate.state.lock().unwrap().0);
+        // A keystroke is queued for the tab while its refresh is being read.
+        let input = local.state(tab).unwrap().input.clone();
+        input.pending.store(1, Ordering::Release);
+        let submitted = local.counter;
+        gate.state.lock().unwrap().1 = true;
+        gate.wake.notify_all();
+        // Opens run one at a time, so a later submission shows the held one
+        // completed; a refresh applied over the queued input ends the loads.
+        settle(&mut local, |local| {
+            local.counter > submitted || local.tab.screen.message == "Refreshed from session"
+        });
+        assert_eq!(crate::editor::tests::contents(&mut local), "base");
+        assert_ne!(local.tab.screen.message, "Refreshed from session");
+
+        input.pending.store(0, Ordering::Release);
+        settle(&mut local, |local| {
+            local.tab.screen.message == "Refreshed from session"
+        });
+        assert_eq!(crate::editor::tests::contents(&mut local), "peer");
+    }
 }

@@ -7,7 +7,7 @@ use super::{
 #[cfg(test)]
 use crate::document::Cancellation;
 use crate::document::{Format, IoPoint};
-use codec::{MAGIC, Reader};
+use codec::{MAGIC, Reader, truncated};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
@@ -253,7 +253,7 @@ fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
         Err(error) => return Err(error),
     };
     let mut magic = [0; 8];
-    file.read_exact(&mut magic)?;
+    file.read_exact(&mut magic).map_err(truncated)?;
     Ok(Some(magic))
 }
 
