@@ -5253,4 +5253,179 @@ mod coverage_tests {
         assert!(app.modal.is_none());
         assert_eq!(app.focus, Some(Control::Content));
     }
+    /// Enter on a focused strip tab switches to it and on its × asks to
+    /// close it; Tab moves through Help's controls.
+    #[test]
+    fn keyboard_activates_strip_tabs_closes_and_help_controls() {
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::Tab(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Newline), &wide),
+            Some(Intent::Editor(Action::Switch(TabId(2))))
+        ));
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::TabClose(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Activate), &wide),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        assert_eq!(
+            app.focus,
+            Some(Control::Content),
+            "the × is gone with its tab"
+        );
+
+        let mut app = two_tabs();
+        app.help = true;
+        app.focus = None;
+        let wide = layout(&mut app, WIDE);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            app.input(Input::Command(Command::Tab), &wide);
+            let focus = app.focus.expect("Tab focuses a Help control");
+            assert!(wide.contains(focus), "{focus:?} is drawn");
+            seen.push(focus);
+        }
+        assert!(app.help, "Tab does not leave Help");
+        assert!(seen.windows(2).any(|pair| pair[0] != pair[1]), "{seen:?}");
+    }
+
+    /// Cancelling the unsaved-changes prompt of a Quit or Close Tab chosen
+    /// from the Actions menu returns to the menu where it was chosen.
+    #[test]
+    fn menu_quit_and_close_tab_return_to_the_menu_on_cancel() {
+        for (target, after) in [
+            (Command::Quit, After::Quit),
+            (Command::CloseTab, After::Close(TabId(1))),
+        ] {
+            let mut app = two_tabs();
+            let (category, row) = (0..menu::GROUPS.len())
+                .find_map(|category| {
+                    let menu = menu::Menu {
+                        category,
+                        row: 0,
+                        commands_focused: true,
+                    };
+                    let row = menu.commands().iter().position(|&c| c == target)?;
+                    Some((category, row))
+                })
+                .expect("the menu offers the command");
+            let chosen = menu::Menu {
+                category,
+                row,
+                commands_focused: true,
+            };
+            app.modal = Some(Modal::Menu(chosen));
+            let wide = layout(&mut app, WIDE);
+            let intent = app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(asked))) if asked == after),
+                "{target:?}: {intent:?}"
+            );
+            app.expect_guard_for(5, after);
+            app.event(Event::Guard(5, after, true));
+            assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+            let wide = layout(&mut app, WIDE);
+            app.focus = Some(Control::ConfirmCancel);
+            app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(app.modal, Some(Modal::Menu(menu)) if menu == chosen),
+                "{target:?}: {:?}",
+                app.modal
+            );
+        }
+    }
+    /// A scratch conflict during a guard cancels the guard in the editor
+    /// and asks about the conflict; without a guard it only waits behind an
+    /// open dialog.
+    #[test]
+    fn scratch_conflict_during_a_guard_cancels_it() {
+        let conflict = || crate::editor::NamedConflict::sample(TabId(1));
+        let mut app = two_tabs();
+        app.expect_guard_for(3, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+        assert_eq!(app.focus, Some(Control::KeepEditing));
+        assert!(app.guard_request.is_none());
+
+        // The guard's own prompt is replaced too.
+        let mut app = two_tabs();
+        app.expect_guard_for(4, After::Quit);
+        app.event(Event::Guard(4, After::Quit, true));
+        app.expect_guard_for(5, After::Quit);
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("busy".into(), None));
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::Details(..))),
+            "not replaced"
+        );
+    }
+
+    /// A skipped removal ends a Close Tab(s) batch only when it is that
+    /// batch's last removal.
+    #[test]
+    fn remove_skipped_ends_only_its_own_batch() {
+        let batch = || TabCloseBatch {
+            remaining: Default::default(),
+            position: 2,
+            total: 2,
+            removing: Some(TabId(2)),
+        };
+        let mut app = two_tabs();
+        app.tab_close = Some(batch());
+        app.guard_return = Some(Modal::Tabs(Some(TabId(2))));
+        assert!(app.event(Event::RemoveSkipped(TabId(1))).is_none());
+        assert!(
+            app.tab_close.is_some(),
+            "another tab's skip changes nothing"
+        );
+        assert!(app.guard_return.is_some());
+        app.event(Event::RemoveSkipped(TabId(2)));
+        assert!(app.tab_close.is_none());
+        assert!(app.guard_return.is_none());
+    }
+
+    /// Open failures show one at a time and queue at most a tab limit's worth.
+    #[test]
+    fn open_errors_are_capped_at_the_tab_limit() {
+        let mut app = two_tabs();
+        for index in 0..crate::TAB_LIMIT + 5 {
+            if index % 2 == 0 {
+                app.event(Event::OpenFailed(index.to_string()));
+            } else {
+                app.event(Event::TabOpenFailed(TabId(1), index.to_string()));
+            }
+        }
+        assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
+        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.front().unwrap().0, "1");
+        assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
+        assert_eq!(
+            app.open_errors.back().unwrap().0,
+            crate::TAB_LIMIT.to_string()
+        );
+    }
 }

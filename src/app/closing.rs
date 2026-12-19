@@ -913,4 +913,43 @@ mod tests {
         };
         assert_eq!(dialog.stage, Stage::ConfirmDiscard);
     }
+    /// A close that fails without offering another destination stops the
+    /// close and shows why; so does one whose chooser is no longer open.
+    #[test]
+    fn close_failure_without_choose_again_shows_details() {
+        for choose_again in [false, true] {
+            let default = row("default", true);
+            let work = row("Work", false);
+            let other = row("Other", false);
+            let mut app = sessions_app(vec![default.clone(), work.clone(), other.clone()]);
+            app.session_click(work.id, 3);
+            activate(&mut app, Control::SessionClose, 1);
+            app.close_survey(summary(work.id, 2, 0));
+            if choose_again {
+                // Save Each keeps the close dialog open, not the chooser,
+                // so there is nothing to choose again in.
+                assert!(activate(&mut app, Control::CloseSaveEach, 2).is_some());
+            } else {
+                activate(&mut app, Control::CloseMoveAll, 2);
+                app.sessions_reply(vec![default, work, other.clone()].into(), None);
+                app.session_click(other.id, 3);
+                assert!(app.session_click(other.id, 3).is_some());
+            }
+            assert_eq!(app.close_plan, Some(9));
+            app.close_reply(
+                9,
+                Err(CloseFailure {
+                    message: "Could not close Work".into(),
+                    choose_again,
+                }),
+            );
+            assert!(
+                matches!(&app.modal, Some(Modal::Details(message, None)) if message == "Could not close Work"),
+                "choose_again={choose_again}: {:?}",
+                app.modal
+            );
+            assert_eq!(app.focus, Some(Control::DetailsClose));
+            assert!(app.close_plan.is_none());
+        }
+    }
 }

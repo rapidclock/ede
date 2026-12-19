@@ -783,4 +783,64 @@ mod tests {
         assert_eq!(request.destination.0, replacement.id);
         assert_eq!(request.tabs, [tab]);
     }
+    /// While a move waits, only its own gate's note is shown; a failure
+    /// during a move or a Move All close stays in the chooser with the
+    /// reason instead of replacing it.
+    #[test]
+    fn move_waiting_and_failure_stay_in_the_chooser() {
+        let tab = TabId(7);
+        let gate = Arc::new(MoveGate::default());
+        let mut app = AppState::new();
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            moving: Some(Selection {
+                highlight: tab,
+                tabs: vec![tab],
+            }),
+            pending: Some(gate.clone()),
+            rows: vec![session_row("Target", false)].into(),
+            loading: true,
+            ..Default::default()
+        })));
+        let error = |app: &AppState| match &app.modal {
+            Some(Modal::Sessions(dialog)) => (dialog.error.clone(), dialog.loading),
+            other => panic!("the chooser closed: {other:?}"),
+        };
+        app.event(Event::MoveWaiting(
+            Arc::new(MoveGate::default()),
+            "other".into(),
+        ));
+        assert_eq!(error(&app), (None, true), "another move's note is ignored");
+        app.event(Event::MoveWaiting(gate, "Waiting for Target".into()));
+        assert_eq!(error(&app), (Some("Waiting for Target".into()), true));
+        app.event(Event::Failure("Target is full".into()));
+        assert_eq!(error(&app), (Some("Target is full".into()), false));
+
+        let mut app = AppState::new();
+        app.modal = Some(Modal::Sessions(Box::new(Dialog {
+            closing: Some(Box::new(super::super::closing::Dialog {
+                session: Id::fresh().unwrap(),
+                label: "Work".into(),
+                summary: None,
+                stage: super::super::closing::Stage::Working,
+                note: None,
+                committing: false,
+            })),
+            close_busy: true,
+            ..Default::default()
+        })));
+        app.event(Event::Failure("Move All failed".into()));
+        let Some(Modal::Sessions(dialog)) = &app.modal else {
+            panic!("the chooser closed");
+        };
+        assert!(!dialog.close_busy);
+        assert_eq!(dialog.error.as_deref(), Some("Move All failed"));
+
+        let mut app = AppState::new();
+        app.modal = Some(Modal::Sessions(Box::default()));
+        app.event(Event::Failure("plain".into()));
+        assert!(
+            matches!(&app.modal, Some(Modal::Details(message, None)) if message == "plain"),
+            "outside a move a failure is shown on its own"
+        );
+    }
 }
