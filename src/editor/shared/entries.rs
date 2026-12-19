@@ -117,6 +117,9 @@ type Limit = nix::Result<Option<libc::c_long>>;
 /// to look up (`ENAMETOOLONG` from either lookup) is what ran into the
 /// path limit; glibc answers `PATH_MAX` without looking at the path, so
 /// there it is the `NAME_MAX` lookup that fails.
+///
+/// macOS counts a path after following the links in it, so a path through
+/// a link can be refused below `PATH_MAX`; that is `Either`.
 fn too_long(name: usize, path: usize, name_max: Limit, path_max: Limit) -> TooLong {
     use nix::errno::Errno;
     if matches!(name_max, Err(Errno::ENAMETOOLONG)) || matches!(path_max, Err(Errno::ENAMETOOLONG))
@@ -2769,8 +2772,10 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         let (_, path_max) = limits(root.path());
         // Folders of 100-byte names until one more name of 100 to 200
-        // bytes, well within the name limit, reaches the path limit.
-        let mut deep = root.path().to_path_buf();
+        // bytes, well within the name limit, reaches the path limit. The
+        // path is canonical: macOS counts a path after following its links
+        // (the temporary folder is below `/var -> private/var`).
+        let mut deep = fs::canonicalize(root.path()).unwrap();
         while deep.as_os_str().len() + 1 + 101 + 100 < path_max {
             deep.push("d".repeat(100));
         }
