@@ -3495,6 +3495,54 @@ mod tests {
         pacer.join().unwrap();
     }
 
+    /// F13: unopened files whose names are not UTF-8, or hold a control
+    /// character, are listed by a safe label and replaced in a tab opened at
+    /// their exact path. (macOS does not allow such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_and_control_names_are_listed_safely_and_replaced_at_their_path() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let latin = root.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        let tab = root.join("a\tb.txt");
+        fs::write(&latin, "one\n").unwrap();
+        fs::write(&tab, "one one\n").unwrap();
+        let mut worker = coordinator(OpenOptions::default());
+        worker.add_new().unwrap();
+        let mut count = find(root, Operation::List);
+        count.count = Some(3);
+        worker.action(Action::Search(count)).unwrap();
+        settle(&mut worker);
+        let mut files = folder_files(&worker);
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("a\u{fffd}b.txt".to_owned(), 2),
+                ("caf\u{fffd}.txt".to_owned(), 1)
+            ]
+        );
+        worker
+            .action(Action::Search(find(root, Operation::ReplaceAll)))
+            .unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.search.status.rows.error, None);
+        for (path, before, after) in [(&latin, "one\n", "1\n"), (&tab, "one one\n", "1 1\n")] {
+            let opened = worker
+                .session_tab_at(path)
+                .expect("opened at its exact path");
+            worker.switch_tab(opened).unwrap();
+            assert_eq!(active_path(&worker).as_deref(), Some(path.as_path()));
+            assert_eq!(contents(&mut worker), after);
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                before,
+                "nothing is saved"
+            );
+        }
+    }
+
     /// S6: the scan runs beside the editor, shows progress, and Cancel stops
     /// it keeping what it found.
     #[test]
