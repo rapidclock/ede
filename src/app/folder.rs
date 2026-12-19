@@ -6034,6 +6034,106 @@ mod tests {
         poll_until(&mut app, &mut clock, |app| labels(app) == tree);
     }
 
+    /// Enter on each of the panel's own controls does what a click does:
+    /// Folder Options opens its window, Retry lists the folder again without
+    /// waiting for a poll, the orange tab collapses the panel and returns
+    /// focus to the document, and the action buttons start New File, New
+    /// Folder, Rename and Delete for the selection.
+    #[test]
+    fn enter_on_the_panel_controls_acts_like_a_click() {
+        fn enter(app: &mut AppState, control: Control) -> Option<Intent> {
+            app.focus = Some(control);
+            let (layout, _) = frame(app, 120, 24);
+            key(app, &layout, KeyCode::Enter, KeyModifiers::NONE)
+        }
+        fn escape(app: &mut AppState) {
+            let (layout, _) = frame(app, 120, 24);
+            key(app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        let root = fixture();
+        // At 120 columns the panel is wide enough for all four buttons.
+        let mut app = folder_app(root.path(), None);
+
+        assert!(enter(&mut app, Control::FolderOptions).is_none());
+        assert!(matches!(app.modal, Some(Modal::FolderOptions)));
+        assert_eq!(app.focus, Some(Control::FolderOptionHidden));
+        escape(&mut app);
+        assert!(app.modal.is_none());
+
+        // Retry shows while the root is missing. Once it is back the clock
+        // stops, so only Retry can list it again.
+        let moved = root.path().with_extension("moved");
+        fs::rename(root.path(), &moved).unwrap();
+        let mut clock = Duration::ZERO;
+        poll_until(&mut app, &mut clock, |app| {
+            app.folder.as_ref().unwrap().root_message().is_some()
+        });
+        // Every listing asked for has been answered and applied: the root
+        // is still reported missing, and nothing else will list it.
+        loop {
+            answered(&app);
+            app.folder_tick(clock);
+            if !app.folder.as_ref().unwrap().root_listing {
+                break;
+            }
+        }
+        assert!(app.folder.as_ref().unwrap().root_message().is_some());
+        fs::rename(&moved, root.path()).unwrap();
+        fs::write(root.path().join("added.txt"), "").unwrap();
+        assert!(frame(&mut app, 120, 24).0.contains(Control::FolderRetry));
+        assert!(enter(&mut app, Control::FolderRetry).is_none());
+        let deadline = crate::test_support::deadline();
+        while !labels(&app).contains(&"added.txt".to_owned()) {
+            assert!(Instant::now() < deadline, "{:?}", labels(&app));
+            app.folder_tick(clock);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(enter(&mut app, Control::FolderCollapse).is_none());
+        assert!(app.folder.as_ref().unwrap().collapsed);
+        assert_eq!(app.focus, Some(Control::Content));
+        app.folder.as_mut().unwrap().set_collapsed(false);
+
+        select_entry(&mut app, "README.md");
+        assert!(enter(&mut app, Control::FolderAction(0)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, ..)| draft),
+            Some(Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::File
+            })
+        );
+        escape(&mut app);
+        assert!(draft(&app).is_none());
+        select_entry(&mut app, "README.md");
+        assert!(enter(&mut app, Control::FolderAction(1)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, ..)| draft),
+            Some(Draft::New {
+                folder: PathBuf::new(),
+                kind: Kind::Folder
+            })
+        );
+        escape(&mut app);
+        select_entry(&mut app, "b.txt");
+        assert!(enter(&mut app, Control::FolderAction(2)).is_none());
+        assert_eq!(
+            draft(&app).map(|(draft, field, _)| (draft, field)),
+            Some((Draft::Rename("b.txt".into()), "b.txt".to_owned()))
+        );
+        escape(&mut app);
+        select_entry(&mut app, "b.txt");
+        assert!(enter(&mut app, Control::FolderAction(3)).is_none());
+        wait_ready(&mut app);
+        assert!(matches!(
+            delete_dialog(&app).survey.identity,
+            Some(Ok(ref identity)) if !identity.folder
+        ));
+        escape(&mut app);
+        assert!(app.modal.is_none());
+        assert!(root.path().join("b.txt").exists());
+    }
+
     /// Block until the lister has answered everything asked so far. The
     /// answers wait for the next tick to apply them.
     fn answered(app: &AppState) {
