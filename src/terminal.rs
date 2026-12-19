@@ -954,10 +954,14 @@ mod tests {
         let chunk = [b'x'; 16 * 1024];
         let mut last_progress = Instant::now();
         let error = loop {
+            // The writer restarts its stall clock at some point inside the
+            // call that made progress, so the call's start is a safe lower
+            // bound; a time taken after it returns can be late under load.
+            let called = Instant::now();
             match writer.write(&chunk, &mut admit_directly, &|| true, &|| false, &|| false) {
                 Ok(count) => {
                     assert!(count > 0);
-                    last_progress = Instant::now();
+                    last_progress = called;
                 }
                 Err(error) => break error,
             }
