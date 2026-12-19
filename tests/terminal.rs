@@ -7010,12 +7010,10 @@ fn tmux_clipboard_fixture() -> (tempfile::TempDir, TmuxServer) {
     (directory, server)
 }
 
-/// Observe the decoded editor selection on the attached client's PTY, outside tmux.
-#[test]
-#[ignore = "requires tmux 3.4 or later"]
-fn tmux_mouse_copy_reaches_attached_client() {
-    use base64::Engine;
-
+/// A tmux server with the editor attached in one client, and a second client
+/// attached to an unrelated session. The editor's tmux buffer history holds one
+/// earlier buffer.
+fn tmux_mouse_copy_fixture() -> (tempfile::TempDir, TmuxServer, PtyChild, PtyChild) {
     let (directory, server) = tmux_clipboard_fixture();
     assert!(
         server
@@ -7037,17 +7035,41 @@ fn tmux_mouse_copy_reaches_attached_client() {
     ]);
     let mut other = server.attach("other");
     other.expect("unrelated-client");
-
     server.run(&["set-buffer", "previous tmux buffer"]);
-    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
-    let previous = buffers();
+    (directory, server, client, other)
+}
 
+/// tmux forwards the Alt-click endpoint gesture to the editor, whose copy then
+/// reaches the attached client. (tmux 3.4 on Linux does not deliver the press,
+/// so CI skips this test; the other copy paths are in
+/// `tmux_mouse_copy_modes_and_client_limits`.)
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_reaches_attached_client() {
+    use base64::Engine;
+
+    let (_directory, _server, mut client, _other) = tmux_mouse_copy_fixture();
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
-    // Verify that tmux forwards the alternate endpoint gesture to the editor.
     client.reset_output();
     client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
+}
+
+/// Observe the decoded editor selection on the attached client's PTY, outside
+/// tmux, in each `set-clipboard` mode: `external` and `on` deliver to this
+/// client only and leave tmux buffer history alone; Cut goes the same way;
+/// a second client on the same session makes the default refuse; `off`
+/// keeps the copy in ede.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_modes_and_client_limits() {
+    use base64::Engine;
+
+    let (directory, server, mut client, mut other) = tmux_mouse_copy_fixture();
+    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
+    let previous = buffers();
+    let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
 
     for mode in ["external", "on"] {
         server.run(&["set-option", "-s", "set-clipboard", mode]);
