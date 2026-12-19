@@ -392,3 +392,210 @@ fn color(value: &str) -> Option<Foreground> {
         .position(|name| *name == value)
         .map(|index| Foreground::Ansi(index as u8))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `highlighting.toml` example in the README, read from the README
+    /// itself so the two cannot drift apart.
+    fn readme_example() -> &'static str {
+        let readme = include_str!("../../README.md");
+        let start = readme
+            .find("```toml\ndefault_theme")
+            .expect("README highlighting example")
+            + "```toml\n".len();
+        let end = start + readme[start..].find("```").unwrap();
+        &readme[start..end]
+    }
+
+    fn id(language: Option<&'static Language>) -> Option<&'static str> {
+        language.map(|language| language.id)
+    }
+
+    /// The README's example loads as documented: the theme with its ANSI
+    /// names and RGB colors over the dark base, the default theme, the
+    /// basename and folded extension associations, and the fence alias.
+    #[test]
+    fn readme_example_parses() {
+        let config = Config::parse(readme_example()).unwrap();
+        assert_eq!(config.default_theme.as_deref(), Some("Ocean"));
+        assert_eq!(
+            config.themes().collect::<Vec<_>>(),
+            ["Dark", "Light", "Ocean"]
+        );
+        let ocean = config.palette("Ocean").unwrap();
+        let dark = Palette::built_in(false);
+        assert_eq!(
+            ocean.color(Category::Keyword),
+            Foreground::Rgb(0x68, 0xD5, 0xF7)
+        );
+        assert_eq!(ocean.color(Category::Comment), Foreground::Ansi(8));
+        assert_eq!(ocean.color(Category::Heading2), Foreground::Ansi(14));
+        assert_eq!(ocean.color(Category::ListMarker), Foreground::Ansi(11));
+        assert_eq!(ocean.color(Category::QuoteMarker), Foreground::Ansi(12));
+        assert_eq!(ocean.color(Category::String), dark.color(Category::String));
+        assert_eq!(id(config.detect(Path::new("dir/.env"))), Some("ini"));
+        assert_eq!(id(config.detect(Path::new("todo.NOTES"))), Some("markdown"));
+        assert_eq!(id(config.detect(Path::new("main.rs"))), Some("rust"));
+        assert_eq!(id(config.rules.fence("RS-example")), Some("rust"));
+        assert_eq!(id(config.rules.fence("python")), Some("python"));
+        assert_eq!(config.rules.fence("Text"), None);
+        assert_eq!(config.rules.fence("PLAIN"), None);
+    }
+
+    /// Every ANSI name and bright variant maps to its palette index, and a
+    /// malformed color is refused.
+    #[test]
+    fn colors_accept_ansi_names_and_rgb() {
+        for (index, name) in [
+            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(color(name), Some(Foreground::Ansi(index as u8)));
+            assert_eq!(
+                color(&format!("bright-{name}")),
+                Some(Foreground::Ansi(index as u8 + 8))
+            );
+        }
+        assert_eq!(color("#00ff7F"), Some(Foreground::Rgb(0, 255, 127)));
+        for bad in ["#fff", "#12345g", "#1234567", "Red", "bright", "", "grey"] {
+            assert_eq!(color(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A theme's `markup`, `punctuation`, `list_marker` and `code` overrides
+    /// flow to the categories that have none of their own.
+    #[test]
+    fn overrides_flow_to_dependent_categories() {
+        let config = Config::parse(
+            "[themes.T]\nbase = \"light\"\n[themes.T.colors]\n\
+             markup = \"red\"\nheading_3 = \"blue\"\npunctuation = \"green\"\n\
+             list_marker = \"yellow\"\ncode = \"#010203\"\n",
+        )
+        .unwrap();
+        let theme = config.palette("T").unwrap();
+        assert_eq!(theme.color(Category::Heading1), Foreground::Ansi(1));
+        assert_eq!(theme.color(Category::Link), Foreground::Ansi(1));
+        assert_eq!(theme.color(Category::Heading3), Foreground::Ansi(4));
+        assert_eq!(theme.color(Category::QuoteMarker), Foreground::Ansi(2));
+        assert_eq!(theme.color(Category::ListMarker), Foreground::Ansi(3));
+        assert_eq!(
+            theme.color(Category::OrderedListMarker),
+            Foreground::Ansi(3)
+        );
+        assert_eq!(
+            theme.color(Category::FenceLanguage),
+            Foreground::Rgb(1, 2, 3)
+        );
+        assert_eq!(
+            theme.color(Category::Keyword),
+            Palette::built_in(true).color(Category::Keyword)
+        );
+    }
+
+    /// Each invalid configuration is refused with a message naming the
+    /// problem; nothing is partly applied.
+    #[test]
+    fn invalid_configurations_are_refused_with_their_reason() {
+        for (text, expected) in [
+            ("[themes.dark]\nbase = \"dark\"\n", "reserved theme name"),
+            ("[themes.Light]\nbase = \"dark\"\n", "reserved theme name"),
+            (
+                "[themes.T]\nbase = \"grey\"\n",
+                "base must be dark or light",
+            ),
+            ("[themes.T]\n", "base must be dark or light"),
+            ("themes = 1\n", "themes: expected a table"),
+            (
+                "[themes.T]\nbase = \"dark\"\n[themes.T.colors]\nkeyword = \"pink\"\n",
+                "expected an ANSI color name or #RRGGBB",
+            ),
+            (
+                "[themes.T]\nbase = \"dark\"\n[themes.T.colors]\nkeywords = \"red\"\n",
+                "unknown category",
+            ),
+            ("[themes.T]\nbase = \"dark\"\nextra = 1\n", "T: unknown key"),
+            ("default_theme = \"Ocean\"\n", "default_theme must name"),
+            ("default_theme = 3\n", "default_theme must name"),
+            (
+                "[files.extensions]\nRS = \"rust\"\nrs = \"c\"\n",
+                "duplicate association",
+            ),
+            (
+                "[files.extensions]\n\"tar.gz\" = \"rust\"\n",
+                "invalid filename",
+            ),
+            ("[files.names]\n\"a/b\" = \"rust\"\n", "invalid filename"),
+            ("[files.names]\n\".env\" = \"cobol\"\n", "unknown language"),
+            ("[files.names]\n\".env\" = 1\n", "expected a language ID"),
+            ("[fences.aliases]\ntext = \"rust\"\n", "invalid filename"),
+            (
+                "[fences.aliases]\n\"my lang\" = \"rust\"\n",
+                "invalid filename",
+            ),
+            ("[files]\nother = 1\n", "files: unknown key"),
+            ("[fences]\nother = 1\n", "fences: unknown key"),
+            ("colour = 1\n", "highlighting: unknown key"),
+            ("[themes\n", "line 1"),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(expected), "{text:?}: {error}");
+        }
+        // A basename is matched exactly, but `plain` is a valid target.
+        let config = Config::parse("[files.names]\n\"Makefile.rs\" = \"plain\"\n").unwrap();
+        assert_eq!(config.detect(Path::new("Makefile.rs")), None);
+        assert_eq!(id(config.detect(Path::new("makefile.rs"))), Some("rust"));
+    }
+
+    /// Loading reads only regular files and caps everything it reads at
+    /// 256 KiB: a FIFO is refused without blocking, and an over-long query
+    /// set is refused. Missing files are the defaults.
+    #[test]
+    fn load_refuses_special_files_and_oversized_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::load(root.path()).unwrap();
+        assert!(config.default_theme.is_none());
+        assert!(config.rules.queries.is_empty());
+        let query = root.path().join(query_path("rust"));
+        std::fs::create_dir_all(query.parent().unwrap()).unwrap();
+        std::fs::write(&query, "(identifier) @variable").unwrap();
+        std::fs::write(
+            root.path().join("highlighting.toml"),
+            "default_theme = \"Light\"\n",
+        )
+        .unwrap();
+        let config = Config::load(root.path()).unwrap();
+        assert_eq!(config.default_theme.as_deref(), Some("Light"));
+        assert_eq!(
+            config.rules.queries.get("rust").map(String::as_str),
+            Some("(identifier) @variable")
+        );
+        // One byte over the combined limit.
+        let filler = SOURCE_LIMIT - "default_theme = \"Light\"\n".len() + 1;
+        std::fs::write(&query, "x".repeat(filler)).unwrap();
+        let error = Config::load(root.path()).unwrap_err();
+        assert!(error.to_string().contains("exceeds 256 KiB"), "{error}");
+        std::fs::write(&query, "x".repeat(filler - 1)).unwrap();
+        assert!(Config::load(root.path()).is_ok());
+        // A FIFO in place of the configuration file.
+        std::fs::remove_file(root.path().join("highlighting.toml")).unwrap();
+        nix::unistd::mkfifo(
+            &root.path().join("highlighting.toml"),
+            nix::sys::stat::Mode::S_IRWXU,
+        )
+        .unwrap();
+        let error = Config::load(root.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("expected a regular file"),
+            "{error}"
+        );
+        // A directory in place of a query file.
+        std::fs::remove_file(root.path().join("highlighting.toml")).unwrap();
+        std::fs::remove_file(&query).unwrap();
+        std::fs::create_dir(&query).unwrap();
+        assert!(Config::load(root.path()).is_err());
+    }
+}
