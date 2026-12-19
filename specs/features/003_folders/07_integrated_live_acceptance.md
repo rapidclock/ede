@@ -282,17 +282,16 @@ echo "# then: ede $P"
     names over 255 bytes (stage 03's rule). Limits differ by file system
     (eCryptfs allows about 143 bytes), and a name that is not UTF-8 is
     longer in the field, with U+FFFD (three bytes) for each invalid
-    sequence, often a single byte, than the bytes a rename writes: such a name could not be renamed, even
-    unchanged. A create or rename that the file system refuses with
-    `ENAMETOOLONG` is reported under the field, by the folder's limits
-    from `pathconf`: `Name too long.` when only the name exceeds
-    `NAME_MAX`; `Path too long.` when only the path, with its NUL, exceeds
-    `PATH_MAX` (for a rename, the longer of the old and new paths), or
-    when the folder itself is too long to look up; and
-    `Name or path too long.` when both or neither do (a limit not reported,
-    or counted in other units). Nothing
-    checks the length beforehand; the field still holds at most 4,096
-    bytes. A folder rename can still push paths inside it past
+    sequence, often a single byte, than the bytes a rename writes: such a
+    name could not be renamed, even unchanged. A create or rename that the
+    file system refuses with `ENAMETOOLONG` is reported under the field, by
+    the folder's limits from `pathconf`: `Name too long.` when only the name
+    exceeds `NAME_MAX`; `Path too long.` when only the path, with its NUL,
+    exceeds `PATH_MAX` (for a rename, the longer of the old and new paths),
+    or when the folder itself is too long to look up; and `Name or path
+    too long.` when both or neither do (a limit not reported, or counted in
+    other units). Nothing checks the length beforehand; the field still
+    holds at most 4,096 bytes. A folder rename can still push paths inside it past
     `PATH_MAX`; their tabs report it when they open or save.
   - *Accepted limitations.* (a) The Sessions pane checks each folder
     session's root on the editor thread; a root on an unresponsive mount
@@ -1054,7 +1053,8 @@ fixed in the table above. Results for later commits are on the PR.
 
 At the human's request, in this PR at `0.3.0`: see Decisions, *The file
 system judges length*. Written test-first; each test below failed before
-the change for the reason given.
+the change (`cf21d4b`, unless another revision is named) for the reason
+given.
 
 | Check | Before the change |
 | --- | --- |
@@ -1064,8 +1064,8 @@ the change for the reason given.
 | `entries::tests::a_name_the_file_system_finds_too_long_is_refused_inline` (`NAME_MAX` accepted, one more refused: file, folder, rename; nothing changes) | `File name too long (os error 36)` |
 | `entries::tests::multi_byte_names_reach_the_limit_in_bytes_on_linux` | same |
 | `entries::tests::a_path_the_file_system_finds_too_long_is_refused_inline` (one byte over `PATH_MAX` refused, the boundary renames) | same |
-| `entries::tests::a_folder_past_the_path_limit_is_reported_as_a_long_path` (folder made through handles) | *new* |
-| `entries::tests::renaming_an_entry_past_the_path_limit_is_a_long_path` (review finding) | `Name or path too long.` |
+| `entries::tests::a_folder_past_the_path_limit_is_reported_as_a_long_path` (folder made through handles) | `File name too long (os error 36)` |
+| `entries::tests::renaming_an_entry_past_the_path_limit_is_a_long_path` (review finding) | `Name or path too long.` at `6110ab6` |
 | PTY `folder_panel_leaves_name_length_to_the_file_system` (a 303-byte name shows `Name too long.` under the field; Linux: a lossy name renames) | the 255-byte message; the lossy rename never reached the disk |
 
 **Mutations.** Fifteen deliberate breaks, each in an isolated run: the

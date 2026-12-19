@@ -95,8 +95,8 @@ enum TooLong {
 }
 
 impl TooLong {
-    /// The line shown under the name field; the first two fit the panel
-    /// at its default width.
+    /// The line shown under the name field; the first two fit a top-level
+    /// row of the panel at its default width on an 80-column terminal.
     fn message(self) -> &'static str {
         match self {
             Self::Name => "Name too long.",
