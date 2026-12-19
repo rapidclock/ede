@@ -135,7 +135,15 @@ fn supported_formats_round_trip_and_preserve_paths() {
 /// Prefix success never allows editing a late invalid UTF-8/binary file.
 #[test]
 fn preview_precedes_complete_validation_and_cancellation() {
-    for suffix in [vec![0], vec![0xff], vec![0xf0, 0x9f]] {
+    for (suffix, expected) in [
+        (vec![0], Error::Binary),
+        (vec![0xff], Error::UnsupportedEncoding { offset: 4096 }),
+        // Truncated at end of file: a sequence that can never complete.
+        (
+            vec![0xf0, 0x9f],
+            Error::UnsupportedEncoding { offset: 4096 },
+        ),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("input");
         let mut bytes = vec![b'a'; 4096];
@@ -154,10 +162,12 @@ fn preview_precedes_complete_validation_and_cancellation() {
             },
         );
         assert!(preview);
-        assert!(matches!(
-            result,
-            Err(Error::Binary | Error::UnsupportedEncoding { .. })
-        ));
+        let error = result.err();
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", Some(&expected)),
+            "{suffix:02x?}"
+        );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
     let directory = tempfile::tempdir().unwrap();
