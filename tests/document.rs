@@ -2522,7 +2522,7 @@ fn service_runs_one_save_at_a_time_and_shutdown_cancels_a_pending_one() {
     configuration.faults = Some(gate.clone());
     let mut service = StorageService::new(configuration).unwrap();
     let document = open_in(&mut service, &path);
-    let mut edit = |service: &mut StorageService, revision: u64, text: &str| {
+    let edit = |service: &mut StorageService, revision: u64, text: &str| {
         service
             .submit(
                 10,
@@ -2616,4 +2616,155 @@ fn service_runs_one_save_at_a_time_and_shutdown_cancels_a_pending_one() {
         0,
         "no staged save is left behind"
     );
+}
+
+/// Swaps the Save As destination directory for a new one at [`IoPoint::Publish`], once.
+///
+/// The save's staging directory moves into the replacement so that its staged file stays
+/// reachable by path: only the parent-identity check can then stop publication into a
+/// directory the user never chose.
+#[derive(Debug)]
+struct ParentSwap {
+    parent: std::path::PathBuf,
+    done: std::sync::atomic::AtomicBool,
+}
+impl FaultInjector for ParentSwap {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point != IoPoint::Publish || self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let old = self.parent.with_extension("old");
+        fs::rename(&self.parent, &old)?;
+        fs::create_dir(&self.parent)?;
+        for entry in fs::read_dir(&old)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(".ede-save") {
+                fs::rename(entry.path(), self.parent.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+}
+/// Names in `directory`, sorted, so leftovers show in assertion messages.
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+/// Save As refuses to publish once its destination directory was replaced after preflight.
+#[test]
+fn save_as_refuses_a_destination_directory_swapped_before_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("destination");
+    fs::create_dir(&parent).unwrap();
+    let mut configuration = options(root.path());
+    configuration.faults = Some(Arc::new(ParentSwap {
+        parent: parent.clone(),
+        done: Default::default(),
+    }));
+    let mut document = Document::new(configuration).unwrap();
+    replace(&mut document, 0, 0, "unsaved");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::New(parent.join("copy")),
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(report.error, Some(Error::SaveConflict)),
+        "{:?}",
+        report.error
+    );
+    assert!(entries(&parent).is_empty(), "{:?}", entries(&parent));
+    let old = parent.with_extension("old");
+    assert!(entries(&old).is_empty(), "{:?}", entries(&old));
+    assert!(document.is_dirty());
+}
+
+/// Records the fault points a save passes and can fail the first [`IoPoint::Sync`].
+#[derive(Debug, Default)]
+struct SyncRecorder {
+    log: Mutex<Option<Vec<IoPoint>>>,
+    fail_first_sync: std::sync::atomic::AtomicBool,
+}
+impl FaultInjector for SyncRecorder {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if let Some(log) = self.log.lock().unwrap().as_mut() {
+            log.push(point);
+        }
+        if point == IoPoint::Sync
+            && self
+                .fail_first_sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+}
+/// Saving more than 8 MiB syncs staged bytes while still writing, and a failed periodic
+/// sync leaves the source, the directory and the dirty state as they were.
+#[test]
+fn large_saves_sync_periodically_and_fail_atomically() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large");
+    let original = vec![b'a'; 17 << 20];
+    fs::write(&path, &original).unwrap();
+    let recorder = Arc::new(SyncRecorder::default());
+    let mut config = options(directory.path());
+    config.limits.text_page_bytes = 65536;
+    config.limits.text_cache_bytes = 1 << 20;
+    config.limits.buffer_bytes = 4 << 20;
+    config.faults = Some(recorder.clone());
+    let mut document = Document::open(&path, config, &Cancellation::default(), |_| {}).unwrap();
+    replace(&mut document, 0, 1, "b");
+    let snapshot = document.snapshot().unwrap();
+
+    *recorder.log.lock().unwrap() = Some(Vec::new());
+    recorder
+        .fail_first_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = document.save(&snapshot, SaveTarget::Current, &Cancellation::default());
+    let log = recorder.log.lock().unwrap().take().unwrap();
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(report.error, Some(Error::Io(_))),
+        "{:?}",
+        report.error
+    );
+    assert!(
+        log.ends_with(&[IoPoint::Write, IoPoint::Sync]),
+        "the failed sync interrupts writing: {:?}",
+        &log[log.len().saturating_sub(4)..]
+    );
+    assert!(fs::read(&path).unwrap() == original, "source unchanged");
+    let staged = |name: &String| name.starts_with(".ede-save");
+    assert!(!entries(directory.path()).iter().any(staged));
+    assert!(document.is_dirty());
+
+    *recorder.log.lock().unwrap() = Some(Vec::new());
+    let report = document.save(&snapshot, SaveTarget::Current, &Cancellation::default());
+    let log = recorder.log.lock().unwrap().take().unwrap();
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    let first = log
+        .iter()
+        .position(|point| *point == IoPoint::Write)
+        .unwrap();
+    let last = log
+        .iter()
+        .rposition(|point| *point == IoPoint::Write)
+        .unwrap();
+    let periodic = log[first..last]
+        .iter()
+        .filter(|point| **point == IoPoint::Sync)
+        .count();
+    assert_eq!(periodic, 2, "17 MiB of writes carry two 8 MiB syncs");
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(saved.len(), original.len());
+    assert_eq!(saved[0], b'b');
+    assert!(saved[1..].iter().all(|byte| *byte == b'a'));
+    assert!(!document.is_dirty());
 }
