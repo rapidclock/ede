@@ -5318,8 +5318,14 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
 }
 
 /// Backpressure during OSC delivery preserves external signal status and termios.
+///
+/// The selection is 1 MiB, far more than a PTY buffers, so the frame is
+/// certainly blocked when the signal arrives. The frame is never completed:
+/// after its start the output ends inside the payload, or the frame is
+/// cancelled (CAN) before any terminator.
 #[test]
 fn clipboard_backpressure_preserves_signal_exit_status() {
+    const SIZE: usize = 1 << 20;
     for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("ede");
@@ -5330,7 +5336,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         )
         .unwrap();
         let file = directory.path().join("clip.txt");
-        std::fs::write(&file, vec![b'x'; 8192]).unwrap();
+        std::fs::write(&file, vec![b'x'; SIZE]).unwrap();
         let mut process = PtyChild::editor_with_options(
             Some("xterm-256color"),
             [&file],
@@ -5342,7 +5348,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         process.expect_status("Ready");
         let pid = process.editor_pid();
         process.send(b"\x01");
-        process.expect_status("Col 8193");
+        process.expect_status(&format!("Col {}", SIZE + 1));
         process.reset_output();
         process.send(b"\x03");
         let deadline = support::deadline();
@@ -5367,7 +5373,36 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
             thread::sleep(Duration::from_millis(5));
         }
         process.parser.process(&prefix);
-        process.output.extend_from_slice(&prefix);
+        // Everything the editor wrote after the frame began.
+        let mut rest = Vec::new();
+        let mut bytes = vec![0; 64 * 1024];
+        loop {
+            match process.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => rest.extend_from_slice(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        let payload = rest
+            .iter()
+            .position(|&byte| !byte.is_ascii_alphanumeric() && !b"+/=c;".contains(&byte))
+            .unwrap_or(rest.len());
+        assert!(
+            payload < SIZE / 3 * 4,
+            "the whole frame was sent before the signal"
+        );
+        // What follows is a cancellation or the launcher shell's own text
+        // after the editor exited, never a terminator (ESC \\) from ede.
+        assert_ne!(
+            rest.get(payload),
+            Some(&0x1b),
+            "the frame was ended without cancelling it: {:?}",
+            &rest[payload..(payload + 8).min(rest.len())]
+        );
+        process.parser.process(&rest);
+        process.output.extend_from_slice(&rest);
         assert_eq!(process.wait().code(), Some(128 + signal as i32));
         assert_eq!(process.restored.as_ref().unwrap(), &process.original);
     }

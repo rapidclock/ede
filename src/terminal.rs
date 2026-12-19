@@ -331,27 +331,25 @@ impl<'a> FrameWriter<'a> {
     ///
     /// Waits as long as the tty needs: until it takes the bytes, the terminal
     /// would read anything else as part of the frame. A termination signal
-    /// stops the wait after one last nonblocking attempt, and a write error
-    /// (the terminal is gone) ends it at once; both leave the output lost.
+    /// ends the wait at once, and so does a write error (the terminal is
+    /// gone); both leave the output lost, so ede exits without writing to a
+    /// terminal that may not drain.
     fn cancel(&mut self, terminating: &dyn Fn() -> bool) -> io::Result<()> {
         let mut tty = self.tty;
         let mut remaining = CANCEL_FRAME;
         while !remaining.is_empty() {
-            let stopping = terminating();
-            match tty.write(remaining) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => {
-                    remaining = &remaining[count..];
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
-            }
-            if stopping {
+            if terminating() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            wait_writable(self.tty, SIGNAL_CHECK)?;
+            match tty.write(remaining) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => remaining = &remaining[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_writable(self.tty, SIGNAL_CHECK)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
