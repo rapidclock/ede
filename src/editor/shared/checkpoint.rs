@@ -1187,4 +1187,213 @@ mod tests {
         pump(&mut b, |b| contents(b) == "base-a");
         assert!(!attached(&b, btab).claim);
     }
+
+    /// Start a held checkpoint of a new scratch "held" in `local` and wait
+    /// until its object preparation is blocked.
+    fn held_checkpoint(local: &mut Coordinator, hold: &HoldPrepare) -> TabId {
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("held".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        hold.armed.store(true, Ordering::Release);
+        pump(local, |_| hold.held.load(Ordering::Acquire));
+        tab
+    }
+
+    /// The catalog text of scratch row `tab` as seen through `local`'s profile.
+    fn published(local: &Coordinator, tab: TabId) -> Option<u64> {
+        let id = attached(local, tab).row.id;
+        let view = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.snapshot(None, None))
+            .unwrap()?;
+        view.tabs
+            .iter()
+            .find(|row| row.id == id)
+            .and_then(|row| match row.kind {
+                TabKind::Scratch { content, .. } => Some(content),
+                _ => None,
+            })
+    }
+
+    /// No checkpoint failure was reported to `inbox` or on the window.
+    fn assert_no_failure(local: &Coordinator, inbox: &Receiver<Event>) {
+        let events: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::PersistenceFailed(..))),
+            "{events:?}"
+        );
+        assert!(
+            !local
+                .tab
+                .screen
+                .message
+                .starts_with("Scratch checkpoint failed")
+                && !local
+                    .tab
+                    .screen
+                    .message
+                    .starts_with("Scratch checkpoint acknowledgement pending"),
+            "{}",
+            local.tab.screen.message
+        );
+        assert!(
+            local
+                .tabs
+                .iter()
+                .all(|entry| { local.state(entry.id).is_none_or(|state| !state.attention) })
+        );
+    }
+
+    /// F9 (M4): a tab closed while its checkpoint is being prepared drops
+    /// the prepared object without a failure report, the row stays
+    /// removed, and quit is not cancelled.
+    #[test]
+    fn a_checkpoint_of_a_closed_tab_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = Arc::new(HoldPrepare::default());
+        let options = with_faults(&root, hold.clone());
+        let (mut local, inbox) = window(&options, false);
+        let tab = held_checkpoint(&mut local, &hold);
+        let row = attached(&local, tab).row.id;
+        local
+            .action(Action::Discard(After::Close(tab), None))
+            .unwrap();
+        local.action(Action::RemoveTab(tab)).unwrap();
+        // Quit waits for the running checkpoint; its dropped result must
+        // not cancel the quit.
+        local.action(Action::FinishQuit).unwrap();
+        hold.release.store(true, Ordering::Release);
+        let mut quit = false;
+        pump(&mut local, |local| {
+            for event in inbox.try_iter() {
+                assert!(!matches!(event, Event::PersistenceFailed(..)), "{event:?}");
+                quit |= matches!(event, Event::QuitReady(_));
+            }
+            quit || local.quit_ready
+        });
+        assert!(local.shared.as_ref().unwrap().checkpoint.is_none());
+        assert_no_failure(&local, &inbox);
+        let view = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.snapshot(None, None))
+            .unwrap()
+            .unwrap();
+        assert!(
+            view.tabs.iter().all(|entry| entry.id != row),
+            "{:?}",
+            view.tabs
+        );
+    }
+
+    /// F9 (M5): a checkpoint cancelled while its object is prepared (as
+    /// compaction does) publishes nothing and reports nothing; the claim
+    /// stays and the next checkpoint publishes the text.
+    #[test]
+    fn a_cancelled_checkpoint_publishes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = Arc::new(HoldPrepare::default());
+        let options = with_faults(&root, hold.clone());
+        let (mut local, inbox) = window(&options, false);
+        let tab = held_checkpoint(&mut local, &hold);
+        let before = published(&local, tab);
+        local.cancel_shared_checkpoint(tab);
+        hold.release.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint.is_none()
+        });
+        assert_eq!(
+            published(&local, tab),
+            before,
+            "a cancelled checkpoint published"
+        );
+        assert!(local.shared.as_ref().unwrap().checkpoint_ack.is_none());
+        assert!(attached(&local, tab).claim);
+        assert_no_failure(&local, &inbox);
+        checkpointed(&mut local, tab);
+        assert_ne!(published(&local, tab), before);
+        assert_eq!(contents(&mut local), "held");
+    }
+
+    /// F9 (M10): an edit undone while its checkpoint runs leaves the tab
+    /// clean, but the claim is kept until that checkpoint settles.
+    #[test]
+    fn a_claim_is_kept_while_its_checkpoint_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = Arc::new(HoldPrepare::default());
+        let options = with_faults(&root, hold.clone());
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("base".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, tab);
+        hold_checkpoints(&mut local);
+        local.action(Action::Insert("+".into())).unwrap();
+        assert!(attached(&local, tab).claim);
+        hold.armed.store(true, Ordering::Release);
+        pump(&mut local, |_| hold.held.load(Ordering::Acquire));
+        local
+            .action(Action::Command(crate::editor::Command::Undo))
+            .unwrap();
+        assert_eq!(contents(&mut local), "base");
+        hold_checkpoints(&mut local);
+        // The checkpoint is still held, so this poll only releases clean claims.
+        local.poll_checkpoints().unwrap();
+        assert!(
+            attached(&local, tab).claim,
+            "the claim was released under a running checkpoint"
+        );
+        hold.release.store(true, Ordering::Release);
+        checkpointed(&mut local, tab);
+        assert_no_failure(&local, &inbox);
+        assert_eq!(contents(&mut local), "base");
+    }
+
+    /// F9: shutting down during a held checkpoint leaves no staged object.
+    #[test]
+    fn shutdown_during_a_checkpoint_leaves_no_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = Arc::new(HoldPrepare::default());
+        let options = with_faults(&root, hold.clone());
+        let (mut local, _inbox) = window(&options, false);
+        held_checkpoint(&mut local, &hold);
+        let stages = |root: &Path| {
+            std::fs::read_dir(root.join("objects"))
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name.starts_with("session-object-stage-"))
+                .count()
+        };
+        assert_eq!(stages(&options.root), 1, "the held stage exists");
+        let cancel = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        let release = {
+            let hold = hold.clone();
+            thread::spawn(move || {
+                let deadline = crate::test_support::deadline();
+                while !cancel.is_cancelled() {
+                    assert!(Instant::now() < deadline, "shutdown never cancelled");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                hold.release.store(true, Ordering::Release);
+            })
+        };
+        local.shared.take().unwrap().shutdown();
+        release.join().unwrap();
+        assert_eq!(stages(&options.root), 0);
+    }
 }
