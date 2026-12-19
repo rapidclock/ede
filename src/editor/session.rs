@@ -2106,6 +2106,70 @@ mod tests {
         }
     }
 
+    /// F1: input addressed to a tab the window has just left (the UI had
+    /// not yet drawn the switch, or a paste finished after it) lands in
+    /// that tab, never in the newly active one. Pointer input for a parked
+    /// tab is dropped, as its geometry is gone.
+    #[test]
+    fn input_for_a_parked_tab_lands_in_that_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let path_a = temp.path().join("a");
+        let path_b = temp.path().join("b");
+        std::fs::write(&path_a, "alpha").unwrap();
+        std::fs::write(&path_b, "beta").unwrap();
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        worker.open_and_switch(&path_a).unwrap();
+        let a = worker.tab.screen.tab.unwrap();
+        worker.open_and_switch(&path_b).unwrap();
+        let b = worker.tab.screen.tab.unwrap();
+        worker
+            .action(Action::ForTab(a, Box::new(Action::Insert("X".into()))))
+            .unwrap();
+        worker
+            .action(Action::ForTab(a, Box::new(Action::Scroll(0, 3))))
+            .unwrap();
+        assert_eq!(
+            worker.tab.screen.tab,
+            Some(b),
+            "the active tab is unchanged"
+        );
+        assert_eq!(crate::editor::tests::contents(&mut worker), "beta");
+        worker.switch_tab(a).unwrap();
+        until(&mut worker, |w| !w.tab.screen.loading);
+        assert_eq!(crate::editor::tests::contents(&mut worker), "Xalpha");
+    }
+
+    /// F1: input for a parked tab that is still opening is dropped rather
+    /// than applied to another document.
+    #[test]
+    fn input_for_a_parked_tab_still_opening_is_dropped() {
+        let (mut worker, entered, release) = gated(document::IoPoint::Read);
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow");
+        std::fs::write(&slow, "blocked open").unwrap();
+        worker.add_new().unwrap();
+        let first = worker.tab.screen.tab.unwrap();
+        worker.add_named(&slow, true).unwrap();
+        let opening = worker.tab.screen.tab.unwrap();
+        worker.poll_opens().unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
+        worker.switch_tab(first).unwrap();
+        worker
+            .action(Action::ForTab(
+                opening,
+                Box::new(Action::Insert("lost".into())),
+            ))
+            .unwrap();
+        assert_eq!(crate::editor::tests::contents(&mut worker), "");
+        release.send(()).unwrap();
+        until(&mut worker, |w| !w.state(opening).unwrap().screen.loading);
+        worker.switch_tab(opening).unwrap();
+        until(&mut worker, |w| !w.tab.screen.loading);
+        assert_eq!(crate::editor::tests::contents(&mut worker), "blocked open");
+    }
+
     /// Active editing proceeds behind a blocked open; the removed tab cannot reappear.
     #[test]
     fn blocked_open_can_be_cancelled_without_losing_edits_or_reviving_tab() {

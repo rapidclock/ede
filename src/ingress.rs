@@ -204,6 +204,10 @@ struct Parser {
     /// A string reply longer than [`STRING_LIMIT`] is being skipped to its
     /// terminator; the last byte seen was ESC when `Some(true)`.
     skipping: Option<bool>,
+    /// An escape sequence longer than the 128-byte bound is being dropped
+    /// up to its final byte (0x40..=0x7E), so none of its tail is typed.
+    /// A control byte (including ESC) ends the discard and is decoded.
+    discarding: bool,
     paste: Option<Paste>,
     /// Keep the last file owned by this I/O thread until every consumer releases it.
     /// This also limits completed terminal pastes independently of event-channel capacity.
@@ -363,6 +367,13 @@ impl Parser {
         if let Some(events) = self.string_byte(byte) {
             return events;
         }
+        if self.discarding {
+            if byte >= 0x20 {
+                self.discarding = !(0x40..=0x7e).contains(&byte);
+                return vec![];
+            }
+            self.discarding = false;
+        }
         if self.pending == b"\x1b" && byte == 0x1b {
             // Two Escapes are two cancels, rather than an unbound Alt+Escape.
             return vec![Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
@@ -404,6 +415,8 @@ impl Parser {
         }
         if self.pending.len() > 128 {
             self.pending.clear();
+            // Drop the rest of the sequence too, unless this byte ended it.
+            self.discarding = !(0x40..=0x7e).contains(&byte);
             return vec![Input::Notice("Unsupported terminal sequence".into())];
         }
         let parsed = decode(&self.pending);
@@ -791,6 +804,158 @@ mod tests {
             next.as_slice(),
             [Input::PasteStarted(_), Input::Paste(_)]
         ));
+    }
+    /// Feed `bytes` and collect the inputs, with a final expiry.
+    fn feed(parser: &mut Parser, bytes: &[u8]) -> Vec<Input> {
+        let mut events: Vec<Input> = bytes.iter().flat_map(|byte| parser.push(*byte)).collect();
+        events.extend(parser.expire());
+        events
+    }
+
+    /// The decoded key of each `Input::Key`, for compact assertions.
+    fn keys(events: &[Input]) -> Vec<(KeyCode, KeyModifiers)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Input::Key(key) => Some((key.code, key.modifiers)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D3: a sequence longer than the 128-byte bound is dropped whole, up
+    /// to its final byte: none of its tail is typed. The notice is kept,
+    /// and the key after it decodes normally. A control key still cuts a
+    /// discarded sequence short, so Ctrl+Q always quits.
+    #[test]
+    fn overlong_csi_is_dropped_without_typing() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'1', 200));
+        bytes.extend(b"~a");
+        let events = feed(&mut parser, &bytes);
+        assert!(
+            matches!(events.first(), Some(Input::Notice(text)) if text == "Unsupported terminal sequence"),
+            "{events:?}"
+        );
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Char('a'), KeyModifiers::NONE)],
+            "{events:?}"
+        );
+        // Parameters and intermediates of any length are all skipped.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b';', 300));
+        bytes.extend(b" $m");
+        bytes.extend(b"\x1b[A");
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Up, KeyModifiers::NONE)],
+            "{events:?}"
+        );
+        // A control key ends the discard and is decoded.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'2', 150));
+        bytes.push(0x11);
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Char('q'), KeyModifiers::CONTROL)],
+            "{events:?}"
+        );
+        // A sequence of exactly the bound still decodes.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'0', 124));
+        bytes.extend(b"1A");
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(bytes.len(), 128);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Up, KeyModifiers::NONE)],
+            "{events:?}"
+        );
+    }
+
+    /// F9: Ctrl+Q after a half-sent CSI or SS3 sequence still quits.
+    #[test]
+    fn control_key_interrupts_incomplete_csi() {
+        for prefix in [&b"\x1b[1"[..], b"\x1b[1;", b"\x1bO", b"\x1b[", b"\x1b[<0;1"] {
+            let mut parser = Parser::default();
+            let mut bytes = prefix.to_vec();
+            bytes.push(0x11);
+            let events = feed(&mut parser, &bytes);
+            assert_eq!(
+                keys(&events),
+                vec![(KeyCode::Char('q'), KeyModifiers::CONTROL)],
+                "{prefix:?}: {events:?}"
+            );
+        }
+    }
+
+    /// F9: legacy `~` keys, kitty keypad and functional codes, key
+    /// repeats and focus reports decode to the expected keys.
+    #[test]
+    fn decode_tilde_u_and_focus_sequences() {
+        let cases: &[(&[u8], KeyCode, KeyModifiers)] = &[
+            (b"\x1b[5~", KeyCode::PageUp, KeyModifiers::NONE),
+            (b"\x1b[6~", KeyCode::PageDown, KeyModifiers::NONE),
+            (b"\x1b[1~", KeyCode::Home, KeyModifiers::NONE),
+            (b"\x1b[7~", KeyCode::Home, KeyModifiers::NONE),
+            (b"\x1b[4~", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[8~", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[3~", KeyCode::Delete, KeyModifiers::NONE),
+            (b"\x1b[5;5~", KeyCode::PageUp, KeyModifiers::CONTROL),
+            (b"\x1b[6;2~", KeyCode::PageDown, KeyModifiers::SHIFT),
+            (b"\x1b[15~", KeyCode::F(5), KeyModifiers::NONE),
+            (b"\x1b[24~", KeyCode::F(12), KeyModifiers::NONE),
+            // Kitty keypad and functional codes.
+            (b"\x1b[57345u", KeyCode::Enter, KeyModifiers::NONE),
+            (b"\x1b[57350u", KeyCode::Left, KeyModifiers::NONE),
+            (b"\x1b[57353;5u", KeyCode::Down, KeyModifiers::CONTROL),
+            (b"\x1b[57354u", KeyCode::PageUp, KeyModifiers::NONE),
+            (b"\x1b[57357u", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[57364u", KeyCode::F(1), KeyModifiers::NONE),
+            (b"\x1b[57398u", KeyCode::F(35), KeyModifiers::NONE),
+        ];
+        for (bytes, code, modifiers) in cases {
+            let mut parser = Parser::default();
+            let events = feed(&mut parser, bytes);
+            assert_eq!(
+                keys(&events),
+                vec![(*code, *modifiers)],
+                "{bytes:?}: {events:?}"
+            );
+        }
+        // Unsupported `~` keys (Insert) and functional keys are ignored.
+        for bytes in [&b"\x1b[2~"[..], b"\x1b[99~", b"\x1b[57399u"] {
+            let mut parser = Parser::default();
+            assert!(feed(&mut parser, bytes).is_empty(), "{bytes:?}");
+        }
+        // A kitty repeat is a Repeat; a release is a Release.
+        let mut parser = Parser::default();
+        let events = feed(&mut parser, b"\x1b[97;1:2u\x1b[97;1:3u");
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Input::Key(key) => Some((key.code, key.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (KeyCode::Char('a'), KeyEventKind::Repeat),
+                (KeyCode::Char('a'), KeyEventKind::Release)
+            ]
+        );
+        // Focus reports.
+        let mut parser = Parser::default();
+        let events = feed(&mut parser, b"\x1b[I\x1b[O");
+        assert!(
+            matches!(events.as_slice(), [Input::FocusGained, Input::FocusLost]),
+            "{events:?}"
+        );
     }
     /// Control/functional keys cannot insert spaces or private-use characters; repeated Escape cancels.
     #[test]
