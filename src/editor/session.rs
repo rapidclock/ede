@@ -2320,4 +2320,85 @@ mod tests {
         assert!(worker.tab.screen.tab.is_none());
         assert!(worker.tabs.is_empty());
     }
+
+    /// Fails the next recovery-store sync once armed, on any thread.
+    #[derive(Debug, Default)]
+    struct FailSync(std::sync::atomic::AtomicBool);
+
+    impl document::FaultInjector for FailSync {
+        fn check(&self, point: document::IoPoint) -> io::Result<()> {
+            if point == document::IoPoint::Sync && self.0.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::other("injected catalog failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// A window attached to the shared profile at `options`.
+    fn shared_window(options: &crate::recovery::Options) -> Coordinator {
+        let mut local = crate::editor::tests::coordinator(OpenOptions::default());
+        local.shared = Some(crate::editor::shared::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
+        local
+    }
+
+    /// The window's tab ids and active tab, to compare before and after a
+    /// refused tab.
+    fn tab_ids(local: &Coordinator) -> (Vec<TabId>, Option<TabId>) {
+        (
+            local.tabs.iter().map(|entry| entry.id).collect(),
+            local.tab.screen.tab,
+        )
+    }
+
+    /// F15: when the catalog refuses a new scratch, or a stdin tab's reader
+    /// cannot start, the half-made tab is rolled back: the window's tabs
+    /// and active tab are as before, the catalog has no row for it, and the
+    /// next attempt works.
+    #[test]
+    fn a_refused_new_or_stream_tab_is_rolled_back() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            faults: Some(fault.clone()),
+            ..Default::default()
+        };
+        let mut local = shared_window(&options);
+        local.add_new().unwrap();
+        let before = tab_ids(&local);
+        let rows = local.catalog_rows().len();
+
+        fault.0.store(true, Ordering::Release);
+        let refused = local.add_new().unwrap_err();
+        assert!(
+            refused.to_string().contains("injected catalog failure"),
+            "{refused}"
+        );
+        assert!(!fault.0.load(Ordering::Acquire), "the catalog was asked");
+        assert_eq!(tab_ids(&local), before);
+        assert_eq!(local.catalog_rows().len(), rows);
+
+        // Every live-source slot is taken: the reader cannot start.
+        local.reader_slots.store(4, Ordering::Release);
+        let (read, _write) = nix::unistd::pipe().unwrap();
+        let refused = local
+            .add_stream(
+                crate::stream::Source::Stdin(std::fs::File::from(read)),
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(refused, Error::ResourceLimit(_)), "{refused}");
+        assert_eq!(tab_ids(&local), before);
+        assert_eq!(
+            local.catalog_rows().len(),
+            rows,
+            "the stream row was retired"
+        );
+        local.reader_slots.store(0, Ordering::Release);
+
+        local.add_new().unwrap();
+        assert_eq!(local.tabs.len(), before.0.len() + 1);
+        assert_eq!(local.catalog_rows().len(), rows + 1);
+    }
 }
