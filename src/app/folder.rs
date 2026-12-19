@@ -1679,6 +1679,19 @@ impl AppState {
         if edit.request.is_some() {
             return None;
         }
+        // The shown name left exactly as it was renames nothing. This is
+        // checked on the text before trimming and validation: an entry named
+        // with surrounding spaces or with characters a typed name may not
+        // use keeps its name, as does a name shown lossily because it is
+        // not UTF-8.
+        if let Draft::Rename(path) = &edit.draft
+            && path
+                .file_name()
+                .is_some_and(|old| old.to_string_lossy() == edit.field.text.as_str())
+        {
+            self.folder_cancel_edit();
+            return None;
+        }
         let name = match name::validate(&edit.field.text) {
             Ok(name) => name,
             Err(error) => {
@@ -1747,13 +1760,8 @@ impl AppState {
                 },
             ),
             Draft::Rename(path) => {
-                // An unchanged name, including a name shown lossily because
-                // it is not UTF-8, renames nothing.
-                if path.file_name() == Some(name.as_os_str())
-                    || path.file_name().map(|old| old.to_string_lossy())
-                        == Some(edit.field.text.trim().into())
-                        && path.file_name().and_then(|old| old.to_str()).is_none()
-                {
+                // An edit that trims back to the same name renames nothing.
+                if path.file_name() == Some(name.as_os_str()) {
                     self.folder_cancel_edit();
                     return None;
                 }
@@ -3490,6 +3498,59 @@ mod tests {
             panic!("no field paste: {intent:?}");
         };
         generation
+    }
+
+    /// Rename with the shown name left exactly as it was renames nothing,
+    /// by Enter or by a click elsewhere, even when the name has leading or
+    /// trailing spaces that an edited name would lose to trimming.
+    #[test]
+    fn unchanged_name_with_surrounding_spaces_renames_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["notes ", " lead.txt", "other.txt"] {
+            fs::write(root.path().join(name), "x").unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        for name in ["notes ", " lead.txt"] {
+            for click in [false, true] {
+                select_entry(&mut app, name);
+                let (layout, _) = frame(&mut app, 80, 24);
+                app.input(Input::Command(Command::RenameFolderEntry), &layout);
+                let (_, text, _) = draft(&app).expect("the name field is open");
+                assert_eq!(text, name);
+                let (layout, _) = frame(&mut app, 80, 24);
+                let intent = if click {
+                    let other = app
+                        .folder
+                        .as_ref()
+                        .unwrap()
+                        .tree
+                        .index_of(Path::new("other.txt"))
+                        .unwrap();
+                    press(&mut app, &layout, 4, row_y(&layout, other))
+                } else {
+                    key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE)
+                };
+                assert!(
+                    !matches!(intent, Some(Intent::Editor(Action::FolderEntry(_)))),
+                    "{name:?} (click {click}) sent {intent:?}"
+                );
+                assert!(draft(&app).is_none(), "the field closes");
+                assert!(root.path().join(name).exists(), "{name:?} kept its name");
+            }
+        }
+        // An edit is still trimmed.
+        select_entry(&mut app, "notes ");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::End, KeyModifiers::NONE);
+        type_text(&mut app, &layout, "x ");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&intent, Some(Intent::Editor(Action::FolderEntry(request)))
+                if matches!(&request.kind, EntryKind::Rename { name, .. } if name == "notes x")),
+            "{intent:?}"
+        );
     }
 
     /// A name that is not UTF-8 shows each invalid sequence as U+FFFD,
