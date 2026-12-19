@@ -722,11 +722,17 @@ impl Editor {
                                 coordinator = coordinator.with_retention(store);
                             }
                             crate::recovery::Startup::Profile(options) => {
+                                let root = options.root.clone();
                                 match shared::Shared::new(options) {
                                     Ok(shared) => coordinator.shared = Some(shared),
                                     Err(error) => {
-                                        coordinator
-                                            .event(Event::ProfileUnavailable(error.to_string()));
+                                        // Name the root: the OS error alone
+                                        // ("Not a directory") does not say which
+                                        // state directory needs attention.
+                                        coordinator.event(Event::ProfileUnavailable(format!(
+                                            "Recovery profile at {} is unusable: {error}",
+                                            root.display()
+                                        )));
                                         coordinator.stop.store(true, Ordering::Release);
                                         return;
                                     }
