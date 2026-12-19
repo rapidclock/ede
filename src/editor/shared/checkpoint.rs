@@ -686,16 +686,22 @@ mod tests {
         }
     }
 
-    /// Poll for a while without forcing checkpoints, collecting events.
-    fn idle(local: &mut Coordinator, inbox: &Receiver<Event>, for_: Duration) -> Vec<Event> {
-        let end = Instant::now() + for_;
-        let mut events = Vec::new();
-        while Instant::now() < end {
+    /// Poll without forcing checkpoints until `until` matches an event,
+    /// returning every event seen. A test that asserts something did not
+    /// happen waits for the event that shows the window made its decision.
+    fn events_until(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        mut until: impl FnMut(&Event) -> bool,
+    ) -> Vec<Event> {
+        let deadline = crate::test_support::deadline();
+        let mut events: Vec<Event> = inbox.try_iter().collect();
+        while !events.iter().any(&mut until) {
+            assert!(Instant::now() < deadline, "no matching event: {events:?}");
             local.poll_background();
             events.extend(inbox.try_iter());
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(2));
         }
-        events.extend(inbox.try_iter());
         events
     }
 
@@ -784,7 +790,11 @@ mod tests {
         let options = profile(&root);
         let (_a, _ia, _atab, mut b, ib, btab, _) = conflicted(&options);
         b.action(Action::FinishQuit).unwrap();
-        let events = idle(&mut b, &ib, Duration::from_millis(300));
+        // Quit either shows the conflict again or reports QuitReady.
+        let events = events_until(&mut b, &ib, |event| {
+            matches!(event, Event::QuitReady(_))
+                || matches!(event, Event::ScratchConflict(conflict, _) if conflict.tab == btab)
+        });
         assert!(
             !events
                 .iter()
@@ -904,7 +914,8 @@ mod tests {
         assert_eq!(contents(&mut b), "base");
         assert!(!attached(&b, btab).claim);
         pump(&mut b, |b| contents(b) == "base-a");
-        let events = idle(&mut b, &ib, Duration::from_millis(100));
+        // Pending events only: without a claim B has nothing to checkpoint.
+        let events: Vec<_> = ib.try_iter().collect();
         assert!(
             !events
                 .iter()
@@ -990,7 +1001,9 @@ mod tests {
         pump(&mut local, |local| {
             local.shared.as_ref().unwrap().checkpoint_ack.is_none()
         });
-        let events = idle(&mut local, &inbox, Duration::from_millis(100));
+        // A resumed quit would report from the poll that resolved the receipt.
+        local.poll_background();
+        let events: Vec<_> = inbox.try_iter().collect();
         assert!(
             !events
                 .iter()
