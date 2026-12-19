@@ -26,6 +26,9 @@ use super::{
 
 const STARTUP: Duration = Duration::from_secs(2);
 const TRANSFER: Duration = Duration::from_secs(5);
+/// How long a worker whose pipes closed is given to become reapable, so its
+/// exit status (73 for the memory limit) can be read.
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// Worst-case descriptors and reply plus bounded transport scratch.
 pub(crate) const WORK_CHARGE: usize = 396 * 1024;
 
@@ -148,6 +151,28 @@ impl ProcessControl {
             .and_then(|(_, child)| child.try_wait().ok().flatten())
     }
 
+    /// Wait up to `wait` for the worker's exit status, for a worker whose
+    /// pipes have closed. The kernel closes a dying process's descriptors
+    /// before its status can be collected, so EOF or a broken pipe is often
+    /// seen first. Stops early on cancellation.
+    fn exited_status(
+        &self,
+        serial: u64,
+        wait: Duration,
+        cancel: &Cancellation,
+    ) -> Option<std::process::ExitStatus> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(status) = self.status(serial) {
+                return Some(status);
+            }
+            if cancel.is_cancelled() || Instant::now() >= until {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Kill and reap exactly this registered child, tolerating earlier suspension.
     fn finish(&self, serial: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,13 +225,36 @@ impl Session {
         } else if Instant::now() >= budget.until {
             budget.timeout
         } else if self
-            .control
-            .status(self.serial)
+            .exit_status(budget, error.as_ref())
             .is_some_and(|status| status.code() == Some(73))
         {
             Fallback::Memory
         } else {
             Fallback::Worker
+        }
+    }
+
+    /// The worker's exit status, waiting briefly when its pipes closed (end
+    /// of output, a broken pipe, or a failed transfer reported without an
+    /// error) so an exit that is still being reaped is not misread.
+    fn exit_status(
+        &self,
+        budget: &Budget<'_>,
+        error: Option<&io::Error>,
+    ) -> Option<std::process::ExitStatus> {
+        let closed = error.is_none_or(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            )
+        });
+        if closed {
+            self.control
+                .exited_status(self.serial, EXIT_WAIT, budget.cancel)
+        } else {
+            self.control.status(self.serial)
         }
     }
 
@@ -489,6 +537,84 @@ impl<T: Write + AsRawFd> Write for Timed<'_, '_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test worker running `script` under `/bin/sh`, past its startup marker.
+    fn scripted(control: &Arc<ProcessControl>, script: &str) -> Session {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut session = control
+            .attach(&mut control.state.lock().unwrap(), command)
+            .unwrap();
+        let cancel = Cancellation::default();
+        let ready = Budget::new(&cancel, STARTUP, Fallback::Startup);
+        assert_eq!(
+            wire::byte(&mut ready.io(&mut session.output)).unwrap(),
+            wire::READY
+        );
+        session
+    }
+
+    /// A worker that exits with the arena status (73) is reported as the
+    /// memory limit every time, although its pipe closes before its exit
+    /// status can be collected.
+    #[test]
+    fn worker_exit_73_is_reported_as_memory() {
+        let control = Arc::new(ProcessControl::default());
+        // The pipes close well before the exit: the reply read sees EOF, or
+        // the request write a broken pipe, before the status is waitable.
+        for script in [
+            "printf R; exec 1>&-; sleep 0.05; exit 73",
+            "printf R; exec 0<&- 1>&-; sleep 0.05; exit 73",
+        ] {
+            let mut session = scripted(&control, script);
+            assert_eq!(
+                session.project(&[], &Cancellation::default(), wire::ANALYSIS),
+                Err(Fallback::Memory),
+                "{script}"
+            );
+        }
+        let mut results = std::collections::BTreeMap::new();
+        for _ in 0..200 {
+            let mut session = scripted(&control, "printf R; exit 73");
+            let result = session
+                .project(&[], &Cancellation::default(), wire::ANALYSIS)
+                .unwrap_err();
+            *results.entry(format!("{result:?}")).or_insert(0) += 1;
+        }
+        assert_eq!(
+            results,
+            std::collections::BTreeMap::from([("Memory".to_string(), 200)])
+        );
+    }
+
+    /// Each way a worker can fail maps to its own fallback: another exit
+    /// status is a worker failure, and each reply byte its category.
+    #[test]
+    fn worker_failures_are_classified() {
+        let control = Arc::new(ProcessControl::default());
+        let project = |script: &str| {
+            scripted(&control, script)
+                .project(&[], &Cancellation::default(), wire::ANALYSIS)
+                .unwrap_err()
+        };
+        assert_eq!(project("printf R; exit 1"), Fallback::Worker);
+        assert_eq!(project("printf R; exit 0"), Fallback::Worker);
+        // The reply follows the request; the worker stays alive until killed.
+        for (reply, expected) in [
+            (wire::TIMEOUT, Fallback::Timeout),
+            (wire::BUDGET, Fallback::Output),
+            (wire::INVALID, Fallback::Worker),
+            (b'?', Fallback::Output),
+        ] {
+            let script = format!("printf R; sleep 0.1; printf '\\{reply:03o}'; sleep 30");
+            assert_eq!(project(&script), expected, "reply {:?}", reply as char);
+        }
+        // A projection answering another request is bad output.
+        assert_eq!(
+            project("printf 'RD\\377\\377\\377\\377'; sleep 30"),
+            Fallback::Output
+        );
+    }
 
     /// Real children that emit no reply must be killed and reaped even if they
     /// have no cooperative parser callback or normal exit path.
