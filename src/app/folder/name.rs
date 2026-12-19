@@ -22,10 +22,10 @@ const MAX_FIELD_BYTES: usize = 4096;
 /// message shown under the field.
 ///
 /// Length is not checked. Limits differ between file systems (most Linux
-/// ones allow 255 bytes, eCryptfs about 143), and a
-/// name that is not UTF-8 is longer here, as text with U+FFFD for each
-/// invalid byte, than the bytes [`splice_lossy`] writes. The editor reports
-/// a name or path the file system finds too long.
+/// ones allow 255 bytes, eCryptfs about 143), and a name that is not UTF-8
+/// is longer here, as text with a three-byte U+FFFD for each invalid
+/// sequence (often a single byte), than the bytes [`splice_lossy`] writes.
+/// The editor reports a name or path the file system finds too long.
 pub(crate) fn validate(text: &str) -> Result<OsString, &'static str> {
     let name = text.trim();
     if name.is_empty() {
@@ -244,9 +244,9 @@ mod tests {
     }
 
     /// Length is the file system's to judge: its limits differ (eCryptfs
-    /// allows about 143 bytes), and a name shown
-    /// lossily is longer as text than the bytes it writes. The field only
-    /// caps how much text it holds.
+    /// allows about 143 bytes), and a name shown lossily is longer as text
+    /// than the bytes it writes. The field only caps how much text it
+    /// holds.
     #[test]
     fn length_is_left_to_the_file_system() {
         assert_eq!(validate(&"a".repeat(256)), Ok("a".repeat(256).into()));

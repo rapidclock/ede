@@ -2945,7 +2945,7 @@ fn folder_panel_renames_and_creates_entries() {
 /// A name longer than the file system allows is sent and refused by the
 /// file system, and the reason shows under the field, which stays open
 /// with the name; nothing is renamed. On Linux, a name that is not UTF-8
-/// and is longer as shown (U+FFFD for each invalid byte) than on disk
+/// and is longer as shown (U+FFFD for each invalid sequence) than on disk
 /// renames, keeping its bytes.
 #[test]
 fn folder_panel_leaves_name_length_to_the_file_system() {

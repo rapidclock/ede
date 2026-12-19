@@ -281,13 +281,14 @@ echo "# then: ede $P"
     2026-12-19, in this PR at `0.3.0`). The name field no longer refuses
     names over 255 bytes (stage 03's rule). Limits differ by file system
     (eCryptfs allows about 143 bytes), and a name that is not UTF-8 is
-    longer in the field, with U+FFFD (three bytes) for each invalid byte,
-    than the bytes a rename writes: such a name could not be renamed, even
+    longer in the field, with U+FFFD (three bytes) for each invalid
+    sequence, often a single byte, than the bytes a rename writes: such a name could not be renamed, even
     unchanged. A create or rename that the file system refuses with
     `ENAMETOOLONG` is reported under the field, by the folder's limits
     from `pathconf`: `Name too long.` when only the name exceeds
     `NAME_MAX`; `Path too long.` when only the path, with its NUL, exceeds
-    `PATH_MAX`, or when the folder itself is too long to look up; and
+    `PATH_MAX` (for a rename, the longer of the old and new paths), or
+    when the folder itself is too long to look up; and
     `Name or path too long.` when both or neither do (a limit not reported,
     or counted in other units). Nothing
     checks the length beforehand; the field still holds at most 4,096
@@ -1048,3 +1049,57 @@ passed every step, the memory-limited benchmarks included (run
 50390705336), and the macOS job passed in the push's own run (50390705519)
 but failed in the other on the old Find match rows PTY test, whose race is
 fixed in the table above. Results for later commits are on the PR.
+
+### Name and path limits — 2026-12-19
+
+At the human's request, in this PR at `0.3.0`: see Decisions, *The file
+system judges length*. Written test-first; each test below failed before
+the change for the reason given.
+
+| Check | Before the change |
+| --- | --- |
+| `app::folder::name::tests::length_is_left_to_the_file_system` (no length rule; the field still caps at 4,096 bytes) | `Names are limited to 255 bytes.` |
+| `app::folder::tests::a_lossy_name_longer_as_text_than_on_disk_renames` (Linux: 104 bytes on disk shown as 304; Enter unchanged sends nothing, an edit keeps the original bytes) | refused with the 255-byte message |
+| `entries::tests::a_too_long_refusal_names_the_limit_it_ran_into` (classification from `pathconf` results, boundaries, unknown limits, a folder too long to look up) | *new* |
+| `entries::tests::a_name_the_file_system_finds_too_long_is_refused_inline` (`NAME_MAX` accepted, one more refused: file, folder, rename; nothing changes) | `File name too long (os error 36)` |
+| `entries::tests::multi_byte_names_reach_the_limit_in_bytes_on_linux` | same |
+| `entries::tests::a_path_the_file_system_finds_too_long_is_refused_inline` (one byte over `PATH_MAX` refused, the boundary renames) | same |
+| `entries::tests::a_folder_past_the_path_limit_is_reported_as_a_long_path` (folder made through handles) | *new* |
+| `entries::tests::renaming_an_entry_past_the_path_limit_is_a_long_path` (review finding) | `Name or path too long.` |
+| PTY `folder_panel_leaves_name_length_to_the_file_system` (a 303-byte name shows `Name too long.` under the field; Linux: a lossy name renames) | the 255-byte message; the lossy rename never reached the disk |
+
+**Mutations.** Fifteen deliberate breaks, each in an isolated run: the
+boundary comparisons, each classification arm, both `ENAMETOOLONG` lookup
+arms, the `reason` branch, the folder passed for a create and for a
+rename, the measured path, the order of the two limits, the lossy
+unchanged-name check, the splice, and restoring a 255-byte rule. Each
+fails a test named above, except a negative limit cast to `usize`, which
+is equivalent (never exceeded, like an unknown limit).
+
+**Review.** An independent reviewer followed `REVIEW.md` on
+`cf21d4b..6110ab6`. Findings: the macOS boundary failure below (High,
+test only); a rename of an entry whose own path is too long was reported
+as `Name or path too long.` (Low, fixed: the longer of the old and new
+paths is measured); this record and its link were missing (Low, added);
+a doc comment claimed the messages fit the narrowest panel (Nit: they fit
+the default width); "U+FFFD for each invalid byte" is one per invalid
+sequence (Nit, reworded). Nothing else in create, rename, the catalog's
+path limits or the hard-link fallback is affected.
+
+**CI.** The macOS job twice failed the long-path test for reasons of the
+test: its fixture could leave a final name over 255 bytes under macOS's
+1,024-byte `PATH_MAX` (`6110ab6`), and macOS counts a path after
+following `/var -> private/var`, so the boundary rename of the temporary
+folder was refused 8 bytes early (`7f84581`; the fixture is built on the
+canonical folder). In that case ede rightly says `Name or path too
+long.`.
+
+**Checks** on Linux x86_64 (container, root), Rust 1.100.0, `ulimit -Sn
+256`: `cargo fmt --all -- --check` and `cargo clippy --workspace
+--all-targets --locked -- -D warnings` clean; `cargo test --workspace
+--locked` passes (728 unit tests, 3 ignored; 146 terminal tests, 13
+ignored; the other suites unchanged). Under four busy loops, fifteen runs
+of the new PTY test with the stage 03 rename test, and twenty of the new
+unit tests, without a failure; the deep temporary folders are removed.
+Not verified: file systems other than ext4 and APFS, and the hand checks
+on Terminal.app and iTerm2, which stay deferred.

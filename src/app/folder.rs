@@ -3492,8 +3492,8 @@ mod tests {
         generation
     }
 
-    /// A name that is not UTF-8 shows each invalid byte as U+FFFD, three
-    /// bytes of text for one byte on disk. The field's text is not held to
+    /// A name that is not UTF-8 shows each invalid sequence as U+FFFD,
+    /// three bytes of text where Latin-1 had one byte on disk. The field's text is not held to
     /// a byte limit: Enter on the unchanged name renames nothing, and an
     /// edit keeps the original bytes and sends a name the file system can
     /// judge, here 105 bytes shown as 305.
