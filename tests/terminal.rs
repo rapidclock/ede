@@ -8686,3 +8686,92 @@ fn close_session_compact_save_individually_moves_peer() {
     peer.send(b"\x11");
     assert!(peer.wait().success());
 }
+
+// ---- Coverage review: editor-core ----
+
+/// F5: Discard in a shared-scratch conflict drops this window's edits and
+/// shows the winner's text; after a relaunch only the winner's text exists.
+#[test]
+fn shared_scratch_conflict_discard_keeps_only_the_winner() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut seed = launch();
+    seed.new_scratch();
+    seed.send(b"base");
+    seed.expect_body("base", support::timeout());
+    seed.send(b"\x11");
+    assert!(seed.wait().success());
+    let mut winner = launch();
+    let mut peer = launch();
+    for editor in [&mut winner, &mut peer] {
+        editor.expect_body("base", support::timeout());
+        editor.expect_status("Ready");
+    }
+    winner.send(b"-winner");
+    winner.expect_body("base-winner", support::timeout());
+    peer.send(b"-private");
+    peer.expect_body("base-private", support::timeout());
+    winner.send(b"\x11");
+    assert!(winner.wait().success());
+    peer.send(b"\x11");
+    peer.expect("Keep as Separate Scratch");
+    peer.click_label("[Discard]", 1);
+    peer.expect_body("base-winner", support::timeout());
+    peer.expect_absent("base-private");
+    peer.send(b"\x11");
+    assert!(peer.wait().success());
+    peer.assert_restored();
+
+    let mut reopened = launch();
+    reopened.expect_body("base-winner", support::timeout());
+    reopened.expect_absent("base-private");
+    reopened.expect_absent("Untitled 2");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+}
+
+/// F12: `--follow` of a missing file reports the file, opens no tab and
+/// still exits cleanly; nothing is created at the path.
+#[test]
+fn follow_of_a_missing_file_reports_it_and_opens_no_tab() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.log");
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), missing.as_os_str()],
+    );
+    process.expect("No such file");
+    process.expect("missing.log");
+    process.send(b"\r");
+    process.expect_absent("No such file");
+    process.expect_status("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert!(!missing.exists(), "following a missing file created it");
+}
+
+/// F12: stdin that is neither a terminal, a pipe nor a regular file
+/// (`ede < /dev/null`) is refused with exit 1 before the terminal is
+/// touched.
+#[test]
+fn null_device_stdin_is_refused_before_terminal_setup() {
+    let mut process = redirected_editor(Stdio::from(File::open("/dev/null").unwrap()));
+    process.expect_raw("interactive mode requires terminal, pipe, or regular-file stdin");
+    assert_eq!(process.wait().code(), Some(1));
+    assert_eq!(process.restored.clone().unwrap(), process.original);
+    assert!(
+        !process
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "the refused launch entered the alternate screen"
+    );
+}
