@@ -178,8 +178,8 @@ mod tests {
                 assert_eq!(categories.row, 3);
             }
         }
-        for category in 0..GROUPS.len() {
-            let count = GROUPS[category].1.len();
+        for (category, (_, commands)) in GROUPS.iter().enumerate() {
+            let count = commands.len();
             for (movement, from, rows, to) in [
                 (Movement::Up, 0, 3, 0),
                 (Movement::Down, count - 1, 3, count - 1),

@@ -8710,3 +8710,176 @@ fn close_session_compact_save_individually_moves_peer() {
     peer.send(b"\x11");
     assert!(peer.wait().success());
 }
+
+// ---- Coverage review: app-ui ----
+
+/// Go To moves the caret to a line and cell counted from 1, explains a
+/// zero, and asks for a line number when the field is empty.
+#[test]
+fn go_to_line_and_cell_moves_caret() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.txt");
+    std::fs::write(&path, "first\nsecond line\nthird\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x07");
+    process.expect("Go to line[:cell]");
+    process.send(b"2:3\r");
+    process.expect_absent("Go to line[:cell]");
+    process.expect_status("Ln 2, Col 3");
+    process.send(b"\x070\r");
+    process.expect("Use LINE[:CELL], starting at 1");
+    process.send(b"\x1b");
+    process.expect_absent("Go to line[:cell]");
+    process.send(b"\x07\r");
+    process.expect("Enter a line number");
+    process.send(b"\x1b");
+    process.expect_absent("Go to line[:cell]");
+    process.expect_status("Ln 2, Col 3");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Syntax Theme marks the active theme, applies the chosen one and marks
+/// it current the next time it opens.
+#[test]
+fn syntax_theme_picker_applies_and_marks_current() {
+    let mut process = PtyChild::editor();
+    process.expect("Ready");
+    run_action(&mut process, "Highlighting", 1);
+    process.expect("Syntax Theme — Enter to apply");
+    process.expect("Dark (current)");
+    process.send(b"\x1b[B\r");
+    process.expect_absent("Syntax Theme — Enter to apply");
+    run_action(&mut process, "Highlighting", 1);
+    process.expect("Light (current)");
+    process.expect_absent("Dark (current)");
+    process.send(b"\x1b");
+    process.expect_absent("Syntax Theme — Enter to apply");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Help scrolls with Down and Home and with the mouse wheel.
+#[test]
+fn help_scrolls_with_keys_and_wheel() {
+    let mut process = PtyChild::editor();
+    process.expect("Ready");
+    process.send(b"\x1bOP");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b[B");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x1b[H");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b[<65;40;10M");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x1b[<64;40;10M");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The picker's Up button lists the parent folder.
+#[test]
+fn picker_up_button_opens_the_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = directory.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("inner.txt"), "inner").unwrap();
+    std::fs::write(directory.path().join("sibling.txt"), "").unwrap();
+    let mut process =
+        PtyChild::editor_with_path(Some("xterm-256color"), Some(&child.join("inner.txt")));
+    process.expect_body("inner", support::timeout());
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.expect("> inner.txt");
+    process.click_label("[Up]", 1);
+    process.expect("sibling.txt");
+    process.expect("child/");
+    process.expect_absent("inner.txt ");
+    process.send(b"\x1b");
+    process.expect_absent("Open file");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The Find field's caret moves by grapheme and the LF button inserts a
+/// newline at it, so a query can span lines.
+#[test]
+fn find_field_caret_and_newline_buttons() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.txt");
+    std::fs::write(&path, "first\nsecond line\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x06");
+    process.expect(">Find:");
+    process.send("firstsecond".as_bytes());
+    process.expect("firstsecond");
+    process.send(&b"\x1b[D".repeat(6));
+    process.click_label("› Options", 1);
+    process.expect("[LF]");
+    process.click_label("[LF]", 1);
+    process.expect("first\\nsecond");
+    process.click_label("[Find]", 1);
+    process.expect("1 of 1 match");
+    process.click_label("[×]", 1);
+    process.expect_absent("Find:");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Replace All over the current session changes both tabs; results from
+/// two tabs with the same name are told apart by tab number.
+#[test]
+fn replace_all_current_session_across_two_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let left = directory.path().join("a");
+    let right = directory.path().join("b");
+    for folder in [&left, &right] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("same.txt"), "foo\n").unwrap();
+    }
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [left.join("same.txt"), right.join("same.txt")],
+    );
+    process.expect_status("Ready");
+    process.send(b"\x08foo\tbar");
+    process.expect("bar");
+    process.click_label("› Options", 1);
+    process.expect("[Current tab]");
+    process.click_label("[Current tab]", 1);
+    process.expect("Current session<");
+    process.click_label("[Find]", 1);
+    process.expect("1 of 2 matches");
+    process.expect("same.txt #1");
+    process.expect("same.txt #2");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.expect("Current session");
+    process.send(b"\x1b[D\r");
+    process.expect_absent("confirm scope");
+    process.expect("2 changed documents");
+    process.expect("Replaced · 1:1 same.txt #2");
+    process.expect("* same.txt ×│* same.txt ×");
+    process.expect_body("bar", support::timeout());
+    for folder in [&left, &right] {
+        let text = std::fs::read_to_string(folder.join("same.txt")).unwrap();
+        assert_eq!(text, "foo\n", "Replace All does not save to disk");
+    }
+    process.send(b"\x11");
+    process.expect_quit_confirmation("a/same.txt");
+    process.send(b"\t\t\r");
+    process.expect_quit_confirmation("b/same.txt");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}

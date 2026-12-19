@@ -3751,7 +3751,8 @@ mod tests {
     fn remapped_settings_commands_match_their_buttons() {
         use Button as B;
         let chord: Chord = "Ctrl+F7".parse().unwrap();
-        let setups: Vec<(Command, Button, Box<dyn Fn(&mut Draft)>)> = vec![
+        type Setup = Box<dyn Fn(&mut Draft)>;
+        let setups: Vec<(Command, Button, Setup)> = vec![
             (
                 Command::EditSetting,
                 B::Edit,
