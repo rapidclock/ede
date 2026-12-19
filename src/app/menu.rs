@@ -133,3 +133,79 @@ impl Menu {
         ((self.category as u64) << 32) | self.row as u64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(category: usize, row: usize) -> Menu {
+        Menu {
+            category,
+            row,
+            commands_focused: false,
+        }
+    }
+
+    /// Every movement keeps the selection within its column, and moving
+    /// categories starts the new one at its first command.
+    #[test]
+    fn move_in_clamps_every_movement() {
+        let last = GROUPS.len() - 1;
+        for (movement, from, rows, to) in [
+            (Movement::Up, 0, 5, 0),
+            (Movement::Up, 2, 5, 1),
+            (Movement::Down, last, 5, last),
+            (Movement::Down, 0, 5, 1),
+            (Movement::PageUp, 1, 5, 0),
+            (Movement::PageDown, 0, 50, last),
+            (Movement::Home, last, 5, 0),
+            (Movement::Start, last, 5, 0),
+            (Movement::End, 0, 5, last),
+            (Movement::Finish, 0, 5, last),
+            (Movement::Left, 1, 5, 1),
+            (Movement::Right, 1, 5, 1),
+        ] {
+            let mut categories = menu(from, 3);
+            categories.move_in(false, movement, rows);
+            assert_eq!(
+                categories.category, to,
+                "categories {movement:?} from {from}"
+            );
+            assert!(!categories.commands_focused);
+            if to != from {
+                assert_eq!(categories.row, 0, "a new category starts at its top");
+            } else {
+                assert_eq!(categories.row, 3);
+            }
+        }
+        for (category, (_, commands)) in GROUPS.iter().enumerate() {
+            let count = commands.len();
+            for (movement, from, rows, to) in [
+                (Movement::Up, 0, 3, 0),
+                (Movement::Down, count - 1, 3, count - 1),
+                (Movement::PageDown, 0, 3, 3.min(count - 1)),
+                (
+                    Movement::PageUp,
+                    count - 1,
+                    3,
+                    (count - 1).saturating_sub(3),
+                ),
+                (Movement::PageDown, 0, u16::MAX, count - 1),
+                (Movement::Home, count - 1, 3, 0),
+                (Movement::End, 0, 3, count - 1),
+            ] {
+                let mut commands = menu(category, from);
+                commands.move_in(true, movement, rows);
+                assert_eq!(commands.row, to, "{category} {movement:?} from {from}");
+                assert_eq!(commands.category, category);
+                assert!(commands.commands_focused);
+            }
+        }
+    }
+
+    /// Every menu group offers at least one command, so `count - 1` is safe.
+    #[test]
+    fn every_group_has_commands() {
+        assert!(GROUPS.iter().all(|(_, commands)| !commands.is_empty()));
+    }
+}

@@ -851,4 +851,105 @@ mod tests {
         assert_eq!(app.close_plan, None);
         assert_eq!(app.close_progress, None);
     }
+
+    /// The Close Session choices are reachable by keyboard alone: Tab and
+    /// the arrows cycle through every choice from Cancel, and Discard All
+    /// chosen by keyboard still asks again with Cancel focused.
+    #[test]
+    fn close_session_keyboard_cycles_from_cancel() {
+        let default = row("default", true);
+        let work = row("Work", false);
+        let mut app = sessions_app(vec![default, work.clone()]);
+        app.session_click(work.id, 3);
+        activate(&mut app, Control::SessionClose, 1);
+        app.close_survey(summary(work.id, 2, 0));
+        assert_eq!(app.focus, Some(Control::CloseCancel));
+        let layout = LayoutSnapshot::for_app(COMPACT, &app, 2);
+        let mut visited = vec![app.focus.unwrap()];
+        for _ in 0..4 {
+            assert!(app.close_command(Command::Tab, &layout).is_none());
+            visited.push(app.focus.unwrap());
+        }
+        assert_eq!(visited.first(), visited.last(), "Tab returns to Cancel");
+        let mut cycle = visited[..4].to_vec();
+        cycle.sort_by_key(|control| format!("{control:?}"));
+        let mut expected = vec![
+            Control::CloseDiscardAll,
+            Control::CloseMoveAll,
+            Control::CloseSaveEach,
+            Control::CloseCancel,
+        ];
+        expected.sort_by_key(|control| format!("{control:?}"));
+        assert_eq!(cycle, expected, "{visited:?}");
+        // Backwards by Shift+Tab, Left and Up, forwards by Right and Down.
+        let forward = visited[1];
+        let back = visited[3];
+        for command in [
+            Command::FocusPrevious,
+            Command::Move(Movement::Left, false),
+            Command::Move(Movement::Up, false),
+        ] {
+            app.focus = Some(Control::CloseCancel);
+            app.close_command(command, &layout);
+            assert_eq!(app.focus, Some(back), "{command:?}");
+        }
+        for command in [
+            Command::FocusNext,
+            Command::Move(Movement::Right, false),
+            Command::Move(Movement::Down, false),
+        ] {
+            app.focus = Some(Control::CloseCancel);
+            app.close_command(command, &layout);
+            assert_eq!(app.focus, Some(forward), "{command:?}");
+        }
+        // Keys other than movement and Activate do nothing.
+        app.focus = Some(Control::CloseDiscardAll);
+        assert!(app.close_command(Command::Backspace, &layout).is_none());
+        assert_eq!(app.focus, Some(Control::CloseDiscardAll));
+        assert!(app.close_command(Command::Activate, &layout).is_none());
+        assert_eq!(app.focus, Some(Control::CloseCancel), "asks again");
+        let Some(Modal::CloseSession(dialog)) = &app.modal else {
+            panic!("the dialog stays open")
+        };
+        assert_eq!(dialog.stage, Stage::ConfirmDiscard);
+    }
+    /// A close that fails without offering another destination stops the
+    /// close and shows why; so does one whose chooser is no longer open.
+    #[test]
+    fn close_failure_without_choose_again_shows_details() {
+        for choose_again in [false, true] {
+            let default = row("default", true);
+            let work = row("Work", false);
+            let other = row("Other", false);
+            let mut app = sessions_app(vec![default.clone(), work.clone(), other.clone()]);
+            app.session_click(work.id, 3);
+            activate(&mut app, Control::SessionClose, 1);
+            app.close_survey(summary(work.id, 2, 0));
+            if choose_again {
+                // Save Each keeps the close dialog open, not the chooser,
+                // so there is nothing to choose again in.
+                assert!(activate(&mut app, Control::CloseSaveEach, 2).is_some());
+            } else {
+                activate(&mut app, Control::CloseMoveAll, 2);
+                app.sessions_reply(vec![default, work, other.clone()].into(), None);
+                app.session_click(other.id, 3);
+                assert!(app.session_click(other.id, 3).is_some());
+            }
+            assert_eq!(app.close_plan, Some(9));
+            app.close_reply(
+                9,
+                Err(CloseFailure {
+                    message: "Could not close Work".into(),
+                    choose_again,
+                }),
+            );
+            assert!(
+                matches!(&app.modal, Some(Modal::Details(message, None)) if message == "Could not close Work"),
+                "choose_again={choose_again}: {:?}",
+                app.modal
+            );
+            assert_eq!(app.focus, Some(Control::DetailsClose));
+            assert!(app.close_plan.is_none());
+        }
+    }
 }

@@ -1198,4 +1198,166 @@ mod tests {
         app.open_picker(picker::Mode::Save, None, None);
         assert!(app.search_submit_field.is_none());
     }
+
+    /// Replace Next replaces only the match the window shows as selected:
+    /// while the selection is still being revealed, or after the results
+    /// changed, it is refused with a reason. Read-only retained history
+    /// refuses replacement.
+    #[test]
+    fn replace_next_refuses_a_changed_or_unrevealed_selection() {
+        let mut app = AppState::new();
+        app.command(Command::Replace, &layout(&app));
+        app.search.query.literal = "a".into();
+        app.screen.can_replace = true;
+        let set_rows = |app: &mut AppState, generation, current| {
+            let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+            rows.generation = generation;
+            rows.current = current;
+        };
+        app.search.expected = Some((5, 2));
+        set_rows(&mut app, 5, Some(1));
+        assert!(app.command(Command::ReplaceNext, &layout(&app)).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Wait for the selected match to be revealed")
+        );
+        set_rows(&mut app, 6, Some(2));
+        assert!(app.command(Command::ReplaceNext, &layout(&app)).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Results changed; select a match again")
+        );
+        set_rows(&mut app, 5, Some(2));
+        assert!(matches!(
+            app.command(Command::ReplaceNext, &layout(&app)),
+            Some(Intent::Editor(Action::Search(_)))
+        ));
+        assert!(app.field_error.is_none());
+        // Find Next forgets the expected selection.
+        set_rows(&mut app, 9, None);
+        assert!(app.command(Command::FindNext, &layout(&app)).is_some());
+        assert!(app.search.expected.is_none());
+
+        app.screen.can_replace = false;
+        for command in [Command::ReplaceNext, Command::ReplaceAll] {
+            assert!(app.command(command, &layout(&app)).is_none());
+            assert_eq!(
+                app.field_error.as_deref(),
+                Some("Replacement unavailable for read-only retained history")
+            );
+            assert!(app.modal.is_none());
+        }
+    }
+    /// The query field's caret steps over whole graphemes; the Tab, LF and
+    /// CRLF buttons insert at the caret; Find previous asks for the previous
+    /// match and Cancel stops the search.
+    #[test]
+    fn search_field_caret_and_buttons() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        let area = Rect::new(0, 0, 100, 30);
+        let geometry = |app: &AppState| LayoutSnapshot::for_app(area, app, 1);
+        app.command(Command::Find, &geometry(&app));
+        app.search.expanded = true;
+        app.input(Input::Text("e\u{301}x🧑\u{200d}💻".into()), &geometry(&app));
+        let accent = "e\u{301}".len();
+        let text = app.search.query.literal.clone();
+        let caret = |app: &AppState| app.search.field_cursor(0, &app.search.query.literal);
+        let step = |app: &mut AppState, movement| {
+            app.command(Command::Move(movement, false), &geometry(app));
+            caret(app)
+        };
+        assert_eq!(caret(&app), text.len());
+        assert_eq!(
+            step(&mut app, Movement::Left),
+            accent + 1,
+            "emoji is one step"
+        );
+        assert_eq!(step(&mut app, Movement::Left), accent);
+        assert_eq!(step(&mut app, Movement::Left), 0, "accented e is one step");
+        assert_eq!(step(&mut app, Movement::Right), accent);
+        assert_eq!(step(&mut app, Movement::End), text.len());
+        assert_eq!(step(&mut app, Movement::Home), 0);
+        assert_eq!(app.focus, Some(Control::Search(0)));
+
+        // Each insert button types at the caret and leaves the focus in the field.
+        for (button, inserted) in [(11, "\t"), (12, "\n"), (13, "\r\n")] {
+            app.search.set_field_cursor(0, 0);
+            app.focus = Some(Control::Search(button));
+            assert!(
+                geometry(&app).contains(Control::Search(button)),
+                "button {button}"
+            );
+            app.command(Command::Activate, &geometry(&app));
+            assert_eq!(app.search.query.literal, format!("{inserted}{text}"));
+            assert_eq!(app.focus, Some(Control::Search(0)));
+            assert_eq!(caret(&app), inserted.len());
+            app.search.query.literal = text.clone();
+        }
+
+        app.focus = Some(Control::Search(5));
+        match app.command(Command::Activate, &geometry(&app)) {
+            Some(Intent::Editor(Action::Search(request))) => {
+                assert!(matches!(request.operation, Operation::Previous));
+            }
+            other => panic!("Find previous: {other:?}"),
+        }
+        app.focus = Some(Control::Search(9));
+        assert!(
+            app.command(Command::Activate, &geometry(&app)).is_none(),
+            "Cancel is hidden while idle"
+        );
+        Arc::make_mut(&mut app.screen.search).busy = true;
+        assert!(geometry(&app).contains(Control::Search(9)));
+        assert!(matches!(
+            app.command(Command::Activate, &geometry(&app)),
+            Some(Intent::Editor(Action::CancelSearch))
+        ));
+        app.focus = Some(Control::Search(0));
+        assert!(matches!(
+            app.command(Command::CancelSearch, &geometry(&app)),
+            Some(Intent::Editor(Action::CancelSearch))
+        ));
+    }
+    /// The results list pages by its visible height, stops at both ends and
+    /// jumps home and to the end.
+    #[test]
+    fn result_list_pages_and_jumps_within_its_rows() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        let area = Rect::new(0, 0, 100, 30);
+        app.command(Command::Find, &LayoutSnapshot::for_app(area, &app, 1));
+        app.search.query.literal = "a".into();
+        let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+        rows.generation = 3;
+        rows.count = 100;
+        rows.live = 100;
+        app.search.list_open = true;
+        app.focus = Some(Control::SearchList);
+        app.search.result_focus = Some(10);
+        let geometry = LayoutSnapshot::for_app(area, &app, 1);
+        let step = u64::from(geometry.search_result_rows());
+        assert!(step > 1, "the list shows several rows");
+        let press = |app: &mut AppState, movement| {
+            let geometry = LayoutSnapshot::for_app(area, app, 1);
+            app.command(Command::Move(movement, false), &geometry);
+            app.search.result_focus
+        };
+        assert_eq!(press(&mut app, Movement::PageDown), Some(10 + step));
+        assert_eq!(press(&mut app, Movement::PageUp), Some(10));
+        assert_eq!(press(&mut app, Movement::End), Some(99));
+        assert_eq!(
+            press(&mut app, Movement::PageDown),
+            Some(99),
+            "stops at the end"
+        );
+        assert_eq!(press(&mut app, Movement::Up), Some(98));
+        assert_eq!(press(&mut app, Movement::Home), Some(0));
+        assert_eq!(press(&mut app, Movement::Down), Some(1));
+        assert_eq!(
+            press(&mut app, Movement::PageUp),
+            Some(0),
+            "stops at the top"
+        );
+    }
 }

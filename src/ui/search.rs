@@ -909,4 +909,36 @@ mod tests {
             assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{index}");
         }
     }
+    /// The minimized search names a cancelled, stale or incomplete search
+    /// before any match count, and says nothing before a search has run.
+    #[test]
+    fn minimized_status_names_each_state() {
+        use std::sync::Arc;
+        let mut app = AppState::new();
+        let set = |app: &mut AppState, message: &str| {
+            Arc::make_mut(&mut app.screen.search).message = message.into();
+        };
+        assert_eq!(minimized_status(&app), None);
+        set(&mut app, "Cancelled after 2 matches");
+        assert_eq!(minimized_status(&app).as_deref(), Some("Cancelled"));
+        set(&mut app, "Current tab changed since the search");
+        assert_eq!(minimized_status(&app).as_deref(), Some("Stale results"));
+        set(&mut app, "Results are stale");
+        assert_eq!(minimized_status(&app).as_deref(), Some("Stale results"));
+        set(&mut app, "Stopped at the match limit");
+        assert_eq!(minimized_status(&app).as_deref(), Some("Incomplete"));
+        set(&mut app, "");
+        Arc::make_mut(&mut app.screen.search)
+            .rows
+            .feedback_incomplete = true;
+        assert_eq!(minimized_status(&app).as_deref(), Some("Incomplete"));
+        let search = Arc::make_mut(&mut app.screen.search);
+        search.rows.feedback_incomplete = false;
+        search.rows.error = Some("Search failed".into());
+        assert_eq!(minimized_status(&app).as_deref(), Some("Incomplete"));
+        app.close_search();
+        assert_eq!(minimized_status(&app), None, "hidden rows are not reported");
+        Arc::make_mut(&mut app.screen.search).busy = true;
+        assert_eq!(minimized_status(&app).as_deref(), Some("Searching…"));
+    }
 }

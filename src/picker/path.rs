@@ -810,4 +810,98 @@ mod tests {
                 if error.message.contains("Destination exists")
         ));
     }
+    /// A named pipe is neither a regular file nor a directory, and a
+    /// dangling symlink names nothing to open; both are refused with their
+    /// reason, while Save As treats either name as taken.
+    #[test]
+    fn fifo_and_dangling_link_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        nix::unistd::mkfifo(&base.join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        symlink("missing-target", base.join("dangling")).unwrap();
+        let refused = |draft: &str, mode: Mode| match checked(base, draft, mode, Inspect::Submit) {
+            Outcome::Draft {
+                diagnostic: Some(error),
+                ..
+            } => {
+                assert_eq!(&draft[error.component.clone()], draft.trim_end_matches('/'));
+                error.message
+            }
+            other => panic!("{draft}: expected a refusal, got {other:?}"),
+        };
+        for mode in [Mode::Open, Mode::Follow] {
+            assert_eq!(
+                refused("pipe", mode),
+                "pipe: Choose a regular file or a directory"
+            );
+            assert_eq!(
+                refused("dangling", mode),
+                "dangling: Broken link or unsupported entry"
+            );
+        }
+        assert_eq!(refused("pipe/", Mode::Open), "pipe: Expected a directory");
+        for name in ["pipe", "dangling"] {
+            assert!(refused(name, Mode::Save).contains("Destination exists"));
+        }
+    }
+
+    /// Up keeps the typed spelling of a plain parent, and leaves a symlinked
+    /// directory for its real parent, as `cd ..` in a shell does not.
+    #[test]
+    fn parent_keeps_lexical_spelling_and_resolves_symlinked_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::create_dir_all(base.join("plain/child")).unwrap();
+        fs::create_dir_all(base.join("deep/inside")).unwrap();
+        symlink("deep/inside", base.join("link")).unwrap();
+        assert_eq!(
+            native_parent(&base.join("plain/child"))
+                .unwrap()
+                .as_os_str(),
+            base.join("plain").as_os_str(),
+            "the lexical spelling is kept"
+        );
+        symlink("plain", base.join("alias")).unwrap();
+        assert_eq!(
+            native_parent(&base.join("alias/child"))
+                .unwrap()
+                .as_os_str(),
+            base.join("alias").as_os_str(),
+            "a symlinked spelling of the same parent is kept, not resolved"
+        );
+        assert_eq!(
+            native_parent(&base.join("link")).unwrap(),
+            base.join("deep").canonicalize().unwrap(),
+            "a symlinked directory's parent is where it really lives"
+        );
+        assert!(native_parent(&base.join("gone")).is_err());
+    }
+    /// On a case-insensitive filesystem a draft spelled in another case
+    /// previews the entry under its native spelling instead of failing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn case_folded_draft_previews_the_native_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        fs::write(base.join("Readme.TXT"), "").unwrap();
+        if fs::metadata(base.join("readme.txt")).is_err() {
+            return; // A case-sensitive volume has nothing to fold.
+        }
+        let Outcome::Draft {
+            page: Some(page),
+            diagnostic: None,
+            last: Some(Tint::File),
+            ..
+        } = checked(base, "readme.txt", Mode::Open, Inspect::Preview)
+        else {
+            panic!("expected a preview of the native entry");
+        };
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.name == std::ffi::OsStr::new("Readme.TXT")),
+            "{:?}",
+            page.entries
+        );
+    }
 }

@@ -2403,7 +2403,7 @@ impl AppState {
                         return None;
                     }
                     if field.is_empty() {
-                        self.field_message("Enter a path or line number");
+                        self.field_message("Enter a line number");
                         return None;
                     }
                     let mut values = field.split(':');
@@ -3817,17 +3817,15 @@ impl AppState {
                 offset + text.len()
             }
             FieldEdit::Backspace => {
-                if let Some(offset) = offset {
-                    let start = field[..offset]
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(start, _)| start);
-                    field.replace_range(start..offset, "");
-                    start
-                } else {
-                    field.pop();
-                    field.len()
-                }
+                // Fields without a caret edit at their end; either way a
+                // whole grapheme goes, so `e` + combining accent is one key.
+                let offset = offset.unwrap_or(field.len());
+                let start = field[..offset]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |(start, _)| start);
+                field.replace_range(start..offset, "");
+                start
             }
             FieldEdit::Picker(_) => return false,
         };
@@ -4708,5 +4706,726 @@ mod settings_guard_tests {
         );
         assert!(!app.settings.starting);
         assert!(app.settings.base.is_none());
+    }
+}
+
+/// Tests added by the coverage review: input gates while a guard or a hidden
+/// dialog waits, field editing, Go To, and paste feedback.
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    const WIDE: Rect = Rect::new(0, 0, 80, 24);
+
+    /// Two named tabs with the first active and the document focused.
+    fn two_tabs() -> AppState {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.screen.tabs = vec![
+            crate::editor::TabSummary::sample(TabId(1), "one.txt"),
+            crate::editor::TabSummary::sample(TabId(2), "two.txt"),
+        ]
+        .into();
+        app.screen.tab = Some(TabId(1));
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.focus = Some(Control::Content);
+        app
+    }
+
+    fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
+        let layout = LayoutSnapshot::for_app(area, app, 1);
+        app.sync_layout(&layout);
+        layout
+    }
+
+    /// Press and release the left button on `control`; the release's intent.
+    fn click(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> Option<Intent> {
+        let area = layout.target_area(control).expect("visible control");
+        let mut intent = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            intent = app.input(
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column: area.x,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                layout,
+            );
+        }
+        intent
+    }
+
+    fn spool(text: &str) -> Arc<crate::spool::Spool> {
+        let mut spool = crate::spool::Spool::new().unwrap();
+        spool.append(text.as_bytes()).unwrap();
+        Arc::new(spool)
+    }
+
+    /// The text of the open single-line field dialog.
+    fn field(app: &AppState) -> String {
+        match &app.modal {
+            Some(Modal::GoTo(text) | Modal::OpenUrl(text) | Modal::SessionName { text, .. }) => {
+                text.clone()
+            }
+            other => panic!("no field dialog: {other:?}"),
+        }
+    }
+
+    /// While a quit or close guard waits for the editor's answer, header
+    /// buttons, tab switches, tab closes and the menu do nothing, and a paste
+    /// cannot reach the document after its dirty check.
+    #[test]
+    fn guard_in_flight_ignores_header_tab_close_and_paste() {
+        for control in [
+            Control::Tabs,
+            Control::Sessions,
+            Control::Menu,
+            Control::Tab(TabId(2)),
+            Control::TabClose(TabId(2)),
+        ] {
+            let mut app = two_tabs();
+            let layout = layout(&mut app, WIDE);
+            if layout.target_area(control).is_none() {
+                // Sessions is drawn only with a profile; the rest always are.
+                assert!(matches!(control, Control::Sessions), "{control:?} is drawn");
+                continue;
+            }
+            app.expect_guard(9);
+            let intent = click(&mut app, &layout, control);
+            assert!(intent.is_none(), "{control:?}: {intent:?}");
+            assert!(app.modal.is_none(), "{control:?} opened {:?}", app.modal);
+            assert_eq!(app.screen.tab, Some(TabId(1)));
+        }
+        let mut app = two_tabs();
+        let layout = layout(&mut app, WIDE);
+        assert!(matches!(app.paste_target(), PasteTarget::Tab(Some(_))));
+        app.expect_guard(3);
+        assert!(!matches!(app.paste_target(), PasteTarget::Tab(_)));
+        let intent = app.input(Input::Paste(spool("late")), &layout);
+        assert!(intent.is_none(), "{intent:?}");
+        // Commands such as Tabs, Settings and Close Tab wait too.
+        for command in [Command::Tabs, Command::CloseTab, Command::Settings] {
+            assert!(app.input(Input::Command(command), &layout).is_none());
+            assert!(app.modal.is_none(), "{command:?}");
+        }
+    }
+
+    /// Keys sent to a dialog the terminal is too small to draw do nothing:
+    /// no invisible button is pressed and focus does not move.
+    #[test]
+    fn hidden_dialog_keys_are_ignored_at_tiny_size() {
+        let keys = [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+        ];
+        let mut failures = Vec::new();
+        for setup in 0..6 {
+            for key in keys {
+                let mut app = two_tabs();
+                let name = match setup {
+                    0 => {
+                        app.modal = Some(Modal::Tabs(Some(TabId(2))));
+                        app.focus = Some(Control::TabListClose);
+                        "tabs"
+                    }
+                    1 => {
+                        app.help = true;
+                        app.focus = Some(Control::HelpQuit);
+                        "help"
+                    }
+                    2 => {
+                        app.open_go_to();
+                        if let Some(Modal::GoTo(field)) = &mut app.modal {
+                            field.push('3');
+                        }
+                        "go to"
+                    }
+                    3 => {
+                        app.modal = Some(Modal::Details("x".into(), Some(TabId(2))));
+                        app.focus = Some(Control::DetailsCloseTab);
+                        "details"
+                    }
+                    4 => {
+                        app.expect_guard(1);
+                        app.event(Event::Guard(1, After::Close(TabId(1)), true));
+                        app.focus = Some(Control::ConfirmDiscard);
+                        "confirm"
+                    }
+                    _ => {
+                        app.open_url_field();
+                        if let Some(Modal::OpenUrl(field)) = &mut app.modal {
+                            field.push_str("https://example.com/a");
+                        }
+                        "open url"
+                    }
+                };
+                let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
+                let state = |app: &AppState| {
+                    format!(
+                        "{:?} {:?} {}",
+                        app.modal.as_ref().map(std::mem::discriminant),
+                        app.focus,
+                        app.help
+                    )
+                };
+                let before = state(&app);
+                let intent = app.input(Input::Key(key), &tiny);
+                let after = state(&app);
+                if intent.is_some() || before != after {
+                    failures.push(format!(
+                        "{name} {:?}: {intent:?} ({before} => {after})",
+                        key.code
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Tab presses at a size too small for the unsaved-changes prompt leave
+    /// its focus on Cancel, so Enter after a resize cancels.
+    #[test]
+    fn tiny_confirmation_keeps_focus_on_cancel() {
+        let mut app = two_tabs();
+        app.expect_guard(1);
+        app.event(Event::Guard(1, After::Quit, true));
+        let focus = app.focus;
+        let tiny = layout(&mut app, Rect::new(0, 0, 20, 4));
+        for _ in 0..3 {
+            assert!(app.input(Input::Command(Command::Tab), &tiny).is_none());
+        }
+        assert_eq!(app.focus, focus);
+        let wide = layout(&mut app, WIDE);
+        let intent = app.input(Input::Command(Command::Activate), &wide);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::CancelGuard))),
+            "{intent:?}"
+        );
+    }
+
+    /// A paste started for one field is dropped when that field closes and
+    /// another opens before the pasted text arrives.
+    #[test]
+    fn field_paste_for_a_closed_dialog_is_dropped() {
+        let mut app = two_tabs();
+        app.open_url_field();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::PasteStarted(Cancellation::default()), &wide);
+        assert!(matches!(app.paste, Some((_, PasteTarget::Field(_)))));
+        // The dialog closes some other way (Escape would cancel the paste)
+        // and another field opens before the pasted text arrives.
+        app.modal = None;
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        let intent = app.input(Input::Paste(spool("https://late.example")), &wide);
+        assert!(intent.is_none(), "{intent:?}");
+        assert_eq!(field(&app), "");
+        assert!(app.field_paste.is_none());
+    }
+
+    /// Paste feedback: cancelled, busy, read-only and unfocused pastes say
+    /// why and change nothing.
+    #[test]
+    fn paste_feedback_for_cancelled_busy_read_only_and_unfocused() {
+        // Cancelled while it was received.
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        let cancel = Cancellation::default();
+        app.input(Input::PasteStarted(cancel.clone()), &wide);
+        cancel.cancel();
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(app.status.text(), "Paste cancelled");
+        // A second field paste while one is pending.
+        let mut app = two_tabs();
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        assert!(matches!(
+            app.input(Input::Paste(spool("1")), &wide),
+            Some(Intent::Editor(Action::FieldPaste(..)))
+        ));
+        assert!(app.input(Input::Paste(spool("2")), &wide).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Busy: field paste rejected; retry when ready")
+        );
+        // A stream tab is read-only.
+        let mut app = two_tabs();
+        app.screen.stream = Some(Default::default());
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(app.status.text(), "Document is read-only");
+        // Nothing focused that takes a paste.
+        let mut app = two_tabs();
+        app.focus = Some(Control::Menu);
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(
+            app.status.text(),
+            "Paste requires editor or path field focus"
+        );
+    }
+
+    /// Go To takes LINE[:CELL] counted from 1; everything else is refused
+    /// with a message, and the dialog stays open.
+    #[test]
+    fn go_to_parses_line_and_cell_from_one() {
+        for (text, expected) in [
+            ("3", Some((2, 0))),
+            ("3:5", Some((2, 4))),
+            ("1", Some((0, 0))),
+            ("+3", Some((2, 0))),
+            ("18446744073709551615", Some((u64::MAX - 1, 0))),
+            ("0", None),
+            ("3:0", None),
+            ("3:", None),
+            (":3", None),
+            ("1:2:3", None),
+            ("-1", None),
+            (" 3", None),
+            ("x", None),
+            ("18446744073709551616", None),
+        ] {
+            let mut app = two_tabs();
+            app.open_go_to();
+            let wide = layout(&mut app, WIDE);
+            app.input(Input::Text(text.into()), &wide);
+            let intent = app.input(Input::Command(Command::Activate), &wide);
+            let got = match intent {
+                Some(Intent::Editor(Action::GoTo { line, column })) => Some((line, column)),
+                other => {
+                    assert!(other.is_none(), "{text:?}: {other:?}");
+                    None
+                }
+            };
+            assert_eq!(got, expected, "{text:?}");
+            if expected.is_some() {
+                assert!(app.modal.is_none());
+                assert_eq!(app.focus, Some(Control::Content));
+            } else {
+                assert_eq!(
+                    app.field_error.as_deref(),
+                    Some("Use LINE[:CELL], starting at 1"),
+                    "{text:?}"
+                );
+                assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+            }
+        }
+    }
+
+    /// An empty Go To field asks for a line number (it takes no path).
+    #[test]
+    fn empty_go_to_asks_for_a_line_number() {
+        let mut app = two_tabs();
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        assert!(
+            app.input(Input::Command(Command::Activate), &wide)
+                .is_none()
+        );
+        assert_eq!(app.field_error.as_deref(), Some("Enter a line number"));
+    }
+
+    /// Backspace in the Go To, Open URL, session-name and settings fields
+    /// deletes a whole grapheme, as the search and path fields do.
+    #[test]
+    fn backspace_deletes_a_whole_grapheme_in_every_field() {
+        for setup in 0..3 {
+            let mut app = two_tabs();
+            match setup {
+                0 => app.open_go_to(),
+                1 => app.open_url_field(),
+                _ => {
+                    app.modal = Some(Modal::SessionName {
+                        session: None,
+                        text: String::new(),
+                    });
+                    app.focus = Some(Control::PathField);
+                }
+            }
+            let wide = layout(&mut app, WIDE);
+            app.input(Input::Text("ae\u{301}".into()), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "a", "setup {setup}");
+            app.input(Input::Text("👩\u{200d}👧".into()), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "a", "setup {setup}");
+            app.input(Input::Command(Command::Backspace), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "", "setup {setup}");
+        }
+    }
+
+    /// Close Tab for a tab that has gone meanwhile sends nothing.
+    #[test]
+    fn closing_a_tab_that_is_gone_sends_nothing() {
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::TabClose(TabId(2)));
+        app.screen.tabs = vec![crate::editor::TabSummary::sample(TabId(1), "one.txt")].into();
+        let intent = app.input(Input::Command(Command::Activate), &wide);
+        assert!(intent.is_none(), "{intent:?}");
+    }
+
+    /// Escape while a document is still being prepared cancels that open:
+    /// the active open while switching or before any tab exists, otherwise
+    /// the loading tab's open. Escape during a slow settings load uses the
+    /// defaults instead.
+    #[test]
+    fn escape_cancels_preparation_and_bypasses_a_slow_settings_load() {
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(TabId(1))))
+        ));
+        app.switching = Some(4);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(Some(4))))
+        ));
+        app.switching = None;
+        app.screen.tab = None;
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(None)))
+        ));
+        // A stream tab still receiving data is not an open to cancel.
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        app.screen.stream = Some(Default::default());
+        let wide = layout(&mut app, WIDE);
+        assert!(!matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(_)))
+        ));
+
+        let mut app = AppState::new();
+        app.settings.starting = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(app.command(Command::Cancel, &wide).is_none());
+        assert!(!app.settings.starting);
+        assert!(app.settings.base.is_none());
+    }
+
+    fn wheel(app: &mut AppState, layout: &LayoutSnapshot, up: bool) {
+        let area = layout.overlay.unwrap_or(layout.area);
+        app.input(
+            Input::Pointer(MouseEvent {
+                kind: if up {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                },
+                column: area.x + area.width / 2,
+                row: area.y + area.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            layout,
+        );
+    }
+
+    /// Help scrolls a line per arrow or page key and three per wheel step,
+    /// up to its cap; Details scrolls by the wheel; Replace All's text stops
+    /// at its end.
+    #[test]
+    fn help_and_dialog_text_scroll_with_keys_and_wheel() {
+        let mut app = two_tabs();
+        app.help = true;
+        let wide = layout(&mut app, WIDE);
+        let scroll = |app: &mut AppState, movement| {
+            app.input(Input::Command(Command::Move(movement, false)), &wide);
+            app.help_scroll
+        };
+        assert_eq!(scroll(&mut app, Movement::Down), 1);
+        assert_eq!(scroll(&mut app, Movement::PageDown), 2);
+        assert_eq!(scroll(&mut app, Movement::Up), 1);
+        assert_eq!(scroll(&mut app, Movement::Home), 0);
+        assert_eq!(scroll(&mut app, Movement::Up), 0);
+        app.help_scroll = 2048;
+        assert_eq!(scroll(&mut app, Movement::Down), 2048, "capped");
+        app.help_scroll = 0;
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 3);
+        wheel(&mut app, &wide, true);
+        wheel(&mut app, &wide, true);
+        assert_eq!(app.help_scroll, 0);
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("line\n".repeat(200), None));
+        app.focus = Some(Control::DetailsClose);
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 6);
+
+        let mut app = two_tabs();
+        app.search.query.literal = "a".into();
+        let request = app.search_request(crate::editor::search::Operation::ReplaceAll);
+        app.modal = Some(Modal::ReplaceAll(request));
+        let small = layout(&mut app, Rect::new(0, 0, 40, 10));
+        let limit = small.dialog_scroll_limit;
+        assert!(limit > 0, "the Replace All text overflows a 40x10 screen");
+        for _ in 0..(limit / 3 + 4) {
+            wheel(&mut app, &small, false);
+        }
+        assert_eq!(app.help_scroll, limit, "clamped to the text's end");
+
+        // The tab list moves its highlight three rows per wheel step.
+        let mut app = two_tabs();
+        app.screen.tabs = (1..=6)
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("{id}.txt")))
+            .collect::<Vec<_>>()
+            .into();
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(4))))));
+        wheel(&mut app, &wide, true);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+    }
+
+    fn screen(app: &AppState, layout: &LayoutSnapshot) -> Vec<String> {
+        let area = layout.area;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, layout))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Syntax Theme opens on the active theme and marks it current; moving
+    /// and Enter apply the highlighted theme and return focus to the opener.
+    #[test]
+    fn syntax_theme_picker_opens_on_current_and_applies_choice() {
+        let mut app = two_tabs();
+        let themes: Vec<String> = app
+            .screen
+            .syntax_config
+            .themes()
+            .map(str::to_owned)
+            .collect();
+        assert!(themes.len() >= 2, "bundled themes: {themes:?}");
+        app.screen.syntax_theme = Arc::from(themes[1].as_str());
+        let wide = layout(&mut app, WIDE);
+        assert!(
+            app.input(Input::Command(Command::SyntaxTheme), &wide)
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 1, .. })));
+        assert_eq!(app.focus, Some(Control::LanguageRow(1)));
+        let wide = layout(&mut app, WIDE);
+        let rows = screen(&app, &wide);
+        let current = format!("{} (current)", themes[1]);
+        assert!(rows.iter().any(|row| row.contains(&current)), "{rows:#?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains(&format!("{} (current)", themes[0]))),
+            "only the active theme is current"
+        );
+
+        app.input(Input::Command(Command::Move(Movement::Up, false)), &wide);
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 0, .. })));
+        let intent = app.input(Input::Command(Command::Newline), &wide);
+        match intent {
+            Some(Intent::Editor(Action::SyntaxTheme(name))) => {
+                assert_eq!(name.as_ref(), themes[0]);
+            }
+            other => panic!("expected a theme change: {other:?}"),
+        }
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::Content));
+    }
+    /// Enter on a focused strip tab switches to it and on its × asks to
+    /// close it; Tab moves through Help's controls.
+    #[test]
+    fn keyboard_activates_strip_tabs_closes_and_help_controls() {
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::Tab(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Newline), &wide),
+            Some(Intent::Editor(Action::Switch(TabId(2))))
+        ));
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::TabClose(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Activate), &wide),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        assert_eq!(
+            app.focus,
+            Some(Control::Content),
+            "the × is gone with its tab"
+        );
+
+        let mut app = two_tabs();
+        app.help = true;
+        app.focus = None;
+        let wide = layout(&mut app, WIDE);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            app.input(Input::Command(Command::Tab), &wide);
+            let focus = app.focus.expect("Tab focuses a Help control");
+            assert!(wide.contains(focus), "{focus:?} is drawn");
+            seen.push(focus);
+        }
+        assert!(app.help, "Tab does not leave Help");
+        assert!(seen.windows(2).any(|pair| pair[0] != pair[1]), "{seen:?}");
+    }
+
+    /// Cancelling the unsaved-changes prompt of a Quit or Close Tab chosen
+    /// from the Actions menu returns to the menu where it was chosen.
+    #[test]
+    fn menu_quit_and_close_tab_return_to_the_menu_on_cancel() {
+        for (target, after) in [
+            (Command::Quit, After::Quit),
+            (Command::CloseTab, After::Close(TabId(1))),
+        ] {
+            let mut app = two_tabs();
+            let (category, row) = (0..menu::GROUPS.len())
+                .find_map(|category| {
+                    let menu = menu::Menu {
+                        category,
+                        row: 0,
+                        commands_focused: true,
+                    };
+                    let row = menu.commands().iter().position(|&c| c == target)?;
+                    Some((category, row))
+                })
+                .expect("the menu offers the command");
+            let chosen = menu::Menu {
+                category,
+                row,
+                commands_focused: true,
+            };
+            app.modal = Some(Modal::Menu(chosen));
+            let wide = layout(&mut app, WIDE);
+            let intent = app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(asked))) if asked == after),
+                "{target:?}: {intent:?}"
+            );
+            app.expect_guard_for(5, after);
+            app.event(Event::Guard(5, after, true));
+            assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+            let wide = layout(&mut app, WIDE);
+            app.focus = Some(Control::ConfirmCancel);
+            app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(app.modal, Some(Modal::Menu(menu)) if menu == chosen),
+                "{target:?}: {:?}",
+                app.modal
+            );
+        }
+    }
+    /// A scratch conflict during a guard cancels the guard in the editor
+    /// and asks about the conflict; without a guard it only waits behind an
+    /// open dialog.
+    #[test]
+    fn scratch_conflict_during_a_guard_cancels_it() {
+        let conflict = || crate::editor::NamedConflict::sample(TabId(1));
+        let mut app = two_tabs();
+        app.expect_guard_for(3, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+        assert_eq!(app.focus, Some(Control::KeepEditing));
+        assert!(app.guard_request.is_none());
+
+        // The guard's own prompt is replaced too.
+        let mut app = two_tabs();
+        app.expect_guard_for(4, After::Quit);
+        app.event(Event::Guard(4, After::Quit, true));
+        app.expect_guard_for(5, After::Quit);
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("busy".into(), None));
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::Details(..))),
+            "not replaced"
+        );
+    }
+
+    /// A skipped removal ends a Close Tab(s) batch only when it is that
+    /// batch's last removal.
+    #[test]
+    fn remove_skipped_ends_only_its_own_batch() {
+        let batch = || TabCloseBatch {
+            remaining: Default::default(),
+            position: 2,
+            total: 2,
+            removing: Some(TabId(2)),
+        };
+        let mut app = two_tabs();
+        app.tab_close = Some(batch());
+        app.guard_return = Some(Modal::Tabs(Some(TabId(2))));
+        assert!(app.event(Event::RemoveSkipped(TabId(1))).is_none());
+        assert!(
+            app.tab_close.is_some(),
+            "another tab's skip changes nothing"
+        );
+        assert!(app.guard_return.is_some());
+        app.event(Event::RemoveSkipped(TabId(2)));
+        assert!(app.tab_close.is_none());
+        assert!(app.guard_return.is_none());
+    }
+
+    /// Open failures show one at a time and queue at most a tab limit's worth.
+    #[test]
+    fn open_errors_are_capped_at_the_tab_limit() {
+        let mut app = two_tabs();
+        for index in 0..crate::TAB_LIMIT + 5 {
+            if index % 2 == 0 {
+                app.event(Event::OpenFailed(index.to_string()));
+            } else {
+                app.event(Event::TabOpenFailed(TabId(1), index.to_string()));
+            }
+        }
+        assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
+        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.front().unwrap().0, "1");
+        assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
+        assert_eq!(
+            app.open_errors.back().unwrap().0,
+            crate::TAB_LIMIT.to_string()
+        );
     }
 }

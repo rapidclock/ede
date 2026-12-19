@@ -3716,4 +3716,289 @@ mod tests {
         assert_eq!(draft.page, Page::Confirm(Confirmation::Exit));
         assert_eq!(draft.field, "F10");
     }
+
+    fn settings_layout(app: &mut AppState) -> LayoutSnapshot {
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 100, 30), app, 1);
+        app.sync_layout(&layout);
+        layout
+    }
+
+    /// What a Settings command or button changed, for comparing the two.
+    fn fingerprint(app: &AppState) -> String {
+        let draft = app.settings_ui.as_ref().unwrap();
+        format!(
+            "{:?} sel={} chord={} feedback={:?} editing={} field={:?} changed={} keys={:?} focus={:?}",
+            draft.page,
+            draft.selected,
+            draft.chord,
+            draft.feedback,
+            draft.editing(),
+            draft.field,
+            draft.changed(),
+            draft
+                .revision
+                .map
+                .rows
+                .get(draft.selected.saturating_sub(GENERAL_ROWS))
+                .map(|row| row.keys().to_vec()),
+            app.focus,
+        )
+    }
+
+    /// Every remappable Settings command does what its button does, in the
+    /// state where that button is offered.
+    #[test]
+    fn remapped_settings_commands_match_their_buttons() {
+        use Button as B;
+        let chord: Chord = "Ctrl+F7".parse().unwrap();
+        type Setup = Box<dyn Fn(&mut Draft)>;
+        let setups: Vec<(Command, Button, Setup)> = vec![
+            (
+                Command::EditSetting,
+                B::Edit,
+                Box::new(|draft| draft.selected = 0),
+            ),
+            (
+                Command::AddShortcut,
+                B::Add,
+                Box::new(|draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Binding;
+                }),
+            ),
+            (
+                Command::ReplaceShortcut,
+                B::Replace,
+                Box::new(|draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Binding;
+                }),
+            ),
+            (
+                Command::RemoveShortcut,
+                B::Remove,
+                Box::new(|draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Binding;
+                }),
+            ),
+            (
+                Command::UseDefaults,
+                B::Defaults,
+                Box::new(move |draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Binding;
+                    draft.update_keys(Some((Operation::Add, chord))).unwrap();
+                }),
+            ),
+            (
+                Command::CaptureShortcut,
+                B::Capture,
+                Box::new(|draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Edit(Operation::Add);
+                }),
+            ),
+            (
+                Command::AcceptSetting,
+                B::Accept,
+                Box::new(move |draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Preview(Operation::Add, chord);
+                }),
+            ),
+            (
+                Command::DiscardCapture,
+                B::DiscardCapture,
+                Box::new(move |draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.page = Page::Preview(Operation::Add, chord);
+                }),
+            ),
+            (
+                Command::KeepEditing,
+                B::KeepEditing,
+                Box::new(move |draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.update_keys(Some((Operation::Add, chord))).unwrap();
+                    draft.return_page = Page::Binding;
+                    draft.page = Page::Confirm(Confirmation::Discard);
+                }),
+            ),
+            (
+                Command::ReloadSettings,
+                B::Reload,
+                Box::new(move |draft| {
+                    draft.selected = GENERAL_ROWS;
+                    draft.update_keys(Some((Operation::Add, chord))).unwrap();
+                }),
+            ),
+            (
+                Command::RestoreDefaults,
+                B::Restore,
+                Box::new(|draft| draft.toggle_default_line_ending()),
+            ),
+        ];
+        let config = tempfile::tempdir().unwrap();
+        let writable = || {
+            let mut app = AppState::new();
+            app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+            app.open_settings();
+            app
+        };
+        for (command, button, setup) in setups {
+            let mut by_command = writable();
+            setup(by_command.settings_ui.as_mut().unwrap());
+            by_command.focus = Some(by_command.settings_ui.as_ref().unwrap().focus());
+            let mut by_button = writable();
+            setup(by_button.settings_ui.as_mut().unwrap());
+            by_button.focus = by_command.focus;
+            let before = fingerprint(&by_command);
+            let layout = settings_layout(&mut by_command);
+            by_command.settings_command(command, &layout);
+            let layout = settings_layout(&mut by_button);
+            by_button.settings_button(button, &layout);
+            let after = fingerprint(&by_command);
+            assert_eq!(after, fingerprint(&by_button), "{command:?} vs {button:?}");
+            assert_ne!(after, before, "{command:?} changed nothing");
+        }
+    }
+
+    /// A save that is cancelled, or that fails with a diagnostic, returns
+    /// from the Writing page to the list; Cancel Save asks the service to
+    /// stop. Updates on other pages leave the page alone.
+    #[test]
+    fn cancelled_or_failed_settings_write_returns_to_list() {
+        for (update, feedback) in [
+            (Update::Cancelled, Some("Settings save cancelled")),
+            (Update::Diagnostic, None),
+        ] {
+            let mut app = AppState::new();
+            app.open_settings();
+            app.switch_settings(Page::Writing { exit: false });
+            app.settings_updated(update);
+            let draft = app.settings_ui.as_ref().unwrap();
+            assert_eq!(draft.page, Page::List, "{update:?}");
+            assert_eq!(draft.feedback.as_deref(), feedback, "{update:?}");
+
+            let mut app = AppState::new();
+            app.open_settings();
+            app.switch_settings(Page::Binding);
+            app.settings_updated(update);
+            assert_eq!(app.settings_ui.as_ref().unwrap().page, Page::Binding);
+        }
+        // Cancel Save on the Writing page, by command and by Escape, stays
+        // on the page until the service answers.
+        for command in [Command::CancelSave, Command::Cancel] {
+            let mut app = AppState::new();
+            app.open_settings();
+            app.switch_settings(Page::Writing { exit: true });
+            let layout = settings_layout(&mut app);
+            assert!(app.settings_command(command, &layout).is_none());
+            assert_eq!(
+                app.settings_ui.as_ref().unwrap().page,
+                Page::Writing { exit: true },
+                "{command:?}"
+            );
+        }
+    }
+
+    /// Arrow, page and edge keys move within the shown page and within a
+    /// shortcut group; Left and Right step between a row and its unit
+    /// button. A capture reports a chord it cannot use, and Save refuses a
+    /// shortcut that was captured but not accepted.
+    #[test]
+    fn settings_list_moves_within_pages_groups_and_unit_buttons() {
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        app.open_settings();
+        let rows = |app: &AppState| app.settings_ui.as_ref().unwrap().page_rows();
+        let step = |app: &mut AppState, movement| {
+            let layout = settings_layout(app);
+            app.settings_command(Command::Move(movement, false), &layout);
+            app.settings_ui.as_ref().unwrap().selected
+        };
+        app.settings_ui.as_mut().unwrap().selected = General::DocumentLimit.index();
+        app.focus = Some(app.settings_ui.as_ref().unwrap().focus());
+        let page = rows(&app);
+        assert!(page.len() >= 3, "{page:?}");
+        assert_eq!(step(&mut app, Movement::Down), page.start + 1);
+        assert_eq!(step(&mut app, Movement::End), page.end - 1);
+        assert_eq!(step(&mut app, Movement::Down), page.end - 1, "clamped");
+        assert_eq!(step(&mut app, Movement::Home), page.start);
+        assert_eq!(step(&mut app, Movement::Up), page.start, "clamped");
+        assert_eq!(step(&mut app, Movement::PageDown), page.end - 1);
+        assert_eq!(step(&mut app, Movement::PageUp), page.start);
+
+        // A shortcut group: movement stays among that context's commands.
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = draft.shortcut_order[0];
+        let context = draft.shortcut_group().unwrap();
+        let group = draft.group_rows(context).to_vec();
+        assert!(group.len() >= 2);
+        app.focus = Some(app.settings_ui.as_ref().unwrap().focus());
+        assert_eq!(step(&mut app, Movement::Down), group[1]);
+        assert_eq!(step(&mut app, Movement::End), *group.last().unwrap());
+        assert_eq!(step(&mut app, Movement::Home), group[0]);
+
+        // A size row and its unit button.
+        let row = General::RemoteCopyLimit.index();
+        app.settings_ui.as_mut().unwrap().selected = row;
+        app.focus = Some(Control::SettingsRow(row));
+        let layout = settings_layout(&mut app);
+        assert!(layout.contains(Control::SettingsUnitButton(row)));
+        app.settings_command(Command::Move(Movement::Right, false), &layout);
+        assert_eq!(app.focus, Some(Control::SettingsUnitButton(row)));
+        app.settings_command(Command::Move(Movement::Left, false), &layout);
+        assert_eq!(app.focus, Some(Control::SettingsRow(row)));
+
+        // Capture: a plain letter is no shortcut; Ctrl+F7 is previewed.
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = GENERAL_ROWS;
+        app.switch_settings(Page::Capture(Operation::Add));
+        let layout = settings_layout(&mut app);
+        app.settings_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            None,
+            &layout,
+        );
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(draft.page, Page::Capture(Operation::Add));
+        assert_eq!(
+            draft.feedback.as_deref(),
+            Some("Unsupported chord. Try typing it instead.")
+        );
+        app.settings_key(
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::CONTROL),
+            None,
+            &layout,
+        );
+        let chord: Chord = "Ctrl+F7".parse().unwrap();
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().page,
+            Page::Preview(Operation::Add, chord)
+        );
+        app.save_settings(false);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(
+            draft.feedback.as_deref(),
+            Some("Accept or discard the captured shortcut first")
+        );
+        assert_eq!(draft.page, Page::Preview(Operation::Add, chord));
+    }
+
+    /// Without a writable configuration directory Save says why and stays.
+    #[test]
+    fn read_only_settings_refuse_to_save() {
+        let mut app = AppState::new();
+        app.open_settings();
+        app.save_settings(true);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert_eq!(
+            draft.feedback.as_deref(),
+            Some("Settings are read-only in this session")
+        );
+        assert_eq!(draft.page, Page::List);
+    }
 }
