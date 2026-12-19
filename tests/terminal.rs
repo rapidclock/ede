@@ -8689,3 +8689,301 @@ fn close_session_compact_save_individually_moves_peer() {
     peer.send(b"\x11");
     assert!(peer.wait().success());
 }
+
+// ---- Coverage review: folders and search ----
+
+/// Open `name` from the folder panel (Ctrl+E, End selects the last row,
+/// Enter opens it) and wait for its `body`.
+fn open_last_row(process: &mut PtyChild, body: &str) {
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body(body, support::timeout());
+}
+
+/// From a document, open Find & Replace, set the scope to Current session
+/// and find `query`.
+fn find_in_session(process: &mut PtyChild, query: &str) {
+    // Ctrl+H opens Find & Replace on its Find field. Three rows down are
+    // the options; Right expands them and the sixth is the scope.
+    process.send(b"\x08");
+    process.expect(">Find:");
+    process.send(&b"\x1b[B".repeat(3));
+    process.expect(">› Options");
+    process.send(b"\x1b[C");
+    process.send(&b"\x1b[B".repeat(6));
+    process.expect(">Current tab<");
+    process.send(b"\r");
+    process.expect(">Current session<");
+    process.send(&b"\x1b[A".repeat(9));
+    process.expect(">Find:");
+    process.send(query.as_bytes());
+    process.send(b"\r");
+}
+
+/// Search Details for a folder search lists each unopened file with its
+/// count and each reason files were skipped; Enter on an unopened file's
+/// result opens it in a tab at the match.
+#[test]
+fn folder_search_details_list_files_and_skips_and_a_result_opens() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("sub/deep.txt"), "x needle needle\n").unwrap();
+    std::fs::write(folder.join("a.txt"), "needle\n").unwrap();
+    std::fs::write(folder.join("bin.dat"), b"needle\0").unwrap();
+    std::fs::write(folder.join("latin.txt"), b"needle \xe9\n").unwrap();
+    nix::unistd::mkfifo(&folder.join("pipe"), nix::sys::stat::Mode::S_IRUSR).unwrap();
+    // Sorts last, so End selects it.
+    std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zz.txt");
+    open_last_row(&mut process, "zzz");
+    find_in_session(&mut process, "needle");
+    // No open tab matches, so no result is current yet.
+    process.expect("3 matches in 2 unopened files; none in open tabs");
+    process.expect("1:3 sub/deep.txt");
+    process.expect("1:1 a.txt");
+
+    process.click_label("[Summary]", 1);
+    process.expect("Search Details");
+    for line in [
+        "sub/deep.txt · 2 matches",
+        "a.txt · 1 match",
+        "Skipped 1 file: binary",
+        "Skipped 1 file: not UTF-8 text",
+        "Skipped 1 file: not regular files",
+    ] {
+        process.expect(line);
+    }
+    process.send(b"\x1b");
+    process.expect_absent("Search Details");
+
+    // Closing returns to Summary. Tab moves to the first result; Enter
+    // opens its file at the match.
+    process.expect(">Summary<");
+    process.send(b"\t");
+    process.expect_absent(">Summary<");
+    process.send(b"\r");
+    process.expect("deep.txt ×");
+    process.expect_status("Ln 1, Col 3");
+    process.expect_body("x needle needle", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A folder whose session search takes a couple of seconds even unloaded
+/// (about 6 million matches in 400 files of 105 KB), so a key sent once
+/// "Searching" shows arrives while the walk is still running. `zz.txt`
+/// sorts last and has no match.
+fn slow_search_folder(folder: &std::path::Path) {
+    std::fs::create_dir_all(folder.join("many")).unwrap();
+    let text = "needle ".repeat(15_000);
+    for index in 0..400 {
+        std::fs::write(folder.join(format!("many/{index:03}.txt")), &text).unwrap();
+    }
+    std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
+}
+
+/// Escape during a folder scan stops it, keeping the window and what was
+/// found; the status and Search Details say it was cancelled.
+#[test]
+fn escape_cancels_a_running_folder_search() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    slow_search_folder(&folder);
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zz.txt");
+    open_last_row(&mut process, "zzz");
+    find_in_session(&mut process, "needle");
+    process.expect("Searching ");
+    process.send(b"\x1b");
+    // The window stays open; its border shows the start of the message.
+    process.expect("Folder search cancelled; ");
+    process.expect("Find & Replace");
+    process.click_label("[Summary]", 1);
+    process.expect("Search Details");
+    process.expect("Folder search cancelled after ");
+    process.send(b"\x1b");
+    process.expect_absent("Search Details");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Quit while a folder scan runs ends ede normally, without waiting for
+/// the walk, and restores the terminal.
+#[test]
+fn quit_during_a_folder_search_exits_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    slow_search_folder(&folder);
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zz.txt");
+    open_last_row(&mut process, "zzz");
+    find_in_session(&mut process, "needle");
+    process.expect("Searching ");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Deleting a folder holding a file with unsaved edits asks a second time,
+/// naming the file; Delete Anyway removes the folder from disk and the
+/// file's tab keeps its edits, marked as having lost its file.
+#[test]
+fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Right expands `src`, Down selects main.rs.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("  - main.rs");
+    process.send(b"\x1b[B\r");
+    process.expect_body("fn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"edit ");
+    process.expect("* main.rs");
+
+    // Back in the panel, Home selects `src` and Delete asks.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x1b[3~");
+    process.expect("1 file");
+    process.send(b"\t");
+    process.expect(">Delete<");
+    process.send(b"\r");
+    process.expect("Unsaved edits will be lost in 1 file:");
+    process.expect("main.rs in src");
+    process.expect(">Cancel<");
+    assert!(folder.join("src/main.rs").exists(), "deleted before asking");
+    process.send(b"\t");
+    process.expect(">Delete Anyway<");
+    process.send(b"\r");
+    process.expect("Deleted src.");
+    let deadline = support::deadline();
+    while folder.join("src").exists() {
+        assert!(Instant::now() < deadline, "src was not deleted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(folder.join("README.md").exists());
+    process.expect("! main.rs");
+    process.expect_body("edit fn main() {}", support::timeout());
+    process.send(b"\x11");
+    process.expect_quit_confirmation("main.rs");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// New Folder from the menu checks the name as it is typed, shows the file
+/// system's refusal of an existing name under the field, and creates the
+/// folder once the name is free.
+#[test]
+fn folder_panel_new_folder_shows_name_errors_inline() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Alt+Right four times widens it by eight
+    // columns, room for the messages under the field. Shift+F10 opens the
+    // menu for the selection; Down and Enter pick New Folder.
+    process.send(b"\x05");
+    process.send(&b"\x1b[1;3C".repeat(4));
+    process.expect("[Ren] [Del]  │");
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\x1b[B\r");
+    process.expect_absent("New Folder");
+    // The name is checked on Enter; the field stays open with the error.
+    process.send(b"a/b");
+    process.expect("> a/b");
+    process.send(b"\r");
+    process.expect("Names cannot contain /.");
+    process.send(b"\x7f\x7f\x7fREADME.md\r");
+    process.expect("README.md already exists.");
+    assert!(folder.join("README.md").is_file());
+    process.send(&b"\x7f".repeat(9));
+    process.send(b"docs\r");
+    process.expect_absent("already exists.");
+    let deadline = support::deadline();
+    while !folder.join("docs").is_dir() {
+        assert!(Instant::now() < deadline, "docs was not created");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.expect(" docs");
+    assert!(!folder.join("a").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Folder Options › Show hidden files (on by default) hides dot files when
+/// cleared and shows them again when checked.
+#[test]
+fn folder_options_show_hidden_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(".env"), "secret\n").unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    process.expect("- .env");
+    process.click_label("[⚙]", 1);
+    // The first checkbox has the focus.
+    process.expect("[x] Show hidden files");
+    process.send(b"\r");
+    process.expect("[ ] Show hidden files");
+    process.expect_absent("- .env");
+    process.expect("- README.md");
+    process.send(b"\r");
+    process.expect("[x] Show hidden files");
+    process.expect("- .env");
+    process.send(b"\x1b");
+    process.expect_absent("Show hidden files");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A link back to a folder above it is marked `→ loop` and does not
+/// expand; selecting a broken link says where it pointed.
+#[test]
+fn folder_panel_explains_loops_and_broken_links() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+    std::os::unix::fs::symlink("missing.txt", folder.join("broken")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> loop → loop");
+    process.expect("- broken →");
+    // Ctrl+E focuses the panel on the first row, the loop; Enter does not
+    // expand it and says why.
+    process.send(b"\x05");
+    process.send(b"\x1b[H\r");
+    process.expect_status("loop leads back to a folder above it.");
+    process.expect("> loop → loop");
+    process.send(b"\x1b[B");
+    process.expect_status("Broken link to missing.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
