@@ -2369,6 +2369,9 @@ fn fit_cells(text: &str, cells: u16) -> String {
     if text.width() <= cells {
         return text.to_owned();
     }
+    if cells == 0 {
+        return String::new();
+    }
     let mut fitted = String::new();
     for grapheme in text.graphemes(true) {
         if fitted.width() + grapheme.width() + 1 > cells {
@@ -4145,16 +4148,20 @@ fn render_field(frame: &mut Frame<'_>, app: &AppState, field: &str, area: Rect) 
     }
 }
 
-/// Keep the basename visible in a clipped directory without splitting a scalar.
+/// Keep the basename visible in a clipped directory: the text's tail after
+/// `…`, never splitting a grapheme cluster and never wider than `width`
+/// (empty at width 0).
 fn tail_cells(text: &str, width: u16) -> String {
-    use unicode_width::UnicodeWidthChar;
     if text.width() <= usize::from(width) {
         return text.to_owned();
     }
-    let mut left = usize::from(width.saturating_sub(1));
+    if width == 0 {
+        return String::new();
+    }
+    let mut left = usize::from(width - 1);
     let mut start = text.len();
-    for (index, ch) in text.char_indices().rev() {
-        let cells = ch.width().unwrap_or(0);
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        let cells = grapheme.width();
         if cells > left {
             break;
         }
@@ -6617,6 +6624,36 @@ mod tests {
                 if x < 3 { Color::Blue } else { Color::Reset },
                 "cell {x}"
             );
+        }
+    }
+}
+
+/// Tests added by the coverage review: clipping helpers and dialogs that no
+/// other test draws.
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    /// Clipped text never splits a grapheme cluster and never exceeds its
+    /// width; at width 0 nothing is drawn, not even the ellipsis.
+    #[test]
+    fn clipping_keeps_graphemes_whole_and_within_width() {
+        for (text, width, tail, fit) in [
+            ("abcde\u{301}fgh", 4, "…fgh", "abc…"),
+            ("abcde\u{301}fgh", 5, "…e\u{301}fgh", "abcd…"),
+            // The ZWJ sequence is one grapheme two cells wide.
+            ("xx👩\u{200d}👧yy", 4, "…yy", "xx…"),
+            ("xx👩\u{200d}👧yy", 5, "…👩\u{200d}👧yy", "xx👩\u{200d}👧…"),
+            ("界界界", 4, "…界", "界…"),
+            ("abc", 0, "", ""),
+            ("abc", 3, "abc", "abc"),
+            ("a界", 2, "…", "a…"),
+        ] {
+            let width: u16 = width;
+            assert_eq!(tail_cells(text, width), tail, "tail {text:?} {width}");
+            assert_eq!(fit_cells(text, width), fit, "fit {text:?} {width}");
+            assert!(tail_cells(text, width).width() <= usize::from(width));
+            assert!(fit_cells(text, width).width() <= usize::from(width));
         }
     }
 }
