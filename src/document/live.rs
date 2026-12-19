@@ -314,3 +314,145 @@ impl Capture {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{FaultInjector, IoPoint, StorageService};
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    /// Holds the next source write until released, then fails it.
+    #[derive(Debug)]
+    struct FailingWriteGate {
+        armed: AtomicBool,
+        hit: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FaultInjector for FailingWriteGate {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            if point == IoPoint::Write && self.armed.swap(false, Ordering::AcqRel) {
+                self.hit.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                return Err(io::Error::other("injected write failure"));
+            }
+            Ok(())
+        }
+    }
+
+    fn gated_factory() -> (
+        StorageService,
+        CaptureFactory,
+        Arc<FailingWriteGate>,
+        mpsc::Receiver<()>,
+        mpsc::SyncSender<()>,
+    ) {
+        let (hit, blocked) = mpsc::sync_channel(1);
+        let (release, proceed) = mpsc::sync_channel(1);
+        let gate = Arc::new(FailingWriteGate {
+            armed: AtomicBool::new(false),
+            hit,
+            release: Mutex::new(proceed),
+        });
+        let service = StorageService::new(OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        })
+        .unwrap();
+        let factory = service.captures().with_limits(8, 8);
+        (service, factory, gate, blocked, release)
+    }
+
+    /// Appends `bytes` on another thread, reporting the granted count.
+    fn append_on_thread(
+        mut capture: Capture,
+        bytes: &'static [u8],
+        cancel: Cancellation,
+    ) -> (
+        mpsc::Receiver<Result<usize, Error>>,
+        thread::JoinHandle<Capture>,
+    ) {
+        let (done, result) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            done.send(capture.append(bytes, false, |n| n, &cancel))
+                .unwrap();
+            capture
+        });
+        (result, handle)
+    }
+
+    /// Another capture's in-flight reservation is not treated as used: a contending append
+    /// waits for it to settle and then receives the capacity a failed append gave back.
+    #[test]
+    fn contending_appends_wait_for_pending_reservations_to_settle() {
+        let (_service, factory, gate, blocked, release) = gated_factory();
+        let first = factory.open().unwrap();
+        let second = factory.open().unwrap();
+        gate.armed.store(true, Ordering::Release);
+        let (first_result, first_handle) =
+            append_on_thread(first, b"aaaaaa", Cancellation::default());
+        blocked.recv().unwrap();
+        let (second_result, second_handle) =
+            append_on_thread(second, b"bbbbbb", Cancellation::default());
+        assert!(
+            second_result
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "the second append must wait while six of eight bytes are pending"
+        );
+        release.send(()).unwrap();
+        assert!(first_result.recv().unwrap().is_err());
+        assert_eq!(second_result.recv().unwrap().unwrap(), 6);
+        let first = first_handle.join().unwrap();
+        let second = second_handle.join().unwrap();
+        assert_eq!((first.retained(), second.retained()), (0, 6));
+
+        let mut third = factory.open().unwrap();
+        assert_eq!(
+            third
+                .append(b"cccccc", false, |n| n, &Cancellation::default())
+                .unwrap(),
+            2,
+            "settled capacity is shared: only the remainder is granted"
+        );
+        assert!(third.at_capacity());
+    }
+
+    /// Cancellation ends the wait for a pending reservation without reserving anything.
+    #[test]
+    fn cancellation_ends_a_wait_for_pending_capacity() {
+        let (_service, factory, gate, blocked, release) = gated_factory();
+        let first = factory.open().unwrap();
+        let second = factory.open().unwrap();
+        gate.armed.store(true, Ordering::Release);
+        let (first_result, first_handle) =
+            append_on_thread(first, b"aaaaaa", Cancellation::default());
+        blocked.recv().unwrap();
+        let cancel = Cancellation::default();
+        let (second_result, second_handle) = append_on_thread(second, b"bbbbbb", cancel.clone());
+        cancel.cancel();
+        assert!(matches!(
+            second_result.recv().unwrap(),
+            Err(Error::Cancelled)
+        ));
+        release.send(()).unwrap();
+        assert!(first_result.recv().unwrap().is_err());
+        assert_eq!(second_handle.join().unwrap().retained(), 0);
+        drop(first_handle.join().unwrap());
+        let mut third = factory.open().unwrap();
+        assert_eq!(
+            third
+                .append(b"cccccccc", false, |n| n, &Cancellation::default())
+                .unwrap(),
+            8,
+            "neither the failed nor the cancelled append kept capacity"
+        );
+    }
+}

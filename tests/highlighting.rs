@@ -35,8 +35,24 @@ const ATTRIBUTE: u8 = 13;
 
 /// Build a worker request from original logical bytes and one scalar-aligned viewport.
 fn request(language: u8, text: &str, rules: &[(u8, &str)]) -> Vec<u8> {
+    request_with_aliases(language, text, &[], rules)
+}
+
+/// [`request`] with Markdown fence aliases, as configured ones are sent:
+/// lowercase alias and target language code (0 for plain).
+fn request_with_aliases(
+    language: u8,
+    text: &str,
+    aliases: &[(&str, u8)],
+    rules: &[(u8, &str)],
+) -> Vec<u8> {
     let mut input = vec![b'O', language];
-    push(&mut input, 0); // no fence aliases
+    push(&mut input, aliases.len() as u32);
+    for (alias, target) in aliases {
+        push(&mut input, alias.len() as u32);
+        input.extend_from_slice(alias.as_bytes());
+        input.push(*target);
+    }
     push(&mut input, rules.len() as u32);
     for (id, source) in rules {
         input.push(*id);
@@ -975,4 +991,45 @@ fn incomplete_json_and_css_keep_distinct_styles() {
     for (token, category) in [("display", 5), ("grid", 8), ("red", 8)] {
         assert_eq!(reply.at(css, token), Some(category), "{token:?}: {reply:?}");
     }
+}
+
+/// Configured fence aliases reach the worker: a custom alias highlights its
+/// fence as the target language in any letter case, an alias to plain
+/// text and the reserved `text` fence stay neutral, and an unknown fence
+/// word is not highlighted.
+#[test]
+fn configured_fence_aliases_select_the_fence_language() {
+    const RUST: u8 = 8;
+    let source = concat!(
+        "```rs-example\nfn first() {}\n```\n\n",
+        "```RS-Example\nfn second() {}\n```\n\n",
+        "```quiet\nfn third() {}\n```\n\n",
+        "```text\nfn fourth() {}\n```\n\n",
+        "```unknown-word\nfn fifth() {}\n```\n",
+    );
+    let aliases = &[("rs-example", RUST), ("quiet", 0)];
+    let reply = Reply::parse(run_worker(request_with_aliases(1, source, aliases, &[])));
+    let keyword = |token: &str| {
+        let at = source.find(token).unwrap() - 3;
+        reply.ranges.iter().any(|&(start, end, category)| {
+            start as usize <= at && at < end as usize && category == KEYWORD
+        })
+    };
+    assert!(keyword("first"), "{reply:?}");
+    assert!(keyword("second"), "{reply:?}");
+    assert!(!keyword("third"), "{reply:?}");
+    assert!(!keyword("fourth"), "{reply:?}");
+    assert!(!keyword("fifth"), "{reply:?}");
+    // Without the alias the first fence is an unknown word.
+    let reply = Reply::parse(run_worker(request(1, source, &[])));
+    let at = source.find("first").unwrap() - 3;
+    assert!(
+        !reply
+            .ranges
+            .iter()
+            .any(|&(start, end, category)| start as usize <= at
+                && at < end as usize
+                && category == KEYWORD),
+        "{reply:?}"
+    );
 }
