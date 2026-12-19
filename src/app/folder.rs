@@ -5500,6 +5500,70 @@ mod tests {
         assert!(!outside.join("extra.txt").exists() && !inside.join("extra.txt").exists());
     }
 
+    /// F9: while a delete runs, New File, New Folder and another Delete are
+    /// refused with the reason and open nothing; while a rename waits for
+    /// its answer, they do nothing at all, so no second request races it.
+    #[test]
+    fn new_and_delete_wait_for_a_running_delete_or_an_unanswered_request() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "src");
+        app.folder_begin_delete(None);
+        wait_ready(&mut app);
+        app.focus = Some(Control::FolderDeleteConfirm);
+        let (layout, _) = frame(&mut app, 120, 24);
+        let request = sent_delete(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Started,
+        ));
+        select_entry(&mut app, "docs");
+        for (label, begin) in [
+            (
+                "New File",
+                (|app: &mut AppState| app.folder_begin_new(None, false)) as fn(&mut AppState),
+            ),
+            ("New Folder", |app| app.folder_begin_new(None, true)),
+            ("Delete", |app| app.folder_begin_delete(None)),
+        ] {
+            app.message("cleared");
+            begin(&mut app);
+            assert_eq!(app.status.text(), WAIT_FOR_DELETE, "{label}");
+            assert!(draft(&app).is_none(), "{label} opened a name field");
+            assert!(app.modal.is_none(), "{label} opened a dialog");
+        }
+        fs::remove_dir_all(root.path().join("src")).unwrap();
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Done(Ok(5)),
+        ));
+        assert!(app.folder.as_ref().unwrap().deleting.is_none());
+        settle(&mut app);
+
+        // A rename sent and not yet answered.
+        select_entry(&mut app, "b.txt");
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        type_text(&mut app, &layout, "x");
+        let sent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(sent, Some(Intent::Editor(Action::FolderEntry(_)))));
+        app.message("cleared");
+        app.folder_begin_new(None, false);
+        app.folder_begin_new(None, true);
+        app.folder_begin_delete(None);
+        assert_eq!(app.status.text(), "cleared");
+        assert!(app.modal.is_none(), "no delete confirmation opened");
+        let edit = app
+            .folder
+            .as_ref()
+            .unwrap()
+            .edit
+            .as_ref()
+            .expect("the rename");
+        assert!(edit.request.is_some() && matches!(edit.draft, Draft::Rename(_)));
+    }
+
     /// After a delete the rows go and the next sibling, else the previous
     /// one, else the parent is selected. Panel changes wait while a delete
     /// runs.
