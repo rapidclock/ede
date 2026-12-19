@@ -8744,8 +8744,14 @@ fn damaged_catalog_is_refused_and_retained() {
     future[..8].copy_from_slice(b"EDECAT03");
     let truncated = original[..original.len() - 1].to_vec();
     for (bytes, message) in [
-        (truncated, "Recovery catalog is truncated; existing data retained"),
-        (future, "Unsupported recovery catalog; existing data retained"),
+        (
+            truncated,
+            "Recovery catalog is truncated; existing data retained",
+        ),
+        (
+            future,
+            "Unsupported recovery catalog; existing data retained",
+        ),
     ] {
         std::fs::write(&catalog, &bytes).unwrap();
         let mut process = recovery_editor(&profile);
