@@ -70,7 +70,17 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.send(b"\x1b[1;5F");
         process.expect_status("Ln 9, Col 10");
         process.expect_body("last line", support::timeout());
-        assert!(process.parser.screen().cursor_position().0 < 6);
+        // The caret's frame can follow the text's: wait for it.
+        let deadline = support::deadline();
+        while process.parser.screen().cursor_position().0 >= 6 {
+            assert!(
+                Instant::now() < deadline,
+                "the caret stayed under the search window: {:?}",
+                process.parser.screen().cursor_position()
+            );
+            thread::sleep(Duration::from_millis(5));
+            process.drain();
+        }
         process.click_label("[+]", 1);
         process.expect(">Find: apple");
         process.expect_absent("[+]");
@@ -266,7 +276,7 @@ fn search_options_use_vertical_arrows() {
             process.expect(label);
         }
         process.send(b"\r");
-        process.expect(">All open tabs<");
+        process.expect(">Current session<");
         process.send(&b"\x1b[A".repeat(6));
         process.expect(">⌄ Options");
         process.send(b"\x1b[D");
@@ -297,27 +307,52 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let check_list = |process: &mut PtyChild, rows: usize, close: bool| {
         let last_result = format!("{rows}:1 apple");
         process.expect(&last_result);
-        // PTY reads may expose the result list before the rest of the pane arrives.
-        process.expect("Find: apple");
-        process.expect("─┘");
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
-        let form = screen.iter().position(|row| row.contains("Find:")).unwrap();
-        let last = screen
-            .iter()
-            .position(|row| row.contains(&last_result))
-            .unwrap();
-        assert!(
-            last + 1 < form,
-            "result list should be spaced above the form"
-        );
-        assert!(screen[last].find(&last_result).unwrap() >= 20);
-        assert!(screen[21].ends_with('┘'));
-        assert_eq!(screen[22], "─".repeat(80));
-        assert!(
-            !screen
+        // A PTY read can end part way through a frame: the list's rows are
+        // already new while the form below them is still the previous
+        // frame's. Wait for a screen on which the whole pane agrees.
+        let pane = |process: &PtyChild| -> Result<(), String> {
+            let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+            let form = screen
+                .iter()
+                .position(|row| row.contains("Find:"))
+                .ok_or("no Find form")?;
+            let last = screen
+                .iter()
+                .position(|row| row.contains(&last_result))
+                .ok_or("no last result")?;
+            if last + 1 >= form {
+                return Err("result list should be spaced above the form".into());
+            }
+            if screen[last].find(&last_result).unwrap() < 20 {
+                return Err("result list should be in the bottom-right window".into());
+            }
+            if !screen[21].ends_with('┘') {
+                return Err("the window's corner should close row 21".into());
+            }
+            if screen[22] != "─".repeat(80) {
+                return Err("the rule should fill row 22".into());
+            }
+            if screen
                 .iter()
                 .any(|row| row.contains(&format!("{}:1 apple", rows + 1)))
-        );
+            {
+                return Err("the list shows more rows than the setting".into());
+            }
+            Ok(())
+        };
+        let deadline = support::deadline();
+        loop {
+            process.drain();
+            match pane(process) {
+                Ok(()) => break,
+                Err(problem) => assert!(
+                    Instant::now() < deadline,
+                    "{problem}:\n{}",
+                    process.parser.screen().contents()
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         if close {
             process.send(b"\x1b");
             process.expect_absent("Options");
@@ -1004,8 +1039,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.expect_status("Settings error");
     process.resize(40, 8);
     process.send(b"\x1b[15~");
-    process.click_label("[Details]", 1);
-    process.expect("Settings Details");
+    // The resize can still be redrawing: repeat the click on the new layout.
+    process.click_label_until("[Details]", "Settings Details");
     process.send(b"\x1b[B\x1b[B\x1b[B");
     process.expect("3600");
     process.send(b"\x1b");
@@ -1689,10 +1724,11 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
         process.expect_status(&suffix);
         let screen = process.parser.screen();
         assert!(screen.rows(0, width).last().unwrap().contains(&suffix));
+        // The terminal's own colors, so the footer reads on light themes.
         for x in 0..width {
             let cell = screen.cell(23, x).unwrap();
-            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15), "column {x}");
-            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0), "column {x}");
+            assert_eq!(cell.fgcolor(), vt100::Color::Default, "column {x}");
+            assert_eq!(cell.bgcolor(), vt100::Color::Default, "column {x}");
         }
     };
 
@@ -1746,8 +1782,8 @@ fn workspace_dividers_reserve_their_rows() {
             );
             for x in 0..width {
                 let cell = screen.cell(row, x).unwrap();
-                assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
-                assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+                assert_eq!(cell.fgcolor(), vt100::Color::Default);
+                assert_eq!(cell.bgcolor(), vt100::Color::Default);
             }
         }
     };
@@ -2180,7 +2216,8 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "missing {text:?}: {}",
+                "missing {text:?} on screen:\n{}\nraw output: {}",
+                self.parser.screen().contents(),
                 String::from_utf8_lossy(&self.output)
             );
             thread::sleep(Duration::from_millis(5));
@@ -2279,14 +2316,11 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            if self
-                .parser
-                .screen()
-                .rows(0, 80)
-                .last()
-                .unwrap()
-                .contains(text)
-            {
+            let row = self.parser.screen().rows(0, 80).last().unwrap();
+            // While settings are still starting, the row also holds the
+            // "Use defaults" button and keys other than Escape are dropped:
+            // the editor is not ready for the caller's next input yet.
+            if row.contains(text) && !row.contains("Use defaults") {
                 return;
             }
             assert!(
@@ -2384,10 +2418,9 @@ impl PtyChild {
         self.output.clear();
     }
 
-    /// Locate a visible label in one-based terminal coordinates.
-    #[track_caller]
-    fn label_position(&mut self, label: &str) -> (usize, usize) {
-        self.expect(label);
+    /// The one-based terminal coordinates of `label` on the screen as it
+    /// is now, or `None` when no single row holds it.
+    fn find_label(&self, label: &str) -> Option<(usize, usize)> {
         self.parser
             .screen()
             .rows(0, 80)
@@ -2398,7 +2431,28 @@ impl PtyChild {
                     (row + 1, column + 1)
                 })
             })
-            .unwrap()
+    }
+
+    /// Locate a visible label in one-based terminal coordinates.
+    ///
+    /// Waits for the label within one row: the screen's text can also match
+    /// across a soft-wrapped row, for example in a frame drawn for the old
+    /// width while a resize is still reaching the editor.
+    #[track_caller]
+    fn label_position(&mut self, label: &str) -> (usize, usize) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if let Some(position) = self.find_label(label) {
+                return position;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing label {label:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Open Sessions with the header's session button, whatever name it shows.
@@ -2436,6 +2490,49 @@ impl PtyChild {
         let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
         self.send(click.repeat(count).as_bytes());
+    }
+
+    /// Click `label` until the screen shows `text`.
+    ///
+    /// Use this while background loads can still reflow the row under the
+    /// pointer: a release that lands after the layout changed is ignored as
+    /// stale, as it should be, so the click is repeated on the new layout.
+    ///
+    /// `text` is checked before every click and the label is looked up on
+    /// the current screen without waiting, so a first click that only took
+    /// effect late is not followed by a wait for a label that is gone.
+    #[track_caller]
+    fn click_label_until(&mut self, label: &str, text: &str) {
+        let deadline = support::deadline();
+        let mut retry = Instant::now();
+        loop {
+            self.drain();
+            if self.parser.screen().contents().contains(text) {
+                return;
+            }
+            // A press whose release was dropped as stale leaves the button
+            // focused, drawn as `>Label<` in the same cells.
+            let focused = label
+                .strip_prefix('[')
+                .and_then(|label| label.strip_suffix(']'))
+                .map(|label| format!(">{label}<"));
+            let target = self
+                .find_label(label)
+                .or_else(|| focused.as_deref().and_then(|label| self.find_label(label)));
+            if Instant::now() >= retry
+                && let Some((row, column)) = target
+            {
+                let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
+                self.send(click.as_bytes());
+                retry = Instant::now() + Duration::from_millis(500);
+            }
+            thread::sleep(Duration::from_millis(5));
+            assert!(
+                Instant::now() < deadline,
+                "missing {text:?} after clicking {label:?}: {}",
+                self.parser.screen().contents()
+            );
+        }
     }
 
     /// Send actual bytes a conventional terminal would transmit.
@@ -2680,6 +2777,661 @@ fn safe_config_stdin_becomes_recoverable_scratch() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Folder stage 01 (F3, F4): `ede DIR` starts in a folder session named after
+/// the folder. After relaunch the Sessions list shows its folder, and once the
+/// folder is gone the row reports it and Switch is unavailable.
+#[test]
+fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    // The session button shows the name; it may hold the initial focus (`>project<`).
+    process.expect("project");
+    process.expect("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("default");
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    // Long temporary paths (macOS) are clipped with `…`; check the start.
+    let shown: String = folder.display().to_string().chars().take(12).collect();
+    reopened.expect(&format!("project  {shown}"));
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    std::fs::remove_dir(&folder).unwrap();
+    reopened.open_sessions();
+    reopened.expect("project  ! Folder not found");
+    reopened.click_row("project");
+    reopened.expect_absent("[Switch]");
+    reopened.expect("[Rename]");
+    reopened.send(b"\r");
+    reopened.expect("Restore the folder or close the session.");
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
+/// Folders stage 07 (A1): `--follow DIR` from a terminal is the same usage
+/// error as a folder with piped input. It exits with status 2 before any
+/// session is created, instead of opening an empty session whose follower
+/// reports that it cannot open the folder.
+#[test]
+fn follow_of_a_folder_is_a_usage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), folder.as_os_str()],
+        Some(&state),
+    );
+    process.expect_raw("a folder cannot be opened with piped input or --follow");
+    assert_eq!(process.wait().code(), Some(2));
+    assert!(!state.exists(), "the usage error touched the profile");
+}
+
+/// Folders stage 02: the side panel shows the tree, opens a file from the
+/// keyboard, and its expanded folders, width and open tab come back after
+/// Quit and relaunch.
+#[test]
+fn folder_panel_opens_files_and_restores_after_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "panel readme body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Right expands `src`.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    // End selects README.md and Enter opens it.
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect("panel readme body");
+    // Opening the first tab focused the document. Ctrl+E returns to the
+    // panel, where Alt+Right widens it by two columns: 20 -> 22.
+    process.send(b"\x05");
+    process.send(b"\x1b[1;3C");
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let divider = process
+            .parser
+            .screen()
+            .rows(0, 80)
+            .nth(5)
+            .and_then(|row| row.chars().nth(22));
+        if divider == Some('│') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    reopened.click_row("project");
+    reopened.send(b"\r");
+    reopened.expect("v src");
+    reopened.expect("  - main.rs");
+    reopened.expect("panel readme body");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
+/// Stage 03: Ctrl+R renames in place and Shift+F10 creates a file that opens in a tab.
+#[test]
+fn folder_panel_renames_and_creates_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "renamed body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, End selects README.md, Ctrl+R opens the
+    // field with the stem selected, so typing replaces only `README`.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\x12");
+    process.send(b"NOTES\r");
+    process.expect("- NOTES.md");
+    let deadline = support::deadline();
+    while !folder.join("NOTES.md").exists() {
+        assert!(Instant::now() < deadline, "rename did not reach the disk");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("README.md").exists());
+    // Shift+F10 opens the menu for the selection; Enter picks New File.
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\r");
+    process.send(b"todo.txt\r");
+    process.expect("- todo.txt");
+    // The new file opens in a focused tab.
+    process.expect("todo.txt ×");
+    assert_eq!(std::fs::read(folder.join("todo.txt")).unwrap(), b"");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A name longer than the file system allows is sent and refused by the
+/// file system, and the reason shows under the field, which stays open
+/// with the name; nothing is renamed. On Linux, a name that is not UTF-8
+/// and is longer as shown (U+FFFD for each invalid sequence) than on disk
+/// renames, keeping its bytes.
+#[test]
+fn folder_panel_leaves_name_length_to_the_file_system() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    #[cfg(target_os = "linux")]
+    let lossy = {
+        use std::os::unix::ffi::OsStringExt;
+        // Sorts after README.md, so End selects it.
+        let mut bytes = b"z".to_vec();
+        bytes.extend_from_slice(&[0xE9; 100]);
+        let name = std::ffi::OsString::from_vec(bytes.clone());
+        std::fs::write(folder.join(&name), "lossy\n").unwrap();
+        bytes
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects README.md, Ctrl+R selects its
+    // stem, which 300 typed letters replace.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x12");
+    process.send("a".repeat(300).as_bytes());
+    process.send(b"\r");
+    process.expect("Name too long.");
+    assert!(folder.join("README.md").exists(), "nothing was renamed");
+    // The field is still open with the name: Escape closes it.
+    process.send(b"\x1b");
+    process.expect_absent("Name too long.");
+    process.expect("- README.md");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // End selects the lossy name; End in the field moves past it.
+        process.send(b"\x1b[F");
+        process.send(b"\x12");
+        process.send(b"\x1b[F");
+        process.send(b".txt\r");
+        let mut renamed = lossy.clone();
+        renamed.extend_from_slice(b".txt");
+        let deadline = support::deadline();
+        loop {
+            let names: Vec<Vec<u8>> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            if names.contains(&renamed) {
+                assert!(!names.contains(&lossy));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rename did not reach the disk: {names:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A file that cannot open shows an alert whose button says **Dismiss**,
+/// highlighted over exactly its label; dismissing leaves the failed tab,
+/// and **Close Tab** closes it.
+#[test]
+fn an_open_failure_alert_is_dismissed() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("blob.bin"), b"\0\x01\x02binary\0").unwrap();
+    std::fs::write(folder.join("other.bin"), b"\0\x01\x02binary\0").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- blob.bin");
+    process.click_label("blob.bin", 2);
+    process.expect("Cannot open binary file");
+    process.expect(">Dismiss<");
+    let (row, column) = process.label_position(">Dismiss<");
+    let after = process
+        .parser
+        .screen()
+        .cell(row as u16 - 1, (column + 8) as u16)
+        .unwrap()
+        .inverse();
+    assert!(!after, "highlight runs past the button");
+    process.expect("[Close Tab]");
+    process.send(b"\r");
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin");
+    // Another binary file: Close Tab closes its tab and keeps the first.
+    process.click_label("- other.bin", 2);
+    process.expect(">Dismiss<");
+    process.click_label("[Close Tab]", 1);
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin ×");
+    process.expect_absent("other.bin ×");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The orange tab on the divider collapses the panel, and the tab on the
+/// strip reopens it; either of a tab's two cells works.
+#[test]
+fn folder_panel_tabs_collapse_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("‹");
+    let screen = process.parser.screen();
+    let background = |column: usize| {
+        screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .unwrap()
+            .bgcolor()
+    };
+    assert_eq!(background(column), vt100::Color::Idx(166));
+    assert_eq!(background(column - 1), vt100::Color::Idx(166));
+    assert_eq!(background(column + 1), vt100::Color::Default, "gutter");
+    // The tab's first cell, in the panel's last column.
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column - 1, column - 1).as_bytes());
+    process.expect_absent("abcdef.txt");
+    let (row, column) = process.label_position("›");
+    assert_eq!(column, 2, "the arrow is in the tab's outer cell");
+    // The tab's first cell, on the strip.
+    let column = column - 1;
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    process.expect("- abcdef.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A rename chosen from the right-click menu edits the field as typed:
+/// Backspace deletes the selected stem, the row shows only the new name,
+/// and Enter renames the file without opening it.
+#[test]
+fn folder_panel_menu_rename_edits_and_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("abcdef.txt");
+    // Pointer motion, then a right press and release, as terminals send them.
+    process.send(
+        format!("\x1b[<35;{column};{row}M\x1b[<2;{column};{row}M\x1b[<2;{column};{row}m")
+            .as_bytes(),
+    );
+    process.expect("New Folder");
+    process.click_label("Rename", 1);
+    process.expect_absent("New Folder");
+    process.send(b"\x7f");
+    process.expect_absent("abcdef");
+    process.send(b"a_b");
+    process.expect("- a_b.txt");
+    // Nothing of the old name is left on the row.
+    let screen = process.parser.screen().contents();
+    let row = screen
+        .lines()
+        .find(|row| row.contains("- a_b.txt"))
+        .unwrap();
+    let shown = row.split('│').next().unwrap().trim();
+    assert_eq!(shown, "- a_b.txt", "{screen}");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("a_b.txt").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "rename did not reach the disk: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("abcdef.txt").exists());
+    process.expect("No open tabs");
+    // Select the file with a click, then Ren: Enter renames it, and a
+    // second Enter (now in the tree) is what opens it.
+    process.click_label("a_b.txt", 1);
+    // Wait for the selection's redraw: a press made on the layout before it
+    // is (rightly) ignored as stale.
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let (row, column) = process.label_position("a_b.txt");
+        let screen = process.parser.screen();
+        if screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .is_some_and(|cell| cell.inverse())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the row was not selected");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.click_label("[Ren]", 1);
+    process.send(b"\x7fc");
+    process.expect("- c.txt");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("c.txt").exists() {
+        assert!(Instant::now() < deadline, "second rename did not land");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    process.drain();
+    assert!(
+        process.parser.screen().contents().contains("No open tabs"),
+        "{}",
+        process.parser.screen().contents()
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// D1 (terminal): Delete in the panel confirms with a count, Escape backs
+/// out, and Delete removes the folder and its row.
+#[test]
+fn folder_panel_deletes_after_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("build/obj")).unwrap();
+    std::fs::write(folder.join("build/obj/out.o"), "o").unwrap();
+    std::fs::write(folder.join("build/log.txt"), "l").unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects `build`, Delete asks.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 subfolder");
+    process.expect(">Cancel<");
+    // Escape backs out; nothing changes.
+    process.send(b"\x1b");
+    process.expect_absent("2 files and 1 subfolder");
+    assert!(folder.join("build/obj/out.o").exists());
+    // Delete again, move to Delete and confirm.
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 subfolder");
+    process.send(b"\t");
+    process.expect(">Delete<");
+    process.send(b"\r");
+    process.expect("Deleted build.");
+    let deadline = support::deadline();
+    while folder.join("build").exists() {
+        assert!(Instant::now() < deadline, "build was not deleted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(folder.join("README.md").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Stage 05: links are marked, outside changes appear by polling, and a
+/// root that vanishes is reported and comes back.
+#[test]
+fn folder_panel_follows_links_and_outside_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    std::os::unix::fs::symlink("README.md", folder.join("notes")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- notes →");
+    std::fs::write(folder.join("added.txt"), "").unwrap();
+    process.expect("- added.txt");
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    std::fs::rename(&moved, &folder).unwrap();
+    process.expect_absent("Folder not found:");
+    process.expect("- added.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Current session in a folder session, in a real terminal: Find lists an
+/// open tab's unsaved match first and then the matches in files that are
+/// not open. Replace All counts the tabs and unopened files for its
+/// confirmation, opens each affected file as a tab, changes it there and
+/// writes nothing to disk.
+#[test]
+fn folder_session_search_lists_and_replaces_in_unopened_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let files = [
+        ("sub/deep.txt", "x needle needle\n"),
+        ("alpha.txt", "needle one\n"),
+        ("zeta.txt", "zzz\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    let unchanged = |when: &str| {
+        for (name, text) in files {
+            let disk = std::fs::read_to_string(folder.join(name)).unwrap();
+            assert_eq!(disk, text, "{name} {when}");
+        }
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zeta.txt");
+    // Ctrl+E focuses the panel; End selects zeta.txt and Enter opens it.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("zzz", support::timeout());
+    // A click puts the caret at the start of the document. The typed
+    // match exists only in the tab, not in the file.
+    process.click_label("zzz", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"needle ");
+    process.expect_body("needle zzz", support::timeout());
+    process.expect("* zeta.txt");
+
+    // Ctrl+H opens Find & Replace on its Find field. Three rows down are
+    // the options; Right expands them and the sixth is the scope.
+    process.send(b"\x08");
+    process.expect(">Find:");
+    process.send(&b"\x1b[B".repeat(3));
+    process.expect(">› Options");
+    process.send(b"\x1b[C");
+    process.send(&b"\x1b[B".repeat(6));
+    process.expect(">Current tab<");
+    process.send(b"\r");
+    process.expect(">Current session<");
+    process.send(&b"\x1b[A".repeat(8));
+    process.expect(">Replace:");
+    process.send(b"N");
+    process.expect("Replace: N");
+    process.send(b"\x1b[A");
+    process.expect(">Find:");
+    process.send(b"needle\r");
+
+    // The tab's unsaved match is listed first, then the unopened files in
+    // tree order (the fourth match, in alpha.txt, is below the list's rows).
+    process.expect("1 of 4 matches");
+    process.expect("1:1 zeta.txt");
+    process.expect("1:3 sub/deep.txt");
+    process.expect("1:10 sub/deep.txt");
+
+    // Find moved the focus to the results. Tab returns to the Find field;
+    // Replace All is two rows down, right of Replace Next.
+    process.expect_absent(">Find:");
+    process.send(b"\t");
+    process.expect(">Find:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace Next<");
+    process.send(b"\x1b[C");
+    process.expect(">Replace All<");
+    process.send(b"\r");
+    process.expect("Replace all — confirm scope");
+    process.expect("Replace 4 matches in 1 tab and 2 unopened files?");
+    process.expect("Unopened files open as tabs; one undo step each; no disk save.");
+    process.expect(">Cancel<");
+    unchanged("before the confirmation is accepted");
+    // Left moves from Cancel to Replace All.
+    process.send(b"\x1b[D\r");
+    process.expect("4 occurrences processed; 3 changed documents");
+    // Both files are open as modified tabs after the tab that was open.
+    process.expect("* zeta.txt ×│* deep.txt ×│* alpha.txt ×│");
+    process.expect_body("N zzz", support::timeout());
+    unchanged("after Replace All");
+
+    // Close the window and visit the opened tabs: F8 is the next tab.
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+    process.send(b"\x1b[19~");
+    process.expect_body("x N N", support::timeout());
+    process.send(b"\x1b[19~");
+    process.expect_body("N one", support::timeout());
+    unchanged("after visiting the tabs");
+
+    // Quit asks about each modified file; Tab, Tab, Enter discards it.
+    process.send(b"\x11");
+    for name in ["zeta.txt", "deep.txt", "alpha.txt"] {
+        process.expect_quit_confirmation(name);
+        process.send(b"\t\t\r");
+    }
+    assert!(process.wait().success());
+    process.assert_restored();
+    unchanged("after Quit");
+}
+
+/// T12: a dirty tab keeps its text, caret and history while its folder
+/// session root is missing and after Retry restores the expanded tree;
+/// the disk is untouched until Save.
+#[test]
+fn folder_root_loss_preserves_a_dirty_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    // Expand `src`, open main.rs and type at its start.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("  - main.rs");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("fn main() {}", support::timeout());
+    // A click puts the caret at the start of the document.
+    process.click_label("fn main() {}", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"ab");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    process.expect_body("abfn main() {}", support::timeout());
+    // The caret stays after "ab". The status row cannot show it here: the
+    // tab's refresh error takes the row while the file is gone.
+    let (row, column) = process.label_position("abfn main");
+    process.expect_visible_cursor((row as u16 - 1, column as u16 + 1));
+    // Still modified (*), and marked for attention (!) while its file is gone.
+    process.expect("*! main.rs");
+    assert_eq!(
+        std::fs::read(moved.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    std::fs::rename(&moved, &folder).unwrap();
+    // Retry, if it is still offered: polling may restore the panel first,
+    // so the button is looked up on the current screen without waiting.
+    process.drain();
+    if let Some((row, column)) = process.find_label("[Retry]") {
+        process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    }
+    process.expect_absent("Folder not found:");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    // Focus the document by clicking where the caret already is (after
+    // "ab"): a lone Escape would need a pause that a slow runner can lose.
+    let (row, column) = process.label_position("abfn main");
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 2, column + 2).as_bytes());
+    process.expect_status("Ln 1, Col 3");
+    // Undo, Redo and Save act on the edit only.
+    process.send(b"\x1a");
+    process.expect_absent("abfn");
+    process.expect_body("fn main() {}", support::timeout());
+    process.send(b"\x19");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    process.expect_absent("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"abfn main() {}\n"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
@@ -3342,7 +4094,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         // The active heading starts after its left divider.
         assert_eq!(process.parser.screen().cell(0, 0).unwrap().contents(), "│");
         assert!(process.parser.screen().cell(0, 1).unwrap().inverse());
-        for (label, color) in [(session, 4), ("[Tabs]", 6), ("[Menu]", 5), ("[Quit]", 1)] {
+        for (label, color) in [(session, 166), ("[Tabs]", 32), ("[Menu]", 5), ("[Quit]", 1)] {
             let x = start + column(label);
             assert_eq!(
                 process.parser.screen().cell(0, x).unwrap().fgcolor(),
@@ -3360,8 +4112,9 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
                 process.send(b"\x1b[17~"); // F6 moves focus from the editor to the session button.
                 process.expect(&focused);
                 let focus = process.parser.screen().cell(0, start).unwrap();
-                assert!(focus.bold());
-                assert_eq!(focus.fgcolor(), vt100::Color::Idx(4));
+                // Focus is bold reverse video in the terminal's own colors.
+                assert!(focus.bold() && focus.inverse());
+                assert_eq!(focus.fgcolor(), vt100::Color::Default);
                 process.send(b"\x1b[Z"); // Shift+Tab returns focus to the editor.
                 process.expect_absent(&focused);
             }
@@ -3657,6 +4410,38 @@ fn replaced_scratch_is_restored_after_normal_quit() {
     second.assert_restored();
 }
 
+/// F8: Home and End in the Replace All confirmation go to its top and end;
+/// a confirmation that fits never scrolls its first line away.
+#[test]
+fn replace_all_confirmation_home_and_end_keep_fitting_text() {
+    let mut process = PtyChild::editor();
+    process.send(b"one two one\x08one\t1");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.expect("Current tab");
+    for key in [
+        &b"\x1b[F"[..],
+        b"\x1b[H",
+        b"\x1bOF",
+        b"\x1bOH",
+        b"\x1b[1;5F",
+    ] {
+        process.send(key);
+        thread::sleep(Duration::from_millis(150));
+        process.drain();
+        let screen = process.parser.screen().contents();
+        assert!(
+            screen.contains("Current tab"),
+            "{key:?} scrolled the confirmation: {screen}"
+        );
+    }
+    process.send(b"\x1b");
+    process.expect_absent("confirm scope");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// F01: An external named-file save refreshes the displayed text without terminal input.
 #[test]
 fn clean_named_file_refreshes_without_user_input() {
@@ -3706,6 +4491,66 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse
+/// click on **New** or **Rename** opens the name form rather than
+/// dismissing the pane. Each click arrives as a terminal with any-motion
+/// tracking sends it: motion onto the button, then press and release, with
+/// a motion report between them at the same cell.
+#[test]
+fn sessions_new_and_rename_clicks_open_their_forms_at_80x24() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let mut editor = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    editor.expect_status("No open tabs");
+    // Make "Planning" the active session.
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Planning\r");
+    editor.expect_absent("New session");
+    // New attaches this window to the session. Wait for its button and for
+    // the switch to finish: a click sent meanwhile is dropped as stale.
+    editor.expect("Planning<");
+    editor.expect_absent("| working");
+    let native_click = |editor: &mut PtyChild, label: &str| {
+        let (row, column) = editor.label_position(label);
+        let click = format!(
+            "\x1b[<35;{column};{row}M\x1b[<0;{column};{row}M\x1b[<32;{column};{row}M\x1b[<0;{column};{row}m"
+        );
+        editor.send(click.as_bytes());
+    };
+    for (button, form, prefilled) in [
+        ("[Rename]", "Rename session", Some("Planning")),
+        ("[New]", "New session", None),
+    ] {
+        editor.open_sessions();
+        editor.expect("┌ Sessions");
+        native_click(&mut editor, button);
+        editor.expect(&format!("┌ {form}"));
+        editor.expect("[OK]");
+        if let Some(name) = prefilled {
+            let screen = editor.parser.screen().contents();
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.starts_with(&format!("    │{name} "))),
+                "{screen}"
+            );
+        }
+        // Escape leaves the form and the pane with it.
+        editor.send(b"\x1b");
+        editor.expect_absent(form);
+        editor.expect_absent("┌ Sessions");
+    }
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    editor.assert_restored();
 }
 
 /// Session naming, parking and reattachment use the same UI at the minimum size.
@@ -4336,8 +5181,9 @@ fn picker_path_segment_click_browses_that_directory() {
     process.expect("> original.txt");
     let (row, column) = process.label_position("outer-dir");
     let (row, column) = (row as u16 - 1, column as u16 - 1);
-    syntax_color(&mut process, row, column, vt100::Color::Idx(6));
-    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(3));
+    // Fixed 256-colour accents: blue directories, orange separators.
+    syntax_color(&mut process, row, column, vt100::Color::Idx(32));
+    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(166));
     process.click_label("outer-dir", 1);
     process.expect("> inner-dir/");
     process.expect("sibling.txt");
@@ -4812,8 +5658,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.send(b"\x1b[<0;14;1M\x1b[19~"); // Press the next tab, then switch via F8.
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
-    process.click_label("[Tabs]", 1);
-    process.expect("Tabs — Enter to switch");
+    // Later tabs may still be loading and reflow the strip under the click.
+    process.click_label_until("[Tabs]", "Tabs — Enter to switch");
     process.expect("tab-6");
     // Pending startup loads can still change the layout between a press and release.
     process.expect_absent("…");
@@ -4839,8 +5685,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect("[Details]");
     // At 40×8 the actions sit right-aligned above Back with compact labels.
     process.expect(" [Details] [Switch] [Move] [Close]│");
-    syntax_color(&mut process, 4, 14, vt100::Color::Idx(6));
-    syntax_color(&mut process, 4, 23, vt100::Color::Idx(3));
+    syntax_color(&mut process, 4, 14, vt100::Color::Idx(32));
+    syntax_color(&mut process, 4, 23, vt100::Color::Idx(166));
     syntax_color(&mut process, 4, 30, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
     process.expect_absent("Tabs — Enter to switch");

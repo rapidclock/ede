@@ -152,6 +152,91 @@ impl Literal {
         self.scan_admitted(snapshot, cancel, options, matched, progress)
     }
 
+    /// Stream canonical matches in text that is already in memory, with the
+    /// same rules as [`Self::scan`]: literal or Unicode-folded comparison,
+    /// whole-word boundaries, and never starting or ending a match between
+    /// the CR and LF of a CRLF pair. `matched` receives byte ranges into
+    /// `text` and returns false to stop. Returns the number of matches seen.
+    ///
+    /// The folder search uses this for files that are not open in a tab; it
+    /// reads each file once and keeps no text afterwards.
+    pub fn find_in(
+        &self,
+        text: &str,
+        cancel: &Cancellation,
+        mut matched: impl FnMut(std::ops::Range<usize>) -> bool,
+    ) -> Result<u64, Error> {
+        if self.scalars == 0 {
+            return Ok(0);
+        }
+        let bytes = text.as_bytes();
+        let next_scalar = |at: usize| -> Result<usize, Error> {
+            Ok(at
+                + text[at..]
+                    .chars()
+                    .next()
+                    .ok_or(Error::CorruptStorage)?
+                    .len_utf8())
+        };
+        let crlf =
+            |i: usize| i != 0 && i < bytes.len() && bytes[i - 1] == b'\r' && bytes[i] == b'\n';
+        let mut count = 0u64;
+        let mut at = 0;
+        let mut candidates: usize = 0;
+        while at < bytes.len() {
+            if candidates.is_multiple_of(256) && cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let Some(found) = self
+                .start
+                .as_ref()
+                .unwrap_or(&self.matcher)
+                .find_at(bytes, at)
+                .map_err(|_| Error::CorruptStorage)?
+            else {
+                break;
+            };
+            candidates += 1;
+            let a = found.start();
+            let b = if self.start.is_some() {
+                match self
+                    .matcher
+                    .find(&bytes[a..])
+                    .map_err(|_| Error::CorruptStorage)?
+                {
+                    Some(verified) => a + verified.end(),
+                    None => {
+                        at = next_scalar(a)?;
+                        continue;
+                    }
+                }
+            } else {
+                found.end()
+            };
+            let words = !self.whole_word
+                || (!text[..a]
+                    .chars()
+                    .next_back()
+                    .is_some_and(regex_syntax::is_word_character)
+                    && !text[b..]
+                        .chars()
+                        .next()
+                        .is_some_and(regex_syntax::is_word_character));
+            if !crlf(a) && !crlf(b) && words {
+                count = count
+                    .checked_add(1)
+                    .ok_or(Error::ResourceLimit("search count overflow"))?;
+                if !matched(a..b) {
+                    return Ok(count);
+                }
+                at = b;
+            } else {
+                at = next_scalar(a)?;
+            }
+        }
+        Ok(count)
+    }
+
     /// A session worker holds its full reservation before compiling and until
     /// publication/mapping completes; avoid charging that same allocation twice.
     pub(crate) fn scan_admitted(

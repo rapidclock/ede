@@ -1,9 +1,9 @@
 //! Serialized profile membership transactions and acknowledgement recovery.
 
 use super::{
-    Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit, invalid, lock_file,
-    next_generation, open_registry, private_directory, private_open, publish, synchronize,
-    try_lock, unlock, upgrade_locked, valid_custom_name,
+    Folder, FolderPanel, Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit,
+    folder, invalid, lock_file, next_generation, open_registry, private_directory, private_open,
+    publish, synchronize, try_lock, unlock, upgrade_locked, valid_custom_name,
 };
 use crate::{document::Cancellation, recovery::PAGE_ENTRIES};
 use std::{
@@ -16,9 +16,12 @@ use unicase::UniCase;
 
 mod closing;
 pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
+mod deletion;
 mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
+mod retarget;
+pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -53,17 +56,34 @@ impl Cursor {
 
 /// Mutations are authorized against a freshly opened and verified catalog.
 pub(crate) enum Change {
+    /// Create a session and attach this window to it. A blank name uses the
+    /// generated `Session N` label, or for a folder session the folder's
+    /// unique derived name.
     Create {
         name: String,
+        folder: Option<PathBuf>,
     },
     Rename {
         id: Id,
         expected_name: Option<String>,
         name: String,
     },
+    /// Replace a folder session's saved side panel state. The last write wins.
+    FolderPanel {
+        id: Id,
+        panel: FolderPanel,
+    },
     Tab(TabChange),
     Move(MoveBatch),
     Close(CloseBatch),
+    /// A file or folder was renamed. `spellings` holds every absolute
+    /// spelling of its old path that a tab uses, each with the path that
+    /// replaces it (see [`Registry::check_retarget`]): every named tab at
+    /// or inside one of them, in any session, follows it. The rows keep
+    /// their membership; see [`retarget`].
+    RetargetPaths {
+        spellings: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 /// A post-rename failure keeps the original request and its local work alive.
@@ -183,6 +203,7 @@ impl Registry {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
+            Change::RetargetPaths { spellings } => self.prepare_retarget(&path, &spellings)?,
             change => Update {
                 sessions: vec![prepare_session(&path, generation, change)?],
                 tabs: vec![],
@@ -354,14 +375,29 @@ struct TabUpdate {
 }
 
 fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<SessionUpdate> {
-    let (target, expected, name) = match change {
-        Change::Create { name } => (None, None, name),
+    if let Change::FolderPanel { id, mut panel } = change {
+        let previous = tabs::require_session(path, id)?;
+        let Some(folder) = previous.folder else {
+            return Err(invalid("Not a folder session"));
+        };
+        panel.bound();
+        return Ok(SessionUpdate {
+            session: Session {
+                folder: Some(Folder { panel, ..folder }),
+                ..previous
+            },
+            replaces: Some(id),
+        });
+    }
+    let (target, expected, name, folder) = match change {
+        Change::Create { name, folder } => (None, None, name, folder),
         Change::Rename {
             id,
             expected_name,
             name,
-        } => (Some(id), expected_name, name),
-        Change::Tab(_) | Change::Move(_) | Change::Close(_) => {
+        } => (Some(id), expected_name, name, None),
+        Change::FolderPanel { .. } => unreachable!("handled above"),
+        Change::Tab(_) | Change::Move(_) | Change::Close(_) | Change::RetargetPaths { .. } => {
             unreachable!("tab mutations have their own preparation")
         }
     };
@@ -375,6 +411,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
     };
     let mut highest = 0u64;
     let mut previous = None;
+    let mut others = Vec::new();
     for row in Reader::open(path)? {
         let Record::Session(session) = row? else {
             continue;
@@ -382,12 +419,26 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         highest = highest.max(session.ordinal);
         if target == Some(session.id) {
             previous = Some(session);
-        } else if let (Some(proposed), Some(existing)) = (&name, session.name)
-            && UniCase::new(proposed.as_str()) == UniCase::new(existing.as_str())
-        {
-            return Err(invalid("That session name is in use"));
+        } else if let Some(existing) = session.name {
+            if name
+                .as_ref()
+                .is_some_and(|proposed| UniCase::new(proposed.as_str()) == UniCase::new(&existing))
+            {
+                return Err(invalid("That session name is in use"));
+            }
+            others.push(existing);
         }
     }
+    // A folder session without a custom name takes its folder's unique name.
+    let folder_name = |root: &Path, name: Option<String>| {
+        name.or_else(|| {
+            Some(folder::unique_name(&folder::base_name(root), |candidate| {
+                others
+                    .iter()
+                    .any(|other| UniCase::new(other.as_str()) == UniCase::new(candidate))
+            }))
+        })
+    };
     let session = if target.is_some() {
         let previous = previous.ok_or_else(|| invalid("Session no longer exists"))?;
         if previous.ordinal == 0 {
@@ -396,12 +447,31 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         if previous.name != expected {
             return Err(invalid("Session was renamed by another instance"));
         }
+        let name = match &previous.folder {
+            Some(folder) => folder_name(&folder.root, name),
+            None => name,
+        };
         Session { name, ..previous }
     } else {
         let ordinal = highest
             .checked_add(1)
             .ok_or_else(|| invalid("Session ordinal overflow"))?;
         let id = fresh_session_id(path)?;
+        let folder = folder.map(|root| {
+            if root.is_absolute() {
+                Ok(Folder {
+                    root,
+                    panel: FolderPanel::default(),
+                })
+            } else {
+                Err(invalid("A folder session needs an absolute folder path"))
+            }
+        });
+        let folder = folder.transpose()?;
+        let name = match &folder {
+            Some(folder) => folder_name(&folder.root, name),
+            None => name,
+        };
         Session {
             id,
             ordinal,
@@ -409,6 +479,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             name,
             membership: generation,
             focus: None,
+            folder,
         }
     };
     Ok(SessionUpdate {

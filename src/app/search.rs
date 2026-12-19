@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     editor::search::{
         Operation, SearchRequest,
+        folder::Scope,
         results::{PAGE_SIZE, PageRequest, Rows},
     },
     search::Query,
@@ -36,11 +37,16 @@ pub(crate) struct Panel {
     pub result_focus: Option<u64>,
     visible_results: u16,
     hidden: Option<u64>,
-    requested: Option<(u64, u64)>,
+    /// The passive page last asked for: generation, first row, and the
+    /// result count then. Rows from unopened files follow the tabs' rows in
+    /// the same generation, so a larger count asks again.
+    requested: Option<(u64, u64, u64)>,
     expected: Option<(u64, u64)>,
     pub(super) focus_after_find: Option<u64>,
     restore_focus: Option<Control>,
     cursor: [Option<usize>; 2],
+    /// The last Replace All count token handed to the editor.
+    count_token: u64,
 }
 
 impl Panel {
@@ -121,6 +127,8 @@ impl Panel {
             operation,
             browse: self.open,
             expected: self.expected,
+            folder: None,
+            count: None,
         }
     }
     pub(crate) fn label(&self, index: u8) -> String {
@@ -166,7 +174,7 @@ impl Panel {
 
     pub(crate) fn scope_label(&self) -> &'static str {
         if self.all {
-            "All open tabs"
+            "Current session"
         } else {
             "Current tab"
         }
@@ -186,6 +194,29 @@ pub(crate) fn display(text: &str) -> String {
 }
 
 impl AppState {
+    /// A search request for the window's fields. In a folder session it
+    /// carries the folder, so Current session also searches unopened files.
+    pub(crate) fn search_request(&self, operation: Operation) -> SearchRequest {
+        SearchRequest {
+            folder: self.folder.as_ref().map(|panel| Scope {
+                root: panel.root.clone(),
+                show_hidden: panel.tree.show_hidden(),
+            }),
+            ..self.search.request(operation)
+        }
+    }
+
+    /// Whether the Replace All confirmation may be accepted: a request
+    /// that needed a count has a complete one.
+    pub(crate) fn replace_all_ready(&self, request: &SearchRequest) -> bool {
+        request.count.is_none_or(|token| {
+            self.screen
+                .search
+                .counted
+                .is_some_and(|(counted, counts)| counted == token && counts.complete)
+        })
+    }
+
     /// Scroll the wrapped report by one row, one viewport, or to an endpoint.
     pub(super) fn move_search_details(&mut self, movement: Movement, layout: &LayoutSnapshot) {
         let page = layout
@@ -209,6 +240,26 @@ impl AppState {
             _ => return,
         };
         self.scroll_search_details(step, layout);
+    }
+
+    /// Scroll the Replace All confirmation text within `0..=dialog_scroll_limit`:
+    /// Home and Ctrl+Home go to the top, End and Ctrl+End to the last page.
+    fn move_replace_all_text(&mut self, movement: Movement, layout: &LayoutSnapshot) {
+        let limit = layout.dialog_scroll_limit;
+        let page = layout
+            .overlay
+            .map_or(1, |overlay| overlay.height.saturating_sub(3).max(1));
+        self.help_scroll = match movement {
+            Movement::Home | Movement::Start => 0,
+            Movement::End | Movement::Finish => limit,
+            Movement::Up => self.help_scroll.saturating_sub(1),
+            Movement::PageUp => self.help_scroll.saturating_sub(page),
+            Movement::Down => self.help_scroll.saturating_add(1),
+            Movement::PageDown => self.help_scroll.saturating_add(page),
+            Movement::Left | Movement::Right => self.help_scroll,
+        }
+        .min(limit);
+        self.dirty = true;
     }
 
     pub(super) fn scroll_search_details(&mut self, delta: i16, layout: &LayoutSnapshot) {
@@ -374,12 +425,12 @@ impl AppState {
         let start = self.search.result_offset(rows, capacity);
         let end = (start + u64::from(capacity)).min(rows.count);
         if start >= rows.start && end <= rows.start + rows.page.len() as u64
-            || self.search.requested == Some((rows.generation, start))
+            || self.search.requested == Some((rows.generation, start, rows.count))
         {
             return None;
         }
         let generation = rows.generation;
-        self.search.requested = Some((generation, start));
+        self.search.requested = Some((generation, start, rows.count));
         Some(Intent::Editor(Action::SearchPage(PageRequest {
             generation,
             start,
@@ -391,7 +442,9 @@ impl AppState {
     /// Allow a passive page request to be retried if the editor queue rejected it.
     pub(crate) fn search_page_rejected(&mut self, request: PageRequest) {
         if request.jump.is_none()
-            && self.search.requested == Some((request.generation, request.start))
+            && self.search.requested.is_some_and(|(generation, start, _)| {
+                (generation, start) == (request.generation, request.start)
+            })
         {
             self.search.requested = None;
         }
@@ -480,7 +533,7 @@ impl AppState {
         self.dirty = true;
         let generation = rows.generation;
         let start = self.search.result_top.min(row);
-        self.search.requested = Some((generation, start));
+        self.search.requested = Some((generation, start, rows.count));
         self.search.expected = Some((generation, row));
         Some(Intent::Editor(Action::SearchPage(PageRequest {
             generation,
@@ -630,21 +683,23 @@ impl AppState {
                     None
                 }
                 Command::Move(movement, _) => {
-                    self.help_scroll = if matches!(movement, Movement::Up | Movement::PageUp) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
-                    self.dirty = true;
+                    self.move_replace_all_text(movement, layout);
                     None
                 }
                 Command::Activate | Command::Newline
                     if layout.area.width >= 40 && layout.area.height >= 8 =>
                 {
                     if self.focus == Some(Control::Search(15)) {
-                        let Some(Modal::ReplaceAll(request)) = self.modal.take() else {
+                        if let Some(Modal::ReplaceAll(request)) = &self.modal
+                            && !self.replace_all_ready(request)
+                        {
+                            self.dirty = true;
+                            return Some(None);
+                        }
+                        let Some(Modal::ReplaceAll(mut request)) = self.modal.take() else {
                             unreachable!()
                         };
+                        request.count = None;
                         self.focus = Some(Control::Search(8));
                         self.dirty = true;
                         Some(Intent::Editor(Action::Search(request)))
@@ -726,7 +781,7 @@ impl AppState {
                 self.search.expected = None;
             }
             self.field_error = None;
-            let request = self.search.request(operation);
+            let mut request = self.search_request(operation);
             if matches!(operation, Operation::ReplaceNext | Operation::ReplaceAll)
                 && !self.search.all
                 && !self.screen.can_replace
@@ -735,9 +790,20 @@ impl AppState {
                 return Some(None);
             }
             if operation == Operation::ReplaceAll {
-                self.modal = Some(Modal::ReplaceAll(request));
+                // Current session in a folder session counts first, so the
+                // confirmation can say how many tabs and files will change.
+                let counting = request.all && request.folder.is_some();
+                if counting {
+                    self.search.count_token = self.search.count_token.wrapping_add(1);
+                    request.count = Some(self.search.count_token);
+                }
+                self.modal = Some(Modal::ReplaceAll(request.clone()));
                 self.focus = Some(Control::Search(16));
                 self.dirty = true;
+                if counting {
+                    request.operation = Operation::List;
+                    return Some(Some(Intent::Editor(Action::Search(request))));
+                }
                 return Some(Some(Intent::Editor(Action::RevokeSearch)));
             }
             return Some(Some(Intent::Editor(Action::Search(request))));
@@ -870,7 +936,7 @@ impl AppState {
                 self.search.expected = None;
                 self.field_error = None;
                 Some(Intent::Editor(Action::Search(
-                    self.search.request(Operation::First),
+                    self.search_request(Operation::First),
                 )))
             }
             1 | 7 => self.search_command(Command::ReplaceNext, layout).flatten(),
@@ -946,6 +1012,73 @@ mod tests {
 
     fn layout(app: &AppState) -> LayoutSnapshot {
         LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), app, 1)
+    }
+
+    /// Folders A9 (live): in a session search the tabs' rows come first and
+    /// unopened files' rows follow in the same result generation. A page
+    /// asked for while only the tabs' rows existed is asked for again once
+    /// the count grows, and only once for each count.
+    #[test]
+    fn a_page_is_asked_for_again_when_the_result_count_grows() {
+        let mut app = AppState::new();
+        app.search.open = true;
+        let area = Rect::new(0, 0, 80, 24);
+        let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+        rows.generation = 7;
+        rows.count = 2;
+        rows.live = 2;
+        let geometry = LayoutSnapshot::for_app(area, &app, 1);
+        let asked = |intent: Option<Intent>| match intent {
+            Some(Intent::Editor(Action::SearchPage(request))) => Some(request.start),
+            _ => None,
+        };
+        assert_eq!(asked(app.search_fetch(&geometry)), Some(0));
+        assert_eq!(asked(app.search_fetch(&geometry)), None, "still pending");
+
+        let rows = &mut Arc::make_mut(&mut app.screen.search).rows;
+        rows.count = 5;
+        rows.live = 5;
+        let geometry = LayoutSnapshot::for_app(area, &app, 1);
+        assert_eq!(asked(app.search_fetch(&geometry)), Some(0));
+        assert_eq!(asked(app.search_fetch(&geometry)), None, "still pending");
+    }
+
+    /// In a folder session with no tabs, choosing an unopened file's row in
+    /// the results list by keyboard opens the session's first tab. The
+    /// focus stays in the search window, so the next arrow key moves to the
+    /// next result instead of the editor's caret. A first tab that appears
+    /// while the focus is elsewhere still takes it.
+    #[test]
+    fn the_first_tab_opened_from_the_results_list_leaves_focus_there() {
+        let first_tab = |app: &mut AppState, focus: Option<Control>| {
+            app.screen.tab = None;
+            app.focus = focus;
+            let mut screen = app.screen.clone();
+            screen.tab = Some(crate::editor::TabId(1));
+            app.update(screen, false);
+            app.focus
+        };
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.search.open = true;
+        for focus in [
+            Control::SearchList,
+            Control::SearchResult(0),
+            Control::Search(0),
+        ] {
+            assert_eq!(first_tab(&mut app, Some(focus)), Some(focus));
+        }
+        assert_eq!(
+            first_tab(&mut app, Some(Control::FolderTree)),
+            Some(Control::Content),
+            "outside the search window the first tab takes the focus"
+        );
+        // A closed window cannot hold the focus, whatever it last was.
+        app.search.open = false;
+        assert_eq!(
+            first_tab(&mut app, Some(Control::SearchList)),
+            Some(Control::Content)
+        );
     }
 
     #[test]

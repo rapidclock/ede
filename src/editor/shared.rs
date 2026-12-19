@@ -4,14 +4,22 @@ use super::*;
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab, TabKind,
-        registry::{CatalogView, Change, NewTab, TabAuthority, TabChange, Work},
+        Binding, FolderPanel, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab,
+        TabKind, folder,
+        registry::{CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, Work},
     },
     profile::{Profile, reap_streams, transact, transact_tab},
 };
 use std::{collections::HashMap, io, time::Instant};
 
 mod checkpoint;
+mod delete;
+pub(crate) use delete::{
+    Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
+    UnsavedFile, count, identify, wait_for_delete,
+};
+mod entries;
+pub(crate) use entries::{EntryKind, EntryRequest, holds_root};
 mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
@@ -32,6 +40,13 @@ pub(crate) struct SessionRow {
     pub(crate) label: String,
     pub(crate) name: Option<String>,
     pub(crate) default: bool,
+    /// The folder of a folder session.
+    pub(crate) folder: Option<PathBuf>,
+    /// Why the folder cannot be used, as of the last listing. Such a row can
+    /// be renamed or closed but not switched to.
+    pub(crate) folder_error: Option<String>,
+    /// A folder session's saved side panel state, as of the last snapshot.
+    pub(crate) panel: Option<FolderPanel>,
 }
 
 /// Live state for one stable row. A dirty buffer keeps the revision it first edited.
@@ -125,6 +140,8 @@ struct Observation {
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
+    /// The profile directory, for the lock that file saves publish under.
+    root: PathBuf,
     selected: Option<Session>,
     generation: Option<u64>,
     focus: HashMap<Id, Option<TabId>>,
@@ -161,6 +178,7 @@ impl Shared {
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
         Ok(Self {
+            root: options.root.clone(),
             profile: Profile::new(options)?,
             selected: None,
             generation: None,
@@ -233,16 +251,24 @@ impl Coordinator {
         self.shared.as_ref()?.selected.as_ref().map(session_row)
     }
 
-    pub(super) fn attach_startup(&mut self, explicit: bool) -> Result<(), Error> {
+    /// Attach the window's first session. An explicit launch (files, stdin,
+    /// Follow or URLs) creates a new session; `ede DIR` passes `folder` and
+    /// creates a folder session for it. A plain launch attaches `default`.
+    pub(super) fn attach_startup(
+        &mut self,
+        explicit: bool,
+        folder: Option<PathBuf>,
+    ) -> Result<(), Error> {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let target = if explicit {
-            Some(shared.profile.call(|registry| {
+        let target = if explicit || folder.is_some() {
+            Some(shared.profile.call(move |registry| {
                 let generation = transact(
                     registry,
                     Change::Create {
                         name: String::new(),
+                        folder,
                     },
                 )?;
                 registry.created_at(generation)
@@ -250,13 +276,7 @@ impl Coordinator {
         } else {
             None
         };
-        for _ in 0..4 {
-            match self.attach_session(target) {
-                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return result,
-            }
-        }
-        self.attach_session(target)
+        self.attach_retrying(target)
     }
 
     pub(super) fn list_sessions(
@@ -274,7 +294,7 @@ impl Coordinator {
         shared.selected = session;
         let next = (page.len() == crate::recovery::PAGE_ENTRIES)
             .then(|| page.last().expect("full page").cursor());
-        let rows: Arc<_> = page.iter().map(session_row).collect();
+        let rows: Arc<_> = page.iter().map(listed_row).collect();
         shared.sessions_page = Some(after);
         shared.due = Instant::now();
         self.event(Event::Sessions(rows, next));
@@ -287,13 +307,114 @@ impl Coordinator {
         }
     }
 
+    /// Switch this window to a session the user chose in Sessions.
+    ///
+    /// A folder session is usable only while its folder can be listed, so a
+    /// missing folder refuses the switch. Internal attachments, such as
+    /// showing a session that is being closed, skip this check so a session
+    /// whose folder is gone can still be closed.
+    pub(super) fn select_session(&mut self, id: Id) -> Result<(), Error> {
+        self.check_session_folder(id)?;
+        self.attach_session(Some(id))
+    }
+
+    /// Refuse a folder session whose folder cannot be listed now, naming
+    /// the session and the reason (`project: Folder not found`). Switching
+    /// to a session and moving tabs into one both need its folder: tabs
+    /// moved into a session that cannot be entered would be out of reach.
+    pub(super) fn check_session_folder(&self, id: Id) -> Result<(), Error> {
+        let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+        let session = shared
+            .profile
+            .call(move |registry| Ok(registry.snapshot(Some(id), None)?.map(|v| v.session)))?;
+        if let Some(session) = session
+            && let Some(folder) = &session.folder
+        {
+            folder::check_root(&folder.root)
+                .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
+        self.create_and_attach(name, None)
+    }
+
+    /// Open `path` as a new folder session and switch this window to it.
+    ///
+    /// The path is made absolute against the launch directory and checked
+    /// before anything is created. Every call creates a new session, so the
+    /// same folder can be open in several sessions (`src`, `src (2)`, …).
+    pub(super) fn open_folder(&mut self, path: &Path) -> Result<(), Error> {
+        let root = folder::normalize_root(path, &self.launch_directory);
+        folder::check_root(&root)
+            .map_err(|reason| io::Error::other(format!("{}: {reason}", root.display())))?;
+        self.create_and_attach(String::new(), Some(root))
+    }
+
+    /// Create a session and switch this window to it.
+    ///
+    /// The session is created in one catalog commit and attached in a
+    /// second step. A request already cancelled creates nothing. An attach
+    /// that only lost a race with a peer's commit is retried, as at
+    /// startup. If the attach still fails, the new session is taken back
+    /// (see [`Self::discard_created`]) so a failed New session or Open
+    /// Folder leaves nothing behind.
+    fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
+        self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let id = shared.profile.call(move |registry| {
-            let generation = transact(registry, Change::Create { name })?;
+            let generation = transact(registry, Change::Create { name, folder })?;
             registry.created_at(generation)
         })?;
-        self.attach_session(Some(id))
+        let result = self.attach_retrying(Some(id));
+        if result.is_err() {
+            self.discard_created(id);
+        }
+        result
+    }
+
+    /// Attach to `target`, retrying while a peer's commit between the
+    /// snapshot and the attach makes the catalog answer `WouldBlock`.
+    fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
+        for _ in 0..4 {
+            match self.attach_session(target) {
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+        self.attach_session(target)
+    }
+
+    /// Best-effort removal of a session this window just created and could
+    /// not attach to.
+    ///
+    /// Only a session that is still empty, unviewed and unblocked is
+    /// closed; the catalog also refuses the close if its membership moved
+    /// since the survey. Anything else keeps the session, which is then
+    /// visible in the Sessions pane.
+    fn discard_created(&mut self, id: Id) {
+        let Some(shared) = self.shared.as_ref() else {
+            return;
+        };
+        let _ = shared.profile.call(move |registry| {
+            let survey = registry.close_survey(id)?;
+            if !(survey.tabs.is_empty() && survey.viewers.is_empty() && survey.blockers.is_empty())
+            {
+                return Ok(());
+            }
+            transact(
+                registry,
+                Change::Close(CloseBatch {
+                    session: (survey.session.id, survey.session.membership),
+                    viewers: Vec::new(),
+                    tabs: Vec::new(),
+                    destination: None,
+                    checkpoints: Vec::new(),
+                }),
+            )
+            .map(|_| ())
+        });
     }
 
     pub(super) fn rename_session(
@@ -316,6 +437,31 @@ impl Coordinator {
         shared.sessions_page = None;
         shared.refresh_after_publication();
         Ok(())
+    }
+
+    /// Save a folder session's side panel state for later attachments and
+    /// launches. The last write wins.
+    ///
+    /// A session that no longer exists (closed by this or another window)
+    /// is ignored: its state is discarded with it.
+    pub(super) fn save_folder_panel(&mut self, id: Id, panel: FolderPanel) -> Result<(), Error> {
+        let Some(shared) = self.shared.as_mut() else {
+            return Ok(());
+        };
+        match shared
+            .profile
+            .call(move |registry| transact(registry, Change::FolderPanel { id, panel }))
+        {
+            Ok(_) => {
+                shared.refresh_after_publication();
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                self.event(Event::FolderPanelUnsaved(id));
+                Err(error.into())
+            }
+        }
     }
 
     pub(super) fn attach_session(&mut self, target: Option<Id>) -> Result<(), Error> {
@@ -736,6 +882,11 @@ impl Coordinator {
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
         let path = if let Some(state) = self.state_mut(id) {
             state.screen.loading = false;
+            // A report left for this load (a remote copy's) no longer applies.
+            state.loaded_message = None;
+            // Only a tab that never loaded failed to open; a failed refresh
+            // keeps the document it has.
+            state.open_failed = state.info.is_none();
             state.screen.preview = None;
             state.attention = true;
             state.screen.message = format!("Could not open shared tab: {error}");
@@ -745,7 +896,11 @@ impl Coordinator {
         };
         if !matches!(error, Error::Cancelled) {
             if let Some(path) = path {
-                self.open_error(&path, error);
+                // The tab stays, marked `!`: name it so the alert can close it.
+                self.event(Event::TabOpenFailed(
+                    id,
+                    super::session::open_error_message(&path, error),
+                ));
             } else {
                 self.event(Event::OpenFailed(format!(
                     "Could not open shared tab: {error}"
@@ -901,13 +1056,28 @@ impl Coordinator {
         state.undo_views.clear();
         state.redo_views.clear();
         state.apply_info(info);
-        state.screen.message = if old.is_some() {
-            "Refreshed from session"
-        } else {
-            "Ready"
-        }
-        .into();
+        state.screen.message = match state.loaded_message.take() {
+            Some(message) => message,
+            None if old.is_some() => "Refreshed from session".into(),
+            None => "Ready".into(),
+        };
         self.acknowledge_shared_open(id);
+        // A rename this window observed while the open was under way: the
+        // open read the file at its old path, and the row names the new
+        // one. It is the same file, so the tab follows the row as a loaded
+        // tab does, instead of going back to a path that no longer exists.
+        let loaded = self.state(id).and_then(|state| state.screen.path.clone());
+        if let (Some(loaded), Some(TabKind::Named { path: current, .. })) = (
+            loaded,
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.shared.as_ref())
+                .map(|attached| attached.row.kind.clone()),
+        ) && loaded != current
+        {
+            self.retarget_tab(id, &loaded, &current);
+        }
         if old.is_some() {
             self.search.invalidate_documents();
         }
@@ -1053,6 +1223,21 @@ impl Coordinator {
             .find(|t| t.id == id)
             .ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
+        // Another window renamed this tab's file or a folder containing it:
+        // the row keeps its membership and only its path changes. Follow it
+        // in place, keeping unsaved edits, even while this window has a claim.
+        if current.row.membership == row.membership
+            && let (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. }) =
+                (&current.row.kind, &row.kind)
+            && old != new
+        {
+            let (old, new) = (old.clone(), new.clone());
+            if current.loaded == Some(current.authority()) {
+                self.retarget_tab(id, &old, &new);
+                return Ok(());
+            }
+            return self.configure_shared_row(id, row, false);
+        }
         if current.claim {
             return Ok(());
         }
@@ -1155,6 +1340,7 @@ impl Coordinator {
                     departed: (absent, rows),
                 }) => {
                     shared.failures = 0;
+                    changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
@@ -1267,6 +1453,38 @@ impl Coordinator {
             .filter_map(|tab| Some(tab.shared.as_ref()?.row.id))
             .collect();
         (parked, rows)
+    }
+
+    /// Follow renames, made in another window, of files open in sessions
+    /// this window has parked. `rows` are the current catalog rows of its
+    /// parked tabs.
+    ///
+    /// Only the viewed session is reconciled on a poll, so without this a
+    /// parked tab would keep its old path until its session is viewed
+    /// again, and a Save of it meanwhile (Quit saves parked tabs without
+    /// attaching their sessions) would be refused as renamed every time. A
+    /// row whose membership changed is left for the next attach, as before.
+    /// Returns whether any tab moved.
+    fn follow_parked_renames(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
+        let mut changed = false;
+        for row in rows {
+            let renamed = self.tabs.iter().find_map(|tab| {
+                let current = &tab.shared.as_ref()?.row;
+                (current.id == row.id
+                    && current.membership == row.membership
+                    && matches!(
+                        (&current.kind, &row.kind),
+                        (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. })
+                            if old != new
+                    ))
+                .then_some(tab.id)
+            });
+            if let Some(id) = renamed {
+                self.reconcile_existing(id, row.clone())?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// Release what this window kept of parked sessions another window closed.
@@ -1408,6 +1626,20 @@ fn session_row(session: &Session) -> SessionRow {
         label: session.label(),
         name: session.name.clone(),
         default: session.ordinal == 0,
+        folder: session.folder.as_ref().map(|folder| folder.root.clone()),
+        folder_error: None,
+        panel: session.folder.as_ref().map(|folder| folder.panel.clone()),
+    }
+}
+
+/// A Sessions pane row, with its folder checked when the pane lists it.
+fn listed_row(session: &Session) -> SessionRow {
+    SessionRow {
+        folder_error: session
+            .folder
+            .as_ref()
+            .and_then(|folder| folder::check_root(&folder.root).err()),
+        ..session_row(session)
     }
 }
 
@@ -1419,27 +1651,77 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{coordinator, saved};
     use std::{fs, thread};
 
     /// A window attached to `default` on the profile at `options`.
-    fn window(options: &Options) -> Coordinator {
+    pub(in crate::editor) fn window(options: &Options) -> Coordinator {
         let mut local = coordinator(OpenOptions::default());
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local
     }
 
     /// Poll `local` until `done` holds, failing after ten seconds.
-    fn settle(local: &mut Coordinator, mut done: impl FnMut(&Coordinator) -> bool) {
+    pub(in crate::editor) fn settle(
+        local: &mut Coordinator,
+        mut done: impl FnMut(&Coordinator) -> bool,
+    ) {
         let deadline = crate::test_support::deadline();
         while !done(local) {
             assert!(Instant::now() < deadline, "the window did not settle");
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A shared tab that fails to load stays, marked `!`, and its alert
+    /// names it (`Event::TabOpenFailed`) so the alert can offer Close Tab.
+    #[test]
+    fn a_failed_shared_load_names_its_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("blob.bin");
+        fs::write(&path, b"\0\x01binary\0").unwrap();
+        let mut local = window(&options);
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        let named: Vec<TabId> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::TabOpenFailed(id, message) if message.contains("binary") => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [tab]);
+    }
+
+    /// A failed load drops the report a remote copy left for its load, so a
+    /// later successful load shows its own status instead of the old report.
+    #[test]
+    fn a_failed_load_drops_the_pending_load_report() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let path = root.path().join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        local.state_mut(tab).unwrap().loaded_message = Some("Saved local copy as a.txt".into());
+        local.shared_open_failed(tab, &Error::Binary);
+        assert_eq!(local.state_mut(tab).unwrap().loaded_message, None);
     }
 
     /// A peer's Save As retargets this window's tab, and the path that Close
@@ -1476,5 +1758,253 @@ mod tests {
             Some(renamed.to_string_lossy().as_ref()),
             "Close and Quit prompts name the file the tab now saves to"
         );
+    }
+    /// Open Folder creates a new named folder session each time and switches
+    /// to it; a folder that disappears can no longer be switched to, and the
+    /// Sessions listing reports why.
+    #[test]
+    fn open_folder_creates_sessions_and_missing_folders_cannot_be_switched_to() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let mut local = window(&options);
+        let default = local.session_scope().unwrap();
+        local.launch_directory = root.path().into();
+
+        local
+            .action(Action::OpenFolder("project/.".into()))
+            .unwrap();
+        let first = local.session_row().unwrap();
+        assert_eq!(first.label, "project");
+        assert_eq!(first.folder.as_deref(), Some(folder.as_path()));
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let second = local.session_row().unwrap();
+        assert_eq!(second.label, "project (2)");
+        assert_ne!(second.id, first.id);
+
+        let missing = local.action(Action::OpenFolder(root.path().join("absent")));
+        assert!(missing.is_err());
+        assert_eq!(local.session_scope(), Some(second.id));
+
+        local.action(Action::SelectSession(default)).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        let refused = local.action(Action::SelectSession(first.id));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("Folder not found")),
+            "{refused:?}"
+        );
+        assert_eq!(local.session_scope(), Some(default));
+
+        let rows: Vec<_> = local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.page(None))
+            .unwrap()
+            .iter()
+            .map(listed_row)
+            .collect();
+        assert_eq!(rows[0].folder_error, None);
+        assert_eq!(rows[1].folder_error.as_deref(), Some("Folder not found"));
+
+        fs::create_dir(&folder).unwrap();
+        local.action(Action::SelectSession(first.id)).unwrap();
+        assert_eq!(local.session_scope(), Some(first.id));
+    }
+
+    /// A folder session's panel state is saved by id and restored for a
+    /// later attachment and a later launch. The last write wins. (Close is
+    /// covered in `closing::tests`.)
+    #[test]
+    fn folder_panels_save_restore_and_start_fresh_after_close() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let fault = std::sync::Arc::new(FailPublishOnce::default());
+        let mut first = window(&Options {
+            faults: Some(fault.clone()),
+            ..options.clone()
+        });
+        let default = first.session_scope().unwrap();
+        first.action(Action::OpenFolder(folder.clone())).unwrap();
+        let row = first.session_row().unwrap();
+        assert_eq!(row.panel, Some(FolderPanel::default()));
+        first.attach_session(Some(default)).unwrap();
+
+        let saved = FolderPanel {
+            width: 33,
+            collapsed: true,
+            show_hidden: false,
+            show_buttons: false,
+            expanded: vec!["src".into(), "src/lib".into()],
+        };
+        first
+            .action(Action::SaveFolderPanel(row.id, saved.clone()))
+            .unwrap();
+        // Another window attaching starts from the saved state.
+        let mut second = window(&options);
+        second.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(second.session_row().unwrap().panel, Some(saved.clone()));
+        // The last write wins.
+        let later = FolderPanel {
+            width: 20,
+            ..saved.clone()
+        };
+        second
+            .action(Action::SaveFolderPanel(row.id, later.clone()))
+            .unwrap();
+        drop(second);
+        // A later launch (a fresh window) sees it too.
+        let mut third = window(&options);
+        third.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(third.session_row().unwrap().panel, Some(later.clone()));
+        drop(third);
+        // An ordinary session has no panel to save.
+        assert!(
+            first
+                .action(Action::SaveFolderPanel(default, FolderPanel::default()))
+                .is_err()
+        );
+        // F14: a save that fails in storage tells the window, which keeps
+        // the state to save again.
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        first.events = sender;
+        fault.0.store(true, std::sync::atomic::Ordering::Release);
+        let failed = first.action(Action::SaveFolderPanel(row.id, saved.clone()));
+        assert!(failed.is_err());
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::FolderPanelUnsaved(id) if id == row.id))
+        );
+        // Nothing was published, and the retry the window makes succeeds.
+        let mut fourth = window(&options);
+        fourth.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(fourth.session_row().unwrap().panel, Some(later.clone()));
+        drop(fourth);
+        first
+            .action(Action::SaveFolderPanel(row.id, saved.clone()))
+            .unwrap();
+        let mut fifth = window(&options);
+        fifth.action(Action::SelectSession(row.id)).unwrap();
+        assert_eq!(fifth.session_row().unwrap().panel, Some(saved));
+    }
+
+    /// Fails the next catalog publication once armed. Unlike a read-only
+    /// state directory, this also stops a privileged user's write.
+    #[derive(Debug, Default)]
+    struct FailPublishOnce(std::sync::atomic::AtomicBool);
+
+    impl crate::document::FaultInjector for FailPublishOnce {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Publish
+                && self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(io::Error::other("injected catalog failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Cancels a window's running action at the next catalog publication,
+    /// as Escape does while Open Folder's first commit is being written.
+    #[derive(Debug, Default)]
+    struct CancelOnPublish(std::sync::Mutex<Option<crate::document::Cancellation>>);
+
+    impl crate::document::FaultInjector for CancelOnPublish {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::Publish
+                && let Some(cancel) = self.0.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    fn session_labels(local: &Coordinator) -> Vec<String> {
+        local
+            .shared
+            .as_ref()
+            .unwrap()
+            .profile
+            .call(|registry| registry.page(None))
+            .unwrap()
+            .iter()
+            .map(Session::label)
+            .collect()
+    }
+
+    /// Open Folder creates its session in one catalog commit and attaches
+    /// in a second step. A request cancelled before it starts creates
+    /// nothing, and one cancelled between the two steps takes the new,
+    /// still empty session back, so a failed Open Folder leaves no session
+    /// behind and the window stays where it was.
+    #[test]
+    fn a_cancelled_open_folder_leaves_no_session_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = std::sync::Arc::new(CancelOnPublish::default());
+        let options = Options {
+            root: root.path().join("state"),
+            faults: Some(fault.clone()),
+            ..Default::default()
+        };
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let mut local = window(&options);
+        let default = local.session_scope().unwrap();
+
+        // Cancelled before anything was written.
+        local.cancel.cancel();
+        let result = local.open_folder(&folder);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(local.session_scope(), Some(default));
+        assert_eq!(session_labels(&local), ["default"]);
+
+        // Cancelled while the session was being created.
+        local.cancel = crate::document::Cancellation::default();
+        *fault.0.lock().unwrap() = Some(local.cancel.clone());
+        let result = local.open_folder(&folder);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(local.session_scope(), Some(default));
+        assert_eq!(
+            session_labels(&local),
+            ["default"],
+            "the cancelled open left a session"
+        );
+
+        // The next Open Folder gets the plain name, not `project (2)`.
+        local.cancel = crate::document::Cancellation::default();
+        local.open_folder(&folder).unwrap();
+        assert_eq!(local.session_row().unwrap().label, "project");
+    }
+
+    /// `ede DIR` starts in a new folder session for that folder.
+    #[test]
+    fn startup_folder_attaches_a_new_folder_session() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options).unwrap());
+        local
+            .attach_startup(false, Some(root.path().to_path_buf()))
+            .unwrap();
+        let row = local.session_row().unwrap();
+        assert!(!row.default);
+        assert_eq!(row.folder.as_deref(), Some(root.path()));
     }
 }

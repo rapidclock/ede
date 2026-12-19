@@ -313,6 +313,7 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
                             Id::fresh().unwrap(),
                             Change::Create {
                                 name: String::new(),
+                                folder: None,
                             },
                         )
                         .unwrap()
@@ -340,7 +341,10 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
 fn names_are_trimmed_reserved_and_unique_and_renames_keep_ordinals() {
     let fixture = tempfile::tempdir().unwrap();
     let mut registry = Registry::open(options(fixture.path())).unwrap();
-    let make = |name: &str| Change::Create { name: name.into() };
+    let make = |name: &str| Change::Create {
+        name: name.into(),
+        folder: None,
+    };
     registry
         .change(Id::fresh().unwrap(), make("  Straße  "))
         .unwrap();
@@ -409,6 +413,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
     let request = Id::fresh().unwrap();
     let make = || Change::Create {
         name: String::new(),
+        folder: None,
     };
     for _ in 0..2 {
         let result = owner.change(request, make()).unwrap();
@@ -567,6 +572,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         name: Some("Last".into()),
         membership: 2,
         focus: None,
+        folder: None,
     };
     publish(
         &options,
@@ -582,6 +588,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         Id::fresh().unwrap(),
         Change::Create {
             name: String::new(),
+            folder: None,
         },
     );
     assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
@@ -602,6 +609,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
         &mut owner,
         Change::Create {
             name: String::new(),
+            folder: None,
         },
     )
     .unwrap();
@@ -741,4 +749,193 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
     assert_eq!(view.session.focus, Some(named.id));
     assert!(matches!(view.tabs[1].kind,TabKind::Scratch{content,..} if content==latest));
     assert!(peer.claim(at, Some(latest), Work::Dirty).is_err());
+}
+
+fn create_folder(registry: &mut Registry, root: &Path) -> Session {
+    let generation = committed(
+        registry
+            .change(
+                Id::fresh().unwrap(),
+                Change::Create {
+                    name: String::new(),
+                    folder: Some(root.into()),
+                },
+            )
+            .unwrap(),
+    );
+    let id = registry.created_at(generation).unwrap();
+    registry
+        .page(None)
+        .unwrap()
+        .into_iter()
+        .find(|session| session.id == id)
+        .unwrap()
+}
+
+/// Folder sessions take the folder's name, with ` (N)` for repeats, ignoring
+/// case and skipping reserved names, and keep their folder across a reopen.
+#[test]
+fn folder_sessions_take_unique_folder_names_and_persist() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    let src = fixture.path().join("src");
+    let upper = fixture.path().join("other").join("SRC");
+    let reserved = fixture.path().join("default");
+    let first = create_folder(&mut registry, &src);
+    let second = create_folder(&mut registry, &src);
+    let third = create_folder(&mut registry, &upper);
+    let default = create_folder(&mut registry, &reserved);
+    let root = create_folder(&mut registry, Path::new("/"));
+    assert_eq!(first.label(), "src");
+    assert_eq!(second.label(), "src (2)");
+    assert_eq!(third.label(), "SRC (3)");
+    assert_eq!(default.label(), "default (2)");
+    assert_eq!(root.label(), "/");
+    assert_eq!(second.folder.as_ref().unwrap().root, src);
+    assert_eq!(third.ordinal, first.ordinal + 2);
+    assert!(
+        registry
+            .change(
+                Id::fresh().unwrap(),
+                Change::Create {
+                    name: String::new(),
+                    folder: Some("relative".into()),
+                },
+            )
+            .is_err()
+    );
+    drop(registry);
+    let reopened = Registry::open(options).unwrap().page(None).unwrap();
+    let labels: Vec<_> = reopened.iter().map(Session::label).collect();
+    assert_eq!(
+        labels,
+        ["default", "src", "src (2)", "SRC (3)", "default (2)", "/"]
+    );
+    assert_eq!(reopened[2], second);
+}
+
+/// A custom name replaces the folder name and a blank rename restores it,
+/// recomputed against the names in use at that time.
+#[test]
+fn folder_session_renames_keep_the_folder_and_blank_restores_its_name() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open(options(fixture.path())).unwrap();
+    let src = fixture.path().join("src");
+    let first = create_folder(&mut registry, &src);
+    let rename = |row: &Session, name: &str| Change::Rename {
+        id: row.id,
+        expected_name: row.name.clone(),
+        name: name.into(),
+    };
+    registry
+        .change(Id::fresh().unwrap(), rename(&first, "Work"))
+        .unwrap();
+    let second = create_folder(&mut registry, &src);
+    assert_eq!(second.label(), "src");
+    let renamed = registry.page(None).unwrap().remove(1);
+    assert_eq!(renamed.label(), "Work");
+    assert_eq!(renamed.folder, first.folder);
+    registry
+        .change(Id::fresh().unwrap(), rename(&renamed, "  "))
+        .unwrap();
+    let restored = registry.page(None).unwrap().remove(1);
+    assert_eq!(restored.label(), "src (2)");
+    assert_eq!(restored.folder, first.folder);
+}
+
+/// Concurrent opens of one folder from separate instances get distinct names.
+#[test]
+fn concurrent_folder_opens_get_distinct_names() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let src = fixture.path().join("src");
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut registry = Registry::open(options.clone()).unwrap();
+                start.wait();
+                create_folder(&mut registry, &src);
+            });
+        }
+    });
+    let mut labels: Vec<_> = Registry::open(options)
+        .unwrap()
+        .page(None)
+        .unwrap()
+        .iter()
+        .map(Session::label)
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["default", "src", "src (2)"]);
+}
+
+/// F11: an in-place save advertised by a peer blocks a rename at or above
+/// its file until it ends, even after the peer's dirty claim is released,
+/// and takes no exclusive authority: another window can still claim the tab
+/// dirty and the owner can still claim it for its own save.
+#[test]
+fn in_place_save_claim_blocks_retarget_until_released() {
+    use super::registry::{NewTab, Renamed, TabAuthority, TabChange, Work};
+    use crate::recovery::profile::transact_tab;
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut owner = Registry::open(options.clone()).unwrap();
+    let mut peer = Registry::open(options).unwrap();
+    let session = owner.page(None).unwrap()[0].id;
+    let docs = fixture.path().join("docs");
+    let file = docs.join("a.txt");
+    let row = transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(file.clone()),
+        },
+    )
+    .unwrap();
+    let at = TabAuthority::from(&row);
+    let renamed = Renamed::new(&docs);
+    let to = fixture.path().join("notes");
+
+    peer.claim(at, None, Work::Dirty).unwrap();
+    peer.claim_save_in_place(at, file.clone()).unwrap();
+    peer.release(at, Work::Dirty).unwrap();
+    let error = owner.check_retarget(&renamed, &to).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    // Not exclusive: the owner may still edit and save the tab.
+    owner.claim(at, None, Work::Dirty).unwrap();
+    owner.claim_save_in_place(at, file).unwrap();
+    owner.release_save_in_place(at).unwrap();
+    owner.release(at, Work::Dirty).unwrap();
+
+    // Opening the file in another session is not a Save As: it goes ahead.
+    let generation = crate::recovery::profile::transact(
+        &mut owner,
+        Change::Create {
+            name: String::new(),
+            folder: None,
+        },
+    )
+    .unwrap();
+    let other = owner.created_at(generation).unwrap();
+    transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: other,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(fixture.path().join("docs/a.txt")),
+        },
+    )
+    .unwrap();
+
+    peer.release_save_in_place(at).unwrap();
+    owner.check_retarget(&renamed, &to).unwrap();
+
+    // A save under a name the catalog no longer has is refused.
+    let error = peer
+        .claim_save_in_place(at, fixture.path().join("old/a.txt"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 }

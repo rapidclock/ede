@@ -1315,7 +1315,7 @@ mod tests {
     fn shared_window(options: &crate::recovery::Options) -> Coordinator {
         let mut local = super::super::tests::coordinator(OpenOptions::default());
         local.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local.apply_remote_settings(RemoteSettings {
             policy: policy(),
             poll: true,
@@ -1603,5 +1603,85 @@ mod tests {
             "the remote row was reaped"
         );
         assert!(objects(&options).is_empty());
+    }
+
+    /// A web page's tab is read-only, so Replace All skips it: its matches
+    /// are not counted for the confirmation, and a check that replaces its
+    /// text while the folder is still being scanned leaves the count
+    /// complete. A polled page must not block Replace All in its session.
+    #[test]
+    fn an_updated_page_does_not_make_the_replace_all_count_incomplete() {
+        use crate::editor::search::{Counts, Operation, SearchRequest, folder};
+        let (server, version) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(20));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one two\n").unwrap();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        owner.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        owner
+            .action(Action::Search(SearchRequest {
+                replacement_scope: None,
+                navigation: None,
+                query: crate::search::Query {
+                    literal: "one".into(),
+                    ..Default::default()
+                },
+                replacement: "1".into(),
+                all: true,
+                operation: Operation::List,
+                browse: true,
+                expected: None,
+                folder: Some(folder::Scope {
+                    root: dir.path().to_path_buf(),
+                    show_hidden: false,
+                }),
+                count: Some(3),
+            }))
+            .unwrap();
+        // The page's tab is searched ("line one"); the folder walk is held.
+        let end = crate::test_support::deadline();
+        while !owner
+            .search
+            .status
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.tab == tab && outcome.count == 1)
+        {
+            assert!(Instant::now() < end, "the page was not searched");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        version.store(22, Ordering::Release);
+        while text(&owner, tab) != "line one\nversion 22\n" {
+            assert!(Instant::now() < end, "the page was not updated");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        assert!(owner.search.scanning(), "the walk is still held");
+        drop(step);
+        while owner.search.status.counted.is_none() {
+            assert!(Instant::now() < end, "the count did not finish");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        assert_eq!(
+            owner.search.status.counted,
+            Some((
+                3,
+                Counts {
+                    tabs: 0,
+                    tab_matches: 0,
+                    files: 1,
+                    file_matches: 1,
+                    complete: true,
+                    limited: false,
+                }
+            )),
+            "{:?}",
+            owner.search.status.outcomes
+        );
     }
 }

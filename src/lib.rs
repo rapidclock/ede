@@ -38,7 +38,12 @@ use std::{
     fmt, io,
     panic::{self, AssertUnwindSafe},
 };
-use std::{fs::File, io::IsTerminal, os::fd::AsFd, path::PathBuf};
+use std::{
+    fs::File,
+    io::IsTerminal,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 
 use status::StatusInbox;
 use terminal::{Signals, TerminalDriver, TerminalSession, UnixTerminal};
@@ -149,6 +154,7 @@ pub fn run_launch_with_config(
             code: 2,
         });
     }
+    let folder = startup_folder(&paths, follow.as_deref(), terminal_input)?;
     terminal::validate_output()?;
     let (terminal, source) = if terminal_input {
         (UnixTerminal::default(), follow.map(stream::Source::Follow))
@@ -177,13 +183,58 @@ pub fn run_launch_with_config(
     };
     provide_descriptor_headroom();
     let (_sender, inbox) = status::mailbox();
-    run_validated(
-        inbox,
-        split_startup(paths, source),
-        executable,
-        terminal,
-        safe,
-    )
+    let startup = match folder {
+        Some(folder) => stream::Startup {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            source,
+            folder: Some(folder),
+        },
+        None => split_startup(paths, source),
+    };
+    run_validated(inbox, startup, executable, terminal, safe)
+}
+
+/// Recognize `ede DIR` before the terminal is acquired.
+///
+/// A directory must be the only path, without `--follow` or piped stdin; any
+/// other combination, including `--follow DIR`, is a usage error (exit
+/// status 2) so no session is created. The folder must also be listable. Returns the folder's root as it
+/// will be stored: absolute, with `.` and `..` resolved but symlinks kept.
+fn startup_folder(
+    paths: &[PathBuf],
+    follow: Option<&Path>,
+    terminal_input: bool,
+) -> Result<Option<PathBuf>, Failure> {
+    let usage = |message: &str| Failure {
+        message: message.into(),
+        code: 2,
+    };
+    let is_folder = |path: &Path| {
+        !is_url_argument(path.as_os_str()) && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    };
+    let folder_usage = || usage("a folder cannot be opened with piped input or --follow");
+    if follow.is_some_and(is_folder) {
+        return Err(folder_usage());
+    }
+    let folders = paths.iter().filter(|path| is_folder(path)).count();
+    if folders == 0 {
+        return Ok(None);
+    }
+    if folders > 1 {
+        return Err(usage("open one folder at a time"));
+    }
+    if paths.len() > 1 {
+        return Err(usage("a folder cannot be opened together with files"));
+    }
+    if follow.is_some() || !terminal_input {
+        return Err(folder_usage());
+    }
+    let root = recovery::catalog::folder::normalize_root(&paths[0], &std::env::current_dir()?);
+    recovery::catalog::folder::check_root(&root).map_err(|reason| {
+        Failure::from(io::Error::other(format!("{}: {reason}", root.display())))
+    })?;
+    Ok(Some(root))
 }
 
 /// Whether a command-line argument names a remote URL rather than a local path.
@@ -205,6 +256,7 @@ fn split_startup(arguments: Vec<PathBuf>, source: Option<stream::Source>) -> str
         .into_iter()
         .partition(|path| is_url_argument(path.as_os_str()));
     stream::Startup {
+        folder: None,
         paths,
         urls: urls
             .into_iter()
@@ -249,6 +301,7 @@ fn run_session(
             urls: Vec::new(),
             paths,
             source: None,
+            folder: None,
         },
         executable,
         UnixTerminal::default(),

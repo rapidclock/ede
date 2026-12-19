@@ -806,6 +806,12 @@ pub(crate) fn lock_file<'a>(file: &'a File, cancel: &Cancellation) -> io::Result
         thread::sleep(Duration::from_millis(5));
     }
 }
+/// Take exclusive ownership if nobody holds it; `None` when another
+/// holder has it. Never waits.
+pub(crate) fn try_lock_file(file: &File) -> io::Result<Option<Lock<'_>>> {
+    Ok(try_lock(file)?.then_some(Lock(file)))
+}
+
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         unlock(self.0);
