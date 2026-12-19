@@ -424,6 +424,12 @@ impl Write for TerminalOutput {
 }
 
 /// Kernel geometry is local to this tty and requires no decoder round trip.
+///
+/// Returns `(columns, rows)`. Either may be zero: some terminals report no
+/// cells while a window is being laid out, resized or minimized. Such a size
+/// is passed on like any other, as the terminal-stdin path does, so the
+/// layout draws nothing until the terminal has cells again; it must not end
+/// the editor.
 pub(crate) fn size_of(tty: &impl AsRawFd) -> io::Result<(u16, u16)> {
     use nix::libc;
     let mut size = libc::winsize {
@@ -435,9 +441,6 @@ pub(crate) fn size_of(tty: &impl AsRawFd) -> io::Result<(u16, u16)> {
     // SAFETY: the descriptor is borrowed and the kernel writes a winsize to live storage.
     if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ as _, &mut size) } < 0 {
         return Err(io::Error::last_os_error());
-    }
-    if size.ws_col == 0 || size.ws_row == 0 {
-        return Err(io::Error::other("terminal has no usable cell dimensions"));
     }
     Ok((size.ws_col, size.ws_row))
 }
@@ -880,6 +883,24 @@ mod tests {
         )
         .unwrap();
         (master, slave)
+    }
+
+    /// A terminal may report no rows or columns; that is a size, not an
+    /// error, so a piped-stdin session keeps running through it.
+    #[test]
+    fn a_terminal_without_cells_reports_a_zero_size() {
+        for (columns, rows) in [(0, 0), (80, 0), (0, 24), (1, 1), (80, 24)] {
+            let size = nix::pty::Winsize {
+                ws_row: rows,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let pty = nix::pty::openpty(Some(&size), None).unwrap();
+            assert_eq!(size_of(&pty.slave).unwrap(), (columns, rows));
+        }
+        let file = tempfile::tempfile().unwrap();
+        assert!(size_of(&file).is_err(), "a regular file has no size");
     }
 
     /// Write to `slave` until it accepts nothing more.

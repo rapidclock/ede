@@ -2771,6 +2771,20 @@ impl PtyChild {
     /// does not change what the test checks.
     #[track_caller]
     fn barrier(&mut self) {
+        self.expect_input_read();
+        let size = self.parser.screen().size();
+        let (height, width) = (size.0.get(), size.1.get());
+        for rows in [height + 1, height] {
+            let start = self.output.len();
+            self.resize(width, rows);
+            self.expect_redraw_since(start);
+        }
+    }
+
+    /// Wait until the editor's terminal reader has read every byte sent, so
+    /// the kernel's input queue is empty. The events may not be handled yet.
+    #[track_caller]
+    fn expect_input_read(&mut self) {
         let deadline = support::deadline();
         loop {
             self.drain();
@@ -2781,7 +2795,7 @@ impl PtyChild {
                 unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
             assert_ne!(result, -1, "FIONREAD: {}", io::Error::last_os_error());
             if queued == 0 {
-                break;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -2790,12 +2804,24 @@ impl PtyChild {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        let size = self.parser.screen().size();
-        let (height, width) = (size.0.get(), size.1.get());
-        for rows in [height + 1, height] {
-            let start = self.output.len();
-            self.resize(width, rows);
-            self.expect_redraw_since(start);
+    }
+
+    /// Resize, then wait until the editor's terminal reader has queued the
+    /// new size, so a later resize cannot hide this one.
+    ///
+    /// The reader checks the size once per pass and reads input in between,
+    /// and the editor sees a size only when a check finds it, so two quick
+    /// resizes can look like none. Two focus reports, each read before the
+    /// next is sent, force a check between them. They have no effect beyond
+    /// a redraw. The editor may not have handled the new size yet; later
+    /// events are handled after it. Unlike [`Self::barrier`], this works at
+    /// sizes where the editor draws nothing.
+    #[track_caller]
+    fn resize_observed(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+        for _ in 0..2 {
+            self.send(b"\x1b[I");
+            self.expect_input_read();
         }
     }
 
@@ -9061,4 +9087,232 @@ fn a_stalled_terminal_copy_still_honours_termination_signals() {
         assert_eq!(process.wait().code(), Some(128 + signal as i32));
         assert_eq!(process.restored.as_ref().unwrap(), &process.original);
     }
+}
+
+/// ede under the usual job-control wrapper on a terminal that starts at
+/// `width` × `height`, either of which may be zero. With `input`, ede reads
+/// that descriptor as piped stdin, as `redirected_editor` does.
+fn sized_editor(
+    width: u16,
+    height: u16,
+    input: Option<Stdio>,
+    config: &std::path::Path,
+) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    let script = if input.is_some() {
+        // As in redirected_editor: keep only the tty open in the wrapper.
+        r#"
+exec 3<&0 0</dev/tty
+"$1" <&3 3<&- &
+pid=$!
+printf 'EDE_PID:%s\n' "$pid"
+exec 3<&-
+wait "$pid"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    } else {
+        r#"
+# shellcheck disable=SC2016
+/bin/sh -c 'printf "EDE_PID:%s\n" "$$"; exec "$1"' ede-child "$1"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    };
+    command
+        .args([
+            if input.is_some() { "-c" } else { "-ic" },
+            script,
+            "ede-sized-test",
+            env!("CARGO_BIN_EXE_ede"),
+        ])
+        .env("XDG_CONFIG_HOME", config);
+    let mut process = PtyChild::spawn_sized(&mut command, input, width, height);
+    process.keep_alive = true;
+    process
+}
+
+/// A pipe for `sized_editor`'s piped stdin: the read end and the write end.
+fn stdin_pipe() -> (Stdio, File) {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    for fd in [&reader, &writer] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    }
+    (Stdio::from(reader), File::from(writer))
+}
+
+/// F13 (and a defect it found): a terminal that briefly reports no rows or
+/// columns, as some do while resizing or minimized, or a single cell, does
+/// not end ede, whether stdin is the terminal or a pipe. Input typed at each
+/// size is kept, and once the terminal has a real size again the document is
+/// drawn as before.
+#[test]
+fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let mut process = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let mut process = sized_editor(80, 24, Some(input), config.path());
+            writer.write_all(b"sized text").unwrap();
+            drop(writer);
+            process.expect("Editable scratch");
+            process.send(b"\x1b[F");
+            process
+        } else {
+            let mut process = sized_editor(80, 24, None, config.path());
+            process.new_scratch();
+            process.send(b"sized text");
+            process
+        };
+        process.expect_body("sized text", support::timeout());
+        let start = process.output.len();
+        for (key, (width, height)) in
+            ["0", "1", "2", "3"]
+                .into_iter()
+                .zip([(0, 0), (1, 1), (80, 0), (0, 24)])
+        {
+            process.resize_observed(width, height);
+            process.send(key.as_bytes());
+        }
+        process.resize_observed(80, 24);
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        // Leaving the alternate screen is the first sign of ede ending.
+        assert!(
+            !process.output[start..]
+                .windows(8)
+                .any(|window| window == b"\x1b[?1049l"),
+            "a tiny size ended the editor (piped: {piped})\n{}",
+            process.transcript()
+        );
+        process.expect_body("sized text0123", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// F13: ede started on a terminal that reports no cells yet takes over the
+/// terminal and draws once the terminal has a size, with stdin from the
+/// terminal or from a pipe that is still being written.
+#[test]
+fn an_editor_started_with_no_terminal_cells_draws_once_sized() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let (mut process, writer) = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let process = sized_editor(0, 0, Some(input), config.path());
+            writer.write_all(b"started small\n").unwrap();
+            (process, Some(writer))
+        } else {
+            (sized_editor(0, 0, None, config.path()), None)
+        };
+        process.expect_raw("\x1b[?1049h");
+        process.resize(80, 24);
+        if let Some(writer) = writer {
+            process.expect_body("started small", support::timeout());
+            drop(writer);
+            process.expect("Editable scratch");
+        } else {
+            process.expect("New Scratch");
+        }
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// An interactive job-control shell on the PTY, with `$EDE` naming the
+/// executable, waiting at its first prompt.
+fn job_control_shell(config: &std::path::Path) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-i")
+        .env("EDE", env!("CARGO_BIN_EXE_ede"))
+        .env("XDG_CONFIG_HOME", config)
+        .env("ENV", "/dev/null");
+    let mut shell = PtyChild::spawn(command);
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    shell
+}
+
+/// F13: `ede &` from a job-control shell stops when it reaches for the
+/// terminal instead of drawing over the shell, then runs normally after
+/// `fg` and leaves the terminal settings as the shell had them.
+#[test]
+fn a_background_launch_waits_for_fg_and_then_runs() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.send(b"saved=$(stty -g); \"$EDE\" &\n");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    let deadline = support::deadline();
+    loop {
+        let start = shell.output.len();
+        shell.send(b"jobs\n");
+        // The prompt that follows the job list, not an earlier one.
+        let prompt_by = support::deadline();
+        while !shell.output[start..].ends_with(b"EDE_TEST_PROMPT> ") {
+            assert!(Instant::now() < prompt_by, "{}", shell.transcript());
+            shell.drain();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let jobs = String::from_utf8_lossy(&shell.output[start..]).into_owned();
+        if jobs.contains("Stopped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ede did not stop: {jobs}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"fg\n");
+    shell.expect("New Scratch");
+    shell.reset_output();
+    shell.send(b"\x11");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"[ \"$(stty -g)\" = \"$saved\" ] && echo SETTINGS\"_\"KEPT\n");
+    shell.expect_raw("SETTINGS_KEPT");
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
+}
+
+/// F13: piped input to ede started in the background is refused with a
+/// message, before ede touches the terminal, rather than stopping or
+/// drawing over the shell.
+#[test]
+fn piped_input_to_a_background_launch_is_refused() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.reset_output();
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"echo data | \"$EDE\" & wait $!; echo \"EDE_\"\"STATUS:$?.\"\n");
+    shell.expect_raw("EDE_STATUS:1.");
+    let output = String::from_utf8_lossy(&shell.output).into_owned();
+    assert!(
+        output.contains(
+            "piped input requires a foreground controlling terminal: \
+             controlling terminal is not in the foreground"
+        ),
+        "{output}"
+    );
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
 }
