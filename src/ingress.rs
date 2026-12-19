@@ -935,7 +935,11 @@ mod tests {
             (b"\x1b[3~", KeyCode::Delete, KeyModifiers::NONE),
             (b"\x1b[5;5~", KeyCode::PageUp, KeyModifiers::CONTROL),
             (b"\x1b[6;2~", KeyCode::PageDown, KeyModifiers::SHIFT),
+            (b"\x1b[11~", KeyCode::F(1), KeyModifiers::NONE),
             (b"\x1b[15~", KeyCode::F(5), KeyModifiers::NONE),
+            (b"\x1b[17~", KeyCode::F(6), KeyModifiers::NONE),
+            (b"\x1b[21~", KeyCode::F(10), KeyModifiers::NONE),
+            (b"\x1b[23~", KeyCode::F(11), KeyModifiers::NONE),
             (b"\x1b[24~", KeyCode::F(12), KeyModifiers::NONE),
             // Kitty keypad and functional codes.
             (b"\x1b[57345u", KeyCode::Enter, KeyModifiers::NONE),
