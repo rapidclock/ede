@@ -2768,10 +2768,10 @@ pub(in crate::editor::shared) mod tests {
         let options = options(root.path());
         let mut local = window(&options);
         let (_, path_max) = limits(root.path());
-        // Folders of 100-byte names until one more name of up to 200
-        // bytes reaches the path limit.
+        // Folders of 100-byte names until one more name of 100 to 200
+        // bytes, well within the name limit, reaches the path limit.
         let mut deep = root.path().to_path_buf();
-        while deep.as_os_str().len() + 1 + 100 + 200 < path_max {
+        while deep.as_os_str().len() + 1 + 101 + 100 < path_max {
             deep.push("d".repeat(100));
         }
         fs::create_dir_all(&deep).unwrap();
@@ -2779,7 +2779,7 @@ pub(in crate::editor::shared) mod tests {
         fs::write(&file, "a").unwrap();
         // With the NUL, the path is one byte over the limit.
         let over = "n".repeat(path_max - deep.as_os_str().len() - 1);
-        assert!(over.len() < 255);
+        assert!((100..=201).contains(&over.len()), "{}", over.len());
         let message = Err("Path too long.".to_string());
         assert_eq!(local.create_entry(&deep, OsStr::new(&over), false), message);
         assert_eq!(local.create_entry(&deep, OsStr::new(&over), true), message);
