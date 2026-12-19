@@ -3492,6 +3492,64 @@ mod tests {
         generation
     }
 
+    /// A name that is not UTF-8 shows each invalid byte as U+FFFD, three
+    /// bytes of text for one byte on disk. The field's text is not held to
+    /// a byte limit: Enter on the unchanged name renames nothing, and an
+    /// edit keeps the original bytes and sends a name the file system can
+    /// judge, here 105 bytes shown as 305.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lossy_name_longer_as_text_than_on_disk_renames() {
+        use std::{
+            ffi::OsString,
+            os::unix::ffi::{OsStrExt, OsStringExt},
+        };
+        let root = fixture();
+        let mut bytes = vec![0xE9; 100];
+        bytes.extend_from_slice(b".txt");
+        let original = OsString::from_vec(bytes.clone());
+        fs::write(root.path().join(&original), "x").unwrap();
+        let mut app = folder_app(root.path(), None);
+        let select = |app: &mut AppState| {
+            let panel = app.folder.as_mut().unwrap();
+            let index = panel.tree.index_of(Path::new(&original)).expect("shown");
+            panel.select(index);
+            app.focus = Some(Control::FolderTree);
+        };
+        select(&mut app);
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let shown = format!("{}.txt", "\u{FFFD}".repeat(100));
+        assert_eq!(shown.len(), 304);
+        let (_, text, _) = draft(&app).expect("the name field is open");
+        assert_eq!(text, shown);
+        // Enter on the unchanged name closes the field and sends nothing.
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE).is_none());
+        assert!(draft(&app).is_none(), "{:?}", draft(&app));
+        assert!(root.path().join(&original).exists());
+        // An edit is sent with the original bytes kept.
+        select(&mut app);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::End, KeyModifiers::NONE);
+        type_text(&mut app, &layout, "x");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(draft(&app).and_then(|(_, _, error)| error), None);
+        let mut expected = bytes;
+        expected.push(b'x');
+        let Some(Intent::Editor(Action::FolderEntry(request))) = &intent else {
+            panic!("the rename was not sent: {intent:?}");
+        };
+        assert!(
+            matches!(&request.kind, EntryKind::Rename { name, .. } if name.as_bytes() == expected),
+            "{request:?}"
+        );
+        let renamed = answer(&mut app, intent).unwrap();
+        assert_eq!(renamed.file_name().unwrap().as_bytes(), expected);
+        assert!(!root.path().join(&original).exists());
+    }
+
     /// The pasted text comes back from the editor a moment after the paste.
     /// Keys and Enter typed in between wait for it, as in the other fields:
     /// they follow the pasted text, and Enter then renames with all of it

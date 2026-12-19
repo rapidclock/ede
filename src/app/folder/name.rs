@@ -3,23 +3,29 @@
 //! New File, New Folder and Rename edit a name in place in the tree. The
 //! field is single-line text with a caret and an optional selection (Rename
 //! starts with the stem selected). [`validate`] checks a name before
-//! anything touches the disk; whether the name already exists is left to the
-//! file system, which knows its own case rules.
+//! anything touches the disk. Whether the name already exists, and whether
+//! it or the path it makes is too long, is left to the file system, which
+//! knows its own case rules and limits.
 
 use crate::{picker::FieldEdit, text::safe};
 use std::{ffi::OsString, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// The longest name, in bytes, Linux and macOS file systems accept.
-pub(crate) const MAX_NAME_BYTES: usize = 255;
 /// The most text the field holds; longer input is refused, not truncated.
+/// This bounds the field's memory, not the name: file systems judge length.
 const MAX_FIELD_BYTES: usize = 4096;
 
 /// Check a typed name and return it ready for the file system.
 ///
 /// Leading and trailing whitespace is trimmed first. The error is the
 /// message shown under the field.
+///
+/// Length is not checked. Limits differ between file systems (most Linux
+/// ones allow 255 bytes, eCryptfs about 143), and a
+/// name that is not UTF-8 is longer here, as text with U+FFFD for each
+/// invalid byte, than the bytes [`splice_lossy`] writes. The editor reports
+/// a name or path the file system finds too long.
 pub(crate) fn validate(text: &str) -> Result<OsString, &'static str> {
     let name = text.trim();
     if name.is_empty() {
@@ -33,9 +39,6 @@ pub(crate) fn validate(text: &str) -> Result<OsString, &'static str> {
     }
     if name.contains('\0') {
         return Err("Names cannot contain NUL.");
-    }
-    if name.len() > MAX_NAME_BYTES {
-        return Err("Names are limited to 255 bytes.");
     }
     if name.chars().any(char::is_control) {
         return Err("Names cannot contain control characters.");
@@ -237,15 +240,29 @@ mod tests {
             validate("a\u{7}b"),
             Err("Names cannot contain control characters.")
         );
-        // 255 bytes is the boundary, counted in bytes, not characters.
-        assert!(validate(&"a".repeat(255)).is_ok());
-        assert_eq!(
-            validate(&"a".repeat(256)),
-            Err("Names are limited to 255 bytes.")
-        );
-        assert!(validate(&"é".repeat(127)).is_ok());
-        assert!(validate(&"é".repeat(128)).is_err());
         assert!(validate("日本語のファイル.txt").is_ok());
+    }
+
+    /// Length is the file system's to judge: its limits differ (eCryptfs
+    /// allows about 143 bytes), and a name shown
+    /// lossily is longer as text than the bytes it writes. The field only
+    /// caps how much text it holds.
+    #[test]
+    fn length_is_left_to_the_file_system() {
+        assert_eq!(validate(&"a".repeat(256)), Ok("a".repeat(256).into()));
+        assert!(validate(&"é".repeat(128)).is_ok());
+        assert!(validate(&"日".repeat(100)).is_ok());
+        assert!(validate(&"\u{FFFD}".repeat(100)).is_ok());
+        assert!(validate(&"a".repeat(MAX_FIELD_BYTES)).is_ok());
+        let mut field = NameField::new(&"a".repeat(MAX_FIELD_BYTES - 1), 0..0);
+        field.edit(FieldEdit::End).unwrap();
+        assert!(
+            field.edit(FieldEdit::Text("é".into())).is_err(),
+            "over the field cap"
+        );
+        field.edit(FieldEdit::Text("b".into())).unwrap();
+        assert_eq!(field.text.len(), MAX_FIELD_BYTES);
+        assert!(field.edit(FieldEdit::Text("c".into())).is_err());
     }
 
     #[test]

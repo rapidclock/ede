@@ -64,8 +64,11 @@ pub(super) fn shown(name: &OsStr) -> String {
         .collect()
 }
 
-/// A short reason for a failed create or rename of `name`.
-fn reason(error: &io::Error, name: &OsStr) -> String {
+/// A short reason for a failed create or rename of `name` in `folder`.
+fn reason(error: &io::Error, folder: &Path, name: &OsStr) -> String {
+    if error.raw_os_error() == Some(libc::ENAMETOOLONG) {
+        return too_long_in(folder, name).message().into();
+    }
     match error.kind() {
         io::ErrorKind::AlreadyExists => format!("{} already exists.", shown(name)),
         io::ErrorKind::PermissionDenied => "Permission denied.".into(),
@@ -74,6 +77,77 @@ fn reason(error: &io::Error, name: &OsStr) -> String {
         io::ErrorKind::NotFound => "The folder no longer exists.".into(),
         _ => error.to_string(),
     }
+}
+
+/// Which limit a name refused with `ENAMETOOLONG` ran into. The error is
+/// the same for both, so the folder's limits tell them apart for the
+/// message; the file system has already decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TooLong {
+    /// The name alone is longer than the folder's `NAME_MAX`.
+    Name,
+    /// The whole path is longer than the folder's `PATH_MAX` allows.
+    Path,
+    /// Both, or neither by the limits the folder reports (a limit it does
+    /// not report, or one counted in other units than bytes).
+    Either,
+}
+
+impl TooLong {
+    /// The line shown under the name field; the first two fit the
+    /// narrowest panel.
+    fn message(self) -> &'static str {
+        match self {
+            Self::Name => "Name too long.",
+            Self::Path => "Path too long.",
+            Self::Either => "Name or path too long.",
+        }
+    }
+}
+
+/// A limit as `pathconf` reports it: `Ok(None)` for none.
+type Limit = nix::Result<Option<libc::c_long>>;
+
+/// Which limit a refused name of `name` bytes, making a path of `path`
+/// bytes, exceeds, from the folder's `NAME_MAX` and `PATH_MAX`.
+///
+/// `PATH_MAX` counts the terminating NUL, so a path reaches it at
+/// `path_max` bytes; `NAME_MAX` does not. A limit the folder does not
+/// report is never the one exceeded. A folder whose own path is too long
+/// to look up (`ENAMETOOLONG` from either lookup) is what ran into the
+/// path limit; glibc answers `PATH_MAX` without looking at the path, so
+/// there it is the `NAME_MAX` lookup that fails.
+fn too_long(name: usize, path: usize, name_max: Limit, path_max: Limit) -> TooLong {
+    use nix::errno::Errno;
+    if matches!(name_max, Err(Errno::ENAMETOOLONG)) || matches!(path_max, Err(Errno::ENAMETOOLONG))
+    {
+        return TooLong::Path;
+    }
+    let known = |limit: Limit| {
+        limit
+            .ok()
+            .flatten()
+            .and_then(|limit| usize::try_from(limit).ok())
+    };
+    let name_over = known(name_max).is_some_and(|max| name > max);
+    let path_over = known(path_max).is_some_and(|max| path >= max);
+    match (name_over, path_over) {
+        (true, false) => TooLong::Name,
+        (false, true) => TooLong::Path,
+        _ => TooLong::Either,
+    }
+}
+
+/// Which limit of `folder` the name `name` ran into, for a create or a
+/// rename the file system refused with `ENAMETOOLONG`.
+fn too_long_in(folder: &Path, name: &OsStr) -> TooLong {
+    use nix::unistd::{PathconfVar, pathconf};
+    too_long(
+        name.len(),
+        folder.join(name).as_os_str().len(),
+        pathconf(folder, PathconfVar::NAME_MAX),
+        pathconf(folder, PathconfVar::PATH_MAX),
+    )
 }
 
 /// A name the panel may send: one non-empty component.
@@ -281,7 +355,7 @@ impl Coordinator {
                 .and_then(|file| file.metadata())
                 .map(|meta| Some((meta.dev(), meta.ino())))
         };
-        let created = created.map_err(|error| reason(&error, name))?;
+        let created = created.map_err(|error| reason(&error, folder, name))?;
         if !directory {
             // The file exists now; a failure to open it is reported like any
             // other open failure, in its tab.
@@ -423,7 +497,7 @@ impl Coordinator {
                 spellings.push(spelling.clone());
             }
         }
-        rename_entry(from, &to).map_err(|error| reason(&error, name))?;
+        rename_entry(from, &to).map_err(|error| reason(&error, parent, name))?;
         #[cfg(test)]
         if let Some(hook) = &mut self.after_disk_rename {
             hook();
@@ -2582,5 +2656,175 @@ pub(in crate::editor::shared) mod tests {
             after.folder.as_deref(),
             Some(project.join("mirror").as_path())
         );
+    }
+
+    /// Which limit a refused name ran into, from the folder's limits: the
+    /// name's bytes against `NAME_MAX`, and the whole path with its NUL
+    /// against `PATH_MAX`. An unknown limit is never the one exceeded.
+    #[test]
+    fn a_too_long_refusal_names_the_limit_it_ran_into() {
+        use TooLong::{Either, Name, Path};
+        use nix::errno::Errno;
+        let (n255, p4096) = (Ok(Some(255)), Ok(Some(4096)));
+        assert_eq!(too_long(256, 300, n255, p4096), Name);
+        assert_eq!(too_long(255, 4096, n255, p4096), Path);
+        assert_eq!(too_long(255, 4095, n255, p4096), Either);
+        assert_eq!(too_long(256, 4096, n255, p4096), Either);
+        // A limit not reported, unreadable or out of range is not exceeded.
+        assert_eq!(too_long(256, 300, Ok(None), p4096), Either);
+        assert_eq!(too_long(256, 300, Err(Errno::EACCES), p4096), Either);
+        assert_eq!(too_long(256, 300, Ok(Some(-1)), p4096), Either);
+        assert_eq!(too_long(10, 5000, n255, Ok(None)), Either);
+        assert_eq!(too_long(10, 5000, n255, Err(Errno::EIO)), Either);
+        assert_eq!(too_long(10, 20, Ok(None), Ok(None)), Either);
+        // A folder too long to look up is a path too long, whichever
+        // lookup says so.
+        assert_eq!(too_long(10, 5000, Err(Errno::ENAMETOOLONG), p4096), Path);
+        assert_eq!(too_long(10, 5000, n255, Err(Errno::ENAMETOOLONG)), Path);
+        assert_eq!(
+            too_long(300, 5000, Err(Errno::ENAMETOOLONG), Ok(None)),
+            Path
+        );
+        assert_eq!(Name.message(), "Name too long.");
+        assert_eq!(Path.message(), "Path too long.");
+        assert_eq!(Either.message(), "Name or path too long.");
+    }
+
+    /// The limits `pathconf` reports for `folder`.
+    fn limits(folder: &Path) -> (usize, usize) {
+        use nix::unistd::{PathconfVar, pathconf};
+        let limit = |var| usize::try_from(pathconf(folder, var).unwrap().unwrap()).unwrap();
+        (limit(PathconfVar::NAME_MAX), limit(PathconfVar::PATH_MAX))
+    }
+
+    /// The file system judges a name's length. A name at its limit is
+    /// created; one byte more is refused with the limit it ran into, for a
+    /// file, a folder and a rename, and nothing changes on disk or in the
+    /// tabs.
+    #[test]
+    fn a_name_the_file_system_finds_too_long_is_refused_inline() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let (name_max, _) = limits(root.path());
+        let mut local = window(&options);
+        let longest = root.path().join("a".repeat(name_max));
+        assert_eq!(
+            local.create_entry(root.path(), longest.file_name().unwrap(), true),
+            Ok(longest.clone())
+        );
+        let over = OsString::from("b".repeat(name_max + 1));
+        let message = Err("Name too long.".to_string());
+        assert_eq!(local.create_entry(root.path(), &over, false), message);
+        assert_eq!(local.create_entry(root.path(), &over, true), message);
+        let file = root.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tabs = local.tabs.len();
+        assert_eq!(local.rename_entry(&file, &over), message);
+        assert_eq!(local.rename_entry(&longest, &over), message);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a");
+        assert!(longest.is_dir());
+        assert!(!root.path().join(&over).exists());
+        assert_eq!(local.tabs.len(), tabs, "no tab opened for a refused name");
+        assert_eq!(local.tab.screen.path.as_deref(), Some(file.as_path()));
+        // The name at the limit is also accepted as a rename.
+        let renamed = root.path().join("c".repeat(name_max));
+        assert_eq!(
+            local.rename_entry(&file, renamed.file_name().unwrap()),
+            Ok(renamed.clone())
+        );
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "a");
+    }
+
+    /// Linux counts a name's limit in bytes, so a name of multi-byte
+    /// characters reaches it in fewer characters. Other systems may count
+    /// differently; ede does not count for them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_byte_names_reach_the_limit_in_bytes_on_linux() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let mut local = window(&options);
+        assert_eq!(limits(root.path()).0, 255);
+        let fits = format!("{}a", "é".repeat(127));
+        assert!(
+            local
+                .create_entry(root.path(), OsStr::new(&fits), true)
+                .is_ok()
+        );
+        assert_eq!(
+            local.create_entry(root.path(), OsStr::new(&"é".repeat(128)), true),
+            Err("Name too long.".into())
+        );
+    }
+
+    /// A name within the name limit whose full path exceeds the path
+    /// limit is refused as a path that would be too long, for a create and
+    /// a rename. The file system decides; nothing is checked beforehand.
+    #[test]
+    fn a_path_the_file_system_finds_too_long_is_refused_inline() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let mut local = window(&options);
+        let (_, path_max) = limits(root.path());
+        // Folders of 100-byte names until one more name of up to 200
+        // bytes reaches the path limit.
+        let mut deep = root.path().to_path_buf();
+        while deep.as_os_str().len() + 1 + 100 + 200 < path_max {
+            deep.push("d".repeat(100));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("a.txt");
+        fs::write(&file, "a").unwrap();
+        // With the NUL, the path is one byte over the limit.
+        let over = "n".repeat(path_max - deep.as_os_str().len() - 1);
+        assert!(over.len() < 255);
+        let message = Err("Path too long.".to_string());
+        assert_eq!(local.create_entry(&deep, OsStr::new(&over), false), message);
+        assert_eq!(local.create_entry(&deep, OsStr::new(&over), true), message);
+        assert_eq!(local.rename_entry(&file, OsStr::new(&over)), message);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a");
+        // One byte shorter fits.
+        let fits = &over[1..];
+        assert_eq!(
+            local.rename_entry(&file, OsStr::new(fits)),
+            Ok(deep.join(fits))
+        );
+    }
+
+    /// A folder whose own path is longer than the path limit cannot be
+    /// asked for its limits; the path is what is too long. Such a folder
+    /// is made through directory handles, as no path can reach it.
+    #[test]
+    fn a_folder_past_the_path_limit_is_reported_as_a_long_path() {
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::{Mode, mkdirat},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let mut local = window(&options);
+        let (_, path_max) = limits(root.path());
+        let component = "d".repeat(200);
+        let mut deep = root.path().to_path_buf();
+        let mut handle = fs::File::open(root.path()).unwrap().into();
+        while deep.as_os_str().len() <= path_max {
+            mkdirat(&handle, component.as_str(), Mode::S_IRWXU).unwrap();
+            handle = openat(
+                &handle,
+                component.as_str(),
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap();
+            deep.push(&component);
+        }
+        for directory in [false, true] {
+            assert_eq!(
+                local.create_entry(&deep, OsStr::new("a.txt"), directory),
+                Err("Path too long.".into())
+            );
+        }
     }
 }

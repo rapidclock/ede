@@ -252,6 +252,9 @@ detail.
   opened folder.
 - **Session path placement.** The Sessions pane shows a folder session's
   path after its name on the same row, clipped with `…`.
+- **Name length.** The name field no longer limits names to 255 bytes; the
+  file system decides, and a name or path it finds too long is reported
+  under the field (stage 07, *The file system judges length*).
 
 ## Validation record
 

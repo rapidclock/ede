@@ -2942,6 +2942,75 @@ fn folder_panel_renames_and_creates_entries() {
     process.assert_restored();
 }
 
+/// A name longer than the file system allows is sent and refused by the
+/// file system, and the reason shows under the field, which stays open
+/// with the name; nothing is renamed. On Linux, a name that is not UTF-8
+/// and is longer as shown (U+FFFD for each invalid byte) than on disk
+/// renames, keeping its bytes.
+#[test]
+fn folder_panel_leaves_name_length_to_the_file_system() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    #[cfg(target_os = "linux")]
+    let lossy = {
+        use std::os::unix::ffi::OsStringExt;
+        // Sorts after README.md, so End selects it.
+        let mut bytes = b"z".to_vec();
+        bytes.extend_from_slice(&[0xE9; 100]);
+        let name = std::ffi::OsString::from_vec(bytes.clone());
+        std::fs::write(folder.join(&name), "lossy\n").unwrap();
+        bytes
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects README.md, Ctrl+R selects its
+    // stem, which 300 typed letters replace.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x12");
+    process.send("a".repeat(300).as_bytes());
+    process.send(b"\r");
+    process.expect("Name too long.");
+    assert!(folder.join("README.md").exists(), "nothing was renamed");
+    // The field is still open with the name: Escape closes it.
+    process.send(b"\x1b");
+    process.expect_absent("Name too long.");
+    process.expect("- README.md");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // End selects the lossy name; End in the field moves past it.
+        process.send(b"\x1b[F");
+        process.send(b"\x12");
+        process.send(b"\x1b[F");
+        process.send(b".txt\r");
+        let mut renamed = lossy.clone();
+        renamed.extend_from_slice(b".txt");
+        let deadline = support::deadline();
+        loop {
+            let names: Vec<Vec<u8>> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            if names.contains(&renamed) {
+                assert!(!names.contains(&lossy));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rename did not reach the disk: {names:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// A file that cannot open shows an alert whose button says **Dismiss**,
 /// highlighted over exactly its label; dismissing leaves the failed tab,
 /// and **Close Tab** closes it.

@@ -277,6 +277,22 @@ echo "# then: ede $P"
     before a create or rename in its folder is dropped.
   - *New on a loop link* is refused with the loop message, and a name field
     whose row is gone closes with `NAME no longer exists.`
+  - *The file system judges length* (approved by the human on
+    2026-12-19, in this PR at `0.3.0`). The name field no longer refuses
+    names over 255 bytes (stage 03's rule). Limits differ by file system
+    (eCryptfs allows about 143 bytes), and a name that is not UTF-8 is
+    longer in the field, with U+FFFD (three bytes) for each invalid byte,
+    than the bytes a rename writes: such a name could not be renamed, even
+    unchanged. A create or rename that the file system refuses with
+    `ENAMETOOLONG` is reported under the field, by the folder's limits
+    from `pathconf`: `Name too long.` when only the name exceeds
+    `NAME_MAX`; `Path too long.` when only the path, with its NUL, exceeds
+    `PATH_MAX`, or when the folder itself is too long to look up; and
+    `Name or path too long.` when both or neither do (a limit not reported,
+    or counted in other units). Nothing
+    checks the length beforehand; the field still holds at most 4,096
+    bytes. A folder rename can still push paths inside it past
+    `PATH_MAX`; their tabs report it when they open or save.
   - *Accepted limitations.* (a) The Sessions pane checks each folder
     session's root on the editor thread; a root on an unresponsive mount
     stalls the window while the pane lists. (b) A tab opened through a link
@@ -998,7 +1014,9 @@ rule; `.git` entries; the root's Rename and Delete; New on a loop link.
 **Not changed.** `decode_panel` accepts `..` in a saved expanded path, which
 ede never writes; such a path is never joined to the root and is dropped at
 the next listing. The lossy-name length check can refuse a non-UTF-8 name
-near 255 bytes that would fit. `.gitignore` still ignores `.cargo`
+near 255 bytes that would fit (fixed afterwards; see
+[Name and path limits](#name-and-path-limits--2026-12-19)). `.gitignore`
+still ignores `.cargo`
 anywhere. `macos_ui_findings.md` and `macos_ui_plan.md` stay beside this
 file as working notes linked from it.
 

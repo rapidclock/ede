@@ -82,11 +82,12 @@ buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
 Enter; Escape cancels, as does moving focus away, and a click elsewhere in the
-panel keeps a valid name. Names may not be empty, `.` or `..`, contain `/` or
-control characters, or exceed 255 bytes; an existing name is refused, and a
-rename never replaces another entry. A new file opens in a tab. Renaming a file
-or folder moves every tab open on it, in every window and session, unsaved
-edits included; a file that is still saving must finish first.
+panel keeps a valid name. Names may not be empty, `.` or `..`, or contain `/`
+or control characters. The file system decides how long a name and its path
+may be; a name it finds too long, or an existing name, is refused under the
+field, and a rename never replaces another entry. A new file opens in a tab.
+Renaming a file or folder moves every tab open on it, in every window and
+session, unsaved edits included; a file that is still saving must finish first.
 
 Delete removes a file, or a folder with everything in it, permanently; there is
 no trash. The confirmation focuses **Cancel** and, for a folder, counts all the
