@@ -27,16 +27,24 @@ pub(super) fn copy(
     interrupted: &impl Fn() -> bool,
 ) -> Option<ClipboardWrite> {
     let tmux = env::var_os("TMUX")?;
-    let socket = tmux.as_bytes().rsplitn(3, |byte| *byte == b',').nth(2)?;
-    let socket = Path::new(OsStr::from_bytes(socket));
     let pane = env::var("TMUX_PANE").ok()?;
-    if !socket.is_absolute() || pane.strip_prefix('%')?.parse::<u32>().is_err() {
-        return None;
-    }
-    match copy_to_clients(socket, &pane, transfer, interrupted) {
+    let (socket, pane) = route(&tmux, &pane)?;
+    match copy_to_clients(socket, pane, transfer, interrupted) {
         Ok(outcome) => outcome,
         Err(failure) => Some(ClipboardWrite::TmuxFailed(failure)),
     }
+}
+
+/// The server socket and pane from `TMUX` (`socket,pid,session`) and
+/// `TMUX_PANE` (`%N`). The socket path may itself contain commas, and must be
+/// absolute; anything else means this is not a usable tmux launch.
+fn route<'a>(tmux: &'a OsStr, pane: &'a str) -> Option<(&'a Path, &'a str)> {
+    let socket = tmux.as_bytes().rsplitn(3, |byte| *byte == b',').nth(2)?;
+    let socket = Path::new(OsStr::from_bytes(socket));
+    if !socket.is_absolute() || pane.strip_prefix('%')?.parse::<u32>().is_err() {
+        return None;
+    }
+    Some((socket, pane))
 }
 
 /// Probe and hand off within one deadline shared by all destinations.
@@ -332,11 +340,63 @@ mod tests {
              %1|0|0|{uid}|126|/dev/pts/4|attached,active-pane\n\
              %1|1|0|{uid}|127|/dev/pts/5|attached,read-only\n\
              %1|0|1|{uid}|128|/dev/pts/6|attached,control-mode\n\
-             %2|0|0|{uid}|129|/dev/pts/7|attached"
+             %2|0|0|{uid}|129|/dev/pts/7|attached\n\
+             %1|0|0|{uid}|130|/dev/pts/8|attached,suspended\n\
+             %1|0|0|{uid}|131|/dev/pts/9;kill|attached\n\
+             %1|0|0|{uid}|132|/tmp/pts10|attached\n\
+             %1|0|0|{uid}|x|/dev/pts/11|attached\n\
+             %1|0|0|{uid}|134"
         );
         let clients = eligible_clients("%1", rows.lines());
         assert_eq!(clients.len(), 1);
         assert_eq!(clients[0].pid, 123);
+    }
+
+    /// A tty path goes into tmux format strings and commands, so only plain
+    /// device paths are accepted.
+    #[test]
+    fn tty_paths_reject_format_and_command_metacharacters() {
+        for path in ["/dev/pts/1", "/dev/ttys004", "/dev/pts/my_tty-2"] {
+            assert!(is_tty_path(path), "{path}");
+        }
+        for path in [
+            "/dev/pts/1;kill-server",
+            "/dev/pts/1}",
+            "/dev/pts/#{pane_id}",
+            "/dev/pts/1 x",
+            "/dev/pts/1,2",
+            "/tmp/pts1",
+            "dev/pts/1",
+            "",
+            "/dev/pts/\u{e9}",
+        ] {
+            assert!(!is_tty_path(path), "{path:?}");
+        }
+    }
+
+    /// `TMUX` names the socket before its last two fields; the pane must be
+    /// `%` and a number.
+    #[test]
+    fn the_tmux_route_needs_an_absolute_socket_and_a_numbered_pane() {
+        fn route(tmux: &str, pane: &str) -> Option<(std::path::PathBuf, String)> {
+            super::route(OsStr::new(tmux), pane)
+                .map(|(socket, pane)| (socket.to_path_buf(), pane.to_owned()))
+        }
+        assert_eq!(
+            route("/tmp/tmux-0/default,123,0", "%4"),
+            Some(("/tmp/tmux-0/default".into(), "%4".into()))
+        );
+        assert_eq!(
+            route("/tmp/with,comma/sock,123,0", "%0"),
+            Some(("/tmp/with,comma/sock".into(), "%0".into()))
+        );
+        assert_eq!(route("relative/sock,123,0", "%4"), None);
+        assert_eq!(route("/tmp/sock,123", "%4"), None);
+        assert_eq!(route("/tmp/sock", "%4"), None);
+        assert_eq!(route("", "%4"), None);
+        for pane in ["4", "%", "%x", "%-1", "% 4", ""] {
+            assert_eq!(route("/tmp/sock,123,0", pane), None, "{pane:?}");
+        }
     }
 
     #[test]

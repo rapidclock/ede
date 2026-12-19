@@ -25,6 +25,14 @@ use nix::{
     unistd::{Pid, setsid},
 };
 
+/// Width argument for `vt100::Screen::rows` that reads every column of the
+/// current screen, whatever its width; `rows` stops at the last column.
+const ALL_COLUMNS: u16 = u16::MAX;
+
+/// Bytes of raw output quoted in a failure message. The full transcript is
+/// saved to a file named in the message; see [`PtyChild::transcript`].
+const TRANSCRIPT_TAIL: usize = 4096;
+
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
 fn search_minimize_restores_results_and_keeps_editor_focus() {
@@ -206,7 +214,7 @@ fn search_details_use_separate_lines_and_a_soft_divider() {
     process.click_label("[Find]", 1);
     process.expect("2 matches");
     process.expect("2:1 apple tree");
-    let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+    let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
     let result = screen
         .iter()
         .position(|row| row.contains("2:1 apple tree"))
@@ -311,7 +319,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
         // already new while the form below them is still the previous
         // frame's. Wait for a screen on which the whole pane agrees.
         let pane = |process: &PtyChild| -> Result<(), String> {
-            let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+            let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
             let form = screen
                 .iter()
                 .position(|row| row.contains("Find:"))
@@ -407,7 +415,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let row = restarted
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("1:1 apple"))
         .unwrap()
         + 1;
@@ -440,7 +448,7 @@ fn search_window_pages_and_replaces_a_deep_match() {
     let row = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("60:1"))
         .unwrap()
         + 1;
@@ -547,7 +555,7 @@ fn search_window_compact_results_survive_resize() {
     let last = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("3:1 apple"))
         .unwrap()
         + 1;
@@ -613,7 +621,7 @@ fn search_jump_reveals_match_above_anchored_window() {
     let deadline = support::deadline();
     loop {
         process.drain();
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+        let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
         if let Some(window) = screen.iter().position(|row| row.contains("┌ Find "))
             && screen[..window].iter().any(|row| {
                 row.get(60..)
@@ -1359,7 +1367,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .next()
             .unwrap()
             // Every heading ends in `×│` (the last one's divider may be the
@@ -1391,7 +1399,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_body("second document", support::timeout());
     process.send(b"\x1b[C\x1b[C");
     process.expect_status("Col 3");
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let first_close = strip.find('×').unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&strip[..first_close]) + 1;
     process.send(b"\x1bOQ");
@@ -1444,7 +1452,7 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\x1b[C");
     process.expect_status("Col 2");
     // The first × belongs to the active file. The second belongs to the parked scratch.
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let offset = strip.match_indices('×').nth(1).unwrap().0;
     let column = unicode_width::UnicodeWidthStr::width(&strip[..offset]) + 1;
     process.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
@@ -2050,6 +2058,13 @@ impl PtyChild {
 
     /// Attach a separate producer descriptor while keeping the PTY as the controlling tty.
     fn spawn_with_input(command: &mut Command, input: Option<Stdio>) -> Self {
+        Self::spawn_sized(command, input, 80, 24)
+    }
+
+    /// Spawn on a PTY of `width` columns and `height` rows; either may be
+    /// zero, as a terminal reports before its window is laid out. The screen
+    /// model keeps at least one row and column.
+    fn spawn_sized(command: &mut Command, input: Option<Stdio>, width: u16, height: u16) -> Self {
         let state_root = if command
             .get_envs()
             .any(|(name, value)| name == "EDE_STATE_DIR" && value.is_some())
@@ -2062,8 +2077,8 @@ impl PtyChild {
         };
         let pty = openpty(
             Some(&Winsize {
-                ws_row: 24,
-                ws_col: 80,
+                ws_row: height,
+                ws_col: width,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
@@ -2101,11 +2116,7 @@ impl PtyChild {
             slave,
             original,
             output: Vec::new(),
-            parser: vt100::Parser::new(
-                NonZeroU16::new(24).unwrap(),
-                NonZeroU16::new(80).unwrap(),
-                0,
-            ),
+            parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
         }
@@ -2143,7 +2154,7 @@ impl PtyChild {
         let (row, column) = self
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .skip(1)
             .find_map(|(row, text)| {
@@ -2165,7 +2176,11 @@ impl PtyChild {
                 Ok(count) => {
                     self.parser.process(&bytes[..count]);
                     self.output.extend_from_slice(&bytes[..count]);
-                    assert!(self.output.len() < 1024 * 1024, "runaway terminal output");
+                    assert!(
+                        self.output.len() < 1024 * 1024,
+                        "runaway terminal output\n{}",
+                        self.transcript()
+                    );
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -2218,7 +2233,7 @@ impl PtyChild {
                 Instant::now() < deadline,
                 "missing {text:?} on screen:\n{}\nraw output: {}",
                 self.parser.screen().contents(),
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2251,7 +2266,7 @@ impl PtyChild {
             if self
                 .parser
                 .screen()
-                .rows(0, 80)
+                .rows(0, ALL_COLUMNS)
                 .skip(2)
                 .take(height.saturating_sub(4) as usize)
                 .any(|row| row.contains(text))
@@ -2277,7 +2292,12 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let top = self.parser.screen().rows(0, 80).nth(2).unwrap_or_default();
+            let top = self
+                .parser
+                .screen()
+                .rows(0, ALL_COLUMNS)
+                .nth(2)
+                .unwrap_or_default();
             if top.starts_with(text) {
                 return;
             }
@@ -2304,7 +2324,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "missing raw {text:?}: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2316,7 +2336,7 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let row = self.parser.screen().rows(0, 80).last().unwrap();
+            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
             // While settings are still starting, the row also holds the
             // "Use defaults" button and keys other than Escape are dropped:
             // the editor is not ready for the caller's next input yet.
@@ -2349,7 +2369,7 @@ impl PtyChild {
                 if self
                     .parser
                     .screen()
-                    .rows(0, 80)
+                    .rows(0, ALL_COLUMNS)
                     .last()
                     .unwrap()
                     .contains(text)
@@ -2393,7 +2413,7 @@ impl PtyChild {
         loop {
             self.drain();
             let screen = self.parser.screen();
-            let strip = screen.rows(0, 80).next().unwrap();
+            let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(start) = strip.find(label)
                 && screen
                     .cell(
@@ -2423,7 +2443,7 @@ impl PtyChild {
     fn find_label(&self, label: &str) -> Option<(usize, usize)> {
         self.parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -2465,7 +2485,7 @@ impl PtyChild {
         let deadline = support::deadline();
         let column = loop {
             self.drain();
-            let header = self.parser.screen().rows(0, 80).next().unwrap();
+            let header = self.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(tabs) = header.find("Tabs")
                 && let Some(before) = header[..tabs].strip_suffix(|c| c == '[' || c == '>')
                 && let Some(button) = before.strip_suffix(' ')
@@ -2537,7 +2557,7 @@ impl PtyChild {
 
     /// Send actual bytes a conventional terminal would transmit.
     fn send(&mut self, bytes: &[u8]) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = support::deadline();
         let mut remaining = bytes;
         while !remaining.is_empty() {
             match self.master.write(&remaining[..remaining.len().min(8192)]) {
@@ -2549,7 +2569,11 @@ impl PtyChild {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => panic!("PTY write: {error}"),
             }
-            assert!(Instant::now() < deadline, "terminal input stalled");
+            assert!(
+                Instant::now() < deadline,
+                "terminal input stalled\n{}",
+                self.transcript()
+            );
         }
     }
 
@@ -2595,11 +2619,12 @@ impl PtyChild {
     }
 
     /// Change kernel dimensions and notify the foreground application.
+    ///
+    /// Either dimension may be zero; the screen model keeps at least one row
+    /// and column.
     fn resize(&mut self, width: u16, height: u16) {
-        self.parser.set_size(
-            NonZeroU16::new(height).unwrap(),
-            NonZeroU16::new(width).unwrap(),
-        );
+        self.parser
+            .set_size(screen_extent(height), screen_extent(width));
         let size = Winsize {
             ws_row: height,
             ws_col: width,
@@ -2632,7 +2657,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "process did not exit: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2661,10 +2686,195 @@ impl PtyChild {
                 self.output
                     .windows(sequence.len())
                     .any(|window| window == sequence.as_bytes()),
-                "missing restoration sequence {sequence:?}"
+                "missing restoration sequence {sequence:?}\n{}",
+                self.transcript()
             );
         }
+        // The sequences above prove only that each reset was sent once; the
+        // final terminal state shows that nothing enabled them again later.
+        let screen = self.parser.screen();
+        let modes = [
+            (screen.alternate_screen(), "alternate screen still active"),
+            (screen.hide_cursor(), "cursor left hidden"),
+            (
+                screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+                "mouse reporting left on",
+            ),
+            (screen.bracketed_paste(), "bracketed paste left on"),
+        ];
+        for (left_on, problem) in modes {
+            assert!(!left_on, "{problem}\n{}", self.transcript());
+        }
+        // The screen model does not track focus reporting or the keyboard
+        // protocol stack, so check that each last enable was undone after it.
+        for (enable, disable) in [("\x1b[?1004h", "\x1b[?1004l"), ("\x1b[>1u", "\x1b[<1u")] {
+            let last = |sequence: &str| {
+                self.output
+                    .windows(sequence.len())
+                    .rposition(|window| window == sequence.as_bytes())
+            };
+            if let Some(enabled) = last(enable) {
+                assert!(
+                    last(disable).is_some_and(|disabled| disabled > enabled),
+                    "{disable:?} does not follow the last {enable:?}\n{}",
+                    self.transcript()
+                );
+            }
+        }
     }
+
+    /// Save the whole raw output and return its tail for a failure message.
+    ///
+    /// The full transcript is written to
+    /// `CARGO_TARGET_TMPDIR/pty-transcripts/<test>-<pid>.log`, named after
+    /// libtest's thread name and the child's process id, and CI uploads that
+    /// folder when a job fails. Only the last [`TRANSCRIPT_TAIL`] bytes are
+    /// quoted, so a failure does not bury the panic under a megabyte of
+    /// escape sequences.
+    fn transcript(&self) -> String {
+        let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pty-transcripts");
+        let test = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace("::", "-");
+        let path = directory.join(format!("{test}-{}.log", self.child.id()));
+        let saved =
+            std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&path, &self.output));
+        let tail = &self.output[self.output.len().saturating_sub(TRANSCRIPT_TAIL)..];
+        let note = match saved {
+            Ok(()) => format!("full transcript: {}", path.display()),
+            Err(error) => format!("transcript not saved: {error}"),
+        };
+        format!(
+            "...{}\n[{} bytes of output; {note}]",
+            String::from_utf8_lossy(tail),
+            self.output.len()
+        )
+    }
+
+    /// Return once the editor has handled all input sent before this call.
+    ///
+    /// Use it before asserting that input had no visible effect: without it
+    /// such an assertion can pass only because the input was not read yet.
+    ///
+    /// The editor's single terminal reader reads input bytes, decodes them
+    /// and checks the terminal size in turn, queuing each event in order. Once
+    /// the kernel's input queue is empty, a size change is queued behind
+    /// every event already sent. The barrier makes the terminal one row
+    /// taller, waits for the frame drawn at that size, then restores the
+    /// height and waits for that frame too.
+    ///
+    /// Limits: a bare Escape is held for 40 ms in case more bytes follow and
+    /// can be decoded after the resize, so wait for its visible effect with
+    /// [`Self::expect_absent`] instead. The resize redraws the screen and
+    /// ends a pending shortcut capture, so use the barrier only where that
+    /// does not change what the test checks.
+    #[track_caller]
+    fn barrier(&mut self) {
+        self.expect_input_read();
+        let size = self.parser.screen().size();
+        let (height, width) = (size.0.get(), size.1.get());
+        for rows in [height + 1, height] {
+            let start = self.output.len();
+            self.resize(width, rows);
+            self.expect_redraw_since(start);
+        }
+    }
+
+    /// Wait until the editor's terminal reader has read every byte sent, so
+    /// the kernel's input queue is empty. The events may not be handled yet.
+    #[track_caller]
+    fn expect_input_read(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let mut queued: libc::c_int = 0;
+            // SAFETY: slave is an open terminal descriptor and queued is a
+            // valid c_int for FIONREAD to store the input queue length in.
+            let result =
+                unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+            assert_ne!(result, -1, "FIONREAD: {}", io::Error::last_os_error());
+            if queued == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor stopped reading input\n{}",
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Resize, then wait until the editor's terminal reader has queued the
+    /// new size, so a later resize cannot hide this one.
+    ///
+    /// The reader checks the size once per pass and reads input in between,
+    /// and the editor sees a size only when a check finds it, so two quick
+    /// resizes can look like none. Two focus reports, each read before the
+    /// next is sent, force a check between them. They have no effect beyond
+    /// a redraw. The editor may not have handled the new size yet; later
+    /// events are handled after it. Unlike [`Self::barrier`], this works at
+    /// sizes where the editor draws nothing.
+    #[track_caller]
+    fn resize_observed(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+        for _ in 0..2 {
+            self.send(b"\x1b[I");
+            self.expect_input_read();
+        }
+    }
+
+    /// Wait for a complete frame drawn after a resize, in output after `start`.
+    ///
+    /// A resize makes the editor clear the screen (`ESC [ J`) before drawing
+    /// at the new size, and every frame ends by hiding the cursor or by
+    /// showing it and moving it into place.
+    #[track_caller]
+    fn expect_redraw_since(&mut self, start: usize) {
+        fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+            bytes
+                .windows(sequence.len())
+                .position(|window| window == sequence)
+                .map(|at| at + sequence.len())
+        }
+        let complete = |output: &[u8]| {
+            let Some(cleared) = find(output, b"\x1b[J") else {
+                return false;
+            };
+            let frame = &output[cleared..];
+            find(frame, b"\x1b[?25l").is_some()
+                || find(frame, b"\x1b[?25h").is_some_and(|shown| {
+                    // The move ends in `H` after `ESC [ row ; column`.
+                    let after = &frame[shown..];
+                    find(after, b"\x1b[").is_some_and(|at| {
+                        after[at..]
+                            .iter()
+                            .find(|byte| !byte.is_ascii_digit() && **byte != b';')
+                            == Some(&b'H')
+                    })
+                })
+        };
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if complete(&self.output[start.min(self.output.len())..]) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame after the resize: {}\n{}",
+                self.parser.screen().contents(),
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A vt100 screen dimension for a terminal dimension, which may be zero.
+fn screen_extent(cells: u16) -> NonZeroU16 {
+    NonZeroU16::new(cells).unwrap_or(NonZeroU16::MIN)
 }
 
 /// A delayed producer is visible before EOF and the same tab saves exact bytes after EOF.
@@ -2874,7 +3084,7 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
         let divider = process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .nth(5)
             .and_then(|row| row.chars().nth(22));
         if divider == Some('│') {
@@ -4022,6 +4232,13 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 impl Drop for PtyChild {
     /// Terminate the owned child and give it a bounded chance to reap.
     fn drop(&mut self) {
+        // The wrapper shell leads its own session and process group, and the
+        // editor runs in that group, so one signal also ends an editor that a
+        // failed test left running. The unreaped wrapper keeps the group id
+        // from being reused.
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
         let _ = self.child.kill();
         // A killed Darwin session leader can remain in tty revocation until
         // this fixture's slave handle closes. Never block a failed test here.
@@ -4046,7 +4263,7 @@ fn real_shortcuts_paste_and_cleanup() {
     process.send(b"\x13");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x03");
     process.expect_status("No selection");
     process.send(b"\x1b[200~\x11\x13secret\x1b[201~");
@@ -4218,7 +4435,7 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
 fn real_mouse_overlay_and_resize() {
     let mut process = PtyChild::editor();
     process.expect("Ready");
-    let header = process.parser.screen().rows(0, 80).next().unwrap();
+    let header = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let quit = header.rfind("[Quit]").unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&header[..quit]) + 1;
     process.reset_output();
@@ -4990,7 +5207,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     let (row, col) = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .enumerate()
         .find_map(|(row, line)| {
             line.contains("Path a/bogus").then(|| {
@@ -5345,8 +5562,14 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
 }
 
 /// Backpressure during OSC delivery preserves external signal status and termios.
+///
+/// The selection is 1 MiB, far more than a PTY buffers, so the frame is
+/// certainly blocked when the signal arrives. The frame is never completed:
+/// after its start the output ends inside the payload, or the frame is
+/// cancelled (CAN) before any terminator.
 #[test]
 fn clipboard_backpressure_preserves_signal_exit_status() {
+    const SIZE: usize = 1 << 20;
     for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("ede");
@@ -5357,7 +5580,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         )
         .unwrap();
         let file = directory.path().join("clip.txt");
-        std::fs::write(&file, vec![b'x'; 8192]).unwrap();
+        std::fs::write(&file, vec![b'x'; SIZE]).unwrap();
         let mut process = PtyChild::editor_with_options(
             Some("xterm-256color"),
             [&file],
@@ -5369,7 +5592,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         process.expect_status("Ready");
         let pid = process.editor_pid();
         process.send(b"\x01");
-        process.expect_status("Col 8193");
+        process.expect_status(&format!("Col {}", SIZE + 1));
         process.reset_output();
         process.send(b"\x03");
         let deadline = support::deadline();
@@ -5394,7 +5617,36 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
             thread::sleep(Duration::from_millis(5));
         }
         process.parser.process(&prefix);
-        process.output.extend_from_slice(&prefix);
+        // Everything the editor wrote after the frame began.
+        let mut rest = Vec::new();
+        let mut bytes = vec![0; 64 * 1024];
+        loop {
+            match process.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => rest.extend_from_slice(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        let payload = rest
+            .iter()
+            .position(|&byte| !byte.is_ascii_alphanumeric() && !b"+/=c;".contains(&byte))
+            .unwrap_or(rest.len());
+        assert!(
+            payload < SIZE / 3 * 4,
+            "the whole frame was sent before the signal"
+        );
+        // What follows is a cancellation or the launcher shell's own text
+        // after the editor exited, never a terminator (ESC \\) from ede.
+        assert_ne!(
+            rest.get(payload),
+            Some(&0x1b),
+            "the frame was ended without cancelling it: {:?}",
+            &rest[payload..(payload + 8).min(rest.len())]
+        );
+        process.parser.process(&rest);
+        process.output.extend_from_slice(&rest);
         assert_eq!(process.wait().code(), Some(128 + signal as i32));
         assert_eq!(process.restored.as_ref().unwrap(), &process.original);
     }
@@ -6090,7 +6342,7 @@ fn enhanced_cmd_delivery_and_restoration() {
     process.send(b"\x1b[115;10u");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x1b[113;9u");
     assert!(process.wait().success());
     process.assert_restored();
@@ -7002,12 +7254,10 @@ fn tmux_clipboard_fixture() -> (tempfile::TempDir, TmuxServer) {
     (directory, server)
 }
 
-/// Observe the decoded editor selection on the attached client's PTY, outside tmux.
-#[test]
-#[ignore = "requires tmux 3.4 or later"]
-fn tmux_mouse_copy_reaches_attached_client() {
-    use base64::Engine;
-
+/// A tmux server with the editor attached in one client, and a second client
+/// attached to an unrelated session. The editor's tmux buffer history holds one
+/// earlier buffer.
+fn tmux_mouse_copy_fixture() -> (tempfile::TempDir, TmuxServer, PtyChild, PtyChild) {
     let (directory, server) = tmux_clipboard_fixture();
     assert!(
         server
@@ -7029,17 +7279,41 @@ fn tmux_mouse_copy_reaches_attached_client() {
     ]);
     let mut other = server.attach("other");
     other.expect("unrelated-client");
-
     server.run(&["set-buffer", "previous tmux buffer"]);
-    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
-    let previous = buffers();
+    (directory, server, client, other)
+}
 
+/// tmux forwards the Alt-click endpoint gesture to the editor, whose copy then
+/// reaches the attached client. (tmux 3.4 on Linux does not deliver the press,
+/// so CI skips this test; the other copy paths are in
+/// `tmux_mouse_copy_modes_and_client_limits`.)
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_reaches_attached_client() {
+    use base64::Engine;
+
+    let (_directory, _server, mut client, _other) = tmux_mouse_copy_fixture();
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
-    // Verify that tmux forwards the alternate endpoint gesture to the editor.
     client.reset_output();
     client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
+}
+
+/// Observe the decoded editor selection on the attached client's PTY, outside
+/// tmux, in each `set-clipboard` mode: `external` and `on` deliver to this
+/// client only and leave tmux buffer history alone; Cut goes the same way;
+/// a second client on the same session makes the default refuse; `off`
+/// keeps the copy in ede.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_modes_and_client_limits() {
+    use base64::Engine;
+
+    let (directory, server, mut client, mut other) = tmux_mouse_copy_fixture();
+    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
+    let previous = buffers();
+    let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
 
     for mode in ["external", "on"] {
         server.run(&["set-option", "-s", "set-clipboard", mode]);
@@ -7154,7 +7428,7 @@ fi"#,
     let deadline = support::deadline();
     let status = loop {
         client.drain();
-        let status = client.parser.screen().rows(0, 80).last().unwrap();
+        let status = client.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
         if status.contains("tmux clipboard target changed") || status.contains("Terminal copy sent")
         {
             break status;
@@ -8205,7 +8479,7 @@ fn picker_mismatched_release_interrupts_double_click() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -9572,4 +9846,362 @@ fn library_entry_point_child() {
         }
     };
     std::process::exit(code);
+}
+
+// ---- Coverage review: platform ----
+
+/// An editor on a large file with system copy on, with an OSC 52 frame for the
+/// whole file started and nothing read since its first bytes. The file starts
+/// with an unsaved `dirty ` edit.
+fn large_copy_stalled_mid_frame(
+    directory: &std::path::Path,
+) -> (PtyChild, std::path::PathBuf, Pid) {
+    let config = directory.join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n",
+    )
+    .unwrap();
+    let file = directory.join("clip.txt");
+    // 2 MiB: far more than a PTY buffers, so the frame blocks.
+    std::fs::write(&file, format!("{}\n", "x".repeat(1023)).repeat(2048)).unwrap();
+    let mut process =
+        PtyChild::editor_with_options(Some("xterm-256color"), [&file], None, Some(directory), None);
+    process.expect_status("Ready");
+    let pid = process.editor_pid();
+    process.send(b"dirty ");
+    process.expect_body("dirty xxx", support::timeout());
+    process.send(b"\x01");
+    process.expect_status("Ln 2049");
+    process.reset_output();
+    process.send(b"\x03");
+    let deadline = support::deadline();
+    let mut prefix = Vec::new();
+    while !prefix.ends_with(b"\x1b]52;") {
+        let mut byte = [0];
+        match process.master.read(&mut byte) {
+            Ok(1) => prefix.push(byte[0]),
+            Ok(_) => thread::sleep(Duration::from_millis(1)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(Instant::now() < deadline, "clipboard frame did not begin");
+    }
+    process.parser.process(&prefix);
+    (process, file, pid)
+}
+
+/// Read and parse terminal output without keeping it, until the status row
+/// shows `text`. Large clipboard frames exceed what `PtyChild::drain` keeps.
+fn parse_until_status(process: &mut PtyChild, text: &str) {
+    let deadline = support::deadline();
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        match process.master.read(&mut bytes) {
+            Ok(count) if count > 0 => process.parser.process(&bytes[..count]),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+                if row.contains(text) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing status {text:?}: {}",
+            process.parser.screen().contents()
+        );
+    }
+}
+
+/// D5: a terminal that stops reading in the middle of a system copy does not
+/// end ede. The copy is cancelled, the screen comes back when the terminal
+/// reads again, the status says why, and unsaved edits are kept and saved.
+#[test]
+fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut process, file, pid) = large_copy_stalled_mid_frame(directory.path());
+    // The terminal reads nothing for longer than ede's stall limit (1 s).
+    thread::sleep(Duration::from_millis(2500));
+    assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+    parse_until_status(
+        &mut process,
+        "Terminal copy failed: terminal stopped reading",
+    );
+    let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+    assert!(row.contains("Copied internally"), "{row}");
+    process.reset_output();
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"dirty xxx"));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// D5: a termination signal that arrives while the terminal is stalled in the
+/// middle of a system copy still ends ede with the signal's status and
+/// restores the terminal settings, once the terminal reads again. (Whether ede
+/// was still waiting to cancel the frame or already drawing is up to the
+/// kernel's buffering; both must end the same way.)
+#[test]
+fn a_stalled_terminal_copy_still_honours_termination_signals() {
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut process, _, pid) = large_copy_stalled_mid_frame(directory.path());
+        // Past the stall limit, so the frame has been given up.
+        thread::sleep(Duration::from_millis(1500));
+        assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+        kill(pid, signal).unwrap();
+        let deadline = support::deadline();
+        let mut bytes = vec![0; 64 * 1024];
+        while kill(pid, None).is_ok() {
+            assert!(Instant::now() < deadline, "signal did not stop the editor");
+            match process.master.read(&mut bytes) {
+                Ok(count) => process.parser.process(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        assert_eq!(process.wait().code(), Some(128 + signal as i32));
+        assert_eq!(process.restored.as_ref().unwrap(), &process.original);
+    }
+}
+
+/// ede under the usual job-control wrapper on a terminal that starts at
+/// `width` × `height`, either of which may be zero. With `input`, ede reads
+/// that descriptor as piped stdin, as `redirected_editor` does.
+fn sized_editor(
+    width: u16,
+    height: u16,
+    input: Option<Stdio>,
+    config: &std::path::Path,
+) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    let script = if input.is_some() {
+        // As in redirected_editor: keep only the tty open in the wrapper.
+        r#"
+exec 3<&0 0</dev/tty
+"$1" <&3 3<&- &
+pid=$!
+printf 'EDE_PID:%s\n' "$pid"
+exec 3<&-
+wait "$pid"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    } else {
+        r#"
+# shellcheck disable=SC2016
+/bin/sh -c 'printf "EDE_PID:%s\n" "$$"; exec "$1"' ede-child "$1"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    };
+    command
+        .args([
+            if input.is_some() { "-c" } else { "-ic" },
+            script,
+            "ede-sized-test",
+            env!("CARGO_BIN_EXE_ede"),
+        ])
+        .env("XDG_CONFIG_HOME", config);
+    let mut process = PtyChild::spawn_sized(&mut command, input, width, height);
+    process.keep_alive = true;
+    process
+}
+
+/// A pipe for `sized_editor`'s piped stdin: the read end and the write end.
+fn stdin_pipe() -> (Stdio, File) {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    for fd in [&reader, &writer] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    }
+    (Stdio::from(reader), File::from(writer))
+}
+
+/// F13 (and a defect it found): a terminal that briefly reports no rows or
+/// columns, as some do while resizing or minimized, or a single cell, does
+/// not end ede, whether stdin is the terminal or a pipe. Input typed at each
+/// size is kept, and once the terminal has a real size again the document is
+/// drawn as before.
+#[test]
+fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let mut process = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let mut process = sized_editor(80, 24, Some(input), config.path());
+            writer.write_all(b"sized text").unwrap();
+            drop(writer);
+            process.expect("Editable scratch");
+            process.send(b"\x1b[F");
+            process
+        } else {
+            let mut process = sized_editor(80, 24, None, config.path());
+            process.new_scratch();
+            process.send(b"sized text");
+            process
+        };
+        process.expect_body("sized text", support::timeout());
+        let start = process.output.len();
+        for (key, (width, height)) in
+            ["0", "1", "2", "3"]
+                .into_iter()
+                .zip([(0, 0), (1, 1), (80, 0), (0, 24)])
+        {
+            process.resize_observed(width, height);
+            process.send(key.as_bytes());
+        }
+        process.resize_observed(80, 24);
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        // Leaving the alternate screen is the first sign of ede ending.
+        assert!(
+            !process.output[start..]
+                .windows(8)
+                .any(|window| window == b"\x1b[?1049l"),
+            "a tiny size ended the editor (piped: {piped})\n{}",
+            process.transcript()
+        );
+        process.expect_body("sized text0123", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// F13: ede started on a terminal that reports no cells yet takes over the
+/// terminal and draws once the terminal has a size, with stdin from the
+/// terminal or from a pipe that is still being written.
+#[test]
+fn an_editor_started_with_no_terminal_cells_draws_once_sized() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let (mut process, writer) = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let process = sized_editor(0, 0, Some(input), config.path());
+            writer.write_all(b"started small\n").unwrap();
+            (process, Some(writer))
+        } else {
+            (sized_editor(0, 0, None, config.path()), None)
+        };
+        process.expect_raw("\x1b[?1049h");
+        process.resize(80, 24);
+        if let Some(writer) = writer {
+            process.expect_body("started small", support::timeout());
+            drop(writer);
+            process.expect("Editable scratch");
+        } else {
+            process.expect("New Scratch");
+        }
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// An interactive job-control shell on the PTY, with `$EDE` naming the
+/// executable, waiting at its first prompt.
+fn job_control_shell(config: &std::path::Path) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-i")
+        .env("EDE", env!("CARGO_BIN_EXE_ede"))
+        .env("XDG_CONFIG_HOME", config)
+        .env("ENV", "/dev/null");
+    let mut shell = PtyChild::spawn(command);
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    shell
+}
+
+/// F13: `ede &` from a job-control shell stops when it reaches for the
+/// terminal instead of drawing over the shell, then runs normally after
+/// `fg` and leaves the terminal settings as the shell had them.
+#[test]
+fn a_background_launch_waits_for_fg_and_then_runs() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.send(b"saved=$(stty -g); \"$EDE\" &\n");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    let deadline = support::deadline();
+    loop {
+        let start = shell.output.len();
+        shell.send(b"jobs\n");
+        // The prompt that follows the job list, not an earlier one.
+        let prompt_by = support::deadline();
+        while !shell.output[start..].ends_with(b"EDE_TEST_PROMPT> ") {
+            assert!(Instant::now() < prompt_by, "{}", shell.transcript());
+            shell.drain();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let jobs = String::from_utf8_lossy(&shell.output[start..]).into_owned();
+        if jobs.contains("Stopped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ede did not stop: {jobs}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"fg\n");
+    shell.expect("New Scratch");
+    shell.reset_output();
+    shell.send(b"\x11");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"[ \"$(stty -g)\" = \"$saved\" ] && echo SETTINGS\"_\"KEPT\n");
+    shell.expect_raw("SETTINGS_KEPT");
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
+}
+
+/// F13: piped input to ede started in the background is refused with a
+/// message, before ede touches the terminal, rather than stopping or
+/// drawing over the shell.
+#[test]
+fn piped_input_to_a_background_launch_is_refused() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.reset_output();
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"echo data | \"$EDE\" & wait $!; echo \"EDE_\"\"STATUS:$?.\"\n");
+    shell.expect_raw("EDE_STATUS:1.");
+    let output = String::from_utf8_lossy(&shell.output).into_owned();
+    assert!(
+        output.contains(
+            "piped input requires a foreground controlling terminal: \
+             controlling terminal is not in the foreground"
+        ),
+        "{output}"
+    );
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
 }

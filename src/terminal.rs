@@ -78,6 +78,11 @@ pub(crate) enum ClipboardWrite {
         total: usize,
         failure: TmuxClipboardFailure,
     },
+    /// The terminal stopped reading part way through the frame; it was ended
+    /// without applying it, and output can continue.
+    Cancelled,
+    /// A partial frame could not be ended: the terminal may still be reading
+    /// the control string, so no more output can be sent.
     Lost,
 }
 
@@ -173,9 +178,14 @@ impl UnixTerminal {
 }
 
 /// Keep the complete frame under one output owner, including short writes.
+///
+/// A frame that fails after its first byte leaves the terminal inside an
+/// unfinished control string. `cancel` then ends that string; only if it
+/// cannot is the output lost.
 fn clipboard_frame(
     send: impl FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()>,
     mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    cancel: impl FnOnce() -> io::Result<()>,
 ) -> ClipboardWrite {
     let mut started = false;
     let sent = send(&mut |mut bytes| {
@@ -191,8 +201,167 @@ fn clipboard_frame(
     });
     match sent {
         Ok(()) => ClipboardWrite::Sent,
-        Err(_) if started => ClipboardWrite::Lost,
+        Err(_) if started => match cancel() {
+            Ok(()) => ClipboardWrite::Cancelled,
+            Err(_) => ClipboardWrite::Lost,
+        },
         Err(_) => ClipboardWrite::Unavailable,
+    }
+}
+
+/// Time limits for writing one OSC 52 frame to the tty.
+#[derive(Clone, Copy, Debug)]
+struct FrameLimits {
+    /// How long a busy tty may delay the first byte; the frame is then skipped.
+    admission: Duration,
+    /// How long a started frame may go without the tty accepting a byte.
+    stall: Duration,
+    /// The longest a started frame may take in all.
+    total: Duration,
+}
+
+/// The limits for real terminals.
+const FRAME_LIMITS: FrameLimits = FrameLimits {
+    admission: Duration::from_millis(25),
+    stall: Duration::from_secs(1),
+    total: Duration::from_secs(10),
+};
+
+/// Bytes that end an unfinished OSC string without applying it: CAN aborts a
+/// control string in VT-compatible parsers, and ST ends one in a terminal that
+/// ignores CAN there.
+const CANCEL_FRAME: &[u8] = b"\x18\x1b\\";
+
+/// How often a write waiting for a full tty checks for a termination signal.
+const SIGNAL_CHECK: Duration = Duration::from_millis(50);
+
+/// A tty write to run under the copy's authority, and how it is run.
+type Admit<'a> = dyn FnMut(&mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> + 'a;
+
+/// Writes one clipboard frame to a nonblocking tty within [`FrameLimits`],
+/// and cancels a frame that cannot finish.
+struct FrameWriter<'a> {
+    tty: &'a File,
+    limits: FrameLimits,
+    /// When the current wait gives up.
+    deadline: Option<Instant>,
+    /// When the whole started frame gives up.
+    finish_by: Option<Instant>,
+    /// Whether any byte of the frame reached the tty.
+    started: bool,
+}
+
+impl<'a> FrameWriter<'a> {
+    fn new(tty: &'a File, limits: FrameLimits) -> Self {
+        Self {
+            tty,
+            limits,
+            deadline: None,
+            finish_by: None,
+            started: false,
+        }
+    }
+
+    /// Write some of `remaining`, returning how much the tty took.
+    ///
+    /// Before the first byte, a job-control or termination signal, a tty no
+    /// longer in the `foreground`, or a tty busy past the admission limit
+    /// skips the frame (`Interrupted` or `TimedOut`); `admit` runs the first
+    /// write under the copy's authority. Once started, only termination
+    /// interrupts, and the stall and total limits apply.
+    fn write(
+        &mut self,
+        remaining: &[u8],
+        admit: &mut Admit<'_>,
+        foreground: &dyn Fn() -> bool,
+        interrupted: &dyn Fn() -> bool,
+        terminating: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let mut tty = self.tty;
+        loop {
+            if terminating() || (!self.started && interrupted()) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let result = if self.started {
+                tty.write(remaining)
+            } else if !foreground() {
+                return Err(io::ErrorKind::Interrupted.into());
+            } else {
+                admit(&mut || tty.write(remaining))
+            };
+            match result {
+                Ok(count) if count > 0 => {
+                    // Before admission we can skip a busy tty. After a short write,
+                    // the client needs time to drain the frame before output resumes.
+                    self.started = true;
+                    let now = Instant::now();
+                    let finish_by = *self.finish_by.get_or_insert(now + self.limits.total);
+                    self.deadline = Some((now + self.limits.stall).min(finish_by));
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    let admission = self.limits.admission;
+                    self.deadline
+                        .get_or_insert_with(|| Instant::now() + admission);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Give the first nonblocking write a chance even if encoding or
+                    // scheduling took longer than the tty backpressure budget.
+                    let admission = self.limits.admission;
+                    let until = *self
+                        .deadline
+                        .get_or_insert_with(|| Instant::now() + admission);
+                    let interval = until
+                        .saturating_duration_since(Instant::now())
+                        .min(admission);
+                    wait_writable(self.tty, interval)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// End the unfinished frame with [`CANCEL_FRAME`].
+    ///
+    /// Waits as long as the tty needs: until it takes the bytes, the terminal
+    /// would read anything else as part of the frame. A termination signal
+    /// ends the wait at once, and so does a write error (the terminal is
+    /// gone); both leave the output lost, so ede exits without writing to a
+    /// terminal that may not drain.
+    fn cancel(&mut self, terminating: &dyn Fn() -> bool) -> io::Result<()> {
+        let mut tty = self.tty;
+        let mut remaining = CANCEL_FRAME;
+        while !remaining.is_empty() {
+            if terminating() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match tty.write(remaining) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => remaining = &remaining[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_writable(self.tty, SIGNAL_CHECK)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Wait up to `interval` for `tty` to accept output; a signal ends the wait early.
+fn wait_writable(tty: &File, interval: Duration) -> io::Result<()> {
+    let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
+    let timeout = PollTimeout::try_from(interval).unwrap_or(PollTimeout::ZERO);
+    match poll(&mut fd, timeout) {
+        Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -255,6 +424,12 @@ impl Write for TerminalOutput {
 }
 
 /// Kernel geometry is local to this tty and requires no decoder round trip.
+///
+/// Returns `(columns, rows)`. Either may be zero: some terminals report no
+/// cells while a window is being laid out, resized or minimized. Such a size
+/// is passed on like any other, as the terminal-stdin path does, so the
+/// layout draws nothing until the terminal has cells again; it must not end
+/// the editor.
 pub(crate) fn size_of(tty: &impl AsRawFd) -> io::Result<(u16, u16)> {
     use nix::libc;
     let mut size = libc::winsize {
@@ -266,9 +441,6 @@ pub(crate) fn size_of(tty: &impl AsRawFd) -> io::Result<(u16, u16)> {
     // SAFETY: the descriptor is borrowed and the kernel writes a winsize to live storage.
     if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ as _, &mut size) } < 0 {
         return Err(io::Error::last_os_error());
-    }
-    if size.ws_col == 0 || size.ws_row == 0 {
-        return Err(io::Error::other("terminal has no usable cell dimensions"));
     }
     Ok((size.ws_col, size.ws_row))
 }
@@ -350,66 +522,26 @@ impl TerminalSession<UnixTerminal> {
         interrupted: impl Fn() -> bool,
         terminating: impl Fn() -> bool,
     ) -> ClipboardWrite {
-        let Ok(mut tty) = self.driver.clipboard_output() else {
+        let Ok(tty) = self.driver.clipboard_output() else {
             return ClipboardWrite::Unavailable;
         };
         if let Some(outcome) = tmux::copy(transfer, &interrupted) {
             return outcome;
         }
-        let admission_wait = Duration::from_millis(25);
-        let mut deadline = None;
-        let mut finish_by = None;
-        let mut started = false;
+        let mut frame = FrameWriter::new(&tty, FRAME_LIMITS);
+        let mut cancel = FrameWriter::new(&tty, FRAME_LIMITS);
         self.write_clipboard(
             |send| send_osc52(&transfer.spool, send),
             |remaining| {
-                loop {
-                    if terminating() || (!started && interrupted()) {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                    let result = if started {
-                        tty.write(remaining)
-                    } else if tcgetpgrp(&tty) != Ok(getpgrp()) {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    } else {
-                        transfer.admit(|| tty.write(remaining))
-                    };
-                    match result {
-                        Ok(count) if count > 0 => {
-                            // Before admission we can skip a busy tty. After a short write,
-                            // the client needs time to drain the frame before output resumes.
-                            started = true;
-                            let now = Instant::now();
-                            let finish_by = *finish_by.get_or_insert(now + Duration::from_secs(10));
-                            deadline = Some((now + Duration::from_secs(1)).min(finish_by));
-                            return Ok(count);
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                            deadline.get_or_insert_with(|| Instant::now() + admission_wait);
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            // Give the first nonblocking write a chance even if encoding or
-                            // scheduling took longer than the tty backpressure budget.
-                            let until =
-                                *deadline.get_or_insert_with(|| Instant::now() + admission_wait);
-                            let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
-                            let interval = until
-                                .saturating_duration_since(Instant::now())
-                                .min(admission_wait);
-                            let timeout =
-                                PollTimeout::try_from(interval).unwrap_or(PollTimeout::ZERO);
-                            match poll(&mut fd, timeout) {
-                                Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
-                        result => return result,
-                    }
-                }
+                frame.write(
+                    remaining,
+                    &mut |start| transfer.admit(start),
+                    &|| tcgetpgrp(&tty) == Ok(getpgrp()),
+                    &interrupted,
+                    &terminating,
+                )
             },
+            || cancel.cancel(&terminating),
         )
     }
 
@@ -417,8 +549,9 @@ impl TerminalSession<UnixTerminal> {
         &mut self,
         send: impl FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()>,
         write: impl FnMut(&[u8]) -> io::Result<usize>,
+        cancel: impl FnOnce() -> io::Result<()>,
     ) -> ClipboardWrite {
-        let outcome = clipboard_frame(send, write);
+        let outcome = clipboard_frame(send, write, cancel);
         if outcome == ClipboardWrite::Lost {
             // The client may still be parsing OSC. Restore termios, but send no more frames.
             self.driver.output_lost.set(true);
@@ -638,7 +771,7 @@ impl Drop for Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, io::Read, rc::Rc};
 
     /// A partial OSC cannot be followed by cursor cleanup, redraw, or late tty writes.
     #[test]
@@ -661,6 +794,7 @@ mod tests {
                     frame.extend_from_slice(&bytes[..count]);
                     Ok(count)
                 },
+                || panic!("a complete frame needs no cancellation"),
             ),
             ClipboardWrite::Sent
         );
@@ -703,7 +837,8 @@ mod tests {
                     } else {
                         Err(io::ErrorKind::BrokenPipe.into())
                     }
-                }
+                },
+                || Err(io::ErrorKind::BrokenPipe.into()),
             ),
             ClipboardWrite::Lost
         );
@@ -718,6 +853,314 @@ mod tests {
         let mut tail = [0; 5];
         sink.read_exact_at(&mut tail, written - 5).unwrap();
         assert_eq!(&tail, b"\x1b]52;");
+    }
+
+    /// The frame writer's limits shortened for tests.
+    const TEST_LIMITS: FrameLimits = FrameLimits {
+        admission: Duration::from_millis(25),
+        stall: Duration::from_millis(150),
+        total: Duration::from_secs(10),
+    };
+
+    /// A pty pair whose master is never read unless a test reads it, with a
+    /// nonblocking writer on the slave, like ede's clipboard descriptor.
+    fn stalled_pty() -> (File, File) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let master = File::from(pty.master);
+        nix::fcntl::fcntl(
+            &master,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        let slave = File::from(pty.slave);
+        // Raw output, so the bytes arrive unchanged.
+        let mut attributes = termios::tcgetattr(&slave).unwrap();
+        termios::cfmakeraw(&mut attributes);
+        termios::tcsetattr(&slave, SetArg::TCSANOW, &attributes).unwrap();
+        nix::fcntl::fcntl(
+            &slave,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .unwrap();
+        (master, slave)
+    }
+
+    /// A terminal may report no rows or columns; that is a size, not an
+    /// error, so a piped-stdin session keeps running through it.
+    #[test]
+    fn a_terminal_without_cells_reports_a_zero_size() {
+        for (columns, rows) in [(0, 0), (80, 0), (0, 24), (1, 1), (80, 24)] {
+            let size = nix::pty::Winsize {
+                ws_row: rows,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let pty = nix::pty::openpty(Some(&size), None).unwrap();
+            assert_eq!(size_of(&pty.slave).unwrap(), (columns, rows));
+        }
+        let file = tempfile::tempfile().unwrap();
+        assert!(size_of(&file).is_err(), "a regular file has no size");
+    }
+
+    /// Write to `slave` until it accepts nothing more.
+    fn fill(mut slave: &File) {
+        let chunk = [b'A'; 4096];
+        let mut idle = 0;
+        while idle < 20 {
+            match slave.write(&chunk) {
+                Ok(_) => idle = 0,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    idle += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("fill: {error}"),
+            }
+        }
+    }
+
+    /// Everything `master` holds now, waiting until a read finds nothing.
+    fn read_all(mut master: &File) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut bytes = [0; 8192];
+        let mut idle = 0;
+        while idle < 20 {
+            match master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => {
+                    all.extend_from_slice(&bytes[..count]);
+                    idle = 0;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    idle += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("read: {error}"),
+            }
+        }
+        all
+    }
+
+    fn admit_directly(start: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        start()
+    }
+
+    /// D5: once a frame has started, a tty that accepts nothing for the stall
+    /// limit ends the frame with `TimedOut`, and not before.
+    #[test]
+    fn a_started_frame_times_out_when_the_tty_stops_reading() {
+        let (_master, slave) = stalled_pty();
+        let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+        let chunk = [b'x'; 16 * 1024];
+        let mut last_progress = Instant::now();
+        let error = loop {
+            // The writer restarts its stall clock at some point inside the
+            // call that made progress, so the call's start is a safe lower
+            // bound; a time taken after it returns can be late under load.
+            let called = Instant::now();
+            match writer.write(&chunk, &mut admit_directly, &|| true, &|| false, &|| false) {
+                Ok(count) => {
+                    assert!(count > 0);
+                    last_progress = called;
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(writer.started);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(last_progress.elapsed() >= TEST_LIMITS.stall);
+    }
+
+    /// D5: a started frame that keeps moving, but too slowly, ends at the
+    /// total limit.
+    #[test]
+    fn a_slow_frame_times_out_at_the_total_limit() {
+        let (master, slave) = stalled_pty();
+        // The stall limit is out of reach, so only the total limit can end it.
+        let limits = FrameLimits {
+            stall: Duration::from_secs(30),
+            total: Duration::from_millis(400),
+            ..TEST_LIMITS
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut master = &master;
+                let mut bytes = [0; 256];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = master.read(&mut bytes);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let mut writer = FrameWriter::new(&slave, limits);
+        let chunk = [b'x'; 16 * 1024];
+        let started = Instant::now();
+        let error = loop {
+            match writer.write(&chunk, &mut admit_directly, &|| true, &|| false, &|| false) {
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= limits.total, "{elapsed:?}");
+        assert!(
+            elapsed < limits.total + Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Before its first byte, a frame is skipped on a job-control signal, on
+    /// termination and when the tty is not in the foreground, without writing.
+    #[test]
+    fn an_unstarted_frame_is_skipped_on_interruption_or_background() {
+        let (master, slave) = stalled_pty();
+        type Check = &'static dyn Fn() -> bool;
+        let cases: [(Check, Check, Check); 3] = [
+            (&|| true, &|| true, &|| false),
+            (&|| true, &|| false, &|| true),
+            (&|| false, &|| false, &|| false),
+        ];
+        for (foreground, interrupted, terminating) in cases {
+            let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+            let mut admitted = false;
+            let error = writer
+                .write(
+                    b"frame",
+                    &mut |start| {
+                        admitted = true;
+                        start()
+                    },
+                    foreground,
+                    interrupted,
+                    terminating,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(!admitted && !writer.started);
+        }
+        assert!(read_all(&master).is_empty());
+    }
+
+    /// A tty that is already full delays the first byte only for the short
+    /// admission limit; the frame is then skipped, never started.
+    #[test]
+    fn a_busy_tty_skips_the_frame_after_the_admission_limit() {
+        let (_master, slave) = stalled_pty();
+        fill(&slave);
+        let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+        let started = Instant::now();
+        let error = writer
+            .write(b"frame", &mut admit_directly, &|| true, &|| false, &|| {
+                false
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!writer.started);
+        assert!(started.elapsed() >= TEST_LIMITS.admission);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// D5: cancelling waits for a full tty to read again, then ends the open
+    /// control string with CAN and ST.
+    #[test]
+    fn cancelling_waits_for_the_tty_and_ends_the_frame() {
+        let (master, slave) = stalled_pty();
+        fill(&slave);
+        let drained = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let output = read_all(&master);
+            (master, output)
+        });
+        let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+        let started = Instant::now();
+        writer.cancel(&|| false).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        let (master, mut output) = drained.join().unwrap();
+        output.extend(read_all(&master));
+        assert!(
+            output.ends_with(CANCEL_FRAME),
+            "{:?}",
+            &output[output.len().saturating_sub(8)..]
+        );
+        assert!(
+            output[..output.len() - CANCEL_FRAME.len()]
+                .iter()
+                .all(|&byte| byte == b'A')
+        );
+    }
+
+    /// D5: a termination signal ends the wait to cancel on a tty that stays
+    /// full, so ede can exit with the signal's status.
+    #[test]
+    fn cancelling_gives_up_on_termination_while_the_tty_is_full() {
+        let (_master, slave) = stalled_pty();
+        fill(&slave);
+        let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+        let terminate_at = Instant::now() + Duration::from_millis(200);
+        let error = writer
+            .cancel(&|| Instant::now() >= terminate_at)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(Instant::now() >= terminate_at);
+        assert!(Instant::now() < terminate_at + Duration::from_secs(5));
+    }
+
+    /// A frame that fails after its first byte is cancelled and reported as
+    /// such; only a failed cancellation loses the output. A frame that fails
+    /// before its first byte needs no cancellation.
+    #[test]
+    fn a_failed_started_frame_is_cancelled_or_lost() {
+        let failing_after = |written: &mut Vec<u8>, limit: usize, bytes: &[u8]| {
+            if written.len() >= limit {
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            } else {
+                written.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        };
+        let mut written = Vec::new();
+        let mut cancelled = false;
+        assert_eq!(
+            clipboard_frame(
+                |send| {
+                    send(b"\x1b]52;c;")?;
+                    send(b"payload")
+                },
+                |bytes| failing_after(&mut written, 1, bytes),
+                || {
+                    cancelled = true;
+                    Ok(())
+                },
+            ),
+            ClipboardWrite::Cancelled
+        );
+        assert!(cancelled);
+        let mut written = Vec::new();
+        assert_eq!(
+            clipboard_frame(
+                |send| {
+                    send(b"\x1b]52;c;")?;
+                    send(b"payload")
+                },
+                |bytes| failing_after(&mut written, 1, bytes),
+                || Err(io::ErrorKind::Interrupted.into()),
+            ),
+            ClipboardWrite::Lost
+        );
+        let mut written = Vec::new();
+        assert_eq!(
+            clipboard_frame(
+                |send| send(b"\x1b]52;c;"),
+                |bytes| failing_after(&mut written, 0, bytes),
+                || panic!("nothing was sent, so nothing is cancelled"),
+            ),
+            ClipboardWrite::Unavailable
+        );
     }
 
     /// Shared trace survives Drop so tests can inspect unwind restoration.

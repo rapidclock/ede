@@ -1055,6 +1055,57 @@ mod tests {
         parse("[recovery]\ncheckpoint_interval_seconds = 11\n").unwrap()
     }
 
+    /// A value of the wrong type is refused with the path of the field, so
+    /// the person can find it; a TOML syntax error names its line and column.
+    #[test]
+    fn type_errors_name_the_field() {
+        let cases = [
+            ("keybindings = 1", "keybindings: expected table"),
+            (
+                "[keybindings]\neditor = 1",
+                "keybindings.editor: expected table",
+            ),
+            (
+                "[keybindings]\nnowhere = {}",
+                "keybindings.nowhere: unknown context",
+            ),
+            (
+                "[keybindings.editor]\nselect_all = 'F5'",
+                "keybindings.editor.select_all: expected shortcut array",
+            ),
+            (
+                "[keybindings.editor]\nselect_all = [1]",
+                "keybindings.editor.select_all: expected shortcut string",
+            ),
+            ("clipboard = 1", "clipboard: expected table"),
+            (
+                "[clipboard]\ncopy_to_system = 'yes'",
+                "clipboard.copy_to_system: expected boolean",
+            ),
+            (
+                "[clipboard]\ntmux_copy_all = 1",
+                "clipboard.tmux_copy_all: expected boolean",
+            ),
+            (
+                "[clipboard]\nunknown = 1",
+                "clipboard.unknown: unknown setting",
+            ),
+            ("editor = 1", "editor: expected table"),
+            ("[editor]\nunknown = 1", "editor.unknown: unknown setting"),
+            ("recovery = 1", "recovery: expected table"),
+            (
+                "[recovery]\nunknown = 1",
+                "recovery.unknown: unknown setting",
+            ),
+            ("unknown = 1", "unknown: unknown setting"),
+            ("\n\n[editor\n", "line 3, column 8:"),
+        ];
+        for (text, expected) in cases {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{text:?}: {error}");
+        }
+    }
+
     /// Explicit workspace bindings only suppress the inherited Settings shortcut.
     #[test]
     fn inherited_settings_shortcut_yields_to_workspace_overrides() {
