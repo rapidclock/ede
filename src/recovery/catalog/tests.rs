@@ -939,3 +939,317 @@ fn in_place_save_claim_blocks_retarget_until_released() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 }
+
+/// D4: a catalog stage left by a crash during a publication is removed the
+/// next time the profile is opened, under the registry lock (every
+/// publication runs under it, so no live publish can own one).
+#[test]
+fn crashed_catalog_stages_are_removed_on_open() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let catalog = fs::read(options.root.join("catalog")).unwrap();
+    let stage = options.root.join("sessions-catalog-stage-crashed");
+    fs::write(&stage, &catalog).unwrap();
+    // A file that only looks similar is not ours to remove.
+    let other = options.root.join("sessions-catalog-stagex");
+    fs::write(&other, b"kept").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!stage.exists(), "a crashed catalog stage survived opening");
+    assert!(other.exists());
+    assert_eq!(fs::read(options.root.join("catalog")).unwrap(), catalog);
+}
+
+/// F2: a catalog this version cannot read (a newer format, or one cut
+/// short or with extra bytes) is refused with a clear reason, and neither
+/// the catalog nor any object is changed or removed.
+#[test]
+fn future_or_torn_catalog_is_refused_and_retained() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let objects = options.root.join("objects");
+    let object = objects.join(format!("{:032x}-{:032x}", 7u128, 9u128));
+    fs::write(&object, b"an object the refused catalog may own").unwrap();
+    let path = options.root.join("catalog");
+    let bytes = fs::read(&path).unwrap();
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&objects)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let refused = |contents: &[u8]| {
+        fs::write(&path, contents).unwrap();
+        let error = Registry::open(options.clone())
+            .err()
+            .expect("opened a bad catalog");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            contents,
+            "the catalog was rewritten"
+        );
+        assert_eq!(listing(), before, "objects changed");
+        error.to_string()
+    };
+    let mut future = bytes.clone();
+    future[..8].copy_from_slice(b"EDECAT03");
+    assert_eq!(
+        refused(&future),
+        "Unsupported recovery catalog; existing data retained"
+    );
+    for cut in [0, 7, 8, 23, bytes.len() - 1] {
+        assert_eq!(
+            refused(&bytes[..cut]),
+            "Recovery catalog is truncated; existing data retained",
+            "cut at {cut}"
+        );
+    }
+    let mut trailing = bytes.clone();
+    trailing.extend_from_slice(b"junk");
+    assert_eq!(refused(&trailing), "Trailing session catalog bytes");
+    fs::write(&path, &bytes).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+}
+
+/// A catalog holding every kind of record and tab, for corruption sweeps.
+fn every_kind(options: &Options) -> Vec<u8> {
+    upgrade(options).unwrap();
+    let path = options.root.join("catalog");
+    let Record::Session(default) = Reader::open(&path).unwrap().next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    let folder = Session {
+        id: Id(0x51),
+        ordinal: 1,
+        created: 2,
+        name: Some("project".into()),
+        membership: 2,
+        focus: None,
+        folder: Some(Folder {
+            root: "/tmp/project".into(),
+            panel: FolderPanel {
+                width: 30,
+                expanded: vec!["src".into()],
+                ..FolderPanel::default()
+            },
+        }),
+    };
+    let tab = |id: u128, order: u64, kind: TabKind, view: Option<SavedView>| {
+        Record::Tab(Tab {
+            id: Id(id),
+            session: default.id,
+            order,
+            membership: 2,
+            kind,
+            view,
+        })
+    };
+    let records = [
+        Record::Session(default.clone()),
+        Record::Session(folder),
+        tab(
+            0x61,
+            0,
+            TabKind::Named {
+                path: "/tmp/file.txt".into(),
+                diagnostic: String::new(),
+            },
+            Some(SavedView {
+                binding: Binding::Named(NamedVersion {
+                    device: 1,
+                    inode: 2,
+                    len: 3,
+                    modified: (4, 5),
+                    changed: (6, 7),
+                }),
+                view: View::default(),
+            }),
+        ),
+        tab(
+            0x62,
+            1,
+            TabKind::Scratch {
+                content: 2,
+                creator: Id(0x71),
+                object: Id(0x72),
+                len: 4,
+                format: Format::default(),
+                recovery: false,
+                diagnostic: String::new(),
+            },
+            Some(SavedView {
+                binding: Binding::Scratch(2),
+                view: View::default(),
+            }),
+        ),
+        tab(
+            0x63,
+            2,
+            TabKind::Stream {
+                owner: Id(0x73),
+                source: StreamSource::Remote,
+                label: "example.com".into(),
+                remote: Some(Box::new(RemoteRow {
+                    url: "https://example.com/".into(),
+                    cache: Some(RemoteCache {
+                        creator: Id(0x74),
+                        object: Id(0x75),
+                        len: 9,
+                        details: RemoteDetails {
+                            saved: 1,
+                            final_url: "https://example.com/".into(),
+                            content_type: Some("text/plain".into()),
+                            etag: Some("\"e\"".into()),
+                            last_modified: None,
+                        },
+                    }),
+                })),
+            },
+            None,
+        ),
+        Record::Receipt(Receipt {
+            instance: Id(0x81),
+            request: Id(0x82),
+            generation: 2,
+        }),
+    ];
+    publish(options, 2, records.into_iter().map(Ok))
+        .unwrap()
+        .confirmed()
+        .unwrap();
+    fs::read(&path).unwrap()
+}
+
+/// F10: every truncation and every single-byte change of a catalog with
+/// each record kind is either refused or read; nothing panics, and opening
+/// the profile never rewrites the catalog.
+#[test]
+fn catalog_corruption_sweep_never_panics_or_rewrites() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let bytes = every_kind(&options);
+    let path = options.root.join("catalog");
+    let check = |contents: &[u8], case: &str| {
+        fs::write(&path, contents).unwrap();
+        let read = std::panic::catch_unwind(|| {
+            if let Ok(rows) = Reader::open(&path) {
+                rows.for_each(drop);
+            }
+            let _ = audit::validate(&path);
+        });
+        assert!(read.is_ok(), "reading panicked for {case}");
+        let _ = Registry::open(options.clone());
+        assert_eq!(fs::read(&path).unwrap(), contents, "{case} was rewritten");
+    };
+    for cut in 0..bytes.len() {
+        let case = format!("a cut at {cut}");
+        check(&bytes[..cut], &case);
+        assert!(
+            Registry::open(options.clone()).is_err(),
+            "{case} was accepted"
+        );
+    }
+    for at in 0..bytes.len() {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 0xff;
+        check(&flipped, &format!("byte {at} flipped"));
+    }
+    // A header that claims more records than the file can hold is refused
+    // before any record is read.
+    let mut counted = bytes.clone();
+    counted[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&path, &counted).unwrap();
+    assert_eq!(
+        Reader::open(&path).err().unwrap().to_string(),
+        "Invalid session catalog header"
+    );
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(audit::validate(&path).unwrap(), 2);
+}
+
+/// F7: the startup sweep removes half-written scratch objects of a window
+/// that has exited, and keeps those of a window still running.
+#[test]
+fn startup_sweep_removes_dead_stages_and_keeps_live_peer_stages() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let live = Registry::open(options.clone()).unwrap();
+    let objects = options.root.join("objects");
+    let dead = objects.join(format!("session-object-stage-{:032x}-abc", 0xdeadu128));
+    let running = objects.join(format!(
+        "session-object-stage-{:032x}-abc",
+        live.instance().0
+    ));
+    fs::write(&dead, b"abandoned").unwrap();
+    fs::write(&running, b"in progress").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!dead.exists(), "an exited window's stage survived");
+    assert_eq!(fs::read(&running).unwrap(), b"in progress");
+    drop(live);
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!running.exists(), "the stage outlived its window");
+}
+
+/// F10: migration marks a legacy scratch whose object changed length or
+/// cannot be opened for Recovery with the reason, and refuses an incomplete
+/// legacy catalog without changing it.
+#[test]
+fn migration_reports_changed_or_unreadable_objects_and_refuses_incomplete_catalogs() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut old = Store::open(options.clone()).unwrap();
+    let grown = checkpoint(&mut old, "grown", 0, true);
+    let unreadable = checkpoint(&mut old, "unreadable", 1, false);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(old.object_path(&grown))
+        .unwrap();
+    file.write_all(b"!").unwrap();
+    fs::remove_file(old.object_path(&unreadable)).unwrap();
+    fs::create_dir(old.object_path(&unreadable)).unwrap();
+    drop(old);
+    let path = options.root.join("catalog");
+    let legacy = fs::read(&path).unwrap();
+    fs::write(&path, &legacy[..legacy.len() - 1]).unwrap();
+    let error = upgrade(&options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Incomplete recovery catalog; existing data retained"
+    );
+    assert_eq!(fs::read(&path).unwrap(), &legacy[..legacy.len() - 1]);
+    fs::write(&path, &legacy).unwrap();
+    upgrade(&options).unwrap();
+    let diagnostics: Vec<_> = Reader::open(&path)
+        .unwrap()
+        .filter_map(|row| match row.unwrap() {
+            Record::Tab(Tab {
+                kind:
+                    TabKind::Scratch {
+                        recovery,
+                        diagnostic,
+                        ..
+                    },
+                ..
+            }) => Some((recovery, diagnostic)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(
+        diagnostics[0],
+        (
+            true,
+            "Cannot open scratch object: Scratch object length changed".into()
+        )
+    );
+    assert!(diagnostics[1].0);
+    assert!(
+        diagnostics[1].1.starts_with("Cannot open scratch object: "),
+        "{}",
+        diagnostics[1].1
+    );
+}
