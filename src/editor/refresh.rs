@@ -946,6 +946,37 @@ mod tests {
         shutdown(worker);
     }
 
+    /// View history is pruned with storage history, and a budget reset clears it.
+    #[test]
+    fn refresh_keeps_view_history_aligned_with_pruned_and_reset_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "first").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let document = worker.document().unwrap();
+        for next in ["second", "third"] {
+            std::fs::write(&path, next).unwrap();
+            let candidate = prepared(&mut worker, document);
+            worker.install_refresh(tab, document, candidate).unwrap();
+        }
+        assert_eq!(worker.tab.screen.message, "Refreshed from disk");
+        assert_eq!(worker.tab.undo_views.len(), 1);
+        std::fs::write(&path, "x".repeat(70 << 10)).unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        std::fs::write(&path, "small").unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        assert_eq!(
+            worker.tab.screen.message,
+            "Refreshed from disk; previous contents exceeded the undo limit"
+        );
+        assert!(worker.tab.undo_views.is_empty());
+        shutdown(worker);
+    }
+
     /// F02: navigation while copying is mapped from the latest acknowledged view.
     #[test]
     fn mapping_uses_navigation_after_preparation_started() {

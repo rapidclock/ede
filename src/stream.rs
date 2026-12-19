@@ -605,6 +605,46 @@ mod tests {
         assert_eq!(std::fs::read(destination).unwrap(), b"\xef\xbb\xbflead\r\n");
     }
 
+    /// A rewrite seam never joins an unterminated line to the next generation and
+    /// never adds a blank line after a terminated one.
+    #[test]
+    fn follow_seam_separates_only_unterminated_lines() {
+        let service = StorageService::new(OpenOptions::default()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"partial").unwrap();
+        let reader = Reader::spawn(
+            Source::Follow(path.clone()),
+            service.captures(),
+            &Arc::new(0.into()),
+        )
+        .unwrap();
+        let mut retained: Option<Snapshot> = None;
+        let mut wait = |expected: &str| {
+            let end = crate::test_support::deadline();
+            loop {
+                retained = reader.latest().snapshot.or(retained.take());
+                let text = retained.as_ref().map(|snapshot| {
+                    snapshot
+                        .read_window(crate::document::ByteOffset(0), 256)
+                        .unwrap()
+                        .text()
+                        .to_owned()
+                });
+                if text.as_deref() == Some(expected) {
+                    return;
+                }
+                assert!(Instant::now() < end, "{text:?} != {expected:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("partial");
+        std::fs::write(&path, b"next\n").unwrap();
+        wait("partial\nnext\n");
+        std::fs::write(&path, b"x").unwrap();
+        wait("partial\nnext\nx");
+    }
+
     #[test]
     fn exact_cap_can_finish_on_eof_and_retry_failed_adoption() {
         use crate::document::{FaultInjector, IoPoint};

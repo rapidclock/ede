@@ -105,3 +105,36 @@ impl Bitmap {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More blocks than the resident cache force dirty victims to disk and back.
+    #[test]
+    fn eviction_writes_back_dirty_blocks_and_reloads_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocks = CACHE_BLOCKS as u64 + 3;
+        let length = blocks * BLOCK as u64 - 7;
+        let mut bitmap = Bitmap::new(directory.path(), length).unwrap();
+        let probe = |block: u64| (block * BLOCK as u64 + block + 1).min(length - 1);
+        for block in 0..blocks {
+            assert_eq!(
+                bitmap.mark(probe(block), probe(block) + 1, 1, 1).unwrap(),
+                1
+            );
+        }
+        for block in 0..blocks {
+            assert_eq!(bitmap.get(probe(block)).unwrap(), 1, "block {block}");
+            assert_eq!(
+                bitmap.mark(probe(block), probe(block) + 1, 1, 1).unwrap(),
+                0
+            );
+            assert_eq!(bitmap.get(probe(block) - 1).unwrap(), 0);
+        }
+        let seam = BLOCK as u64;
+        assert_eq!(bitmap.mark(seam - 2, seam + 2, 2, 2).unwrap(), 4);
+        assert!(bitmap.get(length).is_err());
+        assert!(bitmap.mark(0, length + 1, 1, 0).is_err());
+    }
+}

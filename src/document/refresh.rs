@@ -610,6 +610,44 @@ mod tests {
             sampled_disk.1
         );
     }
+    /// Input admitted after view mapping revokes the owner handoff.
+    #[test]
+    fn admission_after_mapping_revokes_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        let cancel = Cancellation::default();
+        let mut document = Document::open(
+            &path,
+            OpenOptions {
+                working_directory: Some(root.path().to_owned()),
+                ..OpenOptions::default()
+            },
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        std::fs::write(&path, "new text").unwrap();
+        let mut prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        let admitted = Arc::new(AtomicU64::new(0));
+        prepared.guard_admission(admitted.clone(), 0);
+        admitted.store(2, Ordering::Release);
+        let revision = document.revision();
+        assert!(matches!(
+            document.finish_refresh(prepared, &cancel),
+            Err(Error::StaleRevision)
+        ));
+        assert_eq!(document.revision(), revision);
+        assert_eq!(
+            document
+                .snapshot()
+                .unwrap()
+                .read_window(ByteOffset(0), 16)
+                .unwrap()
+                .text(),
+            "old"
+        );
+    }
     /// Background generation I/O cannot hold a foreground mutation lock.
     #[test]
     fn blocked_refresh_write_does_not_block_foreground_edit() {

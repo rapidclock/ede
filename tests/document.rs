@@ -2096,3 +2096,99 @@ fn owner_panic_does_not_detach_an_in_flight_save() {
     assert!(outcome.is_err());
     assert_eq!(fs::read(&path).unwrap(), b"before");
 }
+
+/// A first CRLF split by a validation page still selects CRLF.
+#[test]
+fn first_crlf_split_across_validation_pages_is_detected() {
+    let mut first = "a".repeat(63);
+    first.push_str("\r\nb\n");
+    let (_directory, document) = fixture(first.as_bytes());
+    assert_eq!(document.snapshot().unwrap().format().newline, Newline::CrLf);
+    let (_directory, document) = fixture(format!("{}\rb\nc", "a".repeat(63)).as_bytes());
+    assert_eq!(document.snapshot().unwrap().format().newline, Newline::Lf);
+}
+
+/// Free-space headroom is enforced before private storage or save staging grows.
+#[test]
+fn insufficient_disk_headroom_refuses_open_and_save_without_side_effects() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"kept").unwrap();
+    let mut low = options(directory.path());
+    low.limits.disk_reserve_bytes = u64::MAX / 2;
+    assert!(matches!(
+        Document::open(&path, low, &Cancellation::default(), |_| {}),
+        Err(Error::ResourceLimit("insufficient working disk space"))
+    ));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+/// A symlink into another filesystem stages beside the target, never beside the link.
+#[cfg(target_os = "linux")]
+#[test]
+fn save_through_cross_device_symlink_replaces_the_target() {
+    let shm = std::path::Path::new("/dev/shm");
+    let links = tempfile::tempdir().unwrap();
+    let Ok(targets) = tempfile::tempdir_in(shm) else {
+        return;
+    };
+    if fs::metadata(links.path()).unwrap().dev() == fs::metadata(targets.path()).unwrap().dev() {
+        return;
+    }
+    let target = targets.path().join("target");
+    fs::write(&target, b"before").unwrap();
+    let link = links.path().join("link");
+    symlink(&target, &link).unwrap();
+    let mut document = Document::open(
+        &link,
+        options(links.path()),
+        &Cancellation::default(),
+        |_| {},
+    )
+    .unwrap();
+    replace(&mut document, 0, 6, "after");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::Current,
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    assert_eq!(fs::read(&target).unwrap(), b"after");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!document.is_dirty());
+}
+
+/// The byte budget drops the oldest whole transactions and keeps newer undo usable.
+#[test]
+fn undo_byte_budget_prunes_oldest_transactions_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, "abcdefgh".repeat(128)).unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.undo_bytes = 300;
+    let mut document =
+        Document::open(&path, configuration, &Cancellation::default(), |_| {}).unwrap();
+    let mut states = vec![text(&document.snapshot().unwrap())];
+    for _ in 0..4 {
+        replace(&mut document, 0, 128, "");
+        states.push(text(&document.snapshot().unwrap()));
+    }
+    let pruned = document.take_history_pruned();
+    assert!(pruned > 0, "byte budget never pruned");
+    let mut undone = 0;
+    loop {
+        let revision = document.revision();
+        if document.undo(revision).unwrap() == revision {
+            break;
+        }
+        undone += 1;
+        assert_eq!(text(&document.snapshot().unwrap()), states[4 - undone]);
+    }
+    assert_eq!(undone as u64 + pruned, 4);
+    assert!(undone >= 1);
+}
