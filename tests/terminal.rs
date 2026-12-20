@@ -10239,7 +10239,7 @@ fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
             process.resize_observed(width, height);
         }
         process.resize_observed(80, 24);
-        process.expect("Editable scratch");
+        process.expect_status("Editable scratch");
         // The barrier's resizes redraw the whole screen at full size.
         process.barrier();
         process.expect_body("first line", support::timeout());
@@ -10300,6 +10300,8 @@ fn workspace_drag_autoscrolls_sideways_past_both_edges() {
     std::fs::write(folder.join("long.txt"), &text).unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- long.txt");
+    // An empty match waits only until settings have loaded and keys are read.
+    process.expect_status("");
     // Ctrl+E focuses the panel and Enter opens its only file.
     process.send(b"\x05\r");
     process.expect_body("<start>", support::timeout());
@@ -10343,6 +10345,7 @@ fn keyboard_switches_and_closes_a_tab_from_the_strip() {
         Some(root.path()),
         None,
     );
+    process.expect_status("Ln 1, Col 1");
     process.expect_body("first file", support::timeout());
     // Whether the `width` cells from `offset` after `label` are underlined.
     let underlined = |process: &PtyChild, label: &str, offset: usize, width: usize| {
