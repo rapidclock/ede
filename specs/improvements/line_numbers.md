@@ -1,9 +1,7 @@
 # Improvement Spec — Line numbers and a compact Go To
 
-**Status** — Draft. Decisions below were approved in chat on 2026-12-20. The
-Go To placement and reveal, relative numbering, and relative Go To were added
-the same day. A few proposed details are listed under
-[Open questions](#open-questions). No tests or code yet.
+**Status** — Draft. All decisions below were approved in chat on 2026-12-20.
+Implementation waits for the user's go-ahead. No tests or code yet.
 **Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
 user). Development builds use `0.3.1-dev.N`. The user approved setting the
 final `0.3.1` once CI passes on the PR.
@@ -54,8 +52,8 @@ final `0.3.1` once CI passes on the PR.
    prompt instead of an error dialog.
 2. Go To becomes a compact prompt instead of the full-size dialog.
 3. Go To scrolls the target line into view.
-4. The same Go To prompt also accepts `+N` and `-N`, which move N lines down
-   or up from the caret's line.
+4. The same Go To prompt accepts signed offsets, counted from the caret, for
+   the line, the cell or both: `+5`, `-3:10`, `:+4` or `+5:-3`.
 
 ## Approved decisions
 
@@ -70,7 +68,8 @@ final `0.3.1` once CI passes on the PR.
 | Go To layout | Use a compact three-row prompt at the bottom right, like Find ([B2](#b-go-to-1)). |
 | Go To scroll | Fix it in this improvement. An off-screen target lands about 80% down when below the view and about 20% down when above ([B3](#b-go-to-1)). |
 | Numbering style | Offer Absolute and Relative and nothing else. Relative behaves like neovim's `number` + `relativenumber`: the caret's row shows its own line number, and every other row shows its distance from the caret ([details](#a-relative-numbering)). There is no separate Hybrid mode. |
-| Relative Go To | Reuse the Go To prompt; there is no new dialog. A leading `+` or `-` makes the move relative to the caret's line ([B4](#b-go-to-1)). |
+| Relative caret number | In Relative mode, the caret's line number is bold and left-aligned, as neovim does, so it stands apart from the distances. |
+| Relative Go To | Reuse the Go To prompt; there is no new dialog. Either part may be signed, and either may be left out. A signed line without a cell keeps the column, as Up and Down do. Lines out of range are refused, and cells clamp ([B1](#b-go-to-1)). |
 | Settings placement | Settings → Editor. A `Line numbers` group holds **Show line numbers** and **Numbering**, followed by a `General` group with the existing rows. |
 
 ## Behavior
@@ -264,24 +263,87 @@ document clicks.
 
 ### B. Go To
 
-**B1. Range and validation.** The prompt's title includes the relative form
-and the active tab's current line count, as in
-`Go to line[:cell] or ±N · 1–201`. While the count is unknown, the title
-omits the range. When the title is too long for the box, ` or ±N` is dropped
-first. On Enter:
+**B1. Input and validation.** The field takes `[LINE][:CELL]`. At least one
+part must be present.
 
-| Field | Result |
+- **Parts.** Each part is either a plain number counted from 1, or a signed
+  offset (`+N` or `-N`, with ASCII signs and N ≥ 0) counted from the caret.
+- **The caret.** For a selection, the caret is its moving end. Go To clears the
+  selection, as it does today.
+- **Spaces.** Leading and trailing spaces are ignored. Any other character,
+  including a space inside the input, is malformed.
+
+| Part | Plain `N` | `+N` or `-N` | Left out |
+| --- | --- | --- | --- |
+| Line | line N | the caret's line ± N | the caret's line (needs `:CELL`) |
+| Cell | cell N | the caret's cell ± N, applied on the target line | cell 1 after a plain line; the kept column after a signed or omitted line |
+
+The **kept column** is the cell that Up and Down keep: the caret's cell, or
+the wider cell an earlier vertical move remembered. If the target line is
+shorter, the caret goes to the line's end. The move keeps remembering the
+column, so a later move onto a long enough line returns to it, as with Up and
+Down. A move that names a cell clears the remembered column, as Go To does
+today.
+
+Examples, with the caret at `Ln 20, Col 12`:
+
+| Input | Line | Cell |
+| --- | --- | --- |
+| `40` | 40 | 1, the start of the line (unchanged) |
+| `40:10` | 40 | 10 |
+| `40:+3` | 40 | 15 |
+| `+5` | 25 | 12, the kept column |
+| `+5:10` | 25 | 10 |
+| `+5:-3` | 25 | 9 |
+| `-5:+2` | 15 | 14 |
+| `:10` | 20 | 10 |
+| `:+10` | 20 | 22 |
+| `+0` | 20 | 12, so nothing moves |
+
+**Lines are strict.** A line that does not exist keeps the prompt open with a
+message. The line usually comes from the gutter, so landing on another line
+without notice would mislead.
+
+| Field | Message |
 | --- | --- |
 | empty | `Enter a line number` (unchanged) |
-| not `LINE[:CELL]` or `±N[:CELL]` (see [B4](#b-go-to-1)) | `Use LINE[:CELL] from 1, or ±N` (was `Use LINE[:CELL], starting at 1`) |
-| `LINE` greater than the line count | `Last line is N`; the prompt stays open |
-| valid | The prompt closes and the caret moves. A cell past the line end clamps to the end (unchanged). |
+| malformed, including `0` as a plain line or cell, `+`, `5:`, `:`, `+-3` and `a` | `Use LINE[:CELL]; ± for relative` (was `Use LINE[:CELL], starting at 1`) |
+| plain line past the end | `Last line is 201` |
+| signed line past the end | `Only 181 lines below`, `Only 1 line below` or `No lines below` |
+| signed line before line 1 | `Only 19 lines above`, `Only 1 line above` or `No lines above` |
+| signed or omitted line, or signed cell, while the caret's position is not known yet (its view is pending) | `Cursor position pending; retry` |
 
-A stream's range can grow while the prompt is open, and the title follows it.
-In another case the document can shrink between Enter and the move, for
-example after an edit in a shared session's other window. Then the editor moves
-to the last line and the status row shows `Last line is N`, instead of opening
-the `Invalid text range` dialog.
+Numbers too large to count are out of range: a plain line gets
+`Last line is N`, and a signed line gets the `Only …` message.
+
+**Cells clamp.** Cells are screen cells, the same as the status row's `Col`:
+
+- A target past the line's end goes to the end, and a target before cell 1
+  stays at cell 1. A cell too large to count goes to the end.
+- No message is shown; `Col` in the status row shows where the caret landed.
+  This matches Go To and the arrow keys today, and it keeps `+5:40` working
+  across lines of different lengths.
+- A tab or wide character spans several cells. A target inside one lands on
+  its nearest edge, with ties going before, as today.
+
+**Title.** The prompt's title shows the syntax and the active tab's current
+line count, as in `Go to [±]line[:[±]cell] · 1–201`. While the count is
+unknown, the title omits the range. A stream's range can grow while the prompt
+is open, and the title follows it.
+
+**Resolution.** The window resolves the target line before it submits:
+
+- It uses the caret's line and the line count it already shows in the status
+  row, so line errors appear in the prompt.
+- It sends the editor an absolute line and a cell target: a plain cell, a
+  signed cell offset, cell 1, or the kept column. The editor resolves the cell
+  against the line's text and its remembered column.
+- The UI thread reads no text.
+
+The document can shrink between Enter and the move, for example after an edit
+in a shared session's other window. Then the editor moves to the last line and
+the status row shows `Last line is N`, instead of opening the
+`Invalid text range` dialog.
 
 **B2. Compact prompt (placement approved 2026-12-20).** Go To becomes a
 three-row box at the bottom right of the document area, where the Find window
@@ -310,7 +372,7 @@ visible.
 80×24 terminal, gutter on, while typing:
 
 ```text
- 18 line 18                           ┌ Go to line[:cell] or ±N · 1–201 ────[×]┐
+ 18 line 18                           ┌ Go to [±]line[:[±]cell] · 1–201 ────[×]┐
  19 line 19                           │150█                                [Go]│
  20 line 20                           └────────────────────────────────────────┘
 ────────────────────────────────────────────────────────────────────────────────
@@ -320,7 +382,7 @@ Ready                      │ Ln 1, Col 1 │ 201 lines · 1.7 KiB │ LF │ P
 With a line past the end:
 
 ```text
- 18 line 18                           ┌ Go to line[:cell] or ±N · 1–201 ────[×]┐
+ 18 line 18                           ┌ Go to [±]line[:[±]cell] · 1–201 ────[×]┐
  19 line 19                           │999█                                [Go]│
  20 line 20                           └ Last line is 201 ──────────────────────┘
 ```
@@ -332,7 +394,7 @@ document rows:
 │long.t… ×│ [Sess…] [Tabs] [Menu] [Quit]
 ────────────────────────────────────────
   1 line 1
-┌ Go to line[:cell] or ±N · 1–201 ──[×]┐
+┌ Go to [±]line[:[±]cell] · 1–201 ──[×]┐
 │150█                              [Go]│
 └──────────────────────────────────────┘
 ────────────────────────────────────────
@@ -357,8 +419,8 @@ screen with some context around it.
   target above on row 4. At the 40×8 minimum, `H = 4` and `m = 1`: the rows
   are 2 and 1.
 - **Horizontally,** the target cell is revealed with the existing minimal
-  scroll. A line-only Go To targets cell 1, so the view scrolls back to the
-  left edge.
+  scroll. A plain line without a cell targets cell 1, so the view scrolls back
+  to the left edge. A kept column or signed cell uses the same minimal scroll.
 - **Scope.** This placement applies only to Go To. Caret movement, Find
   navigation, and the past-the-end clamp from B1 keep their current reveal
   rules. The clamp then reveals the last line with the B3 rule.
@@ -366,26 +428,6 @@ screen with some context around it.
   before it finishes, such as the resize that closing the prompt causes. An
   explicit wheel or autoscroll `Scroll` that arrives in between still wins,
   because it positions the view itself.
-
-**B4. Relative moves.** The prompt also accepts a signed offset:
-
-- **Syntax.** `+N[:CELL]` or `-N[:CELL]`, with ASCII `+` or `-` followed by
-  digits. N may be 0, so `+0` stays on the caret's line. CELL starts at 1, as
-  in the absolute form.
-- **Target.** The target is the caret's line plus or minus N, measured from
-  the moving end of a selection. Without `:CELL` the caret goes to cell 1, as
-  absolute Go To does.
-- **Out of range.** An offset past the document keeps the prompt open and
-  shows how far the caret can go: `Only 181 lines below`, `Only 1 line above`,
-  `No lines above`, or `No lines below`.
-- **Caret position unknown.** If the caret's line is not known yet, for
-  example while its view is pending, the prompt stays open and shows
-  `Cursor position pending; retry`.
-- **Modes and reveal.** Relative moves work with either numbering style and
-  with numbers off. They reveal the target by the B3 rule.
-- **Resolution.** The window turns the offset into an absolute line before
-  submitting, so the editor sees an ordinary Go To. Its past-the-end clamp
-  from B1 still applies.
 
 ## Scope and constraints
 
@@ -439,10 +481,10 @@ screen with some context around it.
   horizontally. Shift-click and Alt-click extend to whole lines. A text drag
   into the gutter hits the first visible column and autoscrolls left when the
   view is scrolled.
-- **A8. Go To validation.** The title shows `1–N`. A line past the end shows
-  `Last line is N` and keeps the prompt open. The existing messages are
-  unchanged. A line past the end that reaches the editor moves to the last line
-  without an error dialog.
+- **A8. Go To validation.** The title shows the syntax and `1–N`. Each row of
+  B1's message table keeps the prompt open with its stated message, including
+  numbers too large to count. A line past the end that reaches the editor moves
+  to the last line without an error dialog.
 - **A9. Compact prompt.** The layout matches B2 at 80×24, at 40×8, with a
   folder panel and with Find open. This includes focus cycling, `[Go]`, `[×]`,
   the outside click and inline errors.
@@ -457,9 +499,9 @@ screen with some context around it.
   - Absolute and Relative numbering;
   - both settings and their config keys;
   - the toggle command and its keymap row;
-  - Go To's range, messages, compact prompt and `±N`;
+  - Go To's input forms, range, messages and compact prompt;
   - the native-selection note in the Apple Terminal copy instructions.
-- **A13. Relative numbering.** In Relative mode:
+- **A12. Relative numbering.** In Relative mode:
   - the caret's row shows its absolute line, bold and left-aligned;
   - other rows show their distance, dim and right-aligned, with no 0;
   - after a wheel scroll that hides the caret, every row shows a distance and
@@ -468,27 +510,21 @@ screen with some context around it.
   - a selection measures from its moving end.
 
   Gutter clicks still select the absolute line.
-- **A14. Relative Go To.** Each of these works with numbers on or off:
-  - `+N` and `-N` move to cell 1 of the line N below or above;
-  - `+N:CELL` places the cell;
-  - `+0` stays on the caret's line;
-  - offsets past either end show the stated `Only … lines …` or `No lines …`
-    message and keep the prompt open;
-  - the reveal follows B3.
-- **A12. Regression.** The CI checks pass on Ubuntu and macOS: formatting,
+- **A13. Go To input.** These hold with numbers on or off:
+  - every example in B1 lands where its table says;
+  - a signed line without a cell keeps the column across a shorter line and
+    returns to it on a long enough one;
+  - cells clamp at the line's end and at cell 1, and land on a tab's or wide
+    character's nearest edge;
+  - the caret-unknown case shows its message;
+  - every target is revealed by B3.
+- **A14. Regression.** The CI checks pass on Ubuntu and macOS: formatting,
   Clippy, the locked suite, and the ignored tmux and X11 tests. The manifest,
   lockfile and `ede --version` agree on the final version.
 
 ## Open questions
 
-The following are proposed defaults awaiting the user's confirmation:
-
-1. In Relative mode, the caret's row number is left-aligned (neovim's
-   convention) as well as bold, so it stands apart from the distances.
-2. Relative Go To without `:CELL` goes to cell 1, as absolute Go To does. It
-   does not keep the caret's column.
-3. A relative offset past either end is refused with `Only K lines below` or
-   `Only K lines above`. It does not clamp to the first or last line.
+None. Implementation waits for the user's go-ahead.
 
 ## Out of scope
 
@@ -509,7 +545,8 @@ Pending: no checks have run, because the spec is still a draft. Planned:
   - rendering and hits with the gutter (`ui`, `app`);
   - parsing, saving and the row (`settings`, `settings_ui`);
   - toggle-save outcomes (`app`);
-  - Go To validation and `±N` resolution (`app`);
+  - Go To parsing, validation and line resolution (`app`);
+  - cell resolution, kept column and clamps (`editor`);
   - relative gutter numbers (`ui`);
   - the `line_number_style` parsing, saving and row (`settings`,
     `settings_ui`);
@@ -519,7 +556,7 @@ Pending: no checks have run, because the spec is still a draft. Planned:
   - gutter click, drag and Shift-click;
   - Go To reveal below and above the viewport, the range title and past-the-end
     messages;
-  - relative Go To (`+N`, `-N:CELL`, out of range);
+  - Go To input forms (signed lines and cells, kept column, out of range);
   - Relative numbering while the caret moves and after a wheel scroll;
   - toggle with a writable config, and in `--safe-config`;
   - the Settings row;
