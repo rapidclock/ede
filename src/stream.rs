@@ -803,6 +803,33 @@ mod tests {
         assert!(threads.wait(Instant::now()));
     }
 
+    /// The last capture thread to end wakes a waiter at once, so exit does
+    /// not spend its whole bound when every source stopped promptly.
+    #[test]
+    fn the_last_capture_thread_to_end_wakes_the_waiter() {
+        let threads = Arc::<Threads>::default();
+        let running = threads.enter();
+        let bound = Duration::from_secs(20);
+        let waiter = {
+            let threads = threads.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let ended = threads.wait(started + bound);
+                (ended, started.elapsed())
+            })
+        };
+        // Give the waiter time to block on the condition variable; dropping
+        // earlier would only make the test pass without a wake-up.
+        thread::sleep(Duration::from_millis(100));
+        drop(running);
+        let (ended, elapsed) = waiter.join().unwrap();
+        assert!(ended);
+        assert!(
+            elapsed < bound / 2,
+            "the waiter slept {elapsed:?}: ending a thread did not wake it"
+        );
+    }
+
     #[test]
     fn exact_cap_can_finish_on_eof_and_retry_failed_adoption() {
         use crate::document::{FaultInjector, IoPoint};
