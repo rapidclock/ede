@@ -470,6 +470,34 @@ mod tests {
         }
     }
 
+    /// Run `attempt` with a short deadline that the helper outlives, and
+    /// check that the helper it started was killed and reaped.
+    ///
+    /// On a slow machine the deadline can pass before the helper's shell has
+    /// written its pid, and then which process was killed cannot be checked;
+    /// the attempt is repeated with a longer deadline until the pid was
+    /// written. Every attempt must report the timeout.
+    fn late_helper_is_reaped(pid: &Path, mut attempt: impl FnMut(Instant)) {
+        let mut wait = Duration::from_millis(300);
+        loop {
+            let _ = std::fs::remove_file(pid);
+            attempt(Instant::now() + wait);
+            // The helper has exited, so the file holds all it will hold.
+            if let Some(started) = std::fs::read_to_string(pid)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                assert!(reaped(nix::unistd::Pid::from_raw(started)));
+                return;
+            }
+            assert!(
+                wait < crate::test_support::timeout(),
+                "the helper never wrote its pid before its deadline"
+            );
+            wait *= 2;
+        }
+    }
+
     /// A reaped process no longer exists, not even as a zombie.
     fn reaped(pid: nix::unistd::Pid) -> bool {
         nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH)
@@ -543,14 +571,13 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(reaped(pid_from(&pid)));
 
-        std::fs::remove_file(&pid).unwrap();
         let cancel = Cancellation::default();
-        let deadline = Instant::now() + Duration::from_millis(300);
-        assert_eq!(
-            read_helper(&mut helper(&script), &cancel, deadline).err(),
-            Some("Desktop clipboard read timed out")
-        );
-        assert!(reaped(pid_from(&pid)));
+        late_helper_is_reaped(&pid, |deadline| {
+            assert_eq!(
+                read_helper(&mut helper(&script), &cancel, deadline).err(),
+                Some("Desktop clipboard read timed out")
+            );
+        });
     }
 
     /// An owner acknowledges with byte 1 and keeps running; byte 0, an exit
@@ -616,13 +643,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(reaped(pid_from(&pid)));
 
-        std::fs::remove_file(&pid).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(300);
-        assert_eq!(
-            start_owner_until(&mut helper(&script), &Cancellation::default(), deadline),
-            Err("desktop clipboard write timed out")
-        );
-        assert!(reaped(pid_from(&pid)));
+        late_helper_is_reaped(&pid, |deadline| {
+            assert_eq!(
+                start_owner_until(&mut helper(&script), &Cancellation::default(), deadline),
+                Err("desktop clipboard write timed out")
+            );
+        });
     }
 
     /// `wait` returns the exit status, prefers a finished success over a

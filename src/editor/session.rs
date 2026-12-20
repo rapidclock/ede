@@ -116,6 +116,10 @@ pub(super) struct TabState {
     pub(super) scratch: Option<RetainedScratch>,
     pub(super) watch: Watch,
     pub(super) view_retry: Option<std::time::Instant>,
+    /// A caret reveal was asked for while the document had no rows or
+    /// columns (a window too small to draw it). Revealing then would pin the
+    /// caret to the top-left corner, so the next layout with room reveals it.
+    pub(super) reveal_pending: bool,
     reopen: Option<Reopen>,
     pub(super) pending_shared_save: Option<PendingSave>,
     /// The tab's document failed to load: it will not get document info,

@@ -1005,6 +1005,53 @@ fn a_stage_that_cannot_be_removed_does_not_stop_the_sweep() {
     }
 }
 
+/// A window whose liveness cannot be checked is treated as possibly live:
+/// the sweep keeps its object stage. Here its instance entry is a file
+/// instead of a directory, so the check fails rather than answers.
+#[test]
+fn a_stage_whose_owner_cannot_be_checked_is_kept() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let owner = 0xbeefu128;
+    let entry = options.root.join("instances").join(format!("{owner:032x}"));
+    fs::write(&entry, b"not a directory").unwrap();
+    let stage = options
+        .root
+        .join("objects")
+        .join(format!("session-object-stage-{owner:032x}-abc"));
+    fs::write(&stage, b"in progress").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&stage).unwrap(), b"in progress");
+    assert_eq!(fs::read(&entry).unwrap(), b"not a directory");
+}
+
+/// An instance whose lease cannot be opened is treated as possibly live:
+/// the sweep keeps its directory, state and lease, so its objects are never
+/// reclaimed as an exited window's. The lease is readable by others, which
+/// the private-file check refuses even for root.
+#[test]
+fn an_instance_whose_lease_cannot_be_checked_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let directory = options
+        .root
+        .join("instances")
+        .join(format!("{:032x}", 0xbeefu128));
+    fs::create_dir(&directory).unwrap();
+    let state = directory.join("state");
+    let lease = directory.join("lease");
+    fs::write(&state, b"state").unwrap();
+    fs::write(&lease, b"").unwrap();
+    fs::set_permissions(&lease, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&state).unwrap(), b"state");
+    assert!(lease.is_file(), "the unchecked lease was removed");
+}
+
 /// F2: a catalog this version cannot read (a newer format, or one cut
 /// short or with extra bytes) is refused with a clear reason, and neither
 /// the catalog nor any object is changed or removed.

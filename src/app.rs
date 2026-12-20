@@ -318,6 +318,16 @@ struct ClipboardFeedback {
     source: String,
     message: String,
 }
+
+impl ClipboardFeedback {
+    /// The outcome still belongs to `screen`: the same copy, on the same tab,
+    /// whose message the outcome extends.
+    fn applies_to(&self, screen: &Screen) -> bool {
+        Some(self.sequence) == screen.clipboard_sequence
+            && self.tab == screen.tab
+            && self.source == screen.message
+    }
+}
 /// Shell state contains only bounded prepared data; document bytes remain with storage.
 pub(crate) struct AppState {
     pub search: search::Panel,
@@ -981,31 +991,17 @@ impl AppState {
         {
             self.dirty = true;
         }
-        self.clipboard_feedback = self.clipboard_feedback.take().filter(|feedback| {
-            Some(feedback.sequence) == screen.clipboard_sequence
-                && feedback.tab == screen.tab
-                && feedback.source == screen.message
-        });
-        let message = self
+        self.clipboard_feedback = self
             .clipboard_feedback
-            .as_ref()
-            .map_or(screen.message.as_str(), |feedback| {
-                feedback.message.as_str()
-            });
-        // A folder name edit outside the opened folder keeps its warning
-        // until the edit ends; otherwise the tab's message is shown.
+            .take()
+            .filter(|feedback| feedback.applies_to(&screen));
         if self
             .ignored_input
             .is_some_and(|tab| tab != screen.tab || (!screen.loading && self.switching.is_none()))
         {
             self.ignored_input = None;
         }
-        let status = self
-            .folder
-            .as_ref()
-            .and_then(|panel| panel.edit.as_ref())
-            .and_then(|edit| edit.warning.clone())
-            .unwrap_or_else(|| self.input_status(message));
+        let status = self.screen_status(&screen);
         self.notify(status);
         self.sync_search_selection(&screen.search.rows);
         if !self
@@ -3731,6 +3727,29 @@ impl AppState {
             }
         })
     }
+    /// The status row for `screen`. A folder name edit outside the opened
+    /// folder keeps its warning until the edit ends. Otherwise the row shows
+    /// the clipboard outcome reported for the tab's message, or the message
+    /// itself, through [`Self::input_status`]. Every path that redraws the
+    /// row from the published screen uses this, so they show the same text.
+    fn screen_status(&self, screen: &Screen) -> StatusMessage {
+        if let Some(warning) = self
+            .folder
+            .as_ref()
+            .and_then(|panel| panel.edit.as_ref())
+            .and_then(|edit| edit.warning.clone())
+        {
+            return warning;
+        }
+        let message = self
+            .clipboard_feedback
+            .as_ref()
+            .filter(|feedback| feedback.applies_to(screen))
+            .map_or(screen.message.as_str(), |feedback| {
+                feedback.message.as_str()
+            });
+        self.input_status(message)
+    }
     /// Short feedback escapes through StatusMessage's safe bounded representation.
     /// The status row for the published `message`, prefixed with
     /// [`INPUT_WHILE_LOADING`] while input aimed at an opening tab is reported.
@@ -3751,7 +3770,7 @@ impl AppState {
     fn report_ignored_input(&mut self) {
         if self.screen.loading || self.switching.is_some() {
             self.ignored_input = Some(self.screen.tab);
-            let status = self.input_status(&self.screen.message);
+            let status = self.screen_status(&self.screen);
             self.notify(status);
         }
     }
@@ -5533,5 +5552,33 @@ mod coverage_tests {
         other.tab = Some(TabId(2));
         app.update(other, false);
         assert_eq!(app.status.text(), "Preparing 163/163 bytes");
+    }
+
+    /// Ignored input is reported on the same status row that the next frame
+    /// draws: a reported clipboard outcome is kept behind the prefix both
+    /// when the input arrives and when the screen is published again.
+    #[test]
+    fn ignored_input_keeps_the_clipboard_outcome_on_every_path() {
+        let mut app = two_tabs();
+        let mut screen = app.screen.clone();
+        screen.loading = true;
+        screen.document = None;
+        screen.message = COPIED_INTERNALLY.into();
+        screen.clipboard_sequence = Some(7);
+        app.update(screen.clone(), false);
+        let outcome =
+            format!("{COPIED_INTERNALLY} | Terminal copy failed: terminal not keeping up");
+        app.report_clipboard(7, outcome.clone());
+        assert_eq!(app.status.text(), outcome);
+        let wide = layout(&mut app, WIDE);
+        assert!(click(&mut app, &wide, Control::Content).is_none());
+        let expected = format!("{INPUT_WHILE_LOADING} · {outcome}");
+        assert_eq!(app.status.text(), expected, "when the input arrives");
+        app.update(screen, false);
+        assert_eq!(
+            app.status.text(),
+            expected,
+            "when the screen is republished"
+        );
     }
 }
