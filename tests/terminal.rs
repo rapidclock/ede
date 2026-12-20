@@ -10282,3 +10282,43 @@ fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
     process.assert_restored();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
 }
+
+/// app-ui gap 10: a drag past the right edge scrolls the view right, and a
+/// drag into the folder panel scrolls it back left, without more motion.
+///
+/// SGR mouse reports can carry a column beyond the window, as terminals
+/// send while the button is held outside it. The document starts at the
+/// window's first column without a folder panel, so the panel is the only
+/// place to the left of the text.
+#[test]
+fn workspace_drag_autoscrolls_sideways_past_both_edges() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = format!("<start>{}<end>\n", "-".repeat(150));
+    std::fs::write(folder.join("long.txt"), &text).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- long.txt");
+    // Ctrl+E focuses the panel and Enter opens its only file.
+    process.send(b"\x05\r");
+    process.expect_body("<start>", support::timeout());
+    // Clicks are ignored until the opened file has finished loading, which
+    // can be just after its text is drawn; repeat the click until it lands.
+    process.click_label_until("start>", "Ln 1, Col 2");
+    let (row, column) = process.label_position("start>");
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<32;95;{row}M").as_bytes());
+    process.expect_body("<end>", support::timeout());
+    process.expect_absent("<start>");
+    process.send(format!("\x1b[<32;1;{row}M").as_bytes());
+    process.expect_body("<start>", support::timeout());
+    process.send(format!("\x1b[<0;1;{row}m").as_bytes());
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("long.txt")).unwrap(),
+        text
+    );
+}
