@@ -93,17 +93,6 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --locked --test macos_pasteboard -- --ignored
 
-      # PTY tests quote only the end of the raw output in a failure and save
-      # the full transcript; keep those transcripts when any step fails.
-      - name: Upload PTY transcripts
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: pty-transcripts-${{ matrix.os }}
-          path: target/tmp/pty-transcripts/
-          if-no-files-found: ignore
-          retention-days: 14
-
       - name: Build storage benchmark (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -217,6 +206,18 @@ jobs:
               "$EDE_TERMINAL_TEST" --ignored --exact large_file_interactive_benchmark --nocapture
           done
 
+      # PTY tests quote only the end of the raw output in a failure and save
+      # the full transcript; keep those transcripts when any step fails. Last, so a
+      # failure in any earlier step, the benchmarks included, still uploads.
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-${{ matrix.os }}
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Line and function coverage of the whole test suite on Linux, including the
   # ignored tmux and X11 tests the check job runs. It reports and does not
   # enforce a threshold: read the summary on the run page or the lcov file.
@@ -262,7 +263,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-linux
           path: |
@@ -272,7 +273,7 @@ jobs:
 
       - name: Upload PTY transcripts
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pty-transcripts-coverage
           path: target/llvm-cov-target/tmp/pty-transcripts/
@@ -295,6 +296,9 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Install tmux
+        env:
+          # Skip Homebrew's self-update: slow, and unrelated to the test.
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           brew install tmux
           tmux -V
@@ -306,7 +310,7 @@ jobs:
 
       - name: Upload PTY transcripts
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pty-transcripts-tmux-macos
           path: target/tmp/pty-transcripts/
