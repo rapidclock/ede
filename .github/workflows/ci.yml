@@ -253,6 +253,18 @@ jobs:
           cargo llvm-cov --no-report --workspace --locked
           cargo llvm-cov --no-report --locked --test desktop_clipboard -- --ignored
           cargo llvm-cov --no-report --locked --test terminal -- --ignored tmux --skip tmux_mouse_copy_reaches_attached_client
+          # A process that a test kills while it writes its profile at exit
+          # (a helper in a killed process group) leaves a torn file, which
+          # would stop the merge. Drop those and say how many.
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          dropped=0
+          for profile in target/llvm-cov-target/*.profraw; do
+            if ! "$profdata" show "$profile" > /dev/null 2>&1; then
+              echo "Dropping unreadable profile: $profile"
+              rm -f "$profile"
+              dropped=$((dropped + 1))
+            fi
+          done
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
           cargo llvm-cov report --lcov --output-path lcov.info
           {
@@ -260,6 +272,7 @@ jobs:
             echo '```'
             tail -n 1 coverage-summary.txt
             echo '```'
+            echo "Unreadable profiles dropped: $dropped"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
