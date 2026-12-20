@@ -1,0 +1,384 @@
+# Improvement Spec — Line numbers and a compact Go To
+
+**Status** — Draft. Decisions below were approved in chat on 2026-12-20. The
+compact Go To layout ([B2](#b-go-to-1)) is a proposal awaiting the user's review.
+No tests or code yet.
+**Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
+user). Development builds use `0.3.1-dev.N`. The user approved setting the
+final `0.3.1` once CI passes on the PR.
+**Branch** — `enhance/line_numbers`, based on `main` at `37f5bfc` (0.3.0).
+
+## Current behavior (0.3.0)
+
+- The document viewport has no line numbers. The only line indicator is
+  `Ln N, Col M` in the status row. Each viewport row is one logical line
+  (no soft wrap). Long lines scroll horizontally.
+- Ctrl+G (`global.go_to`) opens Go To, a full-size modal dialog (up to 72×20
+  cells) with a one-line field (`LINE[:CELL]`, from 1) and `[OK]`/`[Cancel]`
+  at the bottom. An empty field shows `Enter a line number`, and malformed
+  input shows `Use LINE[:CELL], starting at 1`.
+- **Defect:** Go To moves the caret but does not scroll to it. On an 80×16
+  window showing lines 1–12 of a 201-line file, Go To `150` leaves lines 1–12
+  on screen while the status row shows `Ln 150, Col 1`. Reproduced on `37f5bfc`
+  in tmux 3.4 on Linux. **Suspected cause, not yet confirmed:** closing the
+  modal changes the layout, so the runtime submits `Action::Size`. That bumps
+  the layout epoch and cancels the Go To layout that was revealing the caret.
+  The cancelled layout's reveal request is then dropped, because
+  `prepare_layout` keeps only an earlier *deferred* reveal. The following Size
+  layout does not reveal the caret.
+- **Defect:** A line past the end opens a `Details` dialog reading
+  `Invalid text range` with a stray `[Retry refresh]` button.
+
+## Requested outcome
+
+### A. Line-number gutter
+
+1. A gutter at the left of the document shows each visible row's logical line
+   number. It is on by default.
+2. **Settings → Editor → Line numbers** turns it on or off and saves the
+   choice to `config.toml` as `[editor] line_numbers = true|false`.
+3. A new command, `global.toggle_line_numbers` (**Menu → Settings → Toggle line
+   numbers**), turns the gutter on or off and saves the change to
+   `config.toml`. When the change cannot be saved, it applies to this window
+   only and says why. The command has no default shortcut.
+4. In Follow, stdin and remote tabs, numbers count the lines ede has retained.
+5. Clicking or dragging on line numbers selects whole lines.
+
+### B. Go To
+
+1. Go To checks the line against the document before submitting. The prompt
+   shows the valid range, and a line past the end gets `Last line is N` in the
+   prompt instead of an error dialog.
+2. Go To becomes a compact prompt instead of the full-size dialog.
+3. Go To scrolls the target line into view.
+
+## Approved decisions
+
+| Topic | Decision |
+| --- | --- |
+| Default | On. ede's own copy (Ctrl+C, Cut, and mouse selection with capture on) never includes the gutter. A terminal's native selection copies what is on screen, gutter included, so the README tells users to turn numbers off first. |
+| Toggle scope | Save to `config.toml`, like Settings → Save. Fall back to this window only when saving is impossible, busy or fails. |
+| Shortcut | No default chord. The command is rebindable in Settings → Keyboard Shortcuts and listed in Menu → Settings. |
+| Gutter clicks | Select whole lines. A click selects the line, a drag selects whole lines, and Shift/Alt-click extends the selection to whole lines. |
+| Go To range | Validate in the prompt and show the range in its title. |
+| Stream numbering | Number the retained text continuously. This matches Ctrl+G and the status row's `Ln`. |
+| Go To layout | Use a compact prompt (requested in chat). The layout in [B2](#b-go-to-1) is proposed and awaits review. |
+| Go To scroll | Fix it in this improvement (requested in chat). |
+
+## Behavior
+
+### A. Gutter
+
+**Format.** A line number is right-aligned in `D` cells and followed by one
+blank cell, so the gutter is `D + 1` cells wide. `D` is the larger of 3 and the
+number of decimal digits in the document's current line count. Numbers use no
+grouping separators, which matches Go To input. Line counting is the same as
+for the status row and Go To: an empty buffer has line 1, and a trailing
+newline starts another line.
+
+```text
+  1 fn main() {
+  2     println!("hi");
+  3 }
+  4
+```
+
+**Style.** Numbers are dim (SGR 2). The caret's line number is bold and not
+dim. The gutter uses no colors, so it keeps contrast on dark and light themes
+and under `NO_COLOR`. Rows below the last line have an empty gutter.
+
+**Width rules.**
+
+- The gutter shows only when at least 20 text columns remain beside it. This is
+  the same minimum the folder panel leaves the document. A 40-column window
+  with an open folder panel, for example, has a 20-column document and hides
+  the numbers. They return once the window is wide enough. The setting stays
+  unchanged.
+- When the line count gains a digit past 999 (1,000, 10,000 and so on), the
+  gutter widens by one cell and the text shifts right by one column.
+- The gutter stays fixed while text scrolls horizontally. Caret reveal,
+  horizontal reveal, the caret position, selection, search highlights and
+  syntax colors use the text columns to the right of the gutter.
+
+**Consistency.** The editor worker computes the gutter for each layout. It uses
+the same snapshot and line count as the rows it lays out. The prepared view
+records the gutter width, and drawing and pointer hits read that recorded
+width. As a result, drawing and hits always agree, even while a stream grows.
+
+**Surfaces.** Every editor tab shows the gutter: files, scratches, stdin,
+Follow, remote and **Open Saved Version** tabs. These surfaces show no gutter:
+
+- the read-only preview shown while a file loads, and `Preparing tab view`;
+- the empty-session prompt;
+- dialogs, Find windows and Find results.
+
+The Find windows still overlay the bottom right of the document.
+
+**Streams.** In stdin, Follow and remote tabs, numbers count the tab's retained
+text from line 1. A follower reads the file from its start, so its numbers match
+the file's own line numbers until the file is truncated or rewritten. After
+that seam, new lines continue the count. Numbers stop growing when the capture
+stops at its retention cap. While Follow is on, the view keeps the tail, and
+the bottom row shows the last retained line's number.
+
+### A. Setting and toggle
+
+**Config.** `[editor] line_numbers` is a boolean and defaults to `true`. A
+non-boolean value rejects the file with `editor.line_numbers: expected
+boolean`. Saves preserve unrelated TOML and comments, as Settings saves already
+do.
+
+**Settings row.** Settings → Editor gets a new first row, `Line numbers · On`
+(or `Off`). Enter or a click flips the value in the draft. Flipping back to the
+applied value restores the applied override state. Restore Defaults drafts On.
+The row shows the saved value, not a window-only toggle. In safe mode the row
+cannot be saved, like every other row.
+
+**Toggle command.** `toggle_line_numbers` lives in the `global` context.
+It is unbound by default, and its Menu label is **Toggle line numbers**
+(**Menu → Settings**). The command has no effect while Settings or a dialog
+owns input.
+
+1. The command flips the gutter in this window immediately.
+2. It then saves the new value to `config.toml` (as an explicit
+   `line_numbers = true|false`). The save uses the applied settings and their
+   verified base, through the same writer as Settings → Save.
+3. On success, the status row shows `Line numbers on (saved)` or
+   `Line numbers off (saved)`.
+4. When the save cannot run or fails, the window keeps the new state, and the
+   status row shows `Line numbers off in this window: REASON`. The reasons
+   are:
+   - `Settings are read-only in this session` (safe mode, or no config
+     directory);
+   - `Settings are still loading` (the initial read is still running);
+   - `Reload a valid settings file before saving` (the read failed or was
+     bypassed, or an earlier save was uncertain);
+   - `Busy: a settings operation is still running`, when another settings read
+     or write is running;
+   - the save's own diagnostic, such as a file changed outside ede.
+5. A toggle pressed while the toggle's own save is still running is not refused.
+   The latest state wins: once the first save finishes, ede saves the newer
+   state.
+6. Applying settings from Settings → Save or Reload replaces the window-only
+   state, but only when the applied `line_numbers` value changes. Other saves
+   and reloads keep the window's state.
+7. Other open windows keep their state until they reload settings. New windows
+   use the saved value.
+8. While the initial settings read is running, the gutter follows the default
+   (On).
+
+### A. Pointer behavior in the gutter
+
+These rules apply wherever document clicks apply today: mouse capture on, the
+tab ready, and no pending guard. Elsewhere, gutter clicks are ignored like
+document clicks.
+
+- **Click** on a number selects that logical line, as a triple-click does. The
+  selection runs from the line start to its end and excludes the line ending.
+  Gutter clicks do not count toward double- or triple-clicks.
+- **Drag** from a number selects whole lines from the pressed line to the line
+  under the pointer, even when the pointer moves over the text. Dragging below
+  the pressed line selects from its start to the hovered line's end. Dragging
+  above it selects from the hovered line's start to the pressed line's end. A
+  drag past the top or bottom of the document autoscrolls vertically, as a
+  text drag does. It never scrolls horizontally.
+- **Shift-click or Alt-click** on a number extends the selection to whole
+  lines. The selection's anchor line becomes the fixed end, and the clicked
+  line becomes the other end.
+- **Text drag into the gutter.** A drag that started in the text puts the caret
+  at the first visible text column of the hovered row. When the view is
+  scrolled horizontally, it autoscrolls left.
+- **Click on an empty gutter row** (below the last line) behaves like a click
+  on the empty text area: it places the caret at the end of the document.
+- Mouse wheel events over the gutter scroll the document, as before.
+
+### B. Go To
+
+**B1. Range and validation.** The prompt's title includes the active tab's
+current line count, as in `Go to line[:cell] · 1–201`. While the count is
+unknown, the title omits the range. On Enter:
+
+| Field | Result |
+| --- | --- |
+| empty | `Enter a line number` (unchanged) |
+| not `LINE` or `LINE:CELL` with both ≥ 1 | `Use LINE[:CELL], starting at 1` (unchanged) |
+| `LINE` greater than the line count | `Last line is N`; the prompt stays open |
+| valid | The prompt closes and the caret moves. A cell past the line end clamps to the end (unchanged). |
+
+A stream's range can grow while the prompt is open, and the title follows it.
+In another case the document can shrink between Enter and the move, for
+example after an edit in a shared session's other window. Then the editor moves
+to the last line and the status row shows `Last line is N`, instead of opening
+the `Invalid text range` dialog.
+
+**B2. Compact prompt (proposed, awaiting review).** Go To becomes a three-row
+box near the top of the document area: a border, then one row holding the
+field and the buttons, then a border. The document behind it stays visible.
+
+- **Size and place.** The box is `min(terminal width − 4, 42)` cells wide. It
+  sits on the first three document rows, centered over the document area.
+  When the document area is narrower than the box, it is centered over the
+  window.
+- **Contents.** The title holds the prompt and the range. The field row holds
+  the field, then `[Go]` and a red `[×]`. Errors appear in red on the bottom
+  border.
+- **Keys and mouse.** Enter or `[Go]` submits. Escape, `[×]` or a click outside
+  the box cancels. Tab, Shift+Tab, F6 and Shift+F6 cycle field → `[Go]` →
+  `[×]`. The field keeps the existing editing and paste behavior.
+
+80×24 terminal, gutter on, while typing:
+
+```text
+│long.txt ×│                                  │ [Session 2] [Tabs] [Menu] [Quit]
+────────────────────────────────────────────────────────────────────────────────
+  1 line 1         ┌ Go to line[:cell] · 1–201 ─────────────┐
+  2 line 2         │ 150█                         [Go] [×]  │
+  3 line 3         └────────────────────────────────────────┘
+  4 line 4
+  5 line 5
+```
+
+With a line past the end:
+
+```text
+  1 line 1         ┌ Go to line[:cell] · 1–201 ─────────────┐
+  2 line 2         │ 999█                         [Go] [×]  │
+  3 line 3         └ Last line is 201 ──────────────────────┘
+```
+
+At the 40×8 minimum, the box uses 36 columns and three of the four document
+rows, covering the gutter of those rows:
+
+```text
+│a.rs ×│  │ [Sess…] [Tabs] [Menu] [Quit]
+────────────────────────────────────────
+  ┌ Go to line[:cell] · 1–4 ─────────┐
+  │ 15█                   [Go] [×]   │
+  └──────────────────────────────────┘
+  4
+────────────────────────────────────────
+Ready          │ Ln 1, Col 1 │ LF │ Rust
+```
+
+**B3. Reveal.** After Go To, the target line is on screen. If it was above the
+viewport, it becomes the top row. If it was below, it becomes the bottom row.
+If it was already visible, the view does not move. This is the same minimal
+scroll as caret movement, and the horizontal reveal brings the target cell into
+view. The reveal survives a layout that is superseded before it finishes, such
+as the resize that closing the prompt causes. An explicit wheel or autoscroll
+`Scroll` that arrives in between still wins, because it positions the view
+itself.
+
+## Scope and constraints
+
+- Rust only. No new dependencies.
+- Unchanged:
+  - minimum window size (40×8);
+  - status row fields;
+  - Find windows and results;
+  - copy, cut and paste contents;
+  - recovery and checkpoint data, and the session format.
+  Line-number state is not stored in sessions.
+- Rendering reads only prepared views; the UI thread does no text reads. The
+  gutter only needs the line count and the visible rows' indexes, which layout
+  already has.
+- Existing keymap rules apply. `toggle_line_numbers` joins the README keymap
+  table, which a unit test checks against the defaults.
+
+## Acceptance criteria
+
+- **A1. Default display.** With no config file, an opened file shows
+  right-aligned numbers in a gutter of `max(3, digits) + 1` cells. Text starts
+  after the gutter. Rows past the end are blank. The caret's number is bold, and
+  the other numbers are dim.
+- **A2. Width.** The gutter grows from 4 to 5 cells at line 1,000. It is hidden
+  when fewer than 20 text columns would remain, and it returns after a resize.
+  Horizontal scrolling leaves the gutter in place.
+- **A3. Text geometry.** The following all use the text columns beside the
+  gutter:
+  - caret placement and the terminal cursor;
+  - horizontal and vertical reveal;
+  - selection, search and syntax painting;
+  - clicks and drags on text.
+
+  This holds with and without the folder panel and with the Find window open.
+- **A4. Streams.** A Follow tab numbers its retained lines from 1, keeps the
+  last number on the bottom row while following, and continues numbering after
+  a truncation seam. Stdin tabs number their retained lines.
+- **A5. Setting.** `[editor] line_numbers = false` hides the gutter, and a
+  non-boolean value is rejected with the stated diagnostic. The Settings row
+  toggles, saves, reloads and restores the default as described. Saves preserve
+  unrelated TOML and comments.
+- **A6. Toggle command.** The command is listed in Menu → Settings and is
+  unbound by default. It can be bound in config. It flips the window at once and
+  saves the explicit value. Each case shows its stated message: a successful
+  save, safe mode, still loading, no base, busy, and a failed save. Queued
+  toggles end in the latest state. A Settings save or reload that changes the
+  value replaces a window-only state.
+- **A7. Gutter pointer.** A click selects the line, as a triple-click does. A
+  drag selects whole lines both ways, autoscrolls vertically, and never scrolls
+  horizontally. Shift-click and Alt-click extend to whole lines. A text drag
+  into the gutter hits the first visible column and autoscrolls left when the
+  view is scrolled.
+- **A8. Go To validation.** The title shows `1–N`. A line past the end shows
+  `Last line is N` and keeps the prompt open. The existing messages are
+  unchanged. A line past the end that reaches the editor moves to the last line
+  without an error dialog.
+- **A9. Compact prompt.** The layout matches the approved B2 at 80×24 and 40×8,
+  including focus cycling, `[Go]`, `[×]`, the outside click and inline errors.
+- **A10. Go To reveal.** A test first reproduces the off-screen Go To on
+  0.3.0. Then Go To reveals a target below and above the viewport, both through
+  the real prompt in a PTY and when the reveal layout is superseded by a Size
+  action. A wheel scroll that supersedes the reveal still wins.
+- **A11. Docs.** The README covers:
+  - the gutter;
+  - the setting and its config key;
+  - the toggle command and its keymap row;
+  - Go To's range, messages and compact prompt;
+  - the native-selection note in the Apple Terminal copy instructions.
+- **A12. Regression.** The CI checks pass on Ubuntu and macOS: formatting,
+  Clippy, the locked suite, and the ignored tmux and X11 tests. The manifest,
+  lockfile and `ede --version` agree on the final version.
+
+## Open questions
+
+1. **Go To layout (B2).** Is the proposed placement right (top of the document,
+   centered)? The alternatives are a vertically centered box like the other
+   dialogs, or the bottom right like Find.
+2. **Go To scroll position (B3).** Is minimal scroll right? The alternative is
+   to center the target line, which many GUI editors do.
+
+## Out of scope
+
+- Relative or hybrid line numbers.
+- Per-tab line-number state.
+- Clickable numbers in Find results.
+- Folding markers or other gutter content.
+
+## Validation record
+
+Pending: no checks have run, because the spec is still a draft. Planned:
+
+- **Unit tests:**
+  - gutter width and the visibility threshold (`text`);
+  - views built with and without the gutter, and the cancelled-reveal
+    regression (`editor`);
+  - rendering and hits with the gutter (`ui`, `app`);
+  - parsing, saving and the row (`settings`, `settings_ui`);
+  - toggle-save outcomes (`app`);
+  - Go To validation (`app`);
+  - the keymap table against the README (`settings::keys`).
+- **PTY tests in `tests/terminal.rs`:**
+  - default gutter, width growth and narrow hiding;
+  - gutter click, drag and Shift-click;
+  - Go To reveal below and above the viewport, the range title and past-the-end
+    messages;
+  - toggle with a writable config, and in `--safe-config`;
+  - the Settings row;
+  - a Follow tab across a truncation seam.
+
+  Existing PTY tests that assume text starts at column 0 are adjusted where
+  needed.
+- **Live check:** tmux 3.4 on Linux in this environment at 80×24 and 40×8.
+  Live macOS terminals are not available here, so macOS is covered by the CI
+  job only.
