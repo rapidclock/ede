@@ -10322,3 +10322,62 @@ fn workspace_drag_autoscrolls_sideways_past_both_edges() {
         text
     );
 }
+
+/// app-ui gap 11: F6 moves keyboard focus onto the tab strip, where the
+/// focused tab is underlined; Enter switches to it, and Enter on its ×
+/// closes it.
+///
+/// Each F6 is followed by a barrier, so the screen checked afterwards was
+/// drawn after the key was handled.
+#[test]
+fn keyboard_switches_and_closes_a_tab_from_the_strip() {
+    let root = tempfile::tempdir().unwrap();
+    let one = root.path().join("one.txt");
+    let two = root.path().join("two.txt");
+    std::fs::write(&one, "first file\n").unwrap();
+    std::fs::write(&two, "second file\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&one, &two],
+        None,
+        Some(root.path()),
+        None,
+    );
+    process.expect_body("first file", support::timeout());
+    // Whether the `width` cells from `offset` after `label` are underlined.
+    let underlined = |process: &PtyChild, label: &str, offset: usize, width: usize| {
+        process.find_label(label).is_some_and(|(row, column)| {
+            let screen = process.parser.screen();
+            (column + offset..column + offset + width).all(|column| {
+                screen
+                    .cell(row as u16 - 1, column as u16 - 1)
+                    .is_some_and(vt100::Cell::underline)
+            })
+        })
+    };
+    let focus = |process: &mut PtyChild, label: &str, offset: usize, width: usize| {
+        for _ in 0..40 {
+            process.send(b"\x1b[17~");
+            process.barrier();
+            if underlined(process, label, offset, width) {
+                return;
+            }
+        }
+        panic!(
+            "F6 never focused {label:?}: {}",
+            process.parser.screen().contents()
+        );
+    };
+    focus(&mut process, "two.txt", 0, 7);
+    process.send(b"\r");
+    process.expect_body("second file", support::timeout());
+    // The strip draws a tab's × one cell after its name.
+    focus(&mut process, "one.txt ×", 8, 1);
+    assert!(!underlined(&process, "one.txt", 0, 7));
+    process.send(b"\r");
+    process.expect_absent("one.txt");
+    process.expect_body("second file", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
