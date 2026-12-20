@@ -444,7 +444,9 @@ fn check_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Edit, FaultInjector, OpenOptions, TextRange};
+    use crate::document::{
+        Edit, FaultInjector, OpenOptions, TextRange, platform::free_space_override,
+    };
 
     #[derive(Debug)]
     struct RetargetAtPublish {
@@ -460,6 +462,138 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// The file system `path` is on, as its device and inode.
+    fn identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// A free-space report of `free` bytes for the directory `path` only.
+    fn low_at(path: &Path, free: u64) -> impl Fn(&File) -> Option<u64> + 'static {
+        use std::os::unix::fs::MetadataExt;
+        let target = identity(path);
+        move |file| {
+            let metadata = file.metadata().ok()?;
+            ((metadata.dev(), metadata.ino()) == target).then_some(free)
+        }
+    }
+
+    /// Names in `directory`, sorted.
+    fn listing(directory: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `source` holding `text`, opened with `headroom` bytes of disk reserve
+    /// and its private storage in `work`, then edited to `edited`.
+    fn edited(source: &Path, work: &Path, headroom: u64, edited: &str) -> Document {
+        fs::write(source, b"before").unwrap();
+        let mut options = OpenOptions {
+            working_directory: Some(work.to_owned()),
+            ..OpenOptions::default()
+        };
+        options.limits.disk_reserve_bytes = headroom;
+        let mut document =
+            Document::open(source, options, &Cancellation::default(), |_| {}).unwrap();
+        let cancel = Cancellation::default();
+        document
+            .apply(
+                document.revision(),
+                [Edit {
+                    range: TextRange::new(0, 6).unwrap(),
+                    text: edited,
+                }],
+                &cancel,
+            )
+            .unwrap();
+        document
+    }
+
+    /// M1: Save needs the document's length plus the headroom free beside
+    /// the file. One byte short, it is refused before anything is staged:
+    /// the directory, the file and the edits are as they were. With exactly
+    /// enough it saves.
+    #[test]
+    fn save_needs_length_plus_headroom_beside_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source");
+        let mut document = edited(&path, work.path(), 1000, "after");
+        let needed = 5 + 1000;
+        let before = listing(directory.path());
+        let report = free_space_override::with(low_at(directory.path(), needed - 1), || {
+            document.save(
+                &document.snapshot().unwrap(),
+                SaveTarget::Current,
+                &Cancellation::default(),
+            )
+        });
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(
+            matches!(
+                report.error,
+                Some(Error::ResourceLimit("insufficient working disk space"))
+            ),
+            "{:?}",
+            report.error
+        );
+        assert_eq!(listing(directory.path()), before);
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert!(document.is_dirty());
+        let report = free_space_override::with(low_at(directory.path(), needed), || {
+            document.save(
+                &document.snapshot().unwrap(),
+                SaveTarget::Current,
+                &Cancellation::default(),
+            )
+        });
+        assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+    }
+
+    /// M1: Save As checks the free space where it writes, its destination's
+    /// file system. Low space there refuses it with nothing written; low
+    /// space beside the source does not.
+    #[test]
+    fn save_as_checks_headroom_on_its_destination() {
+        let sources = tempfile::tempdir().unwrap();
+        let destinations = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = sources.path().join("source");
+        let mut document = edited(&path, work.path(), 1000, "after");
+        let copy = destinations.path().join("copy");
+        let save_as = |document: &mut Document| {
+            document.save(
+                &document.snapshot().unwrap(),
+                SaveTarget::New(copy.clone()),
+                &Cancellation::default(),
+            )
+        };
+        let report =
+            free_space_override::with(low_at(destinations.path(), 0), || save_as(&mut document));
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(
+            matches!(
+                report.error,
+                Some(Error::ResourceLimit("insufficient working disk space"))
+            ),
+            "{:?}",
+            report.error
+        );
+        assert!(listing(destinations.path()).is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        let report =
+            free_space_override::with(low_at(sources.path(), 0), || save_as(&mut document));
+        assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+        assert_eq!(fs::read(&copy).unwrap(), b"after");
+        assert_eq!(fs::read(&path).unwrap(), b"before");
     }
 
     #[test]

@@ -2118,9 +2118,11 @@ fn first_crlf_split_across_validation_pages_is_detected() {
     assert_eq!(document.snapshot().unwrap().format().newline, Newline::Lf);
 }
 
-/// Free-space headroom is enforced before private storage or save staging grows.
+/// Free-space headroom is enforced before private storage grows: an open
+/// without it is refused and writes nothing. (Save and Save As headroom is
+/// tested exactly in `document::save::tests`, with a free-space seam.)
 #[test]
-fn insufficient_disk_headroom_refuses_open_and_save_without_side_effects() {
+fn insufficient_disk_headroom_refuses_open_without_side_effects() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source");
     fs::write(&path, b"kept").unwrap();
