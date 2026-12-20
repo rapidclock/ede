@@ -4499,18 +4499,22 @@ fn dropping_a_pty_child_ends_its_group_after_the_wrapper_exits() {
             "the job should run in the wrapper's process group"
         );
         // Wait for the wrapper to exit: reaped, as a test's `wait` does, or
-        // left a zombie for the drop to find.
+        // left a zombie for the drop to find. Keep reading the terminal: on
+        // macOS the last close of the terminal waits for its echoed output
+        // to be read, so the wrapper cannot finish exiting until then.
         let deadline = support::deadline();
-        if reap {
-            while process.child.try_wait().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "the wrapper did not exit");
-                thread::sleep(Duration::from_millis(5));
+        loop {
+            process.drain();
+            let exited = if reap {
+                process.child.try_wait().unwrap().is_some()
+            } else {
+                exited_unreaped(wrapper)
+            };
+            if exited {
+                break;
             }
-        } else {
-            while !exited_unreaped(wrapper) {
-                assert!(Instant::now() < deadline, "the wrapper did not exit");
-                thread::sleep(Duration::from_millis(5));
-            }
+            assert!(Instant::now() < deadline, "the wrapper did not exit");
+            thread::sleep(Duration::from_millis(5));
         }
         assert!(
             nix::sys::signal::kill(job, None).is_ok(),
@@ -9780,8 +9784,9 @@ fn escape_cancels_a_running_folder_search() {
     };
     // The window stays open; its border shows the start of the message.
     process.expect("Find & Replace");
-    process.click_label("[Summary]", 1);
-    process.expect("Search Details");
+    // Results still arriving can move the row under the pointer, so the
+    // click is repeated until Search Details opens.
+    process.click_label_until("[Summary]", "Search Details");
     process.expect("Folder search cancelled after ");
     process.send(b"\x1b");
     process.expect_absent("Search Details");
@@ -10500,6 +10505,18 @@ fn job_control_shell(config: &std::path::Path) -> PtyChild {
         .env("ENV", "/dev/null");
     let mut shell = PtyChild::spawn(command);
     shell.expect_raw("EDE_TEST_PROMPT> ");
+    // macOS's sh is bash, whose interactive history expansion would read the
+    // `!` of `$!` as an event; dash has no such option and ignores the error.
+    shell.reset_output();
+    shell.send(b"set +H 2>/dev/null; :\n");
+    // The prompt after the command's own line, not the one before it.
+    let deadline = support::deadline();
+    while !(shell.output.contains(&b'\n') && shell.output.ends_with(b"EDE_TEST_PROMPT> ")) {
+        assert!(Instant::now() < deadline, "{}", shell.transcript());
+        shell.drain();
+        thread::sleep(Duration::from_millis(2));
+    }
+    shell.reset_output();
     shell
 }
 
