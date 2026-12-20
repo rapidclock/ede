@@ -87,6 +87,9 @@ impl Display {
             "800x600x24",
             "-nolisten",
             "tcp",
+            // Without this the server resets whenever its last client leaves,
+            // and a connection made during the reset fails.
+            "-noreset",
         ]);
         if let Some((_, authority)) = &cookie {
             command.arg("-auth").arg(authority.path());
