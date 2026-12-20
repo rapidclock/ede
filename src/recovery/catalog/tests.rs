@@ -1506,12 +1506,16 @@ fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
     for point in ["write", "sync", "publish", "directory"] {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
+        // The killed child cannot remove its document working directories,
+        // so they go in a directory this test removes.
+        let scratch = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "recovery::catalog::tests::profile_crash_checkpoint_child",
                 "--nocapture",
             ])
+            .env("TMPDIR", scratch.path())
             .env("EDE_PROFILE_CRASH_ROOT", root)
             .env("EDE_PROFILE_CRASH_POINT", point)
             .stdout(std::process::Stdio::null())

@@ -2040,6 +2040,10 @@ fn literal_replace_all_confirmation_and_undo() {
 /// Test terminal, retained slave attributes, process, and a bounded diagnostic transcript.
 struct PtyChild {
     _state_root: Option<tempfile::TempDir>,
+    /// The child's `TMPDIR`, unless the test set one: document working
+    /// directories an editor that is killed (or exits while a follower is
+    /// still running) cannot remove are removed with it.
+    _temporary: Option<tempfile::TempDir>,
     child: Child,
     master: File,
     slave: File,
@@ -2073,6 +2077,13 @@ impl PtyChild {
         } else {
             let directory = tempfile::tempdir().unwrap();
             command.env("EDE_STATE_DIR", directory.path().join("state"));
+            Some(directory)
+        };
+        let temporary = if command.get_envs().any(|(name, _)| name == "TMPDIR") {
+            None
+        } else {
+            let directory = tempfile::tempdir().unwrap();
+            command.env("TMPDIR", directory.path());
             Some(directory)
         };
         let pty = openpty(
@@ -2111,6 +2122,7 @@ impl PtyChild {
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         Self {
             _state_root: state_root,
+            _temporary: temporary,
             child,
             master: File::from(pty.master),
             slave,
@@ -4232,20 +4244,68 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 impl Drop for PtyChild {
     /// Terminate the owned child and give it a bounded chance to reap.
     fn drop(&mut self) {
-        // The wrapper shell leads its own session and process group, and the
-        // editor runs in that group, so one signal also ends an editor that a
-        // failed test left running. The unreaped wrapper keeps the group id
-        // from being reused.
-        if let Ok(pid) = i32::try_from(self.child.id()) {
-            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        // Signal only a child not yet reaped: once reaped, its process id,
+        // and so its group id, may already belong to an unrelated process.
+        // While it is unreaped, neither id can be reused. The wrapper leads
+        // its own session and process group; the terminal's foreground group
+        // is the job it runs (an editor a shell started in its own group, or
+        // the wrapper's own group), so both are signalled to end an editor a
+        // failed test left running.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // Darwin reports 0 for a terminal with no foreground group, and
+            // killpg(0) would signal this test process's own group.
+            if let Ok(foreground) = nix::unistd::tcgetpgrp(&self.master)
+                && foreground.as_raw() > 1
+                && foreground != nix::unistd::getpgrp()
+            {
+                let _ = nix::sys::signal::killpg(foreground, Signal::SIGKILL);
+            }
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+            let _ = self.child.kill();
         }
-        let _ = self.child.kill();
         // A killed Darwin session leader can remain in tty revocation until
         // this fixture's slave handle closes. Never block a failed test here.
         let deadline = Instant::now() + Duration::from_millis(150);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// The harness: dropping a `PtyChild` ends the job in the terminal's
+/// foreground, even one a job-control shell started in its own process
+/// group that ignores the hangup, so a failed test leaves no editor running.
+#[test]
+fn dropping_a_pty_child_ends_its_foreground_job() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "set -m; sh -c 'trap \"\" HUP; echo \"job $$ ready\"; exec sleep 300'; :",
+    ]);
+    let mut process = PtyChild::spawn(command);
+    process.expect(" ready");
+    let screen = process.parser.screen().contents();
+    let pid: i32 = screen
+        .split_whitespace()
+        .skip_while(|word| *word != "job")
+        .nth(1)
+        .and_then(|word| word.parse().ok())
+        .unwrap_or_else(|| panic!("no job pid in {screen:?}"));
+    let job = Pid::from_raw(pid);
+    assert_ne!(
+        nix::unistd::getpgid(Some(job)).unwrap(),
+        Pid::from_raw(i32::try_from(process.child.id()).unwrap()),
+        "the job should run in its own process group"
+    );
+    drop(process);
+    let deadline = support::deadline();
+    // The job is not this process's child, so it vanishes once killed and
+    // reaped by init; until then signal 0 still reaches it.
+    while nix::sys::signal::kill(job, None).is_ok() {
+        assert!(Instant::now() < deadline, "the foreground job survived");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

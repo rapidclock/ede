@@ -609,8 +609,14 @@ mod tests {
     /// never adds a blank line after a terminated one.
     #[test]
     fn follow_seam_separates_only_unterminated_lines() {
-        let service = StorageService::new(OpenOptions::default()).unwrap();
         let directory = tempfile::tempdir().unwrap();
+        // The follower is still running when the test ends, so its working
+        // storage goes in the test's own directory, removed with it.
+        let service = StorageService::new(OpenOptions {
+            working_directory: Some(directory.path().to_owned()),
+            ..OpenOptions::default()
+        })
+        .unwrap();
         let path = directory.path().join("app.log");
         std::fs::write(&path, b"partial").unwrap();
         let reader = Reader::spawn(
