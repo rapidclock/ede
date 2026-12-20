@@ -9721,6 +9721,9 @@ fn open_last_row(process: &mut PtyChild, body: &str) {
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect_body(body, support::timeout());
+    // A tab still preparing makes a session search report itself
+    // incomplete, so wait until it is ready.
+    process.expect_status("Ready");
 }
 
 /// From a document, open Find & Replace, set the scope to Current session
