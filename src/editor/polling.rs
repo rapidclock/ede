@@ -1109,9 +1109,14 @@ mod tests {
     fn closing_a_tab_during_a_check_frees_its_slot() {
         let (server, _) = versioned();
         let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(5));
-        owner.refresh_remote(tab);
-        owner.poll_remote().unwrap();
-        assert_eq!(poll_status(&owner, tab).activity, Activity::Checking);
+        // A 5 ms check of the poll's own may already have finished, and the
+        // poll that receives it shows Idle: poll until a check is running.
+        let end = crate::test_support::deadline();
+        while poll_status(&owner, tab).activity != Activity::Checking {
+            assert!(Instant::now() < end, "no check started");
+            owner.refresh_remote(tab);
+            owner.poll_remote().unwrap();
+        }
         owner.retire_shared_tab(tab).unwrap();
         owner.remove_tab(tab).unwrap();
         let end = crate::test_support::deadline();
