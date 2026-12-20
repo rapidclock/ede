@@ -1358,6 +1358,71 @@ mod tests {
         assert_eq!(super::super::tests::contents(&mut owner), text);
     }
 
+    /// F10: when installing a finished capture as a scratch fails, the tab
+    /// offers Retry Finish, and the retry installs the same capture with its
+    /// exact bytes. The fault fires where the document service would refuse
+    /// the new document's buffer permit, before the capture is taken.
+    #[test]
+    fn retry_after_a_failed_adoption_promotes_the_exact_bytes() {
+        use std::sync::atomic::AtomicBool;
+
+        /// Fails the next adoption once it is armed.
+        #[derive(Debug, Default)]
+        struct FailAdopt(AtomicBool);
+        impl document::FaultInjector for FailAdopt {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Adopt && self.0.swap(false, Ordering::AcqRel) {
+                    return Err(std::io::Error::other("injected adoption failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let fault = Arc::new(FailAdopt(AtomicBool::new(true)));
+        let mut owner = super::super::tests::coordinator(OpenOptions {
+            faults: Some(fault.clone()),
+            ..OpenOptions::default()
+        });
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let text = "first line\r\nsecond 界\n";
+        writer.write_all(text.as_bytes()).unwrap();
+        drop(writer);
+        let end = crate::test_support::deadline();
+        let status = |owner: &Coordinator| owner.state(tab).unwrap().screen.stream.clone();
+        while status(&owner).is_none_or(|status| !status.retry) {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "the adoption did not fail");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let failed = status(&owner).unwrap();
+        assert_eq!(failed.phase, "Finish failed");
+        assert!(failed.stopped);
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("injected adoption failure")),
+            "{failed:?}"
+        );
+        assert!(owner.tab.input.read_only.load(Ordering::Acquire));
+        assert!(!fault.0.load(Ordering::Acquire), "the fault fired once");
+
+        owner.action(Action::RetryFinish(tab)).unwrap();
+        while owner.tab.screen.stream.is_some() {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "Retry Finish did not promote");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.screen.message, "Editable scratch");
+        assert!(!owner.tab.input.read_only.load(Ordering::Acquire));
+        assert_eq!(super::super::tests::contents(&mut owner), text);
+    }
+
     /// N2: a capture that ends while the document area has no rows keeps the
     /// position it had at its last real height, so the text shows when the
     /// terminal is full size again. Following at zero rows used to place the
