@@ -309,6 +309,50 @@ echo "# then: ede $P"
     vanishes keeps its old listing until it is expanded and listed again.
     (h) After a remote page refresh, Search Details can show that tab's old
     count; Replace All is not affected.
+- **Coverage review** (approved by the human on 2026-12-20, in this PR at
+  `0.3.0`: stability and reliability come first, so every defect found is
+  fixed here and every gap gets a test; results under
+  [Coverage review](#coverage-review--2026-12-20)).
+  - *Unchanged rename (D1).* A Rename whose field still holds the shown
+    name, compared before trimming, renames nothing; so does one whose
+    trimmed text is the shown text of a name that is not UTF-8.
+  - *Worker exit (D2).* When a highlighting worker's pipe closes, ede waits
+    up to 500 ms for its exit status, so a memory-limit exit is reported as
+    such and not as a generic worker failure.
+  - *Overlong sequences (D3).* A terminal sequence over 128 bytes is
+    discarded through its final byte and reported as `Unsupported terminal
+    sequence`; DEL, text or quiet input also end the discard, so its tail is
+    never typed into the document.
+  - *Crashed catalog stages (D4).* Startup removes stale
+    `sessions-catalog-stage-*` files under the catalog lock. The sweep keeps
+    going after an entry it cannot remove, and keeps any stage or instance
+    whose owner's liveness cannot be checked.
+  - *Stalled terminal copy (D5).* When the terminal accepts nothing for 1
+    second, or 10 seconds pass, part way through an OSC 52 copy, ede ends
+    the partial sequence with CAN and ST, keeps running and reports
+    `Copied internally | Terminal copy failed: terminal not keeping up` (or
+    `Cut internally | …`); drawing waits until the tty accepts output, and
+    signals and exit codes are unchanged. Before, ede exited 1 and named
+    tabs lost unsaved edits. The human kept the wording "not keeping up"
+    over "stopped reading", since a very slow terminal is cancelled too. A
+    cancel already written when a signal arrives counts as lost output, so
+    exit cleanup stays bounded.
+  - *Whole characters (D6).* Backspace in Go To, Open URL, the session name
+    and Settings fields removes a grapheme cluster; clipped field tails
+    never split one and are empty at width 0.
+  - *Messages (D7).* An unusable profile reads `Recovery profile at PATH is
+    unusable: REASON`; a short or damaged catalog reads `Recovery catalog is
+    damaged or truncated; existing data retained`; a file monitor that
+    cannot start reads `Cannot start the file monitor: REASON`; an empty Go
+    To field asks `Enter a line number`.
+  - *Found while testing.* A terminal reporting 0×0 with piped stdin no
+    longer stops ede (N1). Below 40×8 the editor is told it has no rows, so
+    piped input that ends there is drawn once the window is large enough
+    (N2), and a caret reveal asked for with no rows waits for the next
+    drawable layout. Clicks and typing in a tab that is still opening add
+    `Input ignored until Ready` to the status row (N5). Exit waits up to 200
+    ms for capture threads so their working folders under `TMPDIR` are
+    removed; a source blocked in I/O can still leave one.
 
 ## Validation record
 
