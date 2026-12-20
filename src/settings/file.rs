@@ -1486,6 +1486,121 @@ mod tests {
         }
     }
 
+    /// Each clipboard choice is written under its stable name, a legacy
+    /// `copy_to_system` is migrated, and Restore Defaults removes every
+    /// clipboard override while keeping its comments.
+    #[test]
+    fn clipboard_choices_serialize_migrate_and_restore_defaults() {
+        for (mode, id) in [
+            (ClipboardMode::Automatic, "both"),
+            (ClipboardMode::Internal, "internal"),
+        ] {
+            let mut draft = Revision::default();
+            draft.values.clipboard_override = Some(mode);
+            let bytes = serialize(&Base::Missing, &draft).unwrap();
+            assert!(bytes.contains(&format!("mode = \"{id}\"")), "{bytes}");
+            assert_eq!(parse(&bytes).unwrap().values.clipboard_mode(), mode);
+        }
+        let mut draft = Revision::default();
+        draft.values.remote_copy_unit = Some(ClipboardUnit::Kb);
+        draft.values.tmux_timeout_unit = Some(ClipboardUnit::Millisecond);
+        draft.values.tmux_copy_all = Some(false);
+        let bytes = serialize(&Base::Missing, &draft).unwrap();
+        for entry in [
+            "remote_copy_unit = \"KB\"",
+            "tmux_timeout_unit = \"ms\"",
+            "tmux_copy_all = false",
+        ] {
+            assert!(bytes.contains(entry), "missing {entry} in {bytes}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join(NAME),
+            "[clipboard]\ncopy_to_system = false # legacy\n",
+        )
+        .unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.clipboard_override = Some(ClipboardMode::Automatic);
+        let migrated = serialize(&base, &draft).unwrap();
+        assert!(!migrated.contains("copy_to_system"), "{migrated}");
+        assert!(migrated.contains("mode = \"both\"") && migrated.contains("# legacy"));
+
+        fs::write(
+            root.path().join(NAME),
+            concat!(
+                "[clipboard]\nmode = 'internal' # mode\n",
+                "remote_copy_limit = 12 # limit\nremote_copy_unit = 'KB' # remote unit\n",
+                "tmux_timeout = 3 # timeout\ntmux_timeout_unit = 's' # tmux unit\n",
+                "tmux_copy_all = true # all\n",
+            ),
+        )
+        .unwrap();
+        let (_, base) = load(root.path()).unwrap();
+        let restored = serialize(&base, &Revision::default()).unwrap();
+        for key in [
+            "mode =",
+            "remote_copy_limit",
+            "remote_copy_unit",
+            "tmux_timeout",
+            "tmux_copy_all",
+        ] {
+            assert!(!restored.contains(key), "{key} survived in {restored}");
+        }
+        for comment in ["# mode", "# remote unit", "# tmux unit", "# all"] {
+            assert!(restored.contains(comment), "lost {comment} in {restored}");
+        }
+        assert_eq!(parse(&restored).unwrap(), Revision::default());
+    }
+
+    /// A changed chord is replaced in place: its neighbours keep their
+    /// spelling and every comment stays.
+    #[test]
+    fn changed_chords_are_replaced_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join(NAME),
+            "[keybindings.global]\nsave = [\n 'Ctrl+S', # primary\n 'f9', # alternate\n] # choices\n",
+        )
+        .unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft
+            .map
+            .set_override(
+                Context::Global,
+                "save",
+                vec!["Ctrl+Alt+F2".parse().unwrap(), "F9".parse().unwrap()],
+            )
+            .unwrap();
+        draft.map.revalidate().unwrap();
+        let output = serialize(&base, &draft).unwrap();
+        assert!(!output.contains("Ctrl+S"), "{output}");
+        let replaced = output.find("Ctrl+Alt+F2").expect("replacement chord");
+        let kept = output
+            .find("'f9'")
+            .expect("unchanged chord keeps its spelling");
+        assert!(replaced < kept, "{output}");
+        for comment in ["# primary", "# alternate", "# choices"] {
+            assert!(output.contains(comment), "lost {comment} in {output}");
+        }
+        assert_eq!(parse(&output).unwrap(), draft);
+    }
+
+    /// A save may produce exactly 64 KiB, never more.
+    #[test]
+    fn serialized_settings_are_bounded_to_64_kib() {
+        let root = tempfile::tempdir().unwrap();
+        let head = "[recovery]\ncheckpoint_interval_seconds = 11\n";
+        let padding = "x".repeat(LIMIT as usize - head.len() - 2);
+        fs::write(root.path().join(NAME), format!("{head}#{padding}\n")).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set(Scalar::Checkpoint, Some(12));
+        assert_eq!(serialize(&base, &draft).unwrap().len() as u64, LIMIT);
+        draft.values.set(Scalar::Checkpoint, Some(123));
+        let error = serialize(&base, &draft).unwrap_err();
+        assert!(error.to_string().contains("exceeds 64 KiB"), "{error}");
+    }
+
     #[test]
     fn full_schema_rejects_invalid_values_and_resolves_complete_effective_bindings() {
         for scalar in Scalar::ALL

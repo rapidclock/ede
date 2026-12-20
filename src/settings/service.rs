@@ -267,7 +267,18 @@ impl Drop for Service {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Make the next `spawn` on this thread fail, as when the process is out
+    /// of threads; a test seam, since that state cannot be produced safely.
+    static REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn spawn(task: impl FnOnce() -> Reply + Send + 'static) -> std::io::Result<JoinHandle<Reply>> {
+    #[cfg(test)]
+    if REFUSE_SPAWN.replace(false) {
+        return Err(std::io::Error::other("thread limit reached"));
+    }
     thread::Builder::new()
         .name("ede-settings".into())
         .spawn(task)
@@ -461,6 +472,131 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A write worker that panics after taking the publication grant leaves
+    /// the file state unknown: the base is revoked. One that panics before
+    /// the grant published nothing, so the base stays.
+    #[test]
+    fn a_writer_panic_is_uncertain_only_after_the_grant() {
+        for granted in [false, true] {
+            let (_root, location) = fixture();
+            let mut service = Service::default();
+            service.base = Some(Base::Missing);
+            let grant = Arc::new(Grant::default());
+            let authority = grant.clone();
+            service.task = Some(Task {
+                operation: Operation::Write(grant),
+                worker: spawn(move || {
+                    if granted {
+                        assert!(authority.grant());
+                    }
+                    panic!("writer stopped");
+                })
+                .unwrap(),
+            });
+            wait_finished(&service);
+            assert_eq!(service.poll(&location), Some(Update::Diagnostic));
+            assert_eq!(
+                service.diagnostic.as_deref(),
+                Some("Settings worker stopped unexpectedly")
+            );
+            assert_eq!(service.base.is_none(), granted);
+        }
+    }
+
+    /// A reload that cannot start a thread ends startup with a diagnostic
+    /// and leaves nothing queued; a write that cannot start is refused.
+    #[test]
+    fn workers_that_cannot_start_are_reported() {
+        let (_root, location) = fixture();
+        let mut service = Service::default();
+        service.startup(&location);
+        REFUSE_SPAWN.set(true);
+        assert_eq!(service.poll(&location), Some(Update::Diagnostic));
+        assert_eq!(
+            service.diagnostic.as_deref(),
+            Some("Unable to start settings worker: thread limit reached")
+        );
+        assert!(!service.starting);
+        assert!(service.task.is_none());
+        assert_eq!(service.poll(&location), None, "nothing stays queued");
+
+        service.base = Some(Base::Missing);
+        REFUSE_SPAWN.set(true);
+        assert_eq!(
+            service.save(&location, Base::Missing, Revision::default()),
+            Err("thread limit reached".into())
+        );
+        assert_eq!(service.save_state(), None);
+    }
+
+    /// Safe mode, a changed base and a running operation each refuse a save
+    /// before any worker starts.
+    #[test]
+    fn saves_are_refused_in_safe_mode_on_a_changed_base_or_while_busy() {
+        let (root, location) = fixture();
+        let safe = Location {
+            directory: Some(root.path().to_owned()),
+            safe: true,
+        };
+        let mut service = Service::default();
+        service.base = Some(Base::Missing);
+        assert_eq!(
+            service.save(&safe, Base::Missing, Revision::default()),
+            Err("Settings are read-only in this session".into())
+        );
+        fs::write(root.path().join("config.toml"), "# present\n").unwrap();
+        let (_, present) = file::load(root.path()).unwrap();
+        assert!(
+            service
+                .save(&location, present.clone(), Revision::default())
+                .unwrap_err()
+                .contains("base has changed")
+        );
+        service.reload();
+        assert!(
+            service
+                .save(&location, Base::Missing, Revision::default())
+                .unwrap_err()
+                .starts_with("Busy")
+        );
+        assert!(service.task.is_none(), "no refused save started a worker");
+        assert_eq!(
+            fs::read_to_string(root.path().join("config.toml")).unwrap(),
+            "# present\n"
+        );
+    }
+
+    /// Exit reports a write that failed, but not a failed read.
+    #[test]
+    fn exit_reports_a_failed_write_but_not_a_failed_read() {
+        for write in [true, false] {
+            let (_root, location) = fixture();
+            let mut service = Service::default();
+            let grant = Arc::new(Grant::default());
+            let authority = grant.clone();
+            service.task = Some(Task {
+                operation: if write {
+                    Operation::Write(grant)
+                } else {
+                    Operation::Read { obsolete: false }
+                },
+                worker: spawn(move || {
+                    assert!(authority.grant());
+                    Err(file::Failure {
+                        message: "Settings file was not saved: disk full".into(),
+                        uncertain: false,
+                    })
+                })
+                .unwrap(),
+            });
+            wait_finished(&service);
+            assert_eq!(
+                service.exit(&location).as_deref(),
+                write.then_some("Settings file was not saved: disk full")
+            );
         }
     }
 
