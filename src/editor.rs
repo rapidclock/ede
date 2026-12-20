@@ -3925,6 +3925,86 @@ mod tests {
             "the caret was not revealed once there were rows"
         );
     }
+    /// A deferred reveal survives a drawable layout that is superseded or
+    /// fails: the next layout that completes still reveals the caret. A
+    /// quick series of resizes back from a too-small window cancels the
+    /// first drawable layout, and the caret must not stay off screen.
+    #[test]
+    fn a_deferred_reveal_survives_a_cancelled_or_failed_layout() {
+        #[derive(Debug, Default)]
+        struct Fault(AtomicBool);
+        impl document::FaultInjector for Fault {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Read && self.0.load(Ordering::Acquire) {
+                    Err(std::io::Error::other("layout read failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let fault = Arc::new(Fault::default());
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(fault.clone()),
+            ..OpenOptions::default()
+        });
+        let size = |worker: &mut Coordinator, width: u16, height: u16, generation: u64| {
+            worker.action(Action::Size {
+                width,
+                height,
+                generation,
+                search_cover: 0,
+            })
+        };
+        size(&mut worker, 80, 2, 1).unwrap();
+        worker
+            .action(Action::Insert("1\n2\n3\n4\n5".into()))
+            .unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        assert_eq!(worker.tab.top, 0);
+
+        // The caret moves to the end while there are no rows.
+        size(&mut worker, 0, 0, 2).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Finish, false)))
+            .unwrap();
+        assert!(worker.tab.reveal_pending);
+
+        // The first drawable layout is superseded by a newer layout epoch.
+        let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        size(&mut worker, 80, 2, 3).unwrap();
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
+        assert!(
+            worker.tab.reveal_pending,
+            "a cancelled layout dropped the deferred reveal"
+        );
+        assert_eq!(worker.tab.top, 0);
+        worker.layout_epoch = next;
+
+        // The next one fails to read the document.
+        fault.0.store(true, Ordering::Release);
+        assert!(
+            size(&mut worker, 80, 2, 4).is_err(),
+            "the layout did not fail"
+        );
+        fault.0.store(false, Ordering::Release);
+        assert!(
+            worker.tab.reveal_pending,
+            "a failed layout dropped the deferred reveal"
+        );
+
+        size(&mut worker, 80, 2, 5).unwrap();
+        assert!(!worker.tab.reveal_pending);
+        assert_eq!(
+            (worker.tab.top, worker.tab.left),
+            (3, 0),
+            "the caret was not revealed by the first completed layout"
+        );
+    }
     /// A read failure after commit blocks later edits until caret/history reconciliation succeeds.
     #[test]
     fn committed_edit_recovers_history_after_read_failure() {

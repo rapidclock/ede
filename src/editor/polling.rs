@@ -458,13 +458,16 @@ impl Coordinator {
             origin: Some(final_url.origin()),
         };
         let saved = crate::clock::date_minute(UNIX_EPOCH + Duration::from_secs(details.saved));
+        // Mark the window as streamed before the capture thread exists, as
+        // for every other source, so an exit that reads the flag meanwhile
+        // still runs the bounded stream cleanup.
+        self.view_cancel.streamed.store(true, Ordering::Release);
         let reader = stream::Reader::spawn(
             Source::Cached(path),
             self.service.captures(),
             &self.reader_slots,
             &self.capture_threads,
         )?;
-        self.view_cancel.streamed.store(true, Ordering::Release);
         self.label_tab(id, Arc::from(requested.label()));
         let config = self.syntax.config();
         let state = self.state_mut(id).ok_or(Error::Closed)?;

@@ -2363,8 +2363,9 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "missing status {text:?}: {}",
-                self.parser.screen().contents()
+                "missing status {text:?}: {}\n{}",
+                self.parser.screen().contents(),
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2486,6 +2487,41 @@ impl PtyChild {
                 "missing status {text:?}: {}",
                 self.parser.screen().contents()
             );
+        }
+    }
+
+    /// Whether the status row, after reading pending output, holds `text`.
+    fn status_contains(&mut self, text: &str) -> bool {
+        self.drain();
+        self.parser
+            .screen()
+            .rows(0, ALL_COLUMNS)
+            .last()
+            .unwrap()
+            .contains(text)
+    }
+
+    /// Wait until zero-based screen `row` starts with a selected (inverse)
+    /// cell, as the folder panel draws its focused selection.
+    #[track_caller]
+    fn expect_selected_row(&mut self, row: u16) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if self
+                .parser
+                .screen()
+                .cell(row, 0)
+                .is_some_and(|cell| cell.inverse())
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "row {row} was never selected: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -9915,14 +9951,40 @@ fn folder_panel_explains_loops_and_broken_links() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> loop → loop");
     process.expect("- broken →");
-    // Ctrl+E focuses the panel on the first row, the loop; Enter does not
-    // expand it and says why.
+    // These notices are the window's own, and any screen the editor
+    // publishes replaces them; during startup it can publish just after a
+    // key. So each step waits for the selection it acts on, and repeats
+    // only what has no other effect.
+    //
+    // Ctrl+E (a toggle, so pressed once) focuses the panel on the first
+    // row, the loop; Enter does not expand it and says why.
     process.send(b"\x05");
-    process.send(b"\x1b[H\r");
-    process.expect_status("loop leads back to a folder above it.");
+    process.expect_selected_row(4);
+    process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
     process.expect("> loop → loop");
+    // Selecting the broken link says where it pointed. Up and Down again
+    // select it anew if a publication replaced that notice.
     process.send(b"\x1b[B");
-    process.expect_status("Broken link to missing.txt");
+    process.expect_selected_row(5);
+    let deadline = support::deadline();
+    loop {
+        let retry = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < retry && !process.status_contains("Broken link to missing.txt") {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if process.status_contains("Broken link to missing.txt") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "selecting the broken link never explained it: {}",
+            process.parser.screen().contents()
+        );
+        process.send(b"\x1b[A");
+        process.expect_selected_row(4);
+        process.send(b"\x1b[B");
+        process.expect_selected_row(5);
+    }
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
