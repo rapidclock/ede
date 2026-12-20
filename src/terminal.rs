@@ -249,7 +249,15 @@ struct FrameWriter<'a> {
     finish_by: Option<Instant>,
     /// Whether any byte of the frame reached the tty.
     started: bool,
+    /// Waits for the tty to accept output; [`wait_writable`] outside tests.
+    wait: WaitWritable,
+    /// The last wait reported readiness, yet the write after it was refused.
+    false_ready: bool,
 }
+
+/// Wait up to an interval for a tty to accept output, saying whether it
+/// reported readiness.
+type WaitWritable = fn(&File, Duration) -> io::Result<bool>;
 
 impl<'a> FrameWriter<'a> {
     fn new(tty: &'a File, limits: FrameLimits) -> Self {
@@ -259,7 +267,23 @@ impl<'a> FrameWriter<'a> {
             deadline: None,
             finish_by: None,
             started: false,
+            wait: wait_writable,
+            false_ready: false,
         }
+    }
+
+    /// Wait before retrying a write the tty refused with `WouldBlock`.
+    ///
+    /// A tty that reports readiness the next write still refuses would make
+    /// `poll` return at once on every attempt; after such a report the
+    /// interval is slept instead, so attempts stay bounded.
+    fn pause(&mut self, interval: Duration) -> io::Result<()> {
+        if std::mem::take(&mut self.false_ready) {
+            std::thread::sleep(interval);
+            return Ok(());
+        }
+        self.false_ready = (self.wait)(self.tty, interval)?;
+        Ok(())
     }
 
     /// Write some of `remaining`, returning how much the tty took.
@@ -297,6 +321,7 @@ impl<'a> FrameWriter<'a> {
             };
             match result {
                 Ok(count) if count > 0 => {
+                    self.false_ready = false;
                     // Before admission we can skip a busy tty. After a short write,
                     // the client needs time to drain the frame before output resumes.
                     self.started = true;
@@ -320,7 +345,7 @@ impl<'a> FrameWriter<'a> {
                     let interval = until
                         .saturating_duration_since(Instant::now())
                         .min(admission);
-                    wait_writable(self.tty, interval)?;
+                    self.pause(interval)?;
                 }
                 result => return result,
             }
@@ -343,10 +368,13 @@ impl<'a> FrameWriter<'a> {
             }
             match tty.write(remaining) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => remaining = &remaining[count..],
+                Ok(count) => {
+                    self.false_ready = false;
+                    remaining = &remaining[count..];
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_writable(self.tty, SIGNAL_CHECK)?;
+                    self.pause(SIGNAL_CHECK)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -355,12 +383,15 @@ impl<'a> FrameWriter<'a> {
     }
 }
 
-/// Wait up to `interval` for `tty` to accept output; a signal ends the wait early.
-fn wait_writable(tty: &File, interval: Duration) -> io::Result<()> {
+/// Wait up to `interval` for `tty` to accept output; a signal ends the wait
+/// early. Returns whether `poll` reported the descriptor (writable, hung up
+/// or invalid) rather than timing out or being interrupted.
+fn wait_writable(tty: &File, interval: Duration) -> io::Result<bool> {
     let mut fd = [PollFd::new(tty.as_fd(), PollFlags::POLLOUT)];
     let timeout = PollTimeout::try_from(interval).unwrap_or(PollTimeout::ZERO);
     match poll(&mut fd, timeout) {
-        Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(()),
+        Ok(ready) => Ok(ready > 0),
+        Err(nix::errno::Errno::EINTR) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -1082,8 +1113,10 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(250));
         let (master, mut output) = drained.join().unwrap();
         output.extend(read_all(&master));
+        // CAN aborts the string in VT parsers; ST ends it in one that
+        // ignores CAN there.
         assert!(
-            output.ends_with(CANCEL_FRAME),
+            output.ends_with(b"\x18\x1b\\"),
             "{:?}",
             &output[output.len().saturating_sub(8)..]
         );
@@ -1092,6 +1125,34 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == b'A')
         );
+    }
+
+    /// A tty alias can report readiness that the next write refuses
+    /// (`/dev/tty` on some systems). Waiting to cancel on such a tty sleeps
+    /// between attempts instead of spinning: wakeups stay bounded by the
+    /// signal-check interval.
+    #[test]
+    fn cancelling_on_a_tty_that_falsely_reports_readiness_does_not_spin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        fn always_ready(_: &File, _: Duration) -> io::Result<bool> {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        let (_master, slave) = stalled_pty();
+        fill(&slave);
+        let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
+        writer.wait = always_ready;
+        let window = Duration::from_millis(500);
+        let terminate_at = Instant::now() + window;
+        let error = writer
+            .cancel(&|| Instant::now() >= terminate_at)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        // One wake per signal check after each sleep, with room for timing.
+        let bound = 2 * (window.as_millis() / SIGNAL_CHECK.as_millis()) as usize + 4;
+        let waits = WAITS.load(Ordering::Relaxed);
+        assert!(waits <= bound, "{waits} waits in {window:?}");
     }
 
     /// D5: a termination signal ends the wait to cancel on a tty that stays
