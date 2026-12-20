@@ -706,10 +706,14 @@ fn tabs_details_preserves_active_document() {
     process.expect("Highlighting: analysis runs when the tab is active");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\r");
     process.expect("Language: Rust (Auto)");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b[<0;80;1M\x1b[<0;80;1m");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active document text", support::timeout());
@@ -731,6 +735,8 @@ fn tabs_details_preserves_active_document() {
     process.expect("Highlighting: Plain Text");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active document text", support::timeout());
@@ -941,6 +947,8 @@ fn tab_details_tracks_parked_stream_without_switching() {
     process.expect("Read-only retained history — 13 bytes");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active scratch", support::timeout());
@@ -1765,6 +1773,8 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.expect_body("Ln 2, Col 2", support::timeout());
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.click_label("[Switch]", 1);
     process.expect_absent("Tabs — Enter to switch");
     check_footer(&mut process, 40, "Ln 2, Col 2");
@@ -1981,6 +1991,8 @@ fn tab_details_tracks_parked_file_line_ending() {
     process.expect("Line ending: LF");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active scratch", support::timeout());
@@ -4721,6 +4733,8 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.expect("Tab Details");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.click_label("[Close]", 1);
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
@@ -9331,6 +9345,8 @@ fn follow_survives_copytruncate() {
     process.expect("Latest boundary: File truncated or rewritten");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
