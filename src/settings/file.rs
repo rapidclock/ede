@@ -1717,6 +1717,82 @@ mod tests {
         assert!(load(&root).unwrap_err().message.contains("UTF-8"));
     }
 
+    /// A configuration directory that is a regular file (itself or as a
+    /// parent) is an error, never an absent file, and a save leaves it.
+    #[test]
+    fn a_config_directory_that_is_a_file_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ede");
+        fs::write(&file, "not a directory").unwrap();
+        for root in [file.clone(), file.join("nested")] {
+            let failure = load(&root).unwrap_err();
+            assert!(!failure.uncertain);
+            assert!(
+                failure.message.contains("ot a directory"),
+                "{}",
+                failure.message
+            );
+            let failure = save(&root, &Base::Missing, editing(), || {
+                panic!("a save into a file reached the grant")
+            })
+            .unwrap_err();
+            assert!(!failure.uncertain, "{}", failure.message);
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "not a directory");
+    }
+
+    /// Restores a path's permission bits when dropped, even after a failed
+    /// assertion, so the temporary directory can be removed.
+    struct RestoreMode(std::path::PathBuf, u32);
+
+    impl RestoreMode {
+        fn set(path: &Path, mode: u32) -> Self {
+            let previous = fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_owned(), previous)
+        }
+    }
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    /// An unreadable settings file or directory is reported, not taken as
+    /// absent, and a save publishes nothing. Root ignores permissions, so
+    /// this check needs an ordinary user (as on CI).
+    #[test]
+    fn unreadable_settings_are_reported_not_ignored() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("ede");
+        fs::create_dir(&root).unwrap();
+        let original = "[recovery]\ncheckpoint_interval_seconds = 11\n";
+        fs::write(root.join(NAME), original).unwrap();
+        let (_, base) = load(&root).unwrap();
+        for locked in [root.join(NAME), root.clone()] {
+            let _restore = RestoreMode::set(&locked, 0o000);
+            let failure = load(&root).unwrap_err();
+            assert!(
+                failure.message.contains("ermission denied"),
+                "{}",
+                failure.message
+            );
+            let mut draft = editing();
+            draft.values.set(Scalar::Checkpoint, Some(12));
+            let failure = save(&root, &base, draft, || {
+                panic!("an unreadable base reached the grant")
+            })
+            .unwrap_err();
+            assert!(!failure.uncertain, "{}", failure.message);
+        }
+        assert_eq!(fs::read_to_string(root.join(NAME)).unwrap(), original);
+        assert_eq!(load(&root).unwrap().1, base);
+    }
+
     #[test]
     fn saved_edits_keep_comments_unrelated_entries_and_modes() {
         let root = tempfile::tempdir().unwrap();
