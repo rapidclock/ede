@@ -137,6 +137,16 @@ struct Observation {
     departed: (Vec<Id>, Vec<CatalogTab>),
 }
 
+/// The startup refusal for a recovery profile. It names the root, since
+/// the OS error alone (such as "Not a directory") does not say which state
+/// directory needs attention.
+pub(super) fn unusable(root: &Path, error: impl std::fmt::Display) -> String {
+    format!(
+        "Recovery profile at {} is unusable: {error}",
+        root.display()
+    )
+}
+
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
@@ -255,6 +265,20 @@ impl Coordinator {
     /// Follow or URLs) creates a new session; `ede DIR` passes `folder` and
     /// creates a folder session for it. A plain launch attaches `default`.
     pub(super) fn attach_startup(
+        &mut self,
+        explicit: bool,
+        folder: Option<PathBuf>,
+    ) -> Result<(), Error> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        let root = shared.root.clone();
+        self.attach_startup_session(explicit, folder)
+            .map_err(|error| io::Error::other(unusable(&root, error)).into())
+    }
+
+    /// [`Self::attach_startup`] without naming the root in its error.
+    fn attach_startup_session(
         &mut self,
         explicit: bool,
         folder: Option<PathBuf>,
@@ -1678,6 +1702,30 @@ pub(in crate::editor) mod tests {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// N-3: a profile that becomes unusable between opening and attaching
+    /// is refused with an error that names its root, as one that cannot be
+    /// opened at all is.
+    #[test]
+    fn a_failed_startup_attach_names_the_profile_root() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        let catalog = options.root.join("catalog");
+        fs::remove_file(&catalog).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        let error = local.attach_startup(true, None).unwrap_err().to_string();
+        let expected = format!(
+            "Recovery profile at {} is unusable: ",
+            options.root.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
+        assert!(catalog.is_dir());
     }
 
     /// A shared tab that fails to load stays, marked `!`, and its alert

@@ -771,13 +771,9 @@ impl Editor {
                                 match shared::Shared::new(options) {
                                     Ok(shared) => coordinator.shared = Some(shared),
                                     Err(error) => {
-                                        // Name the root: the OS error alone
-                                        // ("Not a directory") does not say which
-                                        // state directory needs attention.
-                                        coordinator.event(Event::ProfileUnavailable(format!(
-                                            "Recovery profile at {} is unusable: {error}",
-                                            root.display()
-                                        )));
+                                        coordinator.event(Event::ProfileUnavailable(
+                                            shared::unusable(&root, error),
+                                        ));
                                         coordinator.stop.store(true, Ordering::Release);
                                         return;
                                     }
@@ -1139,7 +1135,14 @@ enum Replacement<'a> {
 
 impl Coordinator {
     fn start_file_monitor(&mut self) -> Result<(), Error> {
-        self.monitor = Some(Monitor::new(self.service.reserve_interaction(1 << 20)?)?);
+        let monitor = self
+            .service
+            .reserve_interaction(1 << 20)
+            .and_then(|permit| Ok(Monitor::new(permit)?))
+            .map_err(|error| {
+                std::io::Error::other(format!("Cannot start the file monitor: {error}"))
+            })?;
+        self.monitor = Some(monitor);
         Ok(())
     }
 
@@ -2384,6 +2387,27 @@ impl Coordinator {
 mod tests {
     use super::*;
     use std::time::Instant;
+    /// N-3: a file monitor that cannot start says so, rather than leaving
+    /// the bare budget error to stand for the whole session.
+    #[test]
+    fn a_file_monitor_that_cannot_start_says_so() {
+        let mut local = coordinator(OpenOptions {
+            limits: crate::document::StorageLimits {
+                text_page_bytes: 4,
+                node_page_bytes: 256,
+                buffer_bytes: 512 << 10,
+                ..crate::document::StorageLimits::default()
+            },
+            ..OpenOptions::default()
+        });
+        let error = local.start_file_monitor().unwrap_err().to_string();
+        assert!(
+            error.starts_with("Cannot start the file monitor: "),
+            "{error}"
+        );
+        assert!(local.monitor.is_none());
+    }
+
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         coordinator_with_profile(options, None)

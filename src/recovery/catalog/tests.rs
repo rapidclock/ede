@@ -1049,7 +1049,7 @@ fn future_or_torn_catalog_is_refused_and_retained() {
     for cut in [0, 7, 8, 23, bytes.len() - 1] {
         assert_eq!(
             refused(&bytes[..cut]),
-            "Recovery catalog is truncated; existing data retained",
+            "Recovery catalog is damaged or truncated; existing data retained",
             "cut at {cut}"
         );
     }

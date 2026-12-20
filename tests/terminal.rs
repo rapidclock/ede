@@ -9092,7 +9092,7 @@ fn damaged_catalog_is_refused_and_retained() {
     for (bytes, message) in [
         (
             truncated,
-            "Recovery catalog is truncated; existing data retained",
+            "Recovery catalog is damaged or truncated; existing data retained",
         ),
         (
             future,
