@@ -2142,9 +2142,11 @@ fn save_through_cross_device_symlink_replaces_the_target() {
     let shm = std::path::Path::new("/dev/shm");
     let links = tempfile::tempdir().unwrap();
     let Ok(targets) = tempfile::tempdir_in(shm) else {
+        eprintln!("skipped: no writable /dev/shm");
         return;
     };
     if fs::metadata(links.path()).unwrap().dev() == fs::metadata(targets.path()).unwrap().dev() {
+        eprintln!("skipped: /dev/shm is on the temporary directory's file system");
         return;
     }
     let target = targets.path().join("target");
@@ -2218,12 +2220,14 @@ fn save_as_refuses_without_headroom_on_its_destination_filesystem() {
     };
     let directory = tempfile::tempdir().unwrap();
     let Ok(destinations) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no writable /dev/shm");
         return;
     };
     // Leave 64 MiB of slack for the source's file system; skip unless the
     // destination has clearly less free space than the headroom.
     let headroom = free(directory.path()).saturating_sub(64 << 20);
     if free(destinations.path()) + (64 << 20) >= headroom {
+        eprintln!("skipped: /dev/shm does not have clearly less free space");
         return;
     }
     let path = directory.path().join("source");
@@ -2255,6 +2259,7 @@ fn save_as_refuses_without_headroom_on_its_destination_filesystem() {
 /// without losing them, so Save asks for Save As and leaves it untouched.
 #[test]
 fn save_requires_save_as_for_special_mode_bits() {
+    let mut checked = 0;
     for mode in [0o4755, 0o2755, 0o1755] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source");
@@ -2264,8 +2269,10 @@ fn save_requires_save_as_for_special_mode_bits() {
         if fs::set_permissions(&path, fs::Permissions::from_mode(mode)).is_err()
             || fs::metadata(&path).unwrap().mode() & 0o7777 != mode
         {
+            eprintln!("skipped {mode:o}: this user cannot set it on a file");
             continue;
         }
+        checked += 1;
         let mut document = Document::open(
             &path,
             options(directory.path()),
@@ -2289,6 +2296,8 @@ fn save_requires_save_as_for_special_mode_bits() {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
         assert!(document.is_dirty());
     }
+    // Setuid on a file it owns is open to every user, so one mode always runs.
+    assert!(checked > 0, "no special mode could be set");
 }
 
 /// As root, Save keeps a file another user owns owned by them, with its
@@ -2296,6 +2305,7 @@ fn save_requires_save_as_for_special_mode_bits() {
 #[test]
 fn save_preserves_a_foreign_owner_as_root() {
     if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: needs root to make a file another user owns");
         return;
     }
     let (directory, document) = fixture(b"owned");
