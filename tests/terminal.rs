@@ -10305,10 +10305,12 @@ fn workspace_drag_autoscrolls_sideways_past_both_edges() {
     // Ctrl+E focuses the panel and Enter opens its only file.
     process.send(b"\x05\r");
     process.expect_body("<start>", support::timeout());
-    // Clicks are ignored until the opened file has finished loading, which
-    // can be just after its text is drawn; repeat the click until it lands.
-    process.click_label_until("start>", "Ln 1, Col 2");
+    // The text is drawn first as a read-only preview, which takes no input;
+    // "Ready" says the file has finished opening, so one click lands.
+    process.expect_status("Ready");
     let (row, column) = process.label_position("start>");
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    process.expect_status("Ln 1, Col 2");
     process.send(format!("\x1b[<0;{column};{row}M\x1b[<32;95;{row}M").as_bytes());
     process.expect_body("<end>", support::timeout());
     process.expect_absent("<start>");

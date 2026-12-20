@@ -32,6 +32,17 @@ pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 
+/// Status prefix shown when a document press or typed text arrives while the
+/// active tab is still opening (or a tab switch is in flight).
+///
+/// The editor does not admit input until the document is validated, even
+/// though a read-only preview of its text may already be drawn. Rather than
+/// drop that input without a trace, the status row keeps this prefix ahead
+/// of the load's progress until the tab is ready, so the person knows to
+/// retry. Deferring the input instead would replay it against a view that
+/// replaced the one it was aimed at.
+pub(crate) const INPUT_WHILE_LOADING: &str = "Input ignored until Ready";
+
 /// Scroll a text view one line, or to its top for Home and document start.
 fn scroll_text(scroll: u16, movement: Movement) -> u16 {
     match movement {
@@ -379,6 +390,9 @@ pub(crate) struct AppState {
     guard_after: Option<After>,
     save_dialog: Option<u64>,
     guard_request: Option<u64>,
+    /// The tab (if any) that a document press or typed text was aimed at while
+    /// it was still opening; the status row reports it until that tab is ready.
+    ignored_input: Option<Option<TabId>>,
     last_drag: Duration,
     field_generation: u64,
     field_paste: Option<FieldPaste>,
@@ -460,6 +474,7 @@ impl AppState {
             guard_after: None,
             save_dialog: None,
             guard_request: None,
+            ignored_input: None,
             last_drag: Duration::ZERO,
             field_generation: 0,
             field_paste: None,
@@ -979,12 +994,18 @@ impl AppState {
             });
         // A folder name edit outside the opened folder keeps its warning
         // until the edit ends; otherwise the tab's message is shown.
+        if self
+            .ignored_input
+            .is_some_and(|tab| tab != screen.tab || (!screen.loading && self.switching.is_none()))
+        {
+            self.ignored_input = None;
+        }
         let status = self
             .folder
             .as_ref()
             .and_then(|panel| panel.edit.as_ref())
             .and_then(|edit| edit.warning.clone())
-            .unwrap_or_else(|| StatusMessage::new(Severity::Info, message));
+            .unwrap_or_else(|| self.input_status(message));
         self.notify(status);
         self.sync_search_selection(&screen.search.rows);
         if !self
@@ -1852,6 +1873,8 @@ impl AppState {
                     self.edit_field(FieldEdit::Text(text));
                 } else if self.editor_focused() && self.ready() && self.guard_request.is_none() {
                     return Some(Intent::Editor(Action::Insert(text)));
+                } else if self.editor_focused() {
+                    self.report_ignored_input();
                 }
                 None
             }
@@ -3210,6 +3233,9 @@ impl AppState {
             return None;
         }
         if hit == Some(Control::Content) && (!self.ready() || self.guard_request.is_some()) {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.report_ignored_input();
+            }
             return None;
         }
         match mouse.kind {
@@ -3706,6 +3732,29 @@ impl AppState {
         })
     }
     /// Short feedback escapes through StatusMessage's safe bounded representation.
+    /// The status row for the published `message`, prefixed with
+    /// [`INPUT_WHILE_LOADING`] while input aimed at an opening tab is reported.
+    fn input_status(&self, message: &str) -> StatusMessage {
+        if self.ignored_input.is_some() {
+            StatusMessage::new(
+                Severity::Info,
+                &format!("{INPUT_WHILE_LOADING} · {message}"),
+            )
+        } else {
+            StatusMessage::new(Severity::Info, message)
+        }
+    }
+    /// Report document input that the editor cannot take yet because the
+    /// active tab is still opening or a tab switch is in flight. Other reasons
+    /// input is not admitted (a pending guard, an unreadable restored tab)
+    /// already show their own dialog or message.
+    fn report_ignored_input(&mut self) {
+        if self.screen.loading || self.switching.is_some() {
+            self.ignored_input = Some(self.screen.tab);
+            let status = self.input_status(&self.screen.message);
+            self.notify(status);
+        }
+    }
     fn message(&mut self, text: &str) {
         self.notify(StatusMessage::new(Severity::Info, text));
     }
@@ -5427,5 +5476,61 @@ mod coverage_tests {
             app.open_errors.back().unwrap().0,
             crate::TAB_LIMIT.to_string()
         );
+    }
+
+    /// N5: a document click or typed text while the active tab is still
+    /// opening (its read-only preview drawn, input not yet admitted) is not
+    /// dropped silently. The status row says it was ignored, keeps saying so
+    /// across progress frames, and clears once the tab is ready. Hovering
+    /// does not raise it.
+    #[test]
+    fn input_while_opening_is_reported_until_the_tab_is_ready() {
+        let mut app = two_tabs();
+        let mut screen = app.screen.clone();
+        screen.loading = true;
+        screen.document = None;
+        screen.message = "Loading 163 bytes (read-only preview)".into();
+        app.update(screen.clone(), false);
+        let wide = layout(&mut app, WIDE);
+        let area = wide.target_area(Control::Content).expect("document area");
+        let pointer = |kind| {
+            Input::Pointer(MouseEvent {
+                kind,
+                column: area.x,
+                row: area.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(app.input(pointer(MouseEventKind::Moved), &wide).is_none());
+        assert_eq!(app.status.text(), "Loading 163 bytes (read-only preview)");
+        assert!(click(&mut app, &wide, Control::Content).is_none());
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Loading 163 bytes (read-only preview)")
+        );
+        screen.message = "Preparing 163/163 bytes".into();
+        app.update(screen.clone(), false);
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Preparing 163/163 bytes")
+        );
+        let mut ready = screen.clone();
+        ready.loading = false;
+        ready.document = Some(crate::document::DocumentId(1));
+        ready.message = "Ready".into();
+        app.update(ready, false);
+        assert_eq!(app.status.text(), "Ready");
+        // Typed text while opening is reported the same way.
+        app.update(screen.clone(), false);
+        assert!(app.input(Input::Text("x".into()), &wide).is_none());
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Preparing 163/163 bytes")
+        );
+        // Switching to another tab ends the report for the opening one.
+        let mut other = screen;
+        other.tab = Some(TabId(2));
+        app.update(other, false);
+        assert_eq!(app.status.text(), "Preparing 163/163 bytes");
     }
 }
