@@ -9447,6 +9447,9 @@ fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
         first.send(b"checkpointed before exit");
         first.expect_body("checkpointed before exit", support::timeout());
         first.expect_status("Scratch checkpoint retained");
+        // That notice can come from a checkpoint of only the keys read
+        // first, so wait for one that holds the whole text.
+        wait_for_published_checkpoint(&profile, b"checkpointed before exit");
         kill(first.editor_pid(), signal).unwrap();
         assert_eq!(first.wait().code(), Some(128 + signal as i32), "{signal}");
         if signal == Signal::SIGTERM {
@@ -9458,6 +9461,64 @@ fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
         second.send(b"\x11");
         assert!(second.wait().success(), "{signal}");
         second.assert_restored();
+    }
+}
+
+/// Wait until a scratch object under the recovery `profile` holds `text`
+/// and a catalog was published after it was written, so an abnormal exit
+/// from then on restores that text.
+///
+/// An object is written in full and synced before it is renamed into place
+/// and before the catalog that refers to it replaces the old one.
+fn wait_for_published_checkpoint(profile: &std::path::Path, text: &[u8]) {
+    fn files(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let modified =
+        |path: &std::path::Path| std::fs::metadata(path).and_then(|meta| meta.modified());
+    let deadline = support::deadline();
+    loop {
+        let mut all = Vec::new();
+        files(profile, &mut all);
+        let written = all
+            .iter()
+            .filter(|path| {
+                path.parent().and_then(|parent| parent.file_name()) == Some("objects".as_ref())
+                    && !path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains("-stage-"))
+                    && std::fs::read(path)
+                        .is_ok_and(|bytes| bytes.windows(text.len()).any(|window| window == text))
+            })
+            .filter_map(|path| modified(path).ok())
+            .max();
+        let published = all
+            .iter()
+            .filter(|path| path.file_name() == Some("catalog".as_ref()))
+            .filter_map(|path| modified(path).ok())
+            .max();
+        if let (Some(written), Some(published)) = (written, published)
+            && published >= written
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no published checkpoint holds {:?} under {}",
+            String::from_utf8_lossy(text),
+            profile.display()
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
