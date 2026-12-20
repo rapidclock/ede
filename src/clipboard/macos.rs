@@ -143,19 +143,23 @@ unsafe fn read_board(board: Object) -> u8 {
     }
 }
 
+/// The length to map from a staged stdin with this `mode` and `size`: a
+/// non-empty regular file, and nothing else. The file type is compared
+/// whole: a socket's type bits include every bit of a regular file's.
+fn staged_length(mode: libc::mode_t, size: libc::off_t) -> Option<usize> {
+    if mode & libc::S_IFMT != libc::S_IFREG {
+        return None;
+    }
+    usize::try_from(size).ok().filter(|length| *length > 0)
+}
+
 unsafe fn write_board(board: Object) -> u8 {
     let Ok(stat) = nix::sys::stat::fstat(io::stdin()) else {
         return 1;
     };
-    let Ok(length) = usize::try_from(stat.st_size) else {
+    let Some(length) = staged_length(stat.st_mode, stat.st_size) else {
         return 1;
     };
-    if length == 0
-        || !nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode)
-            .contains(nix::sys::stat::SFlag::S_IFREG)
-    {
-        return 1;
-    }
     // SAFETY: stdin is an immutable, privately staged file owned by the parent.
     // The mapping lives to exit and AppKit does not own or free it.
     unsafe {
@@ -185,5 +189,30 @@ unsafe fn write_board(board: Object) -> u8 {
         let items = send!(objc_getClass(c"NSArray".as_ptr()), c"arrayWithObject:", (item => Object) -> Object);
         send!(board, c"clearContents", () -> isize);
         u8::from(send!(board, c"writeObjects:", (items => Object) -> i8) == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M2: only a non-empty regular file is mapped. A socket, a pipe or a
+    /// FIFO with bytes waiting, a directory or a device is refused, and so
+    /// is an empty file.
+    #[test]
+    fn only_a_non_empty_regular_file_is_staged() {
+        assert_eq!(staged_length(libc::S_IFREG | 0o600, 12), Some(12));
+        assert_eq!(staged_length(libc::S_IFREG | 0o600, 0), None);
+        assert_eq!(staged_length(libc::S_IFREG | 0o600, -1), None);
+        for kind in [
+            libc::S_IFSOCK,
+            libc::S_IFIFO,
+            libc::S_IFDIR,
+            libc::S_IFCHR,
+            libc::S_IFBLK,
+            libc::S_IFLNK,
+        ] {
+            assert_eq!(staged_length(kind | 0o600, 12), None, "{kind:o}");
+        }
     }
 }

@@ -10,6 +10,7 @@
 
 use std::{
     io::Write,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Output, Stdio},
 };
 
@@ -31,20 +32,25 @@ fn write(bytes: &[u8]) -> Option<i32> {
     helper("--ede-pasteboard-write", Stdio::from(file)).0
 }
 
+/// A system pasteboard tool in a UTF-8 locale. `pbcopy` and `pbpaste`
+/// convert text through the locale's encoding, so under the C locale of a
+/// bare CI shell non-ASCII text would not round-trip.
+fn tool(name: &str) -> Command {
+    let mut command = Command::new(name);
+    command
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8");
+    command
+}
+
 fn pbpaste() -> Vec<u8> {
-    let output = Command::new("pbpaste")
-        .args(["-Prefer", "txt"])
-        .output()
-        .unwrap();
+    let output = tool("pbpaste").args(["-Prefer", "txt"]).output().unwrap();
     assert!(output.status.success());
     output.stdout
 }
 
 fn pbcopy(bytes: &[u8]) {
-    let mut child = Command::new("pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = tool("pbcopy").stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(bytes).unwrap();
     assert!(child.wait().unwrap().success());
 }
@@ -67,10 +73,19 @@ fn pasteboard_helper_round_trips_with_the_system_tools() {
     assert_eq!(read, copied);
 
     // The writer takes only a non-empty regular file, and leaves the
-    // pasteboard alone otherwise.
+    // pasteboard alone otherwise. The pipe holds bytes, so its size is not
+    // zero on macOS and its file type is what refuses it. A socket's type
+    // bits include all of a regular file's.
     assert_eq!(write(b""), Some(1));
-    let (code, _) = helper("--ede-pasteboard-write", Stdio::piped());
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"from a pipe").unwrap();
+    let (code, _) = helper("--ede-pasteboard-write", Stdio::from(OwnedFd::from(reader)));
     assert_eq!(code, Some(1));
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"from a socket").unwrap();
+    let (code, _) = helper("--ede-pasteboard-write", Stdio::from(OwnedFd::from(socket)));
+    assert_eq!(code, Some(1));
+    drop((writer, peer));
     assert_eq!(pbpaste(), copied);
 
     // A pasteboard holding no plain text reads as exit 3.
