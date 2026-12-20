@@ -558,6 +558,23 @@ impl LayoutSnapshot {
             .is_some_and(|list| list.contains((x, y).into()))
     }
 
+    /// Whether the window is too small for the workspace (under 40x8): only
+    /// a hint to resize is drawn, and no document rows are visible.
+    pub(crate) fn too_small(&self) -> bool {
+        self.area.width < 40 || self.area.height < 8
+    }
+
+    /// The document's rows as the editor should lay them out: none while the
+    /// window is too small to draw the workspace.
+    pub(crate) fn document_size(&self) -> (u16, u16) {
+        if self.too_small() {
+            (0, 0)
+        } else {
+            let content = self.content();
+            (content.width, content.height)
+        }
+    }
+
     /// Document viewport, including cells underneath an expanded search window.
     ///
     /// A folder session's side panel takes columns from its left.
@@ -2554,7 +2571,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
 /// Paint workspace surfaces and controls before applying the full status row colors.
 fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
-    if area.width < 40 || area.height < 8 {
+    if layout.too_small() {
         let context = app.key_context();
         let (context, command) = if context.has_global() {
             (Context::Global, Command::Quit)
@@ -4395,6 +4412,25 @@ mod tests {
 
     const WIDE: Rect = Rect::new(0, 0, 80, 24);
     const COMPACT: Rect = Rect::new(0, 0, 40, 8);
+
+    /// N2: below 40x8 only the resize hint is drawn, so the editor is told
+    /// the document has no rows; at a drawable size it gets the content area.
+    #[test]
+    fn document_size_is_empty_while_only_the_resize_hint_is_drawn() {
+        let app = AppState::new();
+        for (width, height) in [(30, 5), (39, 24), (80, 7), (1, 1), (0, 0)] {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, height), &app, 1);
+            assert!(layout.too_small(), "{width}x{height}");
+            assert_eq!(layout.document_size(), (0, 0), "{width}x{height}");
+        }
+        for area in [COMPACT, WIDE] {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let content = layout.content();
+            assert!(!layout.too_small(), "{area:?}");
+            assert!(content.height > 0, "{area:?}");
+            assert_eq!(layout.document_size(), (content.width, content.height));
+        }
+    }
 
     /// Only the welcome flag and session label count as background changes;
     /// any other signature input or a resize does not.

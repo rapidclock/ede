@@ -384,15 +384,7 @@ fn event_loop_impl(
         // A timer can submit a pasted path and close its dialog. Reconcile that
         // change before drawing or reading another key, just like input effects.
         reconcile_layout(area, app, &mut layout);
-        let content = layout.content();
-        let geometry = (
-            content.width,
-            content.height,
-            layout.document_generation,
-            layout
-                .search_bounds()
-                .map_or(0, |window| content.bottom() - window.y),
-        );
+        let geometry = editor_geometry(&layout);
         if requested_geometry != Some(geometry) {
             if let Some(bridge) = editor.as_deref_mut() {
                 if bridge.submit(Action::Size {
@@ -825,9 +817,43 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
     Ok(())
 }
 
+/// The document geometry the editor lays out for `layout`: width, height,
+/// layout generation, and the rows the search window covers at the bottom.
+///
+/// Nothing of the document is drawn while the window is too small, so the
+/// editor lays out no rows rather than the one or two the rules leave:
+/// following input then keeps its place for the full size.
+fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
+    let content = layout.content();
+    let (width, height) = layout.document_size();
+    (
+        width,
+        height,
+        layout.document_generation,
+        layout
+            .search_bounds()
+            .map_or(0, |window| content.bottom() - window.y),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N2: the editor is told of no document rows while only the resize
+    /// hint is drawn, and of the content area at a drawable size.
+    #[test]
+    fn editor_geometry_has_no_rows_while_the_window_is_too_small() {
+        let app = AppState::new();
+        let small = LayoutSnapshot::for_app(Rect::new(0, 0, 30, 5), &app, 3);
+        assert_eq!(editor_geometry(&small), (0, 0, 3, 0));
+        let full = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 3);
+        let content = full.content();
+        assert_eq!(
+            editor_geometry(&full),
+            (content.width, content.height, 3, 0)
+        );
+    }
     use crate::{command::Command, status};
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use std::{cell::Cell, collections::VecDeque};

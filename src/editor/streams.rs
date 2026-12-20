@@ -1357,4 +1357,59 @@ mod tests {
         assert!(!owner.tab.input.read_only.load(Ordering::Acquire));
         assert_eq!(super::super::tests::contents(&mut owner), text);
     }
+
+    /// N2: a capture that ends while the document area has no rows keeps the
+    /// position it had at its last real height, so the text shows when the
+    /// terminal is full size again. Following at zero rows used to place the
+    /// top past the last line, and the promoted scratch then drew nothing
+    /// until a key moved the view.
+    #[test]
+    fn a_capture_ending_at_zero_rows_shows_its_text_after_the_resize() {
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let size = |owner: &mut Coordinator, height: u16, generation: u64| {
+            owner
+                .action(Action::Size {
+                    width: if height == 0 { 0 } else { 80 },
+                    height,
+                    generation,
+                    search_cover: 0,
+                })
+                .unwrap();
+        };
+        size(&mut owner, 22, 1);
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let text = "first line\n";
+        writer.write_all(text.as_bytes()).unwrap();
+        let end = crate::test_support::deadline();
+        while owner
+            .tab
+            .info
+            .as_ref()
+            .is_none_or(|info| info.len != text.len() as u64)
+        {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "stdin was not read");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.top, 0);
+        size(&mut owner, 0, 2);
+        drop(writer);
+        while owner.tab.screen.stream.is_some() {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "the capture was not promoted");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.screen.message, "Editable scratch");
+        size(&mut owner, 22, 3);
+        assert_eq!(owner.tab.top, 0, "the view starts past the text");
+        let view = owner.tab.screen.view.clone().expect("a view at full size");
+        assert!(
+            format!("{view:?}").contains("first line"),
+            "the text is not in the view: {view:?}"
+        );
+    }
 }

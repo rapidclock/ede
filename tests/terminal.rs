@@ -10205,3 +10205,37 @@ fn piped_input_to_a_background_launch_is_refused() {
     shell.send(b"exit\n");
     assert!(shell.wait().success());
 }
+
+// ---- Coverage review: leftovers ----
+
+/// N2: piped input that ends while the document area has no rows (a tiny
+/// terminal) is drawn once the terminal is full size again, without a key.
+///
+/// Nothing is drawn at these sizes, so the end of input cannot be observed
+/// there; several observed resizes at each size give the editor time to see
+/// it first. If it sees it later the test passes without testing the case,
+/// and `editor::streams::tests::a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`
+/// covers it deterministically.
+#[test]
+fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
+    for (width, height) in [(30, 5), (0, 0), (1, 1), (80, 0)] {
+        let config = tempfile::tempdir().unwrap();
+        let (input, mut writer) = stdin_pipe();
+        let mut process = sized_editor(80, 24, Some(input), config.path());
+        writer.write_all(b"first line\n").unwrap();
+        process.expect_body("first line", support::timeout());
+        process.resize_observed(width, height);
+        drop(writer);
+        for _ in 0..20 {
+            process.resize_observed(width, height);
+        }
+        process.resize_observed(80, 24);
+        process.expect("Editable scratch");
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        process.expect_body("first line", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "{width}x{height}");
+        process.assert_restored();
+    }
+}
