@@ -1158,3 +1158,91 @@ anchored to the repository root: `/.rustup/`, `/.bash_history`, and
 --no-index`: a root `.rustup/…`, `.bash_history` and `.cargo/registry`,
 `git`, `bin` and `env` are ignored; `.cargo/config.toml` and the same
 names in a subfolder are not. No application code changed.
+
+### Coverage review — 2026-12-20
+
+At the human's request, in this PR at `0.3.0`: see Decisions, *Coverage
+review*. `cargo llvm-cov --workspace` on `0e3f306` measured 91.5% of lines
+and 92.7% of functions. Six reviewers, each following `REVIEW.md`, read the
+uncovered code and ran about 90 single-line mutations against the full
+suites; a mutation that every test let through marked a gap. They found
+seven defects (D1–D7) and the gaps listed below. Implementers fixed each
+defect test-first and wrote the missing tests; four further rounds of
+independent review followed, each fixed and checked again.
+
+**Defects.** Each test failed before its fix for the reason given.
+
+| Defect | Tests | Before the fix |
+| --- | --- | --- |
+| D1 unchanged Rename trimmed `notes ` to `notes` | `app::folder::tests::unchanged_name_with_surrounding_spaces_renames_nothing`, and the lossy-name case | the file was renamed |
+| D2 worker exit 73 reported as a generic failure | `syntax::worker::tests::worker_failures_are_classified`; a live worker's bad reply does not wait | 1–4 in 300 runs misclassified |
+| D3 overlong CSI typed its tail | `ingress::tests::overlong_csi_is_dropped_without_typing`, discard ended by DEL, text or quiet input | the tail reached the document |
+| D4 crashed catalog stages kept | `recovery::catalog::tests::crashed_catalog_stages_are_removed_on_open`, a process killed during a checkpoint, the sweep continues after a failed removal, stages and instances whose owner cannot be checked are kept | `a crashed catalog stage survived opening` |
+| D5 stalled OSC 52 copy exited 1 | PTY `a_stalled_terminal_copy_is_cancelled_and_editing_continues` and `a_stalled_terminal_copy_still_honours_termination_signals`; `terminal::tests` for admission, stall, total limit, cancel, pacing and signals | `the stalled copy ended the editor` |
+| D6 Backspace removed a code point | `app` tests for Go To, Open URL and Session Name; `settings_ui::tests::backspace_deletes_a_whole_grapheme_in_a_settings_field`; `tail_cells` and `fit_cells` | `"ae"` left for `"a"` |
+| D7 messages | the unusable profile root (PTY), `future_or_torn_catalog_is_refused_and_retained`, the startup attach and file monitor, Go To | `ede: Not a directory (os error 20)` |
+
+Found while testing and fixed the same way:
+
+- N1: a 0×0 terminal with piped stdin stopped ede (`0x0 ended the editor (piped: true)`).
+- N2: piped input that ended below 40×8 stayed blank (`a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`).
+- A caret reveal requested with no rows pinned the caret's line to the top: `edits_without_rows_reveal_the_caret_once_the_window_is_drawable`, and `a_deferred_reveal_survives_a_cancelled_or_failed_layout`.
+- N5: input ignored while a tab opened was not reported (`input_while_opening_is_reported_until_the_tab_is_ready`, `ignored_input_keeps_the_clipboard_outcome_on_every_path`).
+- Exit left an empty `ede-*` folder in `TMPDIR` after following a file. The PTY test quits 8 times by Ctrl+Q and SIGTERM; 5 of 5 runs failed before the fix. The `stream::Threads` tests cover the wait, which ends as soon as the last capture thread does.
+- A sweep error arm, the Save and Save As free-space checks, and the macOS pasteboard's regular-file check (a socket was accepted) also gained tests.
+
+**Gaps closed.** Tests now cover input for a tab just left, a Cut whose
+desktop write failed, edits after a conflict's Save Copy, Quit with an
+unresolved scratch conflict, newer and torn catalogs, a peer's checkpoint
+before the first keystroke, checkpoint failure and acknowledgement, peer
+updates behind queued keys, the startup sweep and live peers, bitmap
+eviction and compaction, input behind a quit guard, keys to a dialog hidden
+by a tiny window, field pastes for a closed field, Replace Next's stale
+selection, shared-scratch Discard, Close and Quit during export, the undo
+budget, refresh alignment and admission, copytruncate and the follow seam,
+cross-device symlink and special-mode saves, Go To, the folder panel's
+Delete, New Folder, hidden files, loops and broken links, folder search
+details, cancel and quit, abnormal termination and relaunch, startup
+errors, the tmux and X11 clipboard routes, settings files and services, and
+library entry points. Each implementer's notes record the mutation that
+each test kills; the few that survive are equivalent or have no seam
+(a non-root foreign owner, a post-kill `wait` arm, the 15 s X11 idle
+timeout, and one drop-order mutation in the capture thread).
+
+**Test harness and CI.** PTY tests hold keys while settings are still
+starting (ede drops them by design): with settings slowed by 700 ms, 22
+tests failed before and none after. `expect_ready`, `reply`, `barrier`,
+`expect_selected_row` and full-screen checks replace fixed sleeps. Dropping
+a test process ends its whole process group, and failures save the
+terminal transcript. `folder_panel_explains_loops_and_broken_links` failed
+about 1 run in 300 under load, because an editor publication replaced the
+panel's notice before it was drawn; the test now waits for each state, and
+passed 2,400 runs under load without a failure. CI adds a coverage job, a
+macOS pasteboard step, a `tmux` job on macOS that gates the build, the
+memory-limited resource measurement, and transcript uploads with
+`upload-artifact` pinned by commit.
+
+**Accepted limitations.** (a) A source blocked in I/O at exit, such as a
+stalled download, can still leave its working folder; exit waits 200 ms
+for it, which leaves the storage shutdown about 50 ms of the 250 ms exit
+bound. No edit is lost, because checkpoints are crash-safe. (b) A terminal
+that ignores CAN inside a clipboard sequence may apply a partial copy when
+ST ends it. (c) An editor publication replaces a window's own notice, such
+as a folder panel message, so a notice can be replaced before it is drawn
+while a followed or remote tab updates often.
+
+**Checks** on Linux x86_64 (container, root), Rust 1.100.0, `ulimit -Sn
+256`: `cargo fmt --all -- --check` and `cargo clippy --workspace
+--all-targets --locked -- -D warnings` clean; `cargo test --workspace
+--locked` passes at `d4a10da` (919 unit tests, 3 ignored; 181 terminal
+tests, 14 ignored; document 53, highlighting 22, search 8, cli 8,
+prepared_edit 5) and leaves no `ede-*` folder in a fresh `TMPDIR`. The
+ignored X11 (6) and tmux (7, without the Alt-click test) suites pass.
+Under four busy loops: the terminal suite five times in a row and the
+unit suite twelve times, without a failure. `cargo llvm-cov --workspace`
+now measures 93.7% of lines (4,954 uncovered, from 6,073), 94.6% of
+functions and 92.2% of regions (from 89.9%). Not verified here: the
+macOS-only changes (the pasteboard check and its test, the harness's
+foreground-job and zombie handling, the slave poll), which first run in
+macOS CI below, and the hand checks on Terminal.app and iTerm2, which stay
+deferred.

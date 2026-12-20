@@ -255,6 +255,9 @@ detail.
 - **Name length.** The name field no longer limits names to 255 bytes; the
   file system decides, and a name or path it finds too long is reported
   under the field (stage 07, *The file system judges length*).
+- **Unchanged rename.** A Rename that leaves the shown name as it was renames
+  nothing, even when the name has surrounding spaces that trimming would
+  remove (stage 07, *Coverage review*).
 
 ## Validation record
 
@@ -265,3 +268,5 @@ detail.
   iTerm2 are deferred by the human, as stage 07 records.
 - Final review, CI and the `0.3.0` version:
   [stage 07, final review](07_integrated_live_acceptance.md#final-review-and-030--2026-12-18).
+- Coverage review, its defect fixes and new tests:
+  [stage 07, coverage review](07_integrated_live_acceptance.md#coverage-review--2026-12-20).
