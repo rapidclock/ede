@@ -486,21 +486,21 @@ impl TerminalDriver for UnixTerminal {
             && let Some(tty) = &self.tty
         {
             if enabled {
-                let original = termios::tcgetattr(tty)?;
+                let original = retry_interrupted(|| Ok(termios::tcgetattr(tty)?))?;
                 let mut raw = original.clone();
                 termios::cfmakeraw(&mut raw);
                 self.raw = Some(original);
-                termios::tcsetattr(tty, SetArg::TCSANOW, &raw)?;
+                retry_interrupted(|| Ok(termios::tcsetattr(tty, SetArg::TCSANOW, &raw)?))?;
             } else if let Some(original) = &self.raw {
-                termios::tcsetattr(tty, SetArg::TCSANOW, original)?;
+                retry_interrupted(|| Ok(termios::tcsetattr(tty, SetArg::TCSANOW, original)?))?;
                 self.raw = None;
             }
             return Ok(());
         }
         let mut out = self.output()?;
         match (mode, enabled) {
-            (Mode::Raw, true) => terminal::enable_raw_mode(),
-            (Mode::Raw, false) => terminal::disable_raw_mode(),
+            (Mode::Raw, true) => retry_interrupted(terminal::enable_raw_mode),
+            (Mode::Raw, false) => retry_interrupted(terminal::disable_raw_mode),
             (Mode::AlternateScreen, true) => execute!(out, terminal::EnterAlternateScreen),
             (Mode::AlternateScreen, false) => execute!(out, terminal::LeaveAlternateScreen),
             (Mode::HiddenCursor, true) => execute!(out, cursor::Hide),
@@ -534,6 +534,22 @@ impl TerminalDriver for UnixTerminal {
         getsid(None).is_ok_and(|session| session != getpid())
             && group.is_ok_and(|foreground| foreground == getpgrp())
             && getpgid(Some(getppid())).is_ok_and(|parent| parent != getpgrp())
+    }
+}
+
+/// Run a terminal attribute call again for as long as a signal interrupts it.
+///
+/// A background ede that sets raw mode is stopped by SIGTTOU. Linux restarts
+/// the call once `fg` continues the process, but macOS fails it with EINTR,
+/// which would end ede at the moment it reaches the foreground. Setting the
+/// same attributes again is harmless, and each retry needs a new signal, so
+/// this cannot spin. Writes need no wrapper: `write_all` already retries.
+fn retry_interrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
 }
 
@@ -803,6 +819,42 @@ impl Drop for Signals {
 mod tests {
     use super::*;
     use std::{cell::RefCell, io::Read, rc::Rc};
+
+    /// A terminal mode change that a signal interrupts is made again, as
+    /// macOS reports when `fg` resumes an ede stopped by SIGTTOU while it
+    /// set raw mode from the background; any other error ends the change.
+    #[test]
+    fn interrupted_mode_changes_are_retried() {
+        let mut calls = 0;
+        let result = retry_interrupted(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+        let mut calls = 0;
+        let result: io::Result<()> = retry_interrupted(|| {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+        // nix reports the same interruption as `Errno::EINTR`.
+        let mut calls = 0;
+        retry_interrupted(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from(nix::errno::Errno::EINTR))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
 
     /// A partial OSC cannot be followed by cursor cleanup, redraw, or late tty writes.
     #[test]
