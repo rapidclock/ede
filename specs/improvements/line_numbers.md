@@ -1,7 +1,8 @@
 # Improvement Spec — Line numbers and a compact Go To
 
 **Status** — Draft. Decisions below were approved in chat on 2026-12-20. The
-compact Go To layout ([B2](#b-go-to-1)) is a proposal awaiting the user's review.
+Go To placement and reveal answers were added the same day. A line-number
+style setting (relative numbers) is under discussion and not yet in scope.
 No tests or code yet.
 **Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
 user). Development builds use `0.3.1-dev.N`. The user approved setting the
@@ -62,8 +63,8 @@ final `0.3.1` once CI passes on the PR.
 | Gutter clicks | Select whole lines. A click selects the line, a drag selects whole lines, and Shift/Alt-click extends the selection to whole lines. |
 | Go To range | Validate in the prompt and show the range in its title. |
 | Stream numbering | Number the retained text continuously. This matches Ctrl+G and the status row's `Ln`. |
-| Go To layout | Use a compact prompt (requested in chat). The layout in [B2](#b-go-to-1) is proposed and awaits review. |
-| Go To scroll | Fix it in this improvement (requested in chat). |
+| Go To layout | Use a compact three-row prompt at the bottom right, like Find ([B2](#b-go-to-1)). |
+| Go To scroll | Fix it in this improvement. An off-screen target lands about 80% down when below the view and about 20% down when above ([B3](#b-go-to-1)). |
 
 ## Behavior
 
@@ -211,63 +212,89 @@ example after an edit in a shared session's other window. Then the editor moves
 to the last line and the status row shows `Last line is N`, instead of opening
 the `Invalid text range` dialog.
 
-**B2. Compact prompt (proposed, awaiting review).** Go To becomes a three-row
-box near the top of the document area: a border, then one row holding the
-field and the buttons, then a border. The document behind it stays visible.
+**B2. Compact prompt (placement approved 2026-12-20).** Go To becomes a
+three-row box at the bottom right of the document area, where the Find window
+opens. The box has a top border with the title and `[×]`, a row holding the
+field and `[Go]`, and a bottom border. The rest of the document stays
+visible.
 
-- **Size and place.** The box is `min(terminal width − 4, 42)` cells wide. It
-  sits on the first three document rows, centered over the document area.
-  When the document area is narrower than the box, it is centered over the
-  window.
-- **Contents.** The title holds the prompt and the range. The field row holds
-  the field, then `[Go]` and a red `[×]`. Errors appear in red on the bottom
+- **Size and place.** The box is as wide as the document area, but at least 40
+  cells, at most 42 cells, and never wider than the window. This is Find's
+  width rule with a 42-cell cap. Its right edge lines up with the document's
+  right edge. Its bottom border sits on the last document row, just above the
+  status rule. When the document area is narrower than the box, as with a
+  folder panel at 40 columns, the box extends left over the panel, as Find
+  does.
+- **Contents.** The top border holds the title (prompt and range) and a red
+  `[×]` at its right end, in the same place as Find's `[×]`. The field row
+  holds the field and, at its right, `[Go]`. Errors appear in red on the bottom
   border.
 - **Keys and mouse.** Enter or `[Go]` submits. Escape, `[×]` or a click outside
   the box cancels. Tab, Shift+Tab, F6 and Shift+F6 cycle field → `[Go]` →
   `[×]`. The field keeps the existing editing and paste behavior.
+- **With Find open.** Go To is modal. While it is open it covers the expanded
+  Find window, or the minimized Find bar, in the same corner. Find returns
+  unchanged when Go To closes.
 
 80×24 terminal, gutter on, while typing:
 
 ```text
-│long.txt ×│                                  │ [Session 2] [Tabs] [Menu] [Quit]
+ 18 line 18                           ┌ Go to line[:cell] · 1–201 ──────────[×]┐
+ 19 line 19                           │150█                                [Go]│
+ 20 line 20                           └────────────────────────────────────────┘
 ────────────────────────────────────────────────────────────────────────────────
-  1 line 1         ┌ Go to line[:cell] · 1–201 ─────────────┐
-  2 line 2         │ 150█                         [Go] [×]  │
-  3 line 3         └────────────────────────────────────────┘
-  4 line 4
-  5 line 5
+Ready                      │ Ln 1, Col 1 │ 201 lines · 1.7 KiB │ LF │ Plain Text
 ```
 
 With a line past the end:
 
 ```text
-  1 line 1         ┌ Go to line[:cell] · 1–201 ─────────────┐
-  2 line 2         │ 999█                         [Go] [×]  │
-  3 line 3         └ Last line is 201 ──────────────────────┘
+ 18 line 18                           ┌ Go to line[:cell] · 1–201 ──────────[×]┐
+ 19 line 19                           │999█                                [Go]│
+ 20 line 20                           └ Last line is 201 ──────────────────────┘
 ```
 
-At the 40×8 minimum, the box uses 36 columns and three of the four document
-rows, covering the gutter of those rows:
+At the 40×8 minimum, the box spans the window and covers three of the four
+document rows:
 
 ```text
-│a.rs ×│  │ [Sess…] [Tabs] [Menu] [Quit]
+│long.t… ×│ [Sess…] [Tabs] [Menu] [Quit]
 ────────────────────────────────────────
-  ┌ Go to line[:cell] · 1–4 ─────────┐
-  │ 15█                   [Go] [×]   │
-  └──────────────────────────────────┘
-  4
+  1 line 1
+┌ Go to line[:cell] · 1–201 ────────[×]┐
+│150█                              [Go]│
+└──────────────────────────────────────┘
 ────────────────────────────────────────
-Ready          │ Ln 1, Col 1 │ LF │ Rust
+Ready    │ Ln 1, Col 1 │ LF │ Plain Text
 ```
 
-**B3. Reveal.** After Go To, the target line is on screen. If it was above the
-viewport, it becomes the top row. If it was below, it becomes the bottom row.
-If it was already visible, the view does not move. This is the same minimal
-scroll as caret movement, and the horizontal reveal brings the target cell into
-view. The reveal survives a layout that is superseded before it finishes, such
-as the resize that closing the prompt causes. An explicit wheel or autoscroll
-`Scroll` that arrives in between still wins, because it positions the view
-itself.
+**B3. Reveal (approved 2026-12-20).** After Go To, the target line is on
+screen with some context around it.
+
+- If the target line is already visible, the view does not move vertically.
+- Let `H` be the number of visible document rows. While Find is expanded,
+  this is the number of rows above its window. Let `m = round((H − 1) / 5)`,
+  computed as `(H − 1 + 2) / 5` in integer division.
+- **Below the view.** The target becomes row `H − 1 − m` (0-based), about 80%
+  of the way down, leaving `m` rows below it.
+- **Above the view.** The target becomes row `m`, about 20% of the way down,
+  leaving `m` rows above it.
+- **Clamping.** Near the start of the document, the view stops at line 1.
+  Near the end, it scrolls no further than needed to show the last line, so the
+  80% rule never adds empty rows past the end.
+- **Examples.** At `H = 20`, `m = 4`: a target below lands on row 15 and a
+  target above on row 4. At the 40×8 minimum, `H = 4` and `m = 1`: the rows
+  are 2 and 1.
+- **Horizontally,** the target cell is revealed with the existing minimal
+  scroll. A line-only Go To targets cell 1, so the view scrolls back to the
+  left edge.
+- **Scope.** This placement applies only to Go To. Caret movement, Find
+  navigation, and the past-the-end clamp from B1 keep their current reveal
+  rules. The clamp then reveals the last line with the B3 rule.
+- **Superseded layouts.** The reveal survives a layout that is superseded
+  before it finishes, such as the resize that closing the prompt causes. An
+  explicit wheel or autoscroll `Scroll` that arrives in between still wins,
+  because it positions the view itself.
 
 ## Scope and constraints
 
@@ -324,12 +351,15 @@ itself.
   `Last line is N` and keeps the prompt open. The existing messages are
   unchanged. A line past the end that reaches the editor moves to the last line
   without an error dialog.
-- **A9. Compact prompt.** The layout matches the approved B2 at 80×24 and 40×8,
-  including focus cycling, `[Go]`, `[×]`, the outside click and inline errors.
+- **A9. Compact prompt.** The layout matches B2 at 80×24, at 40×8, with a
+  folder panel and with Find open. This includes focus cycling, `[Go]`, `[×]`,
+  the outside click and inline errors.
 - **A10. Go To reveal.** A test first reproduces the off-screen Go To on
-  0.3.0. Then Go To reveals a target below and above the viewport, both through
-  the real prompt in a PTY and when the reveal layout is superseded by a Size
-  action. A wheel scroll that supersedes the reveal still wins.
+  0.3.0. Then Go To places a target below the view at row `H − 1 − m` and a
+  target above at row `m`. It leaves a visible target in place, clamps at both
+  document ends, and accounts for an expanded Find window. This is checked
+  through the real prompt in a PTY and when a Size action supersedes the reveal
+  layout. A wheel scroll that supersedes the reveal still wins.
 - **A11. Docs.** The README covers:
   - the gutter;
   - the setting and its config key;
@@ -342,15 +372,13 @@ itself.
 
 ## Open questions
 
-1. **Go To layout (B2).** Is the proposed placement right (top of the document,
-   centered)? The alternatives are a vertically centered box like the other
-   dialogs, or the bottom right like Find.
-2. **Go To scroll position (B3).** Is minimal scroll right? The alternative is
-   to center the target line, which many GUI editors do.
+1. **Line-number style (under discussion).** The proposal is an Absolute
+   (default) or Relative numbering setting, with the cursor row showing 0 or
+   its absolute number. It is not in scope until the user approves it.
 
 ## Out of scope
 
-- Relative or hybrid line numbers.
+- Relative or hybrid line numbers, unless approved under Open questions.
 - Per-tab line-number state.
 - Clickable numbers in Find results.
 - Folding markers or other gutter content.
