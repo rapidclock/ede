@@ -1247,7 +1247,7 @@ foreground-job and zombie handling, the slave poll), which first run in
 macOS CI below, and the hand checks on Terminal.app and iTerm2, which stay
 deferred.
 
-**CI.** The first runs of `6e26bd4` on GitHub found two ede defects and
+**CI.** The GitHub runs from `6e26bd4` on found two ede defects and
 test faults that this container cannot show:
 
 - *ede, macOS.* `ede &` from a job-control shell stopped on SIGTTOU while
