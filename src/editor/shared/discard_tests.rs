@@ -1,5 +1,7 @@
-//! Tests for resolving a shared-scratch conflict with Discard: the
-//! dialog's Discard, a stale Discard, and Discard when closing the tab.
+//! Tests for resolving a shared-scratch conflict with Discard when closing
+//! the tab. The dialog's Discard and a stale Discard are tested in
+//! `checkpoint::tests` (`discard_scratch_edits_reloads_winner`,
+//! `stale_conflict_token_is_refused`).
 
 use super::*;
 use std::{sync::mpsc::Receiver, thread};
@@ -67,49 +69,6 @@ fn scratch_conflict() -> (
         .expect("a scratch conflict event");
     drop(a);
     (root, options, b, b_events, b_tab, conflict)
-}
-
-/// F5: Discard in the scratch conflict dialog drops this window's edits
-/// and shows the winning checkpoint; the tab is no longer conflicted
-/// or claimed, and a new window sees one scratch with the winner.
-#[test]
-fn discard_scratch_edits_shows_the_winner() {
-    let (_root, options, mut b, _events, tab, conflict) = scratch_conflict();
-    b.action(Action::DiscardScratchEdits(conflict)).unwrap();
-    pump(&mut b, |b| {
-        !b.tab.screen.loading && crate::editor::tests::contents(b) == "base-a"
-    });
-    assert!(attached(&b, tab, |tab| !tab.conflicted && !tab.claim));
-    assert!(!b.tab.screen.modified);
-    let (mut c, _) = super::closing::tests::window(&options, false);
-    pump(&mut c, |c| {
-        c.tab.screen.document.is_some() && !c.tab.screen.loading
-    });
-    assert_eq!(crate::editor::tests::contents(&mut c), "base-a");
-    let scratches = c
-        .tabs
-        .iter()
-        .filter(|tab| {
-            tab.shared
-                .as_ref()
-                .is_some_and(|shared| shared.is_scratch())
-        })
-        .count();
-    assert_eq!(scratches, 1);
-}
-
-/// F5: a Discard for a conflict the tab has moved past (an edit after
-/// the dialog opened) is refused, and the edits stay.
-#[test]
-fn a_stale_scratch_discard_keeps_the_edits() {
-    let (_root, _options, mut b, _events, tab, conflict) = scratch_conflict();
-    b.action(Action::Insert("x".into())).unwrap();
-    assert!(matches!(
-        b.action(Action::DiscardScratchEdits(conflict)),
-        Err(Error::StaleRevision)
-    ));
-    assert_eq!(crate::editor::tests::contents(&mut b), "base-bx");
-    assert!(attached(&b, tab, |tab| tab.conflicted));
 }
 
 /// F5: closing a conflicted shared scratch with Discard resolves the

@@ -1108,6 +1108,7 @@ mod tests {
         pump(&mut b, |b| contents(b) == "base-a");
         assert!(!attached(&b, btab).conflicted);
         assert!(!attached(&b, btab).claim);
+        assert!(!b.tab.screen.modified);
         b.action(Action::FinishQuit).unwrap();
         let mut quit = false;
         pump(&mut b, |b| {

@@ -5036,8 +5036,9 @@ mod coverage_tests {
         assert_eq!(app.field_error.as_deref(), Some("Enter a line number"));
     }
 
-    /// Backspace in the Go To, Open URL, session-name and settings fields
-    /// deletes a whole grapheme, as the search and path fields do.
+    /// Backspace in the Go To, Open URL and session-name fields deletes a
+    /// whole grapheme, as the search and path fields do. (Settings fields:
+    /// `settings_ui::tests::backspace_deletes_a_whole_grapheme_in_a_settings_field`.)
     #[test]
     fn backspace_deletes_a_whole_grapheme_in_every_field() {
         for setup in 0..3 {

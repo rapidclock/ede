@@ -628,14 +628,15 @@ fn connector_and_policy_see_the_same_host() {
 
 /// A real IPv6 connection: a listed `[::1]` accepts the untrusted
 /// certificate and an unlisted one is verified. Hosts without IPv6 (some
-/// containers) cannot run it; CI runners can, so under CI (`CI` set, as
-/// GitHub Actions does) a missing IPv6 loopback fails instead of skipping.
+/// containers, some self-hosted CI) cannot run it. GitHub-hosted runners
+/// have `::1`, so there (`RUNNER_ENVIRONMENT=github-hosted`) a missing IPv6
+/// loopback fails instead of skipping.
 #[test]
 fn ipv6_literals_skip_only_when_listed() {
     let Some(server) = Server::https_ipv6(vec![Route::ok("/x", None, b"secret")]) else {
         assert!(
-            std::env::var_os("CI").is_none(),
-            "CI must run this test, but the runner has no IPv6 loopback"
+            std::env::var_os("RUNNER_ENVIRONMENT").is_none_or(|runner| runner != "github-hosted"),
+            "GitHub-hosted runners must run this test, but this one has no IPv6 loopback"
         );
         eprintln!("skipping the connection: this host has no IPv6 loopback");
         return;
@@ -708,7 +709,8 @@ fn redirects_without_a_usable_location_fail() {
 }
 
 /// With HTTPS to HTTP allowed, the hop that drops to HTTP is noted in the
-/// tab details; a hop that stays on HTTPS carries no note.
+/// tab details. The hop that stays on HTTPS carries no drop note: its only
+/// note is the unverified certificate this test server needs.
 #[test]
 fn an_allowed_drop_from_https_to_http_is_noted() {
     let plain = Server::http(vec![Route::ok("/x", None, b"plain")]);

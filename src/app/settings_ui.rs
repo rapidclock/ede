@@ -3239,6 +3239,32 @@ mod tests {
         ));
     }
 
+    /// Backspace in a settings field deletes a whole grapheme, as in the
+    /// other fields (`app::tests::backspace_deletes_a_whole_grapheme_in_every_field`).
+    #[test]
+    fn backspace_deletes_a_whole_grapheme_in_a_settings_field() {
+        let area = Rect::new(0, 0, 100, 30);
+        let (mut app, _config) = remote_settings(area);
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = General::AllowedDomains.index();
+        app.focus = Some(Control::SettingsRow(General::AllowedDomains.index()));
+        command(&mut app, area, Command::Activate);
+        command(&mut app, area, Command::Activate);
+        assert_eq!(app.focus, Some(Control::SettingsField));
+        let field = |app: &AppState| app.settings_ui.as_ref().unwrap().field.clone();
+        type_text(&mut app, area, "ae\u{301}");
+        assert_eq!(field(&app), "ae\u{301}");
+        command(&mut app, area, Command::FieldBackspace);
+        assert_eq!(field(&app), "a");
+        type_text(&mut app, area, "👩\u{200d}👧");
+        assert_eq!(field(&app), "a👩\u{200d}👧");
+        command(&mut app, area, Command::FieldBackspace);
+        assert_eq!(field(&app), "a");
+        command(&mut app, area, Command::FieldBackspace);
+        command(&mut app, area, Command::FieldBackspace);
+        assert_eq!(field(&app), "");
+    }
+
     /// Keyboard and mouse add, edit, and delete domains with in-row fields
     /// and confirmation, without moving text sideways.
     #[test]
