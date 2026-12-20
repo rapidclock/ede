@@ -1211,6 +1211,12 @@ fn execute(
     envelope.cancel.check()?;
     match request {
         Request::New | Request::Adopt(_) => {
+            #[cfg(test)]
+            if matches!(request, Request::Adopt(_))
+                && let Some(faults) = &options.faults
+            {
+                faults.check(super::IoPoint::Adopt)?;
+            }
             let permit = resources.buffers.acquire(4096)?;
             let document = match request {
                 Request::Adopt(value) => value.take(&envelope.cancel)?,

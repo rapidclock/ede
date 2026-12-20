@@ -25,6 +25,10 @@ pub struct StagedTransaction {
     pub(super) max_buffer: usize,
     pub(super) reserve: u64,
     pub(super) resources: Arc<Resources>,
+    /// Tests only: the document's fault injector, visited at
+    /// [`super::IoPoint::Sync`] before each periodic sync of staged bytes.
+    #[cfg(test)]
+    pub(super) faults: Option<Arc<dyn super::FaultInjector>>,
 }
 impl StagedTransaction {
     /// Append a sorted non-overlapping replacement, reading insertion bytes incrementally.
@@ -81,6 +85,10 @@ impl StagedTransaction {
                 self.file.write_all(&buffer[..count])?;
                 dirty_bytes += count;
                 if dirty_bytes >= 8 << 20 {
+                    #[cfg(test)]
+                    if let Some(faults) = &self.faults {
+                        faults.check(super::IoPoint::Sync)?;
+                    }
                     self.file.sync_data()?;
                     dirty_bytes = 0;
                 }
@@ -108,5 +116,71 @@ impl StagedTransaction {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Document, FaultInjector, IoPoint, OpenOptions, StorageLimits};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// Records each sync and fails the next one once armed.
+    #[derive(Debug, Default)]
+    struct Syncs {
+        count: Mutex<usize>,
+        fail: AtomicBool,
+    }
+    impl FaultInjector for Syncs {
+        fn check(&self, point: IoPoint) -> std::io::Result<()> {
+            if point == IoPoint::Sync {
+                *self.count.lock().unwrap() += 1;
+                if self.fail.swap(false, Ordering::AcqRel) {
+                    return Err(std::io::Error::other("injected sync failure"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// An insertion staged past 8 MiB syncs its spool file every 8 MiB, and
+    /// a failed sync discards only that record: the earlier one still applies.
+    #[test]
+    fn large_insertions_sync_periodically_and_a_failed_sync_drops_the_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let syncs = Arc::new(Syncs::default());
+        let mut document = Document::new(OpenOptions {
+            working_directory: Some(directory.path().to_owned()),
+            limits: StorageLimits {
+                buffer_bytes: 4 << 20,
+                ..StorageLimits::default()
+            },
+            faults: Some(syncs.clone()),
+            ..OpenOptions::default()
+        })
+        .unwrap();
+        let cancel = Cancellation::default();
+        let large = (17 << 20) as u64;
+        let mut transaction = document.transaction(document.revision()).unwrap();
+        let staged = |transaction: &mut StagedTransaction, start, length: u64| {
+            let text = std::io::repeat(b'a').take(length);
+            transaction.replace_counted(TextRange::new(start, start).unwrap(), text, &cancel)
+        };
+        *syncs.count.lock().unwrap() = 0;
+        assert_eq!(staged(&mut transaction, 0, large).unwrap(), large);
+        assert_eq!(*syncs.count.lock().unwrap(), 2, "17 MiB carry two syncs");
+
+        let mut transaction = document.transaction(document.revision()).unwrap();
+        assert_eq!(staged(&mut transaction, 0, 3).unwrap(), 3);
+        syncs.fail.store(true, Ordering::Release);
+        let failed = staged(&mut transaction, 0, large);
+        assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+        assert_eq!((transaction.count, transaction.length), (1, 3 + 32));
+        assert_eq!(transaction.file.metadata().unwrap().len(), 3 + 32);
+        document.apply_staged(transaction, &cancel).unwrap();
+        assert_eq!(document.info().unwrap().len, 3);
     }
 }

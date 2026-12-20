@@ -277,6 +277,10 @@ pub enum IoPoint {
     Cleanup,
     /// Observe atomic edit publication before acknowledgement; errors are ignored.
     EditCommitted,
+    /// Tests only: install a finished capture as a document, before its
+    /// buffer permit is acquired.
+    #[cfg(test)]
+    Adopt,
 }
 /// Optional failure/interleaving seam for deterministic filesystem tests.
 pub trait FaultInjector: Send + Sync + fmt::Debug {

@@ -2788,6 +2788,14 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
+            // Bytes written to the master reach the slave's input queue
+            // asynchronously on Linux, so FIONREAD can read 0 before they
+            // arrive. Polling the slave first waits for that hand-off.
+            let mut fds = [nix::poll::PollFd::new(
+                std::os::fd::AsFd::as_fd(&self.slave),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).unwrap();
             let mut queued: libc::c_int = 0;
             // SAFETY: slave is an open terminal descriptor and queued is a
             // valid c_int for FIONREAD to store the input queue length in.
@@ -10204,4 +10212,175 @@ fn piped_input_to_a_background_launch_is_refused() {
     );
     shell.send(b"exit\n");
     assert!(shell.wait().success());
+}
+
+// ---- Coverage review: leftovers ----
+
+/// N2: piped input that ends while the document area has no rows (a tiny
+/// terminal) is drawn once the terminal is full size again, without a key.
+///
+/// Nothing is drawn at these sizes, so the end of input cannot be observed
+/// there; several observed resizes at each size give the editor time to see
+/// it first. If it sees it later the test passes without testing the case;
+/// `editor::streams::tests::a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`
+/// and `runtime::tests::editor_geometry_has_no_rows_while_the_window_is_too_small`
+/// cover it deterministically.
+#[test]
+fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
+    for (width, height) in [(30, 5), (0, 0), (1, 1), (80, 0)] {
+        let config = tempfile::tempdir().unwrap();
+        let (input, mut writer) = stdin_pipe();
+        let mut process = sized_editor(80, 24, Some(input), config.path());
+        writer.write_all(b"first line\n").unwrap();
+        process.expect_body("first line", support::timeout());
+        process.resize_observed(width, height);
+        drop(writer);
+        for _ in 0..20 {
+            process.resize_observed(width, height);
+        }
+        process.resize_observed(80, 24);
+        process.expect_status("Editable scratch");
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        process.expect_body("first line", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "{width}x{height}");
+        process.assert_restored();
+    }
+}
+
+/// app-ui gap 2: a Tab read while the window is too small for the unsaved
+/// changes dialog leaves its focus on Cancel, so Enter at full size cancels
+/// the quit and saves nothing. The barrier proves the Tab was handled at
+/// 20x4 before the resize back.
+#[test]
+fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("original.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+    process.expect_status("Ready");
+    process.send(b"edited ");
+    process.expect_body("edited original", support::timeout());
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.resize_observed(20, 4);
+    process.send(b"\t");
+    process.barrier();
+    process.resize_observed(80, 24);
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.send(b"\r");
+    process.expect_absent("Unsaved changes");
+    process.expect_body("edited original", support::timeout());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+/// app-ui gap 10: a drag past the right edge scrolls the view right, and a
+/// drag into the folder panel scrolls it back left, without more motion.
+///
+/// SGR mouse reports can carry a column beyond the window, as terminals
+/// send while the button is held outside it. The document starts at the
+/// window's first column without a folder panel, so the panel is the only
+/// place to the left of the text.
+#[test]
+fn workspace_drag_autoscrolls_sideways_past_both_edges() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = format!("<start>{}<end>\n", "-".repeat(150));
+    std::fs::write(folder.join("long.txt"), &text).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- long.txt");
+    // An empty match waits only until settings have loaded and keys are read.
+    process.expect_status("");
+    // Ctrl+E focuses the panel and Enter opens its only file.
+    process.send(b"\x05\r");
+    process.expect_body("<start>", support::timeout());
+    // Clicks are ignored until the opened file has finished loading, which
+    // can be just after its text is drawn; repeat the click until it lands.
+    process.click_label_until("start>", "Ln 1, Col 2");
+    let (row, column) = process.label_position("start>");
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<32;95;{row}M").as_bytes());
+    process.expect_body("<end>", support::timeout());
+    process.expect_absent("<start>");
+    process.send(format!("\x1b[<32;1;{row}M").as_bytes());
+    process.expect_body("<start>", support::timeout());
+    process.send(format!("\x1b[<0;1;{row}m").as_bytes());
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("long.txt")).unwrap(),
+        text
+    );
+}
+
+/// app-ui gap 11: F6 moves keyboard focus onto the tab strip, where the
+/// focused tab is underlined; Enter switches to it, and Enter on its ×
+/// closes it.
+///
+/// Each F6 is followed by a barrier, so the screen checked afterwards was
+/// drawn after the key was handled.
+#[test]
+fn keyboard_switches_and_closes_a_tab_from_the_strip() {
+    let root = tempfile::tempdir().unwrap();
+    let one = root.path().join("one.txt");
+    let two = root.path().join("two.txt");
+    std::fs::write(&one, "first file\n").unwrap();
+    std::fs::write(&two, "second file\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&one, &two],
+        None,
+        Some(root.path()),
+        None,
+    );
+    process.expect_status("Ln 1, Col 1");
+    process.expect_body("first file", support::timeout());
+    // Whether the `width` cells from `offset` after `label` are underlined.
+    let underlined = |process: &PtyChild, label: &str, offset: usize, width: usize| {
+        process.find_label(label).is_some_and(|(row, column)| {
+            let screen = process.parser.screen();
+            (column + offset..column + offset + width).all(|column| {
+                screen
+                    .cell(row as u16 - 1, column as u16 - 1)
+                    .is_some_and(vt100::Cell::underline)
+            })
+        })
+    };
+    let focus = |process: &mut PtyChild, label: &str, offset: usize, width: usize| {
+        for _ in 0..40 {
+            process.send(b"\x1b[17~");
+            process.barrier();
+            if underlined(process, label, offset, width) {
+                return;
+            }
+        }
+        panic!(
+            "F6 never focused {label:?}: {}",
+            process.parser.screen().contents()
+        );
+    };
+    focus(&mut process, "two.txt", 0, 7);
+    process.send(b"\r");
+    process.expect_body("second file", support::timeout());
+    // The strip draws a tab's × one cell after its name.
+    focus(&mut process, "one.txt ×", 8, 1);
+    assert!(!underlined(&process, "one.txt", 0, 7));
+    process.send(b"\r");
+    process.expect_absent("one.txt");
+    process.expect_body("second file", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }

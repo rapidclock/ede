@@ -1503,6 +1503,11 @@ impl Coordinator {
             .stream
             .as_ref()
             .is_some_and(|status| status.following);
+        // With no rows (a terminal too small to draw the document) nothing is
+        // shown: following keeps the position from the last real height, or
+        // the top would land on or past the last line and stay there once
+        // following ends.
+        let following = following && self.height > 0;
         if following {
             self.tab.top = snapshot.line_count().saturating_sub(u64::from(self.height));
             self.tab.left = 0;
