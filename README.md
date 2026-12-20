@@ -35,7 +35,9 @@ cargo run --locked -- path/to/project
 
 Run in a terminal with a usable `TERM`, at least 40 columns by 8 rows. Smaller
 windows preserve work and show a resize prompt; return to a supported size to
-answer unsaved-change prompts. `--help` and `--version` work without a terminal.
+answer unsaved-change prompts. A terminal that reports no cells, as some do
+before their first resize, gets the same prompt, and ede draws once it reports
+a size. `--help` and `--version` work without a terminal.
 
 A plain launch opens the `default` session. File arguments, stdin, and
 `--follow` each start a new session. The header button left of **Tabs** shows
@@ -85,7 +87,9 @@ Enter; Escape cancels, as does moving focus away, and a click elsewhere in the
 panel keeps a valid name. Names may not be empty, `.` or `..`, or contain `/`
 or control characters. The file system decides how long a name and its path
 may be; a name it finds too long, or an existing name, is refused under the
-field, and a rename never replaces another entry. A new file opens in a tab.
+field, and a rename never replaces another entry. Spaces around a typed name are
+trimmed; a Rename that leaves the name as it was shown renames nothing. A new
+file opens in a tab.
 Renaming a file or folder moves every tab open on it, in every window and
 session, unsaved edits included; a file that is still saving must finish first.
 
@@ -236,7 +240,9 @@ status bar, and Tab Details names the hosts that were not verified. The tab
 strip does not change.
 
 Opening validates a private UTF-8 snapshot in the background. Its initial preview
-is read-only; Escape cancels preparation. Once ready, files remain editable
+is read-only; Escape cancels preparation. Clicks and typing in the document are
+not applied until the status row says Ready; until then the status row adds
+`Input ignored until Ready`. Once ready, files remain editable
 regardless of total size. Lines do not wrap; horizontal scrolling follows the
 caret. Enter uses the document's first LF or CRLF, or the configured default if
 the document has no line endings. Tab inserts a
@@ -259,7 +265,7 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Undo / Redo | Ctrl+Z / Ctrl+Y | Cmd+Z / Cmd+Shift+Z |
 | Move / extend selection | Arrows, Home, End, Page Up/Down; Shift extends | Same |
 | Document start / end | Ctrl+Home / Ctrl+End | Same |
-| Go to line or line:cell | Ctrl+G; numbers start at 1 | Same |
+| Go to line or line:cell | Ctrl+G; numbers start at 1; an empty field asks for a line number | Same |
 | Find / Find & Replace | Ctrl+F / Ctrl+H | Cmd+F / Shift+Cmd+H |
 | Help / actions | F1 / F2 | Same |
 | Leave text / previous control | F6 / Shift+F6 | Same |
@@ -355,7 +361,8 @@ what it found. Selecting a result from an unopened file opens it in the session
 at the match. Queries are literal, with optional Unicode case
 folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
-uses DEL (`0x7f`).
+uses DEL (`0x7f`). In every text field, Backspace removes one whole displayed
+character, such as a letter with its combining accent.
 Ctrl+H (`0x08`) opens Find & Replace.
 
 Use Tab or Shift+Tab to switch between the form and results. Use Up and Down
@@ -453,6 +460,12 @@ and pick KB, MB, or GB from the dropdown beside it. The units are decimal and
 the limit counts UTF-8 bytes before encoding. Over-limit selections stay
 available for Paste in ede. A sent request means ede handed it to the tty or
 tmux. Your terminal can impose its own limit.
+If the terminal stops accepting a copy part way through, ede waits up to 1
+second for progress and 10 seconds in all, then ends the partial copy with CAN
+and ST so the terminal leaves it, and keeps running. The text stays available
+for Paste in ede and the status row reports `Terminal copy failed: terminal not
+keeping up`. A terminal that ignores CAN inside a clipboard sequence may still
+end the copy at ST and apply its partial text to the clipboard.
 The Ubuntu desktop route uses X11 CLIPBOARD through Xorg or through the GNOME
 Wayland session's Xwayland clipboard bridge.
 
@@ -534,8 +547,9 @@ A crash restores the last complete checkpoint.
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
-absolute `EDE_STATE_DIR` to use another profile. Unusable state or a corrupt
-catalog stops startup with a diagnostic. Failed objects remain listed with their
+absolute `EDE_STATE_DIR` to use another profile. Unusable state or a damaged
+or truncated catalog stops startup with a diagnostic that names the profile
+directory; the existing data is left untouched. Failed objects remain listed with their
 location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
