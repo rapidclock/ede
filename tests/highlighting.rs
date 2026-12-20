@@ -995,19 +995,21 @@ fn incomplete_json_and_css_keep_distinct_styles() {
 
 /// Configured fence aliases reach the worker: a custom alias highlights its
 /// fence as the target language in any letter case, an alias to plain
-/// text and the reserved `text` fence stay neutral, and an unknown fence
-/// word is not highlighted.
+/// text keeps neutral a word that would otherwise select a language, the
+/// reserved `text` fence stays neutral, and an unknown fence word is not
+/// highlighted.
 #[test]
 fn configured_fence_aliases_select_the_fence_language() {
     const RUST: u8 = 8;
     let source = concat!(
         "```rs-example\nfn first() {}\n```\n\n",
         "```RS-Example\nfn second() {}\n```\n\n",
-        "```quiet\nfn third() {}\n```\n\n",
+        "```rs\nfn third() {}\n```\n\n",
         "```text\nfn fourth() {}\n```\n\n",
         "```unknown-word\nfn fifth() {}\n```\n",
     );
-    let aliases = &[("rs-example", RUST), ("quiet", 0)];
+    // `rs` would select Rust by its extension; the plain alias overrides it.
+    let aliases = &[("rs-example", RUST), ("rs", 0)];
     let reply = Reply::parse(run_worker(request_with_aliases(1, source, aliases, &[])));
     let keyword = |token: &str| {
         let at = source.find(token).unwrap() - 3;
@@ -1020,16 +1022,15 @@ fn configured_fence_aliases_select_the_fence_language() {
     assert!(!keyword("third"), "{reply:?}");
     assert!(!keyword("fourth"), "{reply:?}");
     assert!(!keyword("fifth"), "{reply:?}");
-    // Without the alias the first fence is an unknown word.
+    // Without the aliases the first fence is an unknown word, and `rs`
+    // selects Rust.
     let reply = Reply::parse(run_worker(request(1, source, &[])));
-    let at = source.find("first").unwrap() - 3;
-    assert!(
-        !reply
-            .ranges
-            .iter()
-            .any(|&(start, end, category)| start as usize <= at
-                && at < end as usize
-                && category == KEYWORD),
-        "{reply:?}"
-    );
+    let keyword = |token: &str| {
+        let at = source.find(token).unwrap() - 3;
+        reply.ranges.iter().any(|&(start, end, category)| {
+            start as usize <= at && at < end as usize && category == KEYWORD
+        })
+    };
+    assert!(!keyword("first"), "{reply:?}");
+    assert!(keyword("third"), "{reply:?}");
 }

@@ -22,13 +22,14 @@ const MAX_RECORD_BYTES: usize = 64 << 10;
 /// panel state after it. Both are read; layout 2 is written.
 const FOLDER_LAYOUT: u8 = 2;
 
-/// The error for a catalog that ends before its header or a record does.
+/// The error for a catalog that ends before its header or a record does, or
+/// whose record length runs past its end (damage to the length looks the same).
 ///
 /// Only a whole, synchronized catalog is ever renamed into place, so a short
 /// one is damage, not a write in progress. It is refused and left as it is.
 pub(super) fn truncated(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::UnexpectedEof {
-        invalid("Recovery catalog is truncated; existing data retained")
+        invalid("Recovery catalog is damaged or truncated; existing data retained")
     } else {
         error
     }

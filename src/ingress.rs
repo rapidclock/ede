@@ -204,9 +204,11 @@ struct Parser {
     /// A string reply longer than [`STRING_LIMIT`] is being skipped to its
     /// terminator; the last byte seen was ESC when `Some(true)`.
     skipping: Option<bool>,
-    /// An escape sequence longer than the 128-byte bound is being dropped
-    /// up to its final byte (0x40..=0x7E), so none of its tail is typed.
-    /// A control byte (including ESC) ends the discard and is decoded.
+    /// An escape sequence longer than the 128-byte bound is being dropped:
+    /// its parameter and intermediate bytes (0x20..=0x3F) up to and
+    /// including its final byte (0x40..=0x7E), so none of its tail is typed.
+    /// Any other byte (a control byte, ESC, DEL or UTF-8 text) ends the
+    /// discard and is decoded, and so does input going quiet.
     discarding: bool,
     paste: Option<Paste>,
     /// Keep the last file owned by this I/O thread until every consumer releases it.
@@ -234,6 +236,9 @@ impl Parser {
     /// retain bounded partial CSI replies across slow transport gaps.
     fn expire(&mut self) -> Vec<Input> {
         self.reclaim();
+        // A terminal sends a sequence in one burst, so a discard still open
+        // when input goes quiet has ended; what follows is typed.
+        self.discarding = false;
         if self.paste.is_none() && self.pending == b"\x1b" {
             self.pending.clear();
             return vec![Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
@@ -368,11 +373,14 @@ impl Parser {
             return events;
         }
         if self.discarding {
-            if byte >= 0x20 {
-                self.discarding = !(0x40..=0x7e).contains(&byte);
-                return vec![];
+            match byte {
+                0x20..=0x3f => return vec![],
+                0x40..=0x7e => {
+                    self.discarding = false;
+                    return vec![];
+                }
+                _ => self.discarding = false,
             }
-            self.discarding = false;
         }
         if self.pending == b"\x1b" && byte == 0x1b {
             // Two Escapes are two cancels, rather than an unbound Alt+Escape.
@@ -415,9 +423,16 @@ impl Parser {
         }
         if self.pending.len() > 128 {
             self.pending.clear();
-            // Drop the rest of the sequence too, unless this byte ended it.
-            self.discarding = !(0x40..=0x7e).contains(&byte);
-            return vec![Input::Notice("Unsupported terminal sequence".into())];
+            let mut events = vec![Input::Notice("Unsupported terminal sequence".into())];
+            match byte {
+                // Drop the rest of the sequence too.
+                0x20..=0x3f => self.discarding = true,
+                // This byte ended the sequence.
+                0x40..=0x7e => {}
+                // DEL or text cannot continue the sequence: decode it.
+                _ => events.extend(self.push(byte)),
+            }
+            return events;
         }
         let parsed = decode(&self.pending);
         match parsed {
@@ -901,6 +916,67 @@ mod tests {
         assert_eq!(
             keys(&events),
             vec![(KeyCode::Up, KeyModifiers::NONE)],
+            "{events:?}"
+        );
+    }
+
+    /// D3: a discard ends at the first byte that cannot continue a CSI
+    /// sequence. DEL and UTF-8 text decode as typed, both right after the
+    /// bound and later in the discard.
+    #[test]
+    fn overlong_csi_discard_ends_on_del_and_text() {
+        let overlong = |tail: &[u8]| {
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend(std::iter::repeat_n(b'1', 200));
+            bytes.extend(tail);
+            bytes
+        };
+        let backspace = (KeyCode::Backspace, KeyModifiers::NONE);
+        let accent = (KeyCode::Char('é'), KeyModifiers::NONE);
+        for (tail, expected) in [
+            (&b"\x7f"[..], vec![backspace]),
+            ("é".as_bytes(), vec![accent]),
+            (
+                "é1".as_bytes(),
+                vec![accent, (KeyCode::Char('1'), KeyModifiers::NONE)],
+            ),
+        ] {
+            let mut parser = Parser::default();
+            let events = feed(&mut parser, &overlong(tail));
+            assert_eq!(keys(&events), expected, "{tail:?}: {events:?}");
+        }
+        // The byte that crosses the bound is itself DEL or text.
+        for (tail, expected) in [(&b"\x7f"[..], backspace), ("é".as_bytes(), accent)] {
+            let mut parser = Parser::default();
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend(std::iter::repeat_n(b'1', 126));
+            bytes.extend(tail);
+            let events = feed(&mut parser, &bytes);
+            assert!(
+                matches!(events.first(), Some(Input::Notice(text)) if text == "Unsupported terminal sequence"),
+                "{tail:?}: {events:?}"
+            );
+            assert_eq!(keys(&events), vec![expected], "{tail:?}: {events:?}");
+        }
+    }
+
+    /// D3: when input goes quiet in the middle of a discard, the sequence
+    /// is over. Digits, spaces and punctuation typed next are text.
+    #[test]
+    fn quiet_input_ends_an_unterminated_discard() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'1', 200));
+        let events = feed(&mut parser, &bytes);
+        assert!(keys(&events).is_empty(), "{events:?}");
+        let events = feed(&mut parser, b"2 ;");
+        assert_eq!(
+            keys(&events),
+            vec![
+                (KeyCode::Char('2'), KeyModifiers::NONE),
+                (KeyCode::Char(' '), KeyModifiers::NONE),
+                (KeyCode::Char(';'), KeyModifiers::NONE),
+            ],
             "{events:?}"
         );
     }

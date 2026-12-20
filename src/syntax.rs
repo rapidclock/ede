@@ -337,7 +337,9 @@ pub(crate) fn project_snapshot_for_test(
         &mut source,
     )
     .unwrap();
-    let deadline = std::time::Instant::now() + wire::ANALYSIS;
+    // The test budget, not the interactive 250 ms analysis deadline: a
+    // loaded test machine must not turn a slow parse into a failure.
+    let deadline = crate::test_support::deadline();
     let analysis = engine::Analysis::new(
         String::from_utf8(source).unwrap(),
         language,

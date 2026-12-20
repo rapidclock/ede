@@ -580,14 +580,23 @@ mod tests {
         assert!(error.to_string().contains("exceeds 256 KiB"), "{error}");
         std::fs::write(&query, "x".repeat(filler - 1)).unwrap();
         assert!(Config::load(root.path()).is_ok());
-        // A FIFO in place of the configuration file.
-        std::fs::remove_file(root.path().join("highlighting.toml")).unwrap();
-        nix::unistd::mkfifo(
-            &root.path().join("highlighting.toml"),
-            nix::sys::stat::Mode::S_IRWXU,
-        )
-        .unwrap();
-        let error = Config::load(root.path()).unwrap_err();
+        // A FIFO in place of the configuration file. The load runs on its
+        // own thread, so one that blocked opening the FIFO fails this test
+        // instead of hanging it; a writer then releases the stuck open.
+        let fifo = root.path().join("highlighting.toml");
+        std::fs::remove_file(&fifo).unwrap();
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let directory = root.path().to_owned();
+        let loading = std::thread::spawn(move || {
+            let _ = sender.send(Config::load(&directory).map(drop));
+        });
+        let result = receiver.recv_timeout(crate::test_support::timeout());
+        if result.is_err() {
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        }
+        loading.join().unwrap();
+        let error = result.expect("loading blocked on the FIFO").unwrap_err();
         assert!(
             error.to_string().contains("expected a regular file"),
             "{error}"

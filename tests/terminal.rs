@@ -2040,6 +2040,10 @@ fn literal_replace_all_confirmation_and_undo() {
 /// Test terminal, retained slave attributes, process, and a bounded diagnostic transcript.
 struct PtyChild {
     _state_root: Option<tempfile::TempDir>,
+    /// The child's `TMPDIR`, unless the test set one: document working
+    /// directories an editor that is killed (or exits while a follower is
+    /// still running) cannot remove are removed with it.
+    _temporary: Option<tempfile::TempDir>,
     child: Child,
     master: File,
     slave: File,
@@ -2073,6 +2077,13 @@ impl PtyChild {
         } else {
             let directory = tempfile::tempdir().unwrap();
             command.env("EDE_STATE_DIR", directory.path().join("state"));
+            Some(directory)
+        };
+        let temporary = if command.get_envs().any(|(name, _)| name == "TMPDIR") {
+            None
+        } else {
+            let directory = tempfile::tempdir().unwrap();
+            command.env("TMPDIR", directory.path());
             Some(directory)
         };
         let pty = openpty(
@@ -2111,6 +2122,7 @@ impl PtyChild {
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         Self {
             _state_root: state_root,
+            _temporary: temporary,
             child,
             master: File::from(pty.master),
             slave,
@@ -2132,6 +2144,7 @@ impl PtyChild {
     /// Create the scratch needed by a fixture through the regular New command.
     fn new_scratch(&mut self) {
         self.expect_body("New Scratch", support::timeout());
+        self.expect_ready();
         self.send(b"\x0e");
         self.expect_status("Ready");
     }
@@ -2346,6 +2359,28 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "missing status {text:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until the editor takes keys: its status row is drawn and no
+    /// longer offers "Use defaults for this session". While settings are
+    /// still loading, every key but Escape is dropped, so text on screen
+    /// (a file's body, a button) is not enough before the first key.
+    #[track_caller]
+    fn expect_ready(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+            if !row.trim().is_empty() && !row.contains("Use defaults") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor never became ready: {}",
                 self.parser.screen().contents()
             );
             thread::sleep(Duration::from_millis(5));
@@ -4240,20 +4275,68 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 impl Drop for PtyChild {
     /// Terminate the owned child and give it a bounded chance to reap.
     fn drop(&mut self) {
-        // The wrapper shell leads its own session and process group, and the
-        // editor runs in that group, so one signal also ends an editor that a
-        // failed test left running. The unreaped wrapper keeps the group id
-        // from being reused.
-        if let Ok(pid) = i32::try_from(self.child.id()) {
-            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        // Signal only a child not yet reaped: once reaped, its process id,
+        // and so its group id, may already belong to an unrelated process.
+        // While it is unreaped, neither id can be reused. The wrapper leads
+        // its own session and process group; the terminal's foreground group
+        // is the job it runs (an editor a shell started in its own group, or
+        // the wrapper's own group), so both are signalled to end an editor a
+        // failed test left running.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // Darwin reports 0 for a terminal with no foreground group, and
+            // killpg(0) would signal this test process's own group.
+            if let Ok(foreground) = nix::unistd::tcgetpgrp(&self.master)
+                && foreground.as_raw() > 1
+                && foreground != nix::unistd::getpgrp()
+            {
+                let _ = nix::sys::signal::killpg(foreground, Signal::SIGKILL);
+            }
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+            let _ = self.child.kill();
         }
-        let _ = self.child.kill();
         // A killed Darwin session leader can remain in tty revocation until
         // this fixture's slave handle closes. Never block a failed test here.
         let deadline = Instant::now() + Duration::from_millis(150);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// The harness: dropping a `PtyChild` ends the job in the terminal's
+/// foreground, even one a job-control shell started in its own process
+/// group that ignores the hangup, so a failed test leaves no editor running.
+#[test]
+fn dropping_a_pty_child_ends_its_foreground_job() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "set -m; sh -c 'trap \"\" HUP; echo \"job $$ ready\"; exec sleep 300'; :",
+    ]);
+    let mut process = PtyChild::spawn(command);
+    process.expect(" ready");
+    let screen = process.parser.screen().contents();
+    let pid: i32 = screen
+        .split_whitespace()
+        .skip_while(|word| *word != "job")
+        .nth(1)
+        .and_then(|word| word.parse().ok())
+        .unwrap_or_else(|| panic!("no job pid in {screen:?}"));
+    let job = Pid::from_raw(pid);
+    assert_ne!(
+        nix::unistd::getpgid(Some(job)).unwrap(),
+        Pid::from_raw(i32::try_from(process.child.id()).unwrap()),
+        "the job should run in its own process group"
+    );
+    drop(process);
+    let deadline = support::deadline();
+    // The job is not this process's child, so it vanishes once killed and
+    // reaped by init; until then signal 0 still reaches it.
+    while nix::sys::signal::kill(job, None).is_ok() {
+        assert!(Instant::now() < deadline, "the foreground job survived");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -9100,7 +9183,7 @@ fn damaged_catalog_is_refused_and_retained() {
     for (bytes, message) in [
         (
             truncated,
-            "Recovery catalog is truncated; existing data retained",
+            "Recovery catalog is damaged or truncated; existing data retained",
         ),
         (
             future,
@@ -9116,6 +9199,7 @@ fn damaged_catalog_is_refused_and_retained() {
     std::fs::write(&catalog, &original).unwrap();
     let mut restored = recovery_editor(&profile);
     restored.expect_body("retained", support::timeout());
+    restored.expect_ready();
     restored.send(b"\x11");
     assert!(restored.wait().success());
 }
@@ -9153,6 +9237,7 @@ fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
         }
         let mut second = recovery_editor(&profile);
         second.expect_body("checkpointed before exit", support::timeout());
+        second.expect_ready();
         second.send(b"\x11");
         assert!(second.wait().success(), "{signal}");
         second.assert_restored();
@@ -9243,6 +9328,7 @@ fn picker_up_button_opens_the_parent() {
     let mut process =
         PtyChild::editor_with_path(Some("xterm-256color"), Some(&child.join("inner.txt")));
     process.expect_body("inner", support::timeout());
+    process.expect_ready();
     process.send(b"\x0f");
     process.expect("Open file");
     process.expect("> inner.txt");
@@ -9421,10 +9507,19 @@ fn folder_search_details_list_files_and_skips_and_a_result_opens() {
 /// "Searching" shows arrives while the walk is still running. `zz.txt`
 /// sorts last and has no match.
 fn slow_search_folder(folder: &std::path::Path) {
+    grow_search_folder(folder, 400);
+}
+
+/// Make `folder` hold `files` files full of matches under `many/` (more
+/// than it already holds), and `zz.txt` last in tree order.
+fn grow_search_folder(folder: &std::path::Path, files: usize) {
     std::fs::create_dir_all(folder.join("many")).unwrap();
     let text = "needle ".repeat(15_000);
-    for index in 0..400 {
-        std::fs::write(folder.join(format!("many/{index:03}.txt")), &text).unwrap();
+    for index in 0..files {
+        let path = folder.join(format!("many/{index:05}.txt"));
+        if !path.exists() {
+            std::fs::write(path, &text).unwrap();
+        }
     }
     std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
 }
@@ -9436,15 +9531,41 @@ fn escape_cancels_a_running_folder_search() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let folder = root.path().join("project");
-    slow_search_folder(&folder);
-    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
-    process.expect("- zz.txt");
-    open_last_row(&mut process, "zzz");
-    find_in_session(&mut process, "needle");
-    process.expect("Searching ");
-    process.send(b"\x1b");
+    // No fixed corpus is slow enough on every host. When the scan finishes
+    // before Escape reaches it (Escape then closes the finished window),
+    // the folder grows fourfold and the search runs again.
+    let mut files = 400;
+    let mut process = loop {
+        grow_search_folder(&folder, files);
+        let mut process =
+            PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+        process.expect("- zz.txt");
+        open_last_row(&mut process, "zzz");
+        find_in_session(&mut process, "needle");
+        process.expect("Searching ");
+        process.send(b"\x1b");
+        let deadline = support::deadline();
+        let cancelled = loop {
+            process.drain();
+            let screen = process.parser.screen().contents();
+            if screen.contains("Folder search cancelled; ") {
+                break true;
+            }
+            if !screen.contains("Find & Replace") {
+                break false;
+            }
+            assert!(Instant::now() < deadline, "Escape did nothing: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        if cancelled {
+            break process;
+        }
+        assert!(files < 400 * 64, "the scan always finished before Escape");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+        files *= 4;
+    };
     // The window stays open; its border shows the start of the message.
-    process.expect("Folder search cancelled; ");
     process.expect("Find & Replace");
     process.click_label("[Summary]", 1);
     process.expect("Search Details");
@@ -9676,6 +9797,7 @@ fn shared_scratch_conflict_discard_keeps_only_the_winner() {
     reopened.expect_body("base-winner", support::timeout());
     reopened.expect_absent("base-private");
     reopened.expect_absent("Untitled 2");
+    reopened.expect_ready();
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
 }
@@ -9783,6 +9905,7 @@ fn library_entry_points_run_a_session() {
     let mut process = library_child("path", &[&first]);
     process.expect_body("first text", support::timeout());
     process.expect_active_tab("first.txt");
+    process.expect_ready();
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -9791,6 +9914,7 @@ fn library_entry_points_run_a_session() {
     process.expect_body("first text", support::timeout());
     process.expect_active_tab("first.txt");
     process.expect("second.txt");
+    process.expect_ready();
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -9941,7 +10065,7 @@ fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
     assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
     parse_until_status(
         &mut process,
-        "Terminal copy failed: terminal stopped reading",
+        "Terminal copy failed: terminal not keeping up",
     );
     let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
     assert!(row.contains("Copied internally"), "{row}");
@@ -10058,6 +10182,7 @@ fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
             writer.write_all(b"sized text").unwrap();
             drop(writer);
             process.expect("Editable scratch");
+            process.expect_ready();
             process.send(b"\x1b[F");
             process
         } else {
@@ -10118,6 +10243,7 @@ fn an_editor_started_with_no_terminal_cells_draws_once_sized() {
         } else {
             process.expect("New Scratch");
         }
+        process.expect_ready();
         process.send(b"\x11");
         assert!(process.wait().success(), "piped: {piped}");
         process.assert_restored();
@@ -10174,6 +10300,7 @@ fn a_background_launch_waits_for_fg_and_then_runs() {
     );
     shell.send(b"fg\n");
     shell.expect("New Scratch");
+    shell.expect_ready();
     shell.reset_output();
     shell.send(b"\x11");
     shell.expect_raw("EDE_TEST_PROMPT> ");

@@ -1760,17 +1760,17 @@ impl AppState {
                 },
             ),
             Draft::Rename(path) => {
-                // An edit that trims back to the same name renames nothing.
-                if path.file_name() == Some(name.as_os_str()) {
-                    self.folder_cancel_edit();
-                    return None;
-                }
                 // A name that is not UTF-8 was shown lossily: keep its bytes
                 // wherever the text was left as it was.
                 let name = match path.file_name() {
                     Some(old) if old.to_str().is_none() => name::splice_lossy(old, &name),
                     _ => name,
                 };
+                // An edit that trims back to the same name renames nothing.
+                if path.file_name() == Some(name.as_os_str()) {
+                    self.folder_cancel_edit();
+                    return None;
+                }
                 (
                     EntryKind::Rename {
                         from: root.join(path),
@@ -3609,6 +3609,34 @@ mod tests {
         let renamed = answer(&mut app, intent).unwrap();
         assert_eq!(renamed.file_name().unwrap().as_bytes(), expected);
         assert!(!root.path().join(&original).exists());
+    }
+
+    /// A name that is not UTF-8, edited so that it trims back to the text
+    /// shown, keeps its bytes: it renames nothing and the field closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lossy_name_trimmed_back_to_its_shown_text_renames_nothing() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let root = fixture();
+        let original = OsString::from_vec(b"\xe9.txt".to_vec());
+        fs::write(root.path().join(&original), "x").unwrap();
+        let mut app = folder_app(root.path(), None);
+        let panel = app.folder.as_mut().unwrap();
+        let index = panel.tree.index_of(Path::new(&original)).expect("shown");
+        panel.select(index);
+        app.focus = Some(Control::FolderTree);
+        let (layout, _) = frame(&mut app, 80, 24);
+        app.input(Input::Command(Command::RenameFolderEntry), &layout);
+        let (layout, _) = frame(&mut app, 80, 24);
+        key(&mut app, &layout, KeyCode::End, KeyModifiers::NONE);
+        type_text(&mut app, &layout, "  ");
+        let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            !matches!(intent, Some(Intent::Editor(Action::FolderEntry(_)))),
+            "sent {intent:?}"
+        );
+        assert!(draft(&app).is_none(), "the field closes");
+        assert!(root.path().join(&original).exists());
     }
 
     /// The pasted text comes back from the editor a moment after the paste.

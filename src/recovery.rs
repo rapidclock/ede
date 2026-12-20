@@ -1527,12 +1527,16 @@ mod tests {
     fn process_death_during_checkpoint_recovers_only_complete_publication() {
         for point in ["write", "sync", "publish", "directory"] {
             let root = tempfile::tempdir().unwrap();
+            // The killed child cannot remove its document working
+            // directories, so they go in a directory this test removes.
+            let scratch = tempfile::tempdir().unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "recovery::tests::crash_checkpoint_child",
                     "--nocapture",
                 ])
+                .env("TMPDIR", scratch.path())
                 .env("EDE_RECOVERY_CRASH_ROOT", root.path())
                 .env("EDE_RECOVERY_CRASH_POINT", point)
                 .stdout(std::process::Stdio::null())

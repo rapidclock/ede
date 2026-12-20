@@ -136,11 +136,7 @@ pub(crate) fn open_regular(path: &Path) -> Result<(File, Version), Error> {
 }
 /// Check available storage before allocating, preserving configured free-space headroom.
 pub(super) fn reserve(file: &File, bytes: u64, headroom: u64) -> Result<(), Error> {
-    let stat = fstatvfs(file).map_err(io::Error::from)?;
-    #[cfg(target_os = "macos")]
-    let free = u64::from(stat.blocks_available()).saturating_mul(stat.fragment_size());
-    #[cfg(target_os = "linux")]
-    let free = stat.blocks_available().saturating_mul(stat.fragment_size());
+    let free = free_space(file)?;
     if free
         < bytes
             .checked_add(headroom)
@@ -150,6 +146,20 @@ pub(super) fn reserve(file: &File, bytes: u64, headroom: u64) -> Result<(), Erro
     }
     Ok(())
 }
+/// Bytes an unprivileged writer may still use on `file`'s file system.
+fn free_space(file: &File) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Some(free) = free_space_override::free(file) {
+        return Ok(free);
+    }
+    let stat = fstatvfs(file)?;
+    #[cfg(target_os = "macos")]
+    let free = u64::from(stat.blocks_available()).saturating_mul(stat.fragment_size());
+    #[cfg(target_os = "linux")]
+    let free = stat.blocks_available().saturating_mul(stat.fragment_size());
+    Ok(free)
+}
+
 /// Attempt a private filesystem clone. Unsupported clones use the portable copy path.
 #[cfg(target_os = "macos")]
 pub(super) fn clone_file(source: &File, path: &Path) -> Result<Option<File>, Error> {
@@ -518,4 +528,39 @@ pub(super) fn secure_directory(path: &Path) -> Result<(), Error> {
         .into());
     }
     Ok(())
+}
+
+/// A test seam for [`reserve`]: report chosen free space for chosen file
+/// systems, so headroom checks are tested exactly without filling a disk.
+#[cfg(test)]
+pub(super) mod free_space_override {
+    use std::{cell::RefCell, fs::File};
+
+    type Report = Box<dyn Fn(&File) -> Option<u64>>;
+
+    thread_local! {
+        static REPORT: RefCell<Option<Report>> = const { RefCell::new(None) };
+    }
+
+    /// Run `body` with `report` deciding the free space [`super::reserve`]
+    /// sees on this thread; `None` from it means the real free space.
+    pub(in crate::document) fn with<T>(
+        report: impl Fn(&File) -> Option<u64> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        /// Clears the report even when `body` panics.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REPORT.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        REPORT.with(|slot| *slot.borrow_mut() = Some(Box::new(report)));
+        let _reset = Reset;
+        body()
+    }
+
+    pub(super) fn free(file: &File) -> Option<u64> {
+        REPORT.with(|slot| slot.borrow().as_ref().and_then(|report| report(file)))
+    }
 }
