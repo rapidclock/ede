@@ -1,9 +1,9 @@
 # Improvement Spec — Line numbers and a compact Go To
 
 **Status** — Draft. Decisions below were approved in chat on 2026-12-20. The
-Go To placement and reveal answers were added the same day. A line-number
-style setting (relative numbers) is under discussion and not yet in scope.
-No tests or code yet.
+Go To placement and reveal, relative numbering, and relative Go To were added
+the same day. A few proposed details are listed under
+[Open questions](#open-questions). No tests or code yet.
 **Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
 user). Development builds use `0.3.1-dev.N`. The user approved setting the
 final `0.3.1` once CI passes on the PR.
@@ -44,6 +44,8 @@ final `0.3.1` once CI passes on the PR.
    only and says why. The command has no default shortcut.
 4. In Follow, stdin and remote tabs, numbers count the lines ede has retained.
 5. Clicking or dragging on line numbers selects whole lines.
+6. **Settings → Editor → Numbering** chooses **Absolute** (the default) or
+   **Relative** numbers.
 
 ### B. Go To
 
@@ -52,6 +54,8 @@ final `0.3.1` once CI passes on the PR.
    prompt instead of an error dialog.
 2. Go To becomes a compact prompt instead of the full-size dialog.
 3. Go To scrolls the target line into view.
+4. The same Go To prompt also accepts `+N` and `-N`, which move N lines down
+   or up from the caret's line.
 
 ## Approved decisions
 
@@ -65,6 +69,9 @@ final `0.3.1` once CI passes on the PR.
 | Stream numbering | Number the retained text continuously. This matches Ctrl+G and the status row's `Ln`. |
 | Go To layout | Use a compact three-row prompt at the bottom right, like Find ([B2](#b-go-to-1)). |
 | Go To scroll | Fix it in this improvement. An off-screen target lands about 80% down when below the view and about 20% down when above ([B3](#b-go-to-1)). |
+| Numbering style | Offer Absolute and Relative and nothing else. Relative behaves like neovim's `number` + `relativenumber`: the caret's row shows its own line number, and every other row shows its distance from the caret ([details](#a-relative-numbering)). There is no separate Hybrid mode. |
+| Relative Go To | Reuse the Go To prompt; there is no new dialog. A leading `+` or `-` makes the move relative to the caret's line ([B4](#b-go-to-1)). |
+| Settings placement | Settings → Editor. A `Line numbers` group holds **Show line numbers** and **Numbering**, followed by a `General` group with the existing rows. |
 
 ## Behavior
 
@@ -122,23 +129,85 @@ that seam, new lines continue the count. Numbers stop growing when the capture
 stops at its retention cap. While Follow is on, the view keeps the tail, and
 the bottom row shows the last retained line's number.
 
+### A. Relative numbering
+
+With **Numbering · Relative**, the gutter changes as follows:
+
+- **The caret's row** shows its own line number, bold and left-aligned in the
+  `D` cells.
+- **Every other row** shows its distance from the caret's line (1, 2, 3 …),
+  right-aligned and dim. No row shows 0.
+- **Which line counts as the caret's.** Distances are measured from the
+  caret's line, which is the moving end of a selection.
+- **Caret off screen.** When the caret's line is scrolled out of view, as
+  after a wheel scroll, every visible row shows its distance and none is bold.
+- **Width.** The gutter width rule is unchanged. No distance can exceed the
+  line count, so the width depends only on the line count. Moving the caret or
+  switching between Absolute and Relative never shifts the text.
+- **Follow tabs.** Distances are measured from the caret wherever it was
+  left. While the view follows the tail, the numbers grow as lines arrive.
+- **What stays absolute.** Gutter clicks, the status row's `Ln`, and Go To
+  without a sign still use absolute line numbers.
+
+```text
+  3   let a = 1;
+  2   let b = 2;
+  1   let c = 3;
+42    let d = a + b + c;
+  1   println!("{d}");
+  2 }
+```
+
+The example shows the caret on line 42 with `D = 3`.
+
+**Cost.** Each number is the absolute difference between a row's line and the
+caret's line. Both values are already in the prepared view. Rendering computes
+the numbers for the visible rows only:
+
+- no text reads;
+- no extra editor-worker work;
+- no change to layout or input latency.
+
+A caret move to another line already produces a new view. In Relative mode,
+that move also rewrites the gutter cells, at most `rows × (D + 1)`: about 200
+cells on a 50-row window. Ratatui sends only the cells that changed.
+
 ### A. Setting and toggle
 
-**Config.** `[editor] line_numbers` is a boolean and defaults to `true`. A
-non-boolean value rejects the file with `editor.line_numbers: expected
-boolean`. Saves preserve unrelated TOML and comments, as Settings saves already
-do.
+**Config.** Two keys under `[editor]`:
 
-**Settings row.** Settings → Editor gets a new first row, `Line numbers · On`
-(or `Off`). Enter or a click flips the value in the draft. Flipping back to the
-applied value restores the applied override state. Restore Defaults drafts On.
-The row shows the saved value, not a window-only toggle. In safe mode the row
-cannot be saved, like every other row.
+- `line_numbers` is a boolean and defaults to `true`. A non-boolean value
+  rejects the file with `editor.line_numbers: expected boolean`.
+- `line_number_style` is `"absolute"` (the default) or `"relative"`, matched
+  without regard to ASCII case. Any other value rejects the file with
+  `editor.line_number_style: expected absolute or relative`.
+
+Saves preserve unrelated TOML and comments, as Settings saves already do.
+
+**Settings rows.** Settings → Editor gains two group headings. The Editor
+section currently has none.
+
+```text
+Line numbers
+  Show line numbers · On
+  Numbering · Absolute
+General
+  Default line ending · LF
+  Find match rows    [−]  3  [+]  1–10
+```
+
+- Enter or a click on **Show line numbers** flips On and Off in the draft.
+  Enter or a click on **Numbering** switches between Absolute and Relative.
+- Returning a row to its applied value restores the applied override state.
+- Restore Defaults drafts On and Absolute.
+- **Numbering** stays editable while numbers are off; it is the saved style.
+- **Show line numbers** shows the saved value, not a window-only toggle.
+- In safe mode the rows cannot be saved, like every other row.
 
 **Toggle command.** `toggle_line_numbers` lives in the `global` context.
 It is unbound by default, and its Menu label is **Toggle line numbers**
 (**Menu → Settings**). The command has no effect while Settings or a dialog
-owns input.
+owns input. It only turns numbers on and off. It never changes **Numbering**.
 
 1. The command flips the gutter in this window immediately.
 2. It then saves the new value to `config.toml` (as an explicit
@@ -195,14 +264,16 @@ document clicks.
 
 ### B. Go To
 
-**B1. Range and validation.** The prompt's title includes the active tab's
-current line count, as in `Go to line[:cell] · 1–201`. While the count is
-unknown, the title omits the range. On Enter:
+**B1. Range and validation.** The prompt's title includes the relative form
+and the active tab's current line count, as in
+`Go to line[:cell] or ±N · 1–201`. While the count is unknown, the title
+omits the range. When the title is too long for the box, ` or ±N` is dropped
+first. On Enter:
 
 | Field | Result |
 | --- | --- |
 | empty | `Enter a line number` (unchanged) |
-| not `LINE` or `LINE:CELL` with both ≥ 1 | `Use LINE[:CELL], starting at 1` (unchanged) |
+| not `LINE[:CELL]` or `±N[:CELL]` (see [B4](#b-go-to-1)) | `Use LINE[:CELL] from 1, or ±N` (was `Use LINE[:CELL], starting at 1`) |
 | `LINE` greater than the line count | `Last line is N`; the prompt stays open |
 | valid | The prompt closes and the caret moves. A cell past the line end clamps to the end (unchanged). |
 
@@ -239,7 +310,7 @@ visible.
 80×24 terminal, gutter on, while typing:
 
 ```text
- 18 line 18                           ┌ Go to line[:cell] · 1–201 ──────────[×]┐
+ 18 line 18                           ┌ Go to line[:cell] or ±N · 1–201 ────[×]┐
  19 line 19                           │150█                                [Go]│
  20 line 20                           └────────────────────────────────────────┘
 ────────────────────────────────────────────────────────────────────────────────
@@ -249,7 +320,7 @@ Ready                      │ Ln 1, Col 1 │ 201 lines · 1.7 KiB │ LF │ P
 With a line past the end:
 
 ```text
- 18 line 18                           ┌ Go to line[:cell] · 1–201 ──────────[×]┐
+ 18 line 18                           ┌ Go to line[:cell] or ±N · 1–201 ────[×]┐
  19 line 19                           │999█                                [Go]│
  20 line 20                           └ Last line is 201 ──────────────────────┘
 ```
@@ -261,7 +332,7 @@ document rows:
 │long.t… ×│ [Sess…] [Tabs] [Menu] [Quit]
 ────────────────────────────────────────
   1 line 1
-┌ Go to line[:cell] · 1–201 ────────[×]┐
+┌ Go to line[:cell] or ±N · 1–201 ──[×]┐
 │150█                              [Go]│
 └──────────────────────────────────────┘
 ────────────────────────────────────────
@@ -295,6 +366,26 @@ screen with some context around it.
   before it finishes, such as the resize that closing the prompt causes. An
   explicit wheel or autoscroll `Scroll` that arrives in between still wins,
   because it positions the view itself.
+
+**B4. Relative moves.** The prompt also accepts a signed offset:
+
+- **Syntax.** `+N[:CELL]` or `-N[:CELL]`, with ASCII `+` or `-` followed by
+  digits. N may be 0, so `+0` stays on the caret's line. CELL starts at 1, as
+  in the absolute form.
+- **Target.** The target is the caret's line plus or minus N, measured from
+  the moving end of a selection. Without `:CELL` the caret goes to cell 1, as
+  absolute Go To does.
+- **Out of range.** An offset past the document keeps the prompt open and
+  shows how far the caret can go: `Only 181 lines below`, `Only 1 line above`,
+  `No lines above`, or `No lines below`.
+- **Caret position unknown.** If the caret's line is not known yet, for
+  example while its view is pending, the prompt stays open and shows
+  `Cursor position pending; retry`.
+- **Modes and reveal.** Relative moves work with either numbering style and
+  with numbers off. They reveal the target by the B3 rule.
+- **Resolution.** The window turns the offset into an absolute line before
+  submitting, so the editor sees an ordinary Go To. Its past-the-end clamp
+  from B1 still applies.
 
 ## Scope and constraints
 
@@ -332,10 +423,11 @@ screen with some context around it.
 - **A4. Streams.** A Follow tab numbers its retained lines from 1, keeps the
   last number on the bottom row while following, and continues numbering after
   a truncation seam. Stdin tabs number their retained lines.
-- **A5. Setting.** `[editor] line_numbers = false` hides the gutter, and a
-  non-boolean value is rejected with the stated diagnostic. The Settings row
-  toggles, saves, reloads and restores the default as described. Saves preserve
-  unrelated TOML and comments.
+- **A5. Settings.** `[editor] line_numbers = false` hides the gutter, and
+  `line_number_style = "relative"` selects Relative. Invalid values are
+  rejected with the stated diagnostics. The two Settings rows and their headings
+  appear as shown, and they toggle, save, reload and restore defaults as
+  described. Saves preserve unrelated TOML and comments.
 - **A6. Toggle command.** The command is listed in Menu → Settings and is
   unbound by default. It can be bound in config. It flips the window at once and
   saves the explicit value. Each case shows its stated message: a successful
@@ -362,23 +454,46 @@ screen with some context around it.
   layout. A wheel scroll that supersedes the reveal still wins.
 - **A11. Docs.** The README covers:
   - the gutter;
-  - the setting and its config key;
+  - Absolute and Relative numbering;
+  - both settings and their config keys;
   - the toggle command and its keymap row;
-  - Go To's range, messages and compact prompt;
+  - Go To's range, messages, compact prompt and `±N`;
   - the native-selection note in the Apple Terminal copy instructions.
+- **A13. Relative numbering.** In Relative mode:
+  - the caret's row shows its absolute line, bold and left-aligned;
+  - other rows show their distance, dim and right-aligned, with no 0;
+  - after a wheel scroll that hides the caret, every row shows a distance and
+    none is bold;
+  - moving the caret, or switching styles, never changes the gutter width;
+  - a selection measures from its moving end.
+
+  Gutter clicks still select the absolute line.
+- **A14. Relative Go To.** Each of these works with numbers on or off:
+  - `+N` and `-N` move to cell 1 of the line N below or above;
+  - `+N:CELL` places the cell;
+  - `+0` stays on the caret's line;
+  - offsets past either end show the stated `Only … lines …` or `No lines …`
+    message and keep the prompt open;
+  - the reveal follows B3.
 - **A12. Regression.** The CI checks pass on Ubuntu and macOS: formatting,
   Clippy, the locked suite, and the ignored tmux and X11 tests. The manifest,
   lockfile and `ede --version` agree on the final version.
 
 ## Open questions
 
-1. **Line-number style (under discussion).** The proposal is an Absolute
-   (default) or Relative numbering setting, with the cursor row showing 0 or
-   its absolute number. It is not in scope until the user approves it.
+The following are proposed defaults awaiting the user's confirmation:
+
+1. In Relative mode, the caret's row number is left-aligned (neovim's
+   convention) as well as bold, so it stands apart from the distances.
+2. Relative Go To without `:CELL` goes to cell 1, as absolute Go To does. It
+   does not keep the caret's column.
+3. A relative offset past either end is refused with `Only K lines below` or
+   `Only K lines above`. It does not clamp to the first or last line.
 
 ## Out of scope
 
-- Relative or hybrid line numbers, unless approved under Open questions.
+- A separate Hybrid numbering mode; Relative already shows the caret's line number.
+- Counted cursor motions such as vim's `5j`. Relative Go To covers that need.
 - Per-tab line-number state.
 - Clickable numbers in Find results.
 - Folding markers or other gutter content.
@@ -394,13 +509,18 @@ Pending: no checks have run, because the spec is still a draft. Planned:
   - rendering and hits with the gutter (`ui`, `app`);
   - parsing, saving and the row (`settings`, `settings_ui`);
   - toggle-save outcomes (`app`);
-  - Go To validation (`app`);
+  - Go To validation and `±N` resolution (`app`);
+  - relative gutter numbers (`ui`);
+  - the `line_number_style` parsing, saving and row (`settings`,
+    `settings_ui`);
   - the keymap table against the README (`settings::keys`).
 - **PTY tests in `tests/terminal.rs`:**
   - default gutter, width growth and narrow hiding;
   - gutter click, drag and Shift-click;
   - Go To reveal below and above the viewport, the range title and past-the-end
     messages;
+  - relative Go To (`+N`, `-N:CELL`, out of range);
+  - Relative numbering while the caret moves and after a wheel scroll;
   - toggle with a writable config, and in `--safe-config`;
   - the Settings row;
   - a Follow tab across a truncation seam.
