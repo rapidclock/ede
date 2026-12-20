@@ -101,6 +101,13 @@ impl ClipboardTransfer {
     }
 }
 
+/// How long editor teardown waits for cancelled capture threads to end and
+/// hand their working files to the storage reclaimer. They poll their
+/// cancellation every 20 ms; the bound only matters for one blocked in I/O.
+/// It stays under the runtime's 250 ms wait for this worker at a streamed
+/// exit, so a blocked source still cannot hold the exit.
+const CAPTURE_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
@@ -1113,6 +1120,9 @@ struct Coordinator {
     layout_epoch: u64,
     navigation_epoch: u64,
     reader_slots: Arc<AtomicUsize>,
+    /// Capture threads still running; teardown waits for them, with a
+    /// bound, so their working files are removed before the process ends.
+    capture_threads: Arc<crate::stream::Threads>,
     stream_guard: Option<After>,
     quit_ready: bool,
     settings_generation: u64,
@@ -1201,6 +1211,7 @@ impl Coordinator {
             layout_epoch: 0,
             navigation_epoch: 0,
             reader_slots: Arc::default(),
+            capture_threads: Arc::default(),
             stream_guard: None,
             quit_ready: false,
             settings_generation: 0,
@@ -1292,6 +1303,13 @@ impl Coordinator {
             }
         }
         self.stop_streams();
+        // Cancelled capture threads retire their working files to the
+        // storage reclaimer as they end, so the storage shutdown below can
+        // only remove what they have handed over by then. They see the
+        // cancellation within a poll interval, unless blocked in I/O, which
+        // the bound abandons.
+        self.capture_threads
+            .wait(std::time::Instant::now() + CAPTURE_EXIT_WAIT);
         let shutdown = self.service.shutdown();
         self.syntax.shutdown(&self.view_cancel.syntax);
         self.search.shutdown();

@@ -299,15 +299,19 @@ impl Coordinator {
             return Err(error);
         }
         self.view_cancel.streamed.store(true, Ordering::Release);
-        let reader =
-            match stream::Reader::spawn(source, self.service.captures(), &self.reader_slots) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    self.retire_shared_tab(id)?;
-                    self.remove_tab(id)?;
-                    return Err(error);
-                }
-            };
+        let reader = match stream::Reader::spawn(
+            source,
+            self.service.captures(),
+            &self.reader_slots,
+            &self.capture_threads,
+        ) {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.retire_shared_tab(id)?;
+                self.remove_tab(id)?;
+                return Err(error);
+            }
+        };
         if let Some((url, _)) = &remote {
             self.label_tab(id, Arc::from(url.label()));
         } else if path.is_none() {

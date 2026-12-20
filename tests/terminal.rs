@@ -2046,9 +2046,9 @@ const SETTINGS_STARTING: [&str; 2] = ["Use defaults for this session", "Escape u
 struct PtyChild {
     _state_root: Option<tempfile::TempDir>,
     /// The child's `TMPDIR`, unless the test set one: document working
-    /// directories an editor that is killed (or exits while a follower is
-    /// still running) cannot remove are removed with it.
-    _temporary: Option<tempfile::TempDir>,
+    /// directories an editor that is killed cannot remove are removed with
+    /// it, and a test can check what a normal exit left there.
+    temporary: Option<tempfile::TempDir>,
     child: Child,
     master: File,
     slave: File,
@@ -2127,7 +2127,7 @@ impl PtyChild {
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         Self {
             _state_root: state_root,
-            _temporary: temporary,
+            temporary,
             child,
             master: File::from(pty.master),
             slave,
@@ -10689,4 +10689,56 @@ fn keyboard_switches_and_closes_a_tab_from_the_strip() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+// ---- Coverage review: startup races and exit cleanup ----
+
+/// Names left in `directory` that look like an ede document working
+/// directory (`ede-` followed by random characters).
+fn working_directories(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ede-"))
+        .collect()
+}
+
+/// Quitting with a followed file open, normally or by SIGTERM, removes every
+/// working directory ede made in `TMPDIR`, including the one the capture
+/// thread still owns when the editor shuts down. Several runs each, since
+/// the capture thread used to lose the race against process exit about
+/// half of the time.
+#[test]
+fn quitting_while_following_leaves_no_working_directory() {
+    for (run, terminate) in (0..8).map(|run| (run, run % 2 == 1)) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"followed line\n").unwrap();
+        let mut process = PtyChild::editor_with_args(
+            Some("xterm-256color"),
+            [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+        );
+        let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+        process.expect_body("followed line", support::timeout());
+        process.expect_status("Waiting for more");
+        assert!(
+            !working_directories(&temporary).is_empty(),
+            "the follow capture should work in TMPDIR"
+        );
+        if terminate {
+            nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+            assert_eq!(process.wait().code(), Some(143));
+        } else {
+            process.send(b"\x11");
+            process.expect("discard retained stream history");
+            process.send(b"\x1b[Z\r");
+            assert!(process.wait().success());
+        }
+        process.assert_restored();
+        assert_eq!(
+            working_directories(&temporary),
+            Vec::<String>::new(),
+            "run {run} (SIGTERM: {terminate}) left working directories"
+        );
+    }
 }

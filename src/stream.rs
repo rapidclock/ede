@@ -17,12 +17,12 @@ use std::{
     os::fd::AsFd,
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// An inherited descriptor is separate from the only terminal decoder.
@@ -112,11 +112,68 @@ impl Drop for Slot {
     }
 }
 
+/// The capture threads of one editor that are still running.
+///
+/// A capture thread owns working files (a `TMPDIR` directory per capture)
+/// and hands them to the storage reclaimer only as it ends, which can be
+/// shortly after its [`Reader`] is dropped. If the storage shuts down, or the
+/// process exits, first, the files are left behind. The editor therefore
+/// waits, with a bound, for its capture threads after it cancels its sources
+/// and before it shuts its storage down.
+#[derive(Default)]
+pub(crate) struct Threads {
+    live: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Threads {
+    /// Count one more running capture thread until the guard is dropped.
+    fn enter(self: &Arc<Self>) -> Running {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Running(self.clone())
+    }
+
+    /// Wait until every capture thread counted here has ended, or until
+    /// `deadline`. Returns whether they all ended. A thread blocked in I/O
+    /// that has not yet seen its cancellation can outlast the bound.
+    pub(crate) fn wait(&self, deadline: Instant) -> bool {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        while *live > 0 {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return false;
+            };
+            live = self
+                .ended
+                .wait_timeout(live, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+/// One running capture thread, counted in [`Threads`] until dropped.
+struct Running(Arc<Threads>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *self.0.live.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.ended.notify_all();
+    }
+}
+
 impl Reader {
+    /// Start a capture thread for `source`. It takes one of the four live
+    /// `slots` (except a cached body) and is counted in `threads` until it
+    /// has dropped everything it owns.
     pub(crate) fn spawn(
         source: Source,
         captures: CaptureFactory,
         slots: &Arc<AtomicUsize>,
+        threads: &Arc<Threads>,
     ) -> Result<Self, Error> {
         let slot = if matches!(source, Source::Cached(_)) {
             None
@@ -134,9 +191,17 @@ impl Reader {
         let latest = Arc::new(Mutex::new(Update::default()));
         let output = latest.clone();
         let (retry, retries) = mpsc::sync_channel(1);
+        let running = threads.enter();
         thread::Builder::new()
             .name("ede-capture".into())
             .spawn(move || {
+                // Bound first, so dropped last: after the capture, its
+                // snapshots and the mailbox, whose last owner may be this
+                // thread once the Reader is gone.
+                let _running = running;
+                let output = output;
+                let source_cancel = source_cancel;
+                let retries = retries;
                 let result = capture(source, captures, &source_cancel, &output);
                 drop(slot);
                 match result {
@@ -575,6 +640,7 @@ mod tests {
             Source::Stdin(File::from(read)),
             service.captures(),
             &Arc::new(0.into()),
+            &Arc::default(),
         )
         .unwrap();
         writer.write_all(b"\xef\xbb\xbflead\r\n\0\xff").unwrap();
@@ -623,6 +689,7 @@ mod tests {
             Source::Follow(path.clone()),
             service.captures(),
             &Arc::new(0.into()),
+            &Arc::default(),
         )
         .unwrap();
         let mut retained: Option<Snapshot> = None;
@@ -649,6 +716,91 @@ mod tests {
         wait("partial\nnext\n");
         std::fs::write(&path, b"x").unwrap();
         wait("partial\nnext\nx");
+    }
+
+    /// Names in `directory` of ede working directories (`ede-` and random
+    /// characters).
+    fn working_directories(directory: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("ede-"))
+            .collect()
+    }
+
+    /// Dropping a follower's Reader only cancels it: its thread retires the
+    /// capture's working directory to the storage reclaimer as it ends.
+    /// `Threads::wait` returns only once that thread has ended, so a storage
+    /// shutdown after it removes the directory, even though the thread was
+    /// sleeping between polls when cancelled.
+    #[test]
+    fn waiting_for_capture_threads_finds_their_working_files_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let service = StorageService::new(OpenOptions {
+            working_directory: Some(work.clone()),
+            ..OpenOptions::default()
+        })
+        .unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"followed\n").unwrap();
+        let threads = Arc::<Threads>::default();
+        let reader = Reader::spawn(
+            Source::Follow(path),
+            service.captures(),
+            &Arc::new(0.into()),
+            &threads,
+        )
+        .unwrap();
+        let end = crate::test_support::deadline();
+        while !matches!(reader.latest().phase, Some(Phase::Waiting(_))) {
+            assert!(Instant::now() < end, "the follower never went idle");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(working_directories(&work).len(), 1);
+        assert!(
+            !threads.wait(Instant::now()),
+            "a running follower is still counted"
+        );
+        // Leave a published snapshot in the mailbox, so the thread holds the
+        // last reference to it once the Reader is gone.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(directory.path().join("app.log"))
+            .unwrap()
+            .write_all(b"more\n")
+            .unwrap();
+        let end = crate::test_support::deadline();
+        while reader
+            .latest
+            .lock()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.len() < 14)
+        {
+            assert!(Instant::now() < end, "the appended line was not published");
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(reader);
+        assert!(threads.wait(crate::test_support::deadline()));
+        // The thread has retired its generation; the storage shutdown waits
+        // for the reclaimer that removes it.
+        service.shutdown().wait().unwrap();
+        assert_eq!(working_directories(&work), Vec::<String>::new());
+    }
+
+    /// The wait gives up at its deadline while a capture thread runs on.
+    #[test]
+    fn waiting_for_a_running_capture_thread_stops_at_the_deadline() {
+        let threads = Arc::<Threads>::default();
+        let running = threads.enter();
+        let started = Instant::now();
+        assert!(!threads.wait(started + Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        drop(running);
+        assert!(threads.wait(Instant::now()));
     }
 
     #[test]
@@ -679,6 +831,7 @@ mod tests {
             Source::Stdin(File::from(read)),
             service.captures().with_limits(4, 4),
             &Arc::new(0.into()),
+            &Arc::default(),
         )
         .unwrap();
         writer.write_all(b"abcd").unwrap();
@@ -726,8 +879,13 @@ mod tests {
         let mut writer = File::from(w);
         let service = StorageService::new(OpenOptions::default()).unwrap();
         let factory = service.captures().with_limits(4, 16);
-        let reader =
-            Reader::spawn(Source::Stdin(File::from(r)), factory, &Arc::new(0.into())).unwrap();
+        let reader = Reader::spawn(
+            Source::Stdin(File::from(r)),
+            factory,
+            &Arc::new(0.into()),
+            &Arc::default(),
+        )
+        .unwrap();
         writer.write_all(b"abcd").unwrap();
         let deadline = crate::test_support::deadline();
         loop {
@@ -799,6 +957,7 @@ mod cancellation_tests {
             Source::Stdin(File::from(read_end)),
             service.captures(),
             &slots,
+            &Arc::default(),
         )
         .unwrap();
 
