@@ -983,7 +983,8 @@ mod tests {
         let (_master, slave) = stalled_pty();
         let mut writer = FrameWriter::new(&slave, TEST_LIMITS);
         let chunk = [b'x'; 16 * 1024];
-        let mut last_progress = Instant::now();
+        let started = Instant::now();
+        let mut last_progress = started;
         let error = loop {
             // The writer restarts its stall clock at some point inside the
             // call that made progress, so the call's start is a safe lower
@@ -1000,6 +1001,9 @@ mod tests {
         assert!(writer.started);
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(last_progress.elapsed() >= TEST_LIMITS.stall);
+        // The stall ended it, not the total limit.
+        let elapsed = started.elapsed();
+        assert!(elapsed < TEST_LIMITS.total, "{elapsed:?}");
     }
 
     /// D5: a started frame that keeps moving, but too slowly, ends at the

@@ -398,7 +398,9 @@ mod tests {
         gate.armed.store(true, Ordering::Release);
         let (first_result, first_handle) =
             append_on_thread(first, b"aaaaaa", Cancellation::default());
-        blocked.recv().unwrap();
+        blocked
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let (second_result, second_handle) =
             append_on_thread(second, b"bbbbbb", Cancellation::default());
         assert!(
@@ -408,8 +410,19 @@ mod tests {
             "the second append must wait while six of eight bytes are pending"
         );
         release.send(()).unwrap();
-        assert!(first_result.recv().unwrap().is_err());
-        assert_eq!(second_result.recv().unwrap().unwrap(), 6);
+        assert!(
+            first_result
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            second_result
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap()
+                .unwrap(),
+            6
+        );
         let first = first_handle.join().unwrap();
         let second = second_handle.join().unwrap();
         assert_eq!((first.retained(), second.retained()), (0, 6));
@@ -434,16 +447,25 @@ mod tests {
         gate.armed.store(true, Ordering::Release);
         let (first_result, first_handle) =
             append_on_thread(first, b"aaaaaa", Cancellation::default());
-        blocked.recv().unwrap();
+        blocked
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
         let cancel = Cancellation::default();
         let (second_result, second_handle) = append_on_thread(second, b"bbbbbb", cancel.clone());
         cancel.cancel();
         assert!(matches!(
-            second_result.recv().unwrap(),
+            second_result
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap(),
             Err(Error::Cancelled)
         ));
         release.send(()).unwrap();
-        assert!(first_result.recv().unwrap().is_err());
+        assert!(
+            first_result
+                .recv_timeout(crate::test_support::timeout())
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(second_handle.join().unwrap().retained(), 0);
         drop(first_handle.join().unwrap());
         let mut third = factory.open().unwrap();
