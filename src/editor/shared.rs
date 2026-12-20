@@ -162,6 +162,14 @@ pub(super) struct Shared {
     /// Notice to show once a window that lost its closed session attaches `default`.
     /// Set while that attach is being retried with backoff.
     fallback: Option<String>,
+    /// Tests only: an error the next reconcile of an observed catalog view
+    /// returns before it changes anything.
+    #[cfg(test)]
+    reconcile_fault: Option<io::ErrorKind>,
+    /// Tests only: an error the next attempt to leave a closed session
+    /// returns before it forgets the session.
+    #[cfg(test)]
+    leave_fault: Option<io::ErrorKind>,
 }
 
 struct Checkpoint {
@@ -198,6 +206,10 @@ impl Shared {
             closing: None,
             close_counter: 0,
             fallback: None,
+            #[cfg(test)]
+            reconcile_fault: None,
+            #[cfg(test)]
+            leave_fault: None,
         })
     }
 
@@ -1156,6 +1168,14 @@ impl Coordinator {
     }
 
     fn reconcile_shared(&mut self, view: CatalogView) -> Result<(), Error> {
+        #[cfg(test)]
+        if let Some(kind) = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.reconcile_fault.take())
+        {
+            return Err(Error::Io(kind.into()));
+        }
         let session = view.session.id;
         self.reconcile_departures(&view)?;
         self.make_room_for_shared(&view)?;

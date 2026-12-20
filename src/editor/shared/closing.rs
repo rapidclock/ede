@@ -867,6 +867,10 @@ impl Coordinator {
         let Some(id) = shared.selected.as_ref().map(|session| session.id) else {
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(kind) = shared.leave_fault.take() {
+            return Err(Error::Io(kind.into()));
+        }
         // Keep the current view until the catalog confirms the session is gone.
         shared
             .profile
@@ -996,6 +1000,89 @@ pub(in crate::editor) mod tests {
     fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
+    }
+
+    /// F12. A catalog view whose reconcile meets a busy profile worker
+    /// (WouldBlock) is observed again at once instead of after the poll
+    /// interval, and the retry shows the peer's new tab.
+    #[test]
+    fn a_busy_reconcile_is_observed_again_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, _inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        local.shared.as_mut().unwrap().reconcile_fault = Some(io::ErrorKind::WouldBlock);
+        peer.action(Action::New).unwrap();
+        let tabs = local.tabs.len();
+        let deadline = crate::test_support::deadline();
+        while local.shared.as_ref().unwrap().reconcile_fault.is_some() {
+            assert!(Instant::now() < deadline, "no view was reconciled");
+            local.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let shared = local.shared.as_ref().unwrap();
+        assert!(
+            shared.observation.is_none() && shared.due <= Instant::now(),
+            "the retry waits for the poll interval"
+        );
+        assert_eq!(
+            local.tabs.len(),
+            tabs,
+            "the failed reconcile changed nothing"
+        );
+        assert_eq!(local.session_scope(), Some(target));
+        settle(&mut local, |local| local.tabs.len() == tabs + 1);
+    }
+
+    /// F12. When a window cannot leave a session another window closed, it
+    /// keeps its view, reports the failure and backs off before retrying,
+    /// and the retry lands it in `default`.
+    #[test]
+    fn a_failed_leave_of_a_closed_session_backs_off_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let target = local.session_scope().unwrap();
+        let default = sessions(&local)[0].id;
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        peer.shared.as_mut().unwrap().leave_fault = Some(io::ErrorKind::PermissionDenied);
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        let deadline = crate::test_support::deadline();
+        while peer.shared.as_ref().unwrap().leave_fault.is_some() {
+            assert!(Instant::now() < deadline, "the peer never tried to leave");
+            peer.shared.as_mut().unwrap().due = Instant::now();
+            peer.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let failed = Instant::now();
+        let shared = peer.shared.as_ref().unwrap();
+        assert_eq!(shared.failures, 1);
+        assert!(
+            shared.due > failed + Duration::from_millis(400),
+            "no backoff before the retry"
+        );
+        assert_eq!(peer.session_scope(), Some(target), "the view is kept");
+        assert!(
+            peer.tab
+                .screen
+                .message
+                .starts_with("Session refresh failed:"),
+            "{}",
+            peer.tab.screen.message
+        );
+        settle(&mut peer, |peer| peer.session_scope() == Some(default));
+        assert!(Instant::now() >= failed + Duration::from_millis(400));
+        assert_eq!(
+            peer.tab.screen.message,
+            "Session 1 was closed. Switched to default."
+        );
     }
 
     /// Q1. A viewing peer keeps its view until the close commits, then lands in default.
