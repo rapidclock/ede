@@ -59,21 +59,42 @@ pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()>
 /// It runs under the registry lock. Every catalog publication stages under
 /// that lock too, so a catalog stage found here was left by a process that
 /// stopped part way through publishing, and is removed.
+///
+/// An entry that cannot be removed or checked does not stop the sweep: the
+/// rest is still cleaned, and the first error is returned at the end.
 pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
     let instances = options.root.join("instances");
     let catalog = options.root.join("catalog");
+    let mut first = Ok(());
+    let mut note = |result: io::Result<()>| {
+        if first.is_ok() {
+            first = result;
+        }
+    };
     for entry in fs::read_dir(&options.root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                note(Err(error));
+                continue;
+            }
+        };
         if entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.starts_with("sessions-catalog-stage-"))
         {
-            remove_file(&entry.path())?;
+            note(remove_file(&entry.path()));
         }
     }
     for entry in fs::read_dir(options.root.join("objects"))? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                note(Err(error));
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if let Some((owner, temporary)) = name
@@ -81,25 +102,39 @@ pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
             .and_then(|rest| rest.split_once('-'))
             && !temporary.is_empty()
             && let Some(owner) = parse_id(owner)
-            && !instance_is_live(&instances, owner)?
         {
-            remove_file(&entry.path())?;
+            match instance_is_live(&instances, owner) {
+                Ok(true) => {}
+                Ok(false) => note(remove_file(&entry.path())),
+                Err(error) => note(Err(error)),
+            }
         } else if let Some((owner, object)) = name.split_once('-')
             && let (Some(owner), Some(object)) = (parse_id(owner), parse_id(object))
         {
-            reclaim(options, &catalog, (owner, object))?;
+            note(reclaim(options, &catalog, (owner, object)));
         }
     }
     for entry in fs::read_dir(&instances)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                note(Err(error));
+                continue;
+            }
+        };
         if let Some(instance) = entry.file_name().to_str().and_then(parse_id)
             && instance != current
-            && !instance_is_live(&instances, instance)?
         {
-            let _ = remove_instance(options, instance);
+            match instance_is_live(&instances, instance) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = remove_instance(options, instance);
+                }
+                Err(error) => note(Err(error)),
+            }
         }
     }
-    Ok(())
+    first
 }
 
 fn parse_id(name: &str) -> Option<Id> {

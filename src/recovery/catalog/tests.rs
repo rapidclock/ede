@@ -960,6 +960,51 @@ fn crashed_catalog_stages_are_removed_on_open() {
     assert_eq!(fs::read(options.root.join("catalog")).unwrap(), catalog);
 }
 
+/// D4: an entry the sweep cannot remove does not stop it. The other
+/// crashed catalog stages and an exited window's object stages are still
+/// removed, and the blocker is left as it is.
+#[test]
+fn a_stage_that_cannot_be_removed_does_not_stop_the_sweep() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    // A directory cannot be removed as a file, even by root.
+    let blockers = [
+        options.root.join("sessions-catalog-stage-blocked"),
+        options
+            .root
+            .join("objects")
+            .join(format!("session-object-stage-{:032x}-blocked", 0xdeadu128)),
+    ];
+    for blocker in &blockers {
+        fs::create_dir(blocker).unwrap();
+        fs::write(blocker.join("inside"), b"kept").unwrap();
+    }
+    let stages: Vec<_> = (0..8)
+        .map(|index| {
+            options
+                .root
+                .join(format!("sessions-catalog-stage-crashed{index}"))
+        })
+        .chain((0..8).map(|index| {
+            options.root.join("objects").join(format!(
+                "session-object-stage-{:032x}-abc{index}",
+                0xdeadu128
+            ))
+        }))
+        .collect();
+    for stage in &stages {
+        fs::write(stage, b"abandoned").unwrap();
+    }
+    drop(Registry::open(options.clone()).unwrap());
+    for stage in &stages {
+        assert!(!stage.exists(), "{} survived the sweep", stage.display());
+    }
+    for blocker in &blockers {
+        assert_eq!(fs::read(blocker.join("inside")).unwrap(), b"kept");
+    }
+}
+
 /// F2: a catalog this version cannot read (a newer format, or one cut
 /// short or with extra bytes) is refused with a clear reason, and neither
 /// the catalog nor any object is changed or removed.
