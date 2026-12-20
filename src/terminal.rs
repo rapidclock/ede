@@ -78,8 +78,8 @@ pub(crate) enum ClipboardWrite {
         total: usize,
         failure: TmuxClipboardFailure,
     },
-    /// The terminal stopped reading part way through the frame; it was ended
-    /// without applying it, and output can continue.
+    /// The terminal stalled, or took too long, part way through the frame;
+    /// it was ended without applying it, and output can continue.
     Cancelled,
     /// A partial frame could not be ended: the terminal may still be reading
     /// the control string, so no more output can be sent.

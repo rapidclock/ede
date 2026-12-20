@@ -9933,7 +9933,7 @@ fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
     assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
     parse_until_status(
         &mut process,
-        "Terminal copy failed: terminal stopped reading",
+        "Terminal copy failed: terminal not keeping up",
     );
     let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
     assert!(row.contains("Copied internally"), "{row}");

@@ -507,7 +507,7 @@ fn deliver_clipboard(
             )
         }
         ClipboardWrite::Cancelled => {
-            format!("{retained} | Terminal copy failed: terminal stopped reading")
+            format!("{retained} | Terminal copy failed: terminal not keeping up")
         }
         ClipboardWrite::Lost => return outcome,
     };
@@ -1266,7 +1266,7 @@ mod tests {
         assert!(host.clipboard_frames.is_empty());
     }
 
-    /// D5: a copy the terminal stopped reading part way is reported as failed,
+    /// D5: a copy the terminal did not keep up with is reported as failed,
     /// with the text kept for Paste in ede.
     #[test]
     fn a_cancelled_terminal_copy_is_reported() {
@@ -1299,7 +1299,7 @@ mod tests {
             );
             assert_eq!(
                 app.status.text(),
-                format!("{retained} | Terminal copy failed: terminal stopped reading")
+                format!("{retained} | Terminal copy failed: terminal not keeping up")
             );
         }
     }
