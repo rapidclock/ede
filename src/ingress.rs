@@ -98,6 +98,29 @@ fn send(
         }
     }
 }
+/// The number of bytes waiting in the terminal's input queue, or `None` when
+/// the descriptor cannot say.
+fn queued(input: &impl AsRawFd) -> Option<nix::libc::c_int> {
+    let mut queued: nix::libc::c_int = 0;
+    // SAFETY: the descriptor is borrowed for the call and FIONREAD stores an
+    // int in the live local it is given.
+    let result =
+        unsafe { nix::libc::ioctl(input.as_raw_fd(), nix::libc::FIONREAD as _, &mut queued) };
+    (result != -1).then_some(queued)
+}
+
+/// Whether a poll result means a read will return at once.
+///
+/// It will when bytes are queued, or when the terminal hung up or failed,
+/// so the read reports the end or the error. A macOS tty can report POLLIN
+/// with an empty queue; reading then blocks until the next key, and the
+/// reader stops checking the terminal size. A queue length the descriptor
+/// cannot report is trusted to the poll result.
+fn worth_reading(revents: PollFlags, queued: Option<nix::libc::c_int>) -> bool {
+    revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+        || (revents.contains(PollFlags::POLLIN) && queued.is_none_or(|queued| queued > 0))
+}
+
 /// Poll stdin and terminal geometry without consuming capability replies elsewhere.
 ///
 /// `baseline` is the size the runtime used for its first layout. Any later
@@ -135,7 +158,18 @@ fn read_terminal(
         let ready = {
             let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, 20u16) {
-                Ok(count) => count > 0,
+                Ok(0) => false,
+                Ok(_) => {
+                    let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+                    if worth_reading(revents, queued(&input)) {
+                        true
+                    } else {
+                        // Readiness with nothing queued: a read could block
+                        // until the next key and stop the size checks.
+                        thread::sleep(Duration::from_millis(5));
+                        false
+                    }
+                }
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -771,6 +805,25 @@ mod tests {
         reader.join().unwrap().unwrap();
         drop(pty.master);
         report
+    }
+
+    /// The reader reads only when the terminal holds bytes or has hung up.
+    /// A readiness report with an empty queue, as a macOS tty can give,
+    /// would otherwise block the read, and with it the size checks, until
+    /// the next key: a resize would go unseen.
+    #[test]
+    fn the_reader_reads_only_queued_bytes_or_a_hangup() {
+        assert!(worth_reading(PollFlags::POLLIN, Some(1)));
+        assert!(!worth_reading(PollFlags::POLLIN, Some(0)));
+        assert!(worth_reading(PollFlags::POLLIN, None));
+        assert!(worth_reading(
+            PollFlags::POLLIN | PollFlags::POLLHUP,
+            Some(0)
+        ));
+        assert!(worth_reading(PollFlags::POLLHUP, Some(0)));
+        assert!(worth_reading(PollFlags::POLLERR, Some(0)));
+        assert!(worth_reading(PollFlags::POLLNVAL, Some(0)));
+        assert!(!worth_reading(PollFlags::empty(), Some(1)));
     }
 
     /// A resize between the runtime's size read and the reader's start is
