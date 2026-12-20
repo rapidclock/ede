@@ -210,7 +210,10 @@ opens the session shows that copy with Poll off and
 `Remote | Cached copy · saved YYYY-MM-DD HH:MM · read-only`. Nothing is
 fetched until you press Refresh or turn Poll on. Closing the tab deletes its
 copy, and Quit does not ask about remote tabs that will come back. Stdin and
-followed files are not restored.
+followed files are not restored. On exit, ede waits up to 200 ms for stdin,
+followed files and downloads to stop and remove their working files under
+`TMPDIR`; one still blocked reading, such as a stalled download, may leave its
+folder behind.
 
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
