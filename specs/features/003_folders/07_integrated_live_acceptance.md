@@ -1246,3 +1246,32 @@ macOS-only changes (the pasteboard check and its test, the harness's
 foreground-job and zombie handling, the slave poll), which first run in
 macOS CI below, and the hand checks on Terminal.app and iTerm2, which stay
 deferred.
+
+**CI.** The first runs of `6e26bd4` on GitHub found one ede defect and
+test faults that this container cannot show:
+
+- *ede, macOS.* `ede &` from a job-control shell stopped on SIGTTOU while
+  it set raw mode, as intended, but `fg` then ended it with `Interrupted
+  system call`: macOS fails the interrupted `tcsetattr` with EINTR where
+  Linux restarts it. Terminal attribute calls are now retried when
+  interrupted (`terminal::tests::interrupted_mode_changes_are_retried`;
+  PTY `a_background_launch_waits_for_fg_and_then_runs` passes on macOS).
+- *Tests, macOS.* The last close of a PTY waits for its echo to be read,
+  so the drop test reads while its wrapper exits; bash's history expansion
+  read `$!` in the job-control shell (`set +H`); a stale release left
+  `>Summary<` focused, so that click is repeated; `>Details<` stays drawn
+  beside Tab Details, so eight tests waited on it before Escape was
+  handled, and in `follow_survives_copytruncate` the next Escape and
+  Ctrl+Q then arrived together and were read as Alt+Ctrl+Q. They now wait
+  for Tab Details to close.
+- *Tests, Linux coverage.* The abnormal-exit test killed ede after a
+  checkpoint of only the keys read first; it now waits for a published
+  checkpoint that holds the whole text. A helper killed while writing its
+  coverage profile left a torn file that stopped the merge; the job drops
+  unreadable profiles and reports how many (one per run so far).
+
+At `c8550f2` every job passes: the check job on ubuntu-latest and
+macos-latest (non-root; macOS ran 909 unit and 180 terminal tests, the
+pasteboard test and the permission tests that skip as root), the tmux job
+on macOS (8 tests), and the coverage job, which measured 94.6% of lines
+with the ignored tmux and X11 suites included.
