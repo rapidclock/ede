@@ -313,6 +313,7 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
                             Id::fresh().unwrap(),
                             Change::Create {
                                 name: String::new(),
+                                folder: None,
                             },
                         )
                         .unwrap()
@@ -340,7 +341,10 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
 fn names_are_trimmed_reserved_and_unique_and_renames_keep_ordinals() {
     let fixture = tempfile::tempdir().unwrap();
     let mut registry = Registry::open(options(fixture.path())).unwrap();
-    let make = |name: &str| Change::Create { name: name.into() };
+    let make = |name: &str| Change::Create {
+        name: name.into(),
+        folder: None,
+    };
     registry
         .change(Id::fresh().unwrap(), make("  Straße  "))
         .unwrap();
@@ -409,6 +413,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
     let request = Id::fresh().unwrap();
     let make = || Change::Create {
         name: String::new(),
+        folder: None,
     };
     for _ in 0..2 {
         let result = owner.change(request, make()).unwrap();
@@ -567,6 +572,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         name: Some("Last".into()),
         membership: 2,
         focus: None,
+        folder: None,
     };
     publish(
         &options,
@@ -582,6 +588,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         Id::fresh().unwrap(),
         Change::Create {
             name: String::new(),
+            folder: None,
         },
     );
     assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
@@ -602,6 +609,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
         &mut owner,
         Change::Create {
             name: String::new(),
+            folder: None,
         },
     )
     .unwrap();
@@ -741,4 +749,883 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
     assert_eq!(view.session.focus, Some(named.id));
     assert!(matches!(view.tabs[1].kind,TabKind::Scratch{content,..} if content==latest));
     assert!(peer.claim(at, Some(latest), Work::Dirty).is_err());
+}
+
+fn create_folder(registry: &mut Registry, root: &Path) -> Session {
+    let generation = committed(
+        registry
+            .change(
+                Id::fresh().unwrap(),
+                Change::Create {
+                    name: String::new(),
+                    folder: Some(root.into()),
+                },
+            )
+            .unwrap(),
+    );
+    let id = registry.created_at(generation).unwrap();
+    registry
+        .page(None)
+        .unwrap()
+        .into_iter()
+        .find(|session| session.id == id)
+        .unwrap()
+}
+
+/// Folder sessions take the folder's name, with ` (N)` for repeats, ignoring
+/// case and skipping reserved names, and keep their folder across a reopen.
+#[test]
+fn folder_sessions_take_unique_folder_names_and_persist() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    let src = fixture.path().join("src");
+    let upper = fixture.path().join("other").join("SRC");
+    let reserved = fixture.path().join("default");
+    let first = create_folder(&mut registry, &src);
+    let second = create_folder(&mut registry, &src);
+    let third = create_folder(&mut registry, &upper);
+    let default = create_folder(&mut registry, &reserved);
+    let root = create_folder(&mut registry, Path::new("/"));
+    assert_eq!(first.label(), "src");
+    assert_eq!(second.label(), "src (2)");
+    assert_eq!(third.label(), "SRC (3)");
+    assert_eq!(default.label(), "default (2)");
+    assert_eq!(root.label(), "/");
+    assert_eq!(second.folder.as_ref().unwrap().root, src);
+    assert_eq!(third.ordinal, first.ordinal + 2);
+    assert!(
+        registry
+            .change(
+                Id::fresh().unwrap(),
+                Change::Create {
+                    name: String::new(),
+                    folder: Some("relative".into()),
+                },
+            )
+            .is_err()
+    );
+    drop(registry);
+    let reopened = Registry::open(options).unwrap().page(None).unwrap();
+    let labels: Vec<_> = reopened.iter().map(Session::label).collect();
+    assert_eq!(
+        labels,
+        ["default", "src", "src (2)", "SRC (3)", "default (2)", "/"]
+    );
+    assert_eq!(reopened[2], second);
+}
+
+/// A custom name replaces the folder name and a blank rename restores it,
+/// recomputed against the names in use at that time.
+#[test]
+fn folder_session_renames_keep_the_folder_and_blank_restores_its_name() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open(options(fixture.path())).unwrap();
+    let src = fixture.path().join("src");
+    let first = create_folder(&mut registry, &src);
+    let rename = |row: &Session, name: &str| Change::Rename {
+        id: row.id,
+        expected_name: row.name.clone(),
+        name: name.into(),
+    };
+    registry
+        .change(Id::fresh().unwrap(), rename(&first, "Work"))
+        .unwrap();
+    let second = create_folder(&mut registry, &src);
+    assert_eq!(second.label(), "src");
+    let renamed = registry.page(None).unwrap().remove(1);
+    assert_eq!(renamed.label(), "Work");
+    assert_eq!(renamed.folder, first.folder);
+    registry
+        .change(Id::fresh().unwrap(), rename(&renamed, "  "))
+        .unwrap();
+    let restored = registry.page(None).unwrap().remove(1);
+    assert_eq!(restored.label(), "src (2)");
+    assert_eq!(restored.folder, first.folder);
+}
+
+/// Concurrent opens of one folder from separate instances get distinct names.
+#[test]
+fn concurrent_folder_opens_get_distinct_names() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let src = fixture.path().join("src");
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut registry = Registry::open(options.clone()).unwrap();
+                start.wait();
+                create_folder(&mut registry, &src);
+            });
+        }
+    });
+    let mut labels: Vec<_> = Registry::open(options)
+        .unwrap()
+        .page(None)
+        .unwrap()
+        .iter()
+        .map(Session::label)
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["default", "src", "src (2)"]);
+}
+
+/// F11: an in-place save advertised by a peer blocks a rename at or above
+/// its file until it ends, even after the peer's dirty claim is released,
+/// and takes no exclusive authority: another window can still claim the tab
+/// dirty and the owner can still claim it for its own save.
+#[test]
+fn in_place_save_claim_blocks_retarget_until_released() {
+    use super::registry::{NewTab, Renamed, TabAuthority, TabChange, Work};
+    use crate::recovery::profile::transact_tab;
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut owner = Registry::open(options.clone()).unwrap();
+    let mut peer = Registry::open(options).unwrap();
+    let session = owner.page(None).unwrap()[0].id;
+    let docs = fixture.path().join("docs");
+    let file = docs.join("a.txt");
+    let row = transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(file.clone()),
+        },
+    )
+    .unwrap();
+    let at = TabAuthority::from(&row);
+    let renamed = Renamed::new(&docs);
+    let to = fixture.path().join("notes");
+
+    peer.claim(at, None, Work::Dirty).unwrap();
+    peer.claim_save_in_place(at, file.clone()).unwrap();
+    peer.release(at, Work::Dirty).unwrap();
+    let error = owner.check_retarget(&renamed, &to).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    // Not exclusive: the owner may still edit and save the tab.
+    owner.claim(at, None, Work::Dirty).unwrap();
+    owner.claim_save_in_place(at, file).unwrap();
+    owner.release_save_in_place(at).unwrap();
+    owner.release(at, Work::Dirty).unwrap();
+
+    // Opening the file in another session is not a Save As: it goes ahead.
+    let generation = crate::recovery::profile::transact(
+        &mut owner,
+        Change::Create {
+            name: String::new(),
+            folder: None,
+        },
+    )
+    .unwrap();
+    let other = owner.created_at(generation).unwrap();
+    transact_tab(
+        &mut owner,
+        TabChange::Add {
+            session: other,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Named(fixture.path().join("docs/a.txt")),
+        },
+    )
+    .unwrap();
+
+    peer.release_save_in_place(at).unwrap();
+    owner.check_retarget(&renamed, &to).unwrap();
+
+    // A save under a name the catalog no longer has is refused.
+    let error = peer
+        .claim_save_in_place(at, fixture.path().join("old/a.txt"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+}
+
+/// D4: a catalog stage left by a crash during a publication is removed the
+/// next time the profile is opened, under the registry lock (every
+/// publication runs under it, so no live publish can own one).
+#[test]
+fn crashed_catalog_stages_are_removed_on_open() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let catalog = fs::read(options.root.join("catalog")).unwrap();
+    let stage = options.root.join("sessions-catalog-stage-crashed");
+    fs::write(&stage, &catalog).unwrap();
+    // A file that only looks similar is not ours to remove.
+    let other = options.root.join("sessions-catalog-stagex");
+    fs::write(&other, b"kept").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!stage.exists(), "a crashed catalog stage survived opening");
+    assert!(other.exists());
+    assert_eq!(fs::read(options.root.join("catalog")).unwrap(), catalog);
+}
+
+/// D4: an entry the sweep cannot remove does not stop it. The other
+/// crashed catalog stages and an exited window's object stages are still
+/// removed, and the blocker is left as it is.
+#[test]
+fn a_stage_that_cannot_be_removed_does_not_stop_the_sweep() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    // A directory cannot be removed as a file, even by root.
+    let blockers = [
+        options.root.join("sessions-catalog-stage-blocked"),
+        options
+            .root
+            .join("objects")
+            .join(format!("session-object-stage-{:032x}-blocked", 0xdeadu128)),
+    ];
+    for blocker in &blockers {
+        fs::create_dir(blocker).unwrap();
+        fs::write(blocker.join("inside"), b"kept").unwrap();
+    }
+    let stages: Vec<_> = (0..8)
+        .map(|index| {
+            options
+                .root
+                .join(format!("sessions-catalog-stage-crashed{index}"))
+        })
+        .chain((0..8).map(|index| {
+            options.root.join("objects").join(format!(
+                "session-object-stage-{:032x}-abc{index}",
+                0xdeadu128
+            ))
+        }))
+        .collect();
+    for stage in &stages {
+        fs::write(stage, b"abandoned").unwrap();
+    }
+    drop(Registry::open(options.clone()).unwrap());
+    for stage in &stages {
+        assert!(!stage.exists(), "{} survived the sweep", stage.display());
+    }
+    for blocker in &blockers {
+        assert_eq!(fs::read(blocker.join("inside")).unwrap(), b"kept");
+    }
+}
+
+/// A window whose liveness cannot be checked is treated as possibly live:
+/// the sweep keeps its object stage. Here its instance entry is a file
+/// instead of a directory, so the check fails rather than answers.
+#[test]
+fn a_stage_whose_owner_cannot_be_checked_is_kept() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let owner = 0xbeefu128;
+    let entry = options.root.join("instances").join(format!("{owner:032x}"));
+    fs::write(&entry, b"not a directory").unwrap();
+    let stage = options
+        .root
+        .join("objects")
+        .join(format!("session-object-stage-{owner:032x}-abc"));
+    fs::write(&stage, b"in progress").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&stage).unwrap(), b"in progress");
+    assert_eq!(fs::read(&entry).unwrap(), b"not a directory");
+}
+
+/// An instance whose lease cannot be opened is treated as possibly live:
+/// the sweep keeps its directory, state and lease, so its objects are never
+/// reclaimed as an exited window's. The lease is readable by others, which
+/// the private-file check refuses even for root.
+#[test]
+fn an_instance_whose_lease_cannot_be_checked_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let directory = options
+        .root
+        .join("instances")
+        .join(format!("{:032x}", 0xbeefu128));
+    fs::create_dir(&directory).unwrap();
+    let state = directory.join("state");
+    let lease = directory.join("lease");
+    fs::write(&state, b"state").unwrap();
+    fs::write(&lease, b"").unwrap();
+    fs::set_permissions(&lease, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&state).unwrap(), b"state");
+    assert!(lease.is_file(), "the unchecked lease was removed");
+}
+
+/// F2: a catalog this version cannot read (a newer format, or one cut
+/// short or with extra bytes) is refused with a clear reason, and neither
+/// the catalog nor any object is changed or removed.
+#[test]
+fn future_or_torn_catalog_is_refused_and_retained() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let objects = options.root.join("objects");
+    let object = objects.join(format!("{:032x}-{:032x}", 7u128, 9u128));
+    fs::write(&object, b"an object the refused catalog may own").unwrap();
+    let path = options.root.join("catalog");
+    let bytes = fs::read(&path).unwrap();
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&objects)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let refused = |contents: &[u8]| {
+        fs::write(&path, contents).unwrap();
+        let error = Registry::open(options.clone())
+            .err()
+            .expect("opened a bad catalog");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            contents,
+            "the catalog was rewritten"
+        );
+        assert_eq!(listing(), before, "objects changed");
+        error.to_string()
+    };
+    let mut future = bytes.clone();
+    future[..8].copy_from_slice(b"EDECAT03");
+    assert_eq!(
+        refused(&future),
+        "Unsupported recovery catalog; existing data retained"
+    );
+    for cut in [0, 7, 8, 23, bytes.len() - 1] {
+        assert_eq!(
+            refused(&bytes[..cut]),
+            "Recovery catalog is damaged or truncated; existing data retained",
+            "cut at {cut}"
+        );
+    }
+    let mut trailing = bytes.clone();
+    trailing.extend_from_slice(b"junk");
+    assert_eq!(refused(&trailing), "Trailing session catalog bytes");
+    fs::write(&path, &bytes).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+}
+
+/// A catalog holding every kind of record and tab, for corruption sweeps.
+fn every_kind(options: &Options) -> Vec<u8> {
+    upgrade(options).unwrap();
+    let path = options.root.join("catalog");
+    let Record::Session(default) = Reader::open(&path).unwrap().next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    let folder = Session {
+        id: Id(0x51),
+        ordinal: 1,
+        created: 2,
+        name: Some("project".into()),
+        membership: 2,
+        focus: None,
+        folder: Some(Folder {
+            root: "/tmp/project".into(),
+            panel: FolderPanel {
+                width: 30,
+                expanded: vec!["src".into()],
+                ..FolderPanel::default()
+            },
+        }),
+    };
+    let tab = |id: u128, order: u64, kind: TabKind, view: Option<SavedView>| {
+        Record::Tab(Tab {
+            id: Id(id),
+            session: default.id,
+            order,
+            membership: 2,
+            kind,
+            view,
+        })
+    };
+    let records = [
+        Record::Session(default.clone()),
+        Record::Session(folder),
+        tab(
+            0x61,
+            0,
+            TabKind::Named {
+                path: "/tmp/file.txt".into(),
+                diagnostic: String::new(),
+            },
+            Some(SavedView {
+                binding: Binding::Named(NamedVersion {
+                    device: 1,
+                    inode: 2,
+                    len: 3,
+                    modified: (4, 5),
+                    changed: (6, 7),
+                }),
+                view: View::default(),
+            }),
+        ),
+        tab(
+            0x62,
+            1,
+            TabKind::Scratch {
+                content: 2,
+                creator: Id(0x71),
+                object: Id(0x72),
+                len: 4,
+                format: Format::default(),
+                recovery: false,
+                diagnostic: String::new(),
+            },
+            Some(SavedView {
+                binding: Binding::Scratch(2),
+                view: View::default(),
+            }),
+        ),
+        tab(
+            0x63,
+            2,
+            TabKind::Stream {
+                owner: Id(0x73),
+                source: StreamSource::Remote,
+                label: "example.com".into(),
+                remote: Some(Box::new(RemoteRow {
+                    url: "https://example.com/".into(),
+                    cache: Some(RemoteCache {
+                        creator: Id(0x74),
+                        object: Id(0x75),
+                        len: 9,
+                        details: RemoteDetails {
+                            saved: 1,
+                            final_url: "https://example.com/".into(),
+                            content_type: Some("text/plain".into()),
+                            etag: Some("\"e\"".into()),
+                            last_modified: None,
+                        },
+                    }),
+                })),
+            },
+            None,
+        ),
+        Record::Receipt(Receipt {
+            instance: Id(0x81),
+            request: Id(0x82),
+            generation: 2,
+        }),
+    ];
+    publish(options, 2, records.into_iter().map(Ok))
+        .unwrap()
+        .confirmed()
+        .unwrap();
+    fs::read(&path).unwrap()
+}
+
+/// F10: every truncation and every single-byte change of a catalog with
+/// each record kind is either refused or read; nothing panics, and opening
+/// the profile never rewrites the catalog.
+#[test]
+fn catalog_corruption_sweep_never_panics_or_rewrites() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let bytes = every_kind(&options);
+    let path = options.root.join("catalog");
+    let check = |contents: &[u8], case: &str| {
+        fs::write(&path, contents).unwrap();
+        let read = std::panic::catch_unwind(|| {
+            if let Ok(rows) = Reader::open(&path) {
+                rows.for_each(drop);
+            }
+            let _ = audit::validate(&path);
+        });
+        assert!(read.is_ok(), "reading panicked for {case}");
+        let _ = Registry::open(options.clone());
+        assert_eq!(fs::read(&path).unwrap(), contents, "{case} was rewritten");
+    };
+    for cut in 0..bytes.len() {
+        let case = format!("a cut at {cut}");
+        check(&bytes[..cut], &case);
+        assert!(
+            Registry::open(options.clone()).is_err(),
+            "{case} was accepted"
+        );
+    }
+    for at in 0..bytes.len() {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 0xff;
+        check(&flipped, &format!("byte {at} flipped"));
+    }
+    // A header that claims more records than the file can hold is refused
+    // before any record is read.
+    let mut counted = bytes.clone();
+    counted[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&path, &counted).unwrap();
+    assert_eq!(
+        Reader::open(&path).err().unwrap().to_string(),
+        "Invalid session catalog header"
+    );
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(audit::validate(&path).unwrap(), 2);
+}
+
+/// F7: the startup sweep removes half-written scratch objects of a window
+/// that has exited, and keeps those of a window still running.
+#[test]
+fn startup_sweep_removes_dead_stages_and_keeps_live_peer_stages() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let live = Registry::open(options.clone()).unwrap();
+    let objects = options.root.join("objects");
+    let dead = objects.join(format!("session-object-stage-{:032x}-abc", 0xdeadu128));
+    let running = objects.join(format!(
+        "session-object-stage-{:032x}-abc",
+        live.instance().0
+    ));
+    fs::write(&dead, b"abandoned").unwrap();
+    fs::write(&running, b"in progress").unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!dead.exists(), "an exited window's stage survived");
+    assert_eq!(fs::read(&running).unwrap(), b"in progress");
+    drop(live);
+    drop(Registry::open(options.clone()).unwrap());
+    assert!(!running.exists(), "the stage outlived its window");
+}
+
+/// F10: migration marks a legacy scratch whose object changed length or
+/// cannot be opened for Recovery with the reason, and refuses an incomplete
+/// legacy catalog without changing it.
+#[test]
+fn migration_reports_changed_or_unreadable_objects_and_refuses_incomplete_catalogs() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut old = Store::open(options.clone()).unwrap();
+    let grown = checkpoint(&mut old, "grown", 0, true);
+    let unreadable = checkpoint(&mut old, "unreadable", 1, false);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(old.object_path(&grown))
+        .unwrap();
+    file.write_all(b"!").unwrap();
+    fs::remove_file(old.object_path(&unreadable)).unwrap();
+    fs::create_dir(old.object_path(&unreadable)).unwrap();
+    drop(old);
+    let path = options.root.join("catalog");
+    let legacy = fs::read(&path).unwrap();
+    fs::write(&path, &legacy[..legacy.len() - 1]).unwrap();
+    let error = upgrade(&options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Incomplete recovery catalog; existing data retained"
+    );
+    assert_eq!(fs::read(&path).unwrap(), &legacy[..legacy.len() - 1]);
+    fs::write(&path, &legacy).unwrap();
+    upgrade(&options).unwrap();
+    let diagnostics: Vec<_> = Reader::open(&path)
+        .unwrap()
+        .filter_map(|row| match row.unwrap() {
+            Record::Tab(Tab {
+                kind:
+                    TabKind::Scratch {
+                        recovery,
+                        diagnostic,
+                        ..
+                    },
+                ..
+            }) => Some((recovery, diagnostic)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(
+        diagnostics[0],
+        (
+            true,
+            "Cannot open scratch object: Scratch object length changed".into()
+        )
+    );
+    assert!(diagnostics[1].0);
+    assert!(
+        diagnostics[1].1.starts_with("Cannot open scratch object: "),
+        "{}",
+        diagnostics[1].1
+    );
+}
+
+/// F11: a profile whose directories or catalog are not private to this
+/// user is refused before anything is read or written, and neither the
+/// modes nor the bytes (nor a symlink's target) are changed. These are
+/// mode and type checks, so they also hold for root.
+#[test]
+fn non_private_profile_parts_are_refused_and_left_unchanged() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    let refused = |expected: io::ErrorKind, message: &str| {
+        let error = Registry::open(options.clone()).err().expect("refused");
+        assert_eq!(error.kind(), expected, "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    };
+
+    for directory in [options.root.clone(), options.root.join("objects")] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        refused(
+            io::ErrorKind::PermissionDenied,
+            "must be owned by this user with mode 0700",
+        );
+        assert_eq!(mode(&directory), 0o755, "the mode was repaired");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let catalog = options.root.join("catalog");
+    let bytes = fs::read(&catalog).unwrap();
+    fs::set_permissions(&catalog, fs::Permissions::from_mode(0o644)).unwrap();
+    refused(
+        io::ErrorKind::InvalidData,
+        "Recovery metadata must be a private regular file",
+    );
+    assert_eq!(mode(&catalog), 0o644);
+    assert_eq!(fs::read(&catalog).unwrap(), bytes);
+    fs::set_permissions(&catalog, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A catalog that is a symlink is never followed, even to a private file.
+    let target = fixture.path().join("elsewhere");
+    fs::rename(&catalog, &target).unwrap();
+    symlink(&target, &catalog).unwrap();
+    let error = Registry::open(options.clone()).err().expect("refused");
+    assert_eq!(error.raw_os_error(), Some(nix::libc::ELOOP), "{error}");
+    assert!(
+        fs::symlink_metadata(&catalog)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    fs::remove_file(&catalog).unwrap();
+    fs::rename(&target, &catalog).unwrap();
+
+    // An objects directory replaced by a symlink to a private directory.
+    let objects = options.root.join("objects");
+    let moved = fixture.path().join("objects-elsewhere");
+    fs::rename(&objects, &moved).unwrap();
+    symlink(&moved, &objects).unwrap();
+    refused(
+        io::ErrorKind::PermissionDenied,
+        "must be owned by this user with mode 0700",
+    );
+    assert!(
+        fs::symlink_metadata(&objects)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fs::remove_file(&objects).unwrap();
+    fs::rename(&moved, &objects).unwrap();
+    drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(fs::read(&catalog).unwrap(), bytes);
+}
+
+/// Parks the thread that reaches `point` once armed, after leaving a
+/// marker. A directory sync is only the post-rename one: the registry also
+/// syncs the directory before it publishes.
+#[derive(Debug)]
+struct ProfileCrashGate {
+    point: IoPoint,
+    armed: std::sync::atomic::AtomicBool,
+    renamed: std::sync::atomic::AtomicBool,
+    marker: PathBuf,
+}
+
+impl crate::document::FaultInjector for ProfileCrashGate {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.armed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if point == IoPoint::Publish {
+            self.renamed.store(true, Ordering::Release);
+        }
+        if point == self.point
+            && (point != IoPoint::DirectorySync || self.renamed.load(Ordering::Acquire))
+        {
+            fs::write(&self.marker, b"blocked at checkpoint boundary")?;
+            loop {
+                std::thread::park();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A scratch object holding `text`, prepared by `registry`'s writer.
+fn scratch_object(registry: &Registry, text: &str) -> registry::ScratchCheckpoint {
+    let mut document = Document::new(OpenOptions::default()).unwrap();
+    let cancel = Cancellation::default();
+    document
+        .apply(
+            document.revision(),
+            [Edit {
+                range: TextRange::new(0, 0).unwrap(),
+                text,
+            }],
+            &cancel,
+        )
+        .unwrap();
+    registry
+        .writer()
+        .prepare(Some(&document.snapshot().unwrap()), &cancel)
+        .unwrap()
+}
+
+/// Test-only child for F5: publishes scratch "complete A" through the
+/// production Registry and ObjectWriter, then parks inside the checkpoint
+/// to "complete B" at the requested I/O point. Without the isolated test
+/// variables it does nothing.
+#[test]
+fn profile_crash_checkpoint_child() {
+    use registry::{NewTab, TabAuthority, TabChange};
+    let Some(root) = std::env::var_os("EDE_PROFILE_CRASH_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let point = match std::env::var("EDE_PROFILE_CRASH_POINT").unwrap().as_str() {
+        "write" => IoPoint::Write,
+        "sync" => IoPoint::Sync,
+        "publish" => IoPoint::Publish,
+        "directory" => IoPoint::DirectorySync,
+        _ => panic!("invalid test-only crash point"),
+    };
+    let gate = Arc::new(ProfileCrashGate {
+        point,
+        armed: Default::default(),
+        renamed: Default::default(),
+        marker: root.join("blocked"),
+    });
+    let mut registry = Registry::open(Options {
+        faults: Some(gate.clone()),
+        ..options(&root)
+    })
+    .unwrap();
+    let session = registry.page(None).unwrap()[0].id;
+    let object = scratch_object(&registry, "complete A");
+    let row = crate::recovery::profile::transact_tab(
+        &mut registry,
+        TabChange::Add {
+            session,
+            id: Id::fresh().unwrap(),
+            kind: NewTab::Scratch(object, View::default()),
+        },
+    )
+    .unwrap();
+    let TabKind::Scratch { content, .. } = row.kind else {
+        panic!("a scratch row")
+    };
+    let at = TabAuthority::from(&row);
+    registry
+        .claim(at, Some(content), registry::Work::Dirty)
+        .unwrap();
+    gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let object = scratch_object(&registry, "complete B");
+    crate::recovery::profile::transact_tab(
+        &mut registry,
+        TabChange::Checkpoint {
+            at,
+            base: content,
+            object: Some(object),
+            view: View::default(),
+        },
+    )
+    .unwrap();
+    panic!("the parent must terminate the blocked checkpoint");
+}
+
+/// Kill and reap a crash child if a parent-side assertion fails.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// F5: a window killed at any boundary of a profile scratch checkpoint
+/// leaves a complete catalog holding either the old or the new text, whose
+/// object exists, and the next open removes every stage the crash left.
+#[test]
+fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
+    for point in ["write", "sync", "publish", "directory"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        // The killed child cannot remove its document working directories,
+        // so they go in a directory this test removes.
+        let scratch = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recovery::catalog::tests::profile_crash_checkpoint_child",
+                "--nocapture",
+            ])
+            .env("TMPDIR", scratch.path())
+            .env("EDE_PROFILE_CRASH_ROOT", root)
+            .env("EDE_PROFILE_CRASH_POINT", point)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let deadline = crate::test_support::deadline();
+        while !root.join("blocked").try_exists().unwrap() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "the checkpoint child stopped before {point}"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the checkpoint never reached {point}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+
+        let options = options(root);
+        let registry = Registry::open(options.clone()).unwrap();
+        let view = registry.snapshot(None, None).unwrap().unwrap();
+        assert_eq!(view.tabs.len(), 1, "{point}: {:?}", view.tabs);
+        let row = &view.tabs[0];
+        let TabKind::Scratch { content, .. } = row.kind else {
+            panic!("{point}: not a scratch row")
+        };
+        let (mut file, object) = registry
+            .pin_scratch(registry::TabAuthority::from(row), content)
+            .unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let expected = if point == "directory" {
+            "complete B"
+        } else {
+            "complete A"
+        };
+        assert_eq!(text, expected, "{point}");
+        let leftovers = |directory: &Path, prefix: &str| {
+            fs::read_dir(directory)
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name.starts_with(prefix))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            leftovers(&options.root, "sessions-catalog-stage-"),
+            Vec::<String>::new(),
+            "{point}"
+        );
+        assert_eq!(
+            leftovers(&options.root.join("objects"), "session-object-stage-"),
+            Vec::<String>::new(),
+            "{point}"
+        );
+        // Only the published object remains: an unpublished one is reclaimed.
+        assert_eq!(
+            leftovers(&options.root.join("objects"), ""),
+            [object.file_name().unwrap().to_str().unwrap()],
+            "{point}"
+        );
+    }
 }

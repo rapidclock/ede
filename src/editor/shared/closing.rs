@@ -241,6 +241,11 @@ impl Coordinator {
     }
 
     fn choose_close(&mut self, plan: u64, choice: CloseChoice) -> Result<(), Error> {
+        // Scratches moved into a session that cannot be entered would be
+        // out of reach.
+        if let CloseChoice::MoveAll(destination, _) = choice {
+            self.check_session_folder(destination)?;
+        }
         let current = self.close_plan_mut(plan)?;
         let scratches = current.total;
         let valid = match choice {
@@ -862,6 +867,10 @@ impl Coordinator {
         let Some(id) = shared.selected.as_ref().map(|session| session.id) else {
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(kind) = shared.leave_fault.take() {
+            return Err(Error::Io(kind.into()));
+        }
         // Keep the current view until the catalog confirms the session is gone.
         shared
             .profile
@@ -938,7 +947,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(explicit).unwrap();
+        local.attach_startup(explicit, None).unwrap();
         (local, inbox)
     }
 
@@ -991,6 +1000,89 @@ pub(in crate::editor) mod tests {
     fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
+    }
+
+    /// F12. A catalog view whose reconcile meets a busy profile worker
+    /// (WouldBlock) is observed again at once instead of after the poll
+    /// interval, and the retry shows the peer's new tab.
+    #[test]
+    fn a_busy_reconcile_is_observed_again_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, _inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        local.shared.as_mut().unwrap().reconcile_fault = Some(io::ErrorKind::WouldBlock);
+        peer.action(Action::New).unwrap();
+        let tabs = local.tabs.len();
+        let deadline = crate::test_support::deadline();
+        while local.shared.as_ref().unwrap().reconcile_fault.is_some() {
+            assert!(Instant::now() < deadline, "no view was reconciled");
+            local.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let shared = local.shared.as_ref().unwrap();
+        assert!(
+            shared.observation.is_none() && shared.due <= Instant::now(),
+            "the retry waits for the poll interval"
+        );
+        assert_eq!(
+            local.tabs.len(),
+            tabs,
+            "the failed reconcile changed nothing"
+        );
+        assert_eq!(local.session_scope(), Some(target));
+        settle(&mut local, |local| local.tabs.len() == tabs + 1);
+    }
+
+    /// F12. When a window cannot leave a session another window closed, it
+    /// keeps its view, reports the failure and backs off before retrying,
+    /// and the retry lands it in `default`.
+    #[test]
+    fn a_failed_leave_of_a_closed_session_backs_off_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let target = local.session_scope().unwrap();
+        let default = sessions(&local)[0].id;
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        peer.shared.as_mut().unwrap().leave_fault = Some(io::ErrorKind::PermissionDenied);
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        let deadline = crate::test_support::deadline();
+        while peer.shared.as_ref().unwrap().leave_fault.is_some() {
+            assert!(Instant::now() < deadline, "the peer never tried to leave");
+            peer.shared.as_mut().unwrap().due = Instant::now();
+            peer.poll_shared().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let failed = Instant::now();
+        let shared = peer.shared.as_ref().unwrap();
+        assert_eq!(shared.failures, 1);
+        assert!(
+            shared.due > failed + Duration::from_millis(400),
+            "no backoff before the retry"
+        );
+        assert_eq!(peer.session_scope(), Some(target), "the view is kept");
+        assert!(
+            peer.tab
+                .screen
+                .message
+                .starts_with("Session refresh failed:"),
+            "{}",
+            peer.tab.screen.message
+        );
+        settle(&mut peer, |peer| peer.session_scope() == Some(default));
+        assert!(Instant::now() >= failed + Duration::from_millis(400));
+        assert_eq!(
+            peer.tab.screen.message,
+            "Session 1 was closed. Switched to default."
+        );
     }
 
     /// Q1. A viewing peer keeps its view until the close commits, then lands in default.
@@ -1123,6 +1215,88 @@ pub(in crate::editor) mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"one\r\n", "saved file survives");
     }
 
+    /// F4. A folder session whose folder is gone can still be closed, including
+    /// Save Individually, which shows the session to offer Save As.
+    #[test]
+    fn a_folder_session_with_a_missing_folder_can_be_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        local.attach_session(None).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert!(local.action(Action::SelectSession(target)).is_err());
+
+        let summary = survey(&mut local, &inbox, target);
+        assert_eq!(summary.scratches, 1);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::SaveIndividually,
+        ));
+        let tab = wait(&mut local, &inbox, |event| match event {
+            Event::CloseSaveAs(_, tab, _) => Some(tab),
+            Event::Closed(_, result) => panic!("{result:?}"),
+            _ => None,
+        });
+        assert_eq!(local.session_scope(), Some(target));
+        let path = root.path().join("kept.txt");
+        local
+            .action(Action::SaveGuard(
+                After::CloseSession(tab),
+                Some(path.clone()),
+            ))
+            .unwrap();
+        wait(&mut local, &inbox, |event| {
+            matches!(event, Event::Guard(_, After::CloseSession(id), false) if id == tab)
+                .then_some(())
+        });
+        local.close_command(CloseCommand::Step(summary.plan));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        assert!(sessions(&local).iter().all(|session| session.id != target));
+    }
+
+    /// Closing a folder session discards its saved panel state: a late save
+    /// for it is ignored and reopening the folder starts with defaults.
+    #[test]
+    fn closing_a_folder_session_discards_its_panel_state() {
+        use crate::recovery::catalog::FolderPanel;
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::OpenFolder(folder.clone())).unwrap();
+        let target = local.session_scope().unwrap();
+        let saved = FolderPanel {
+            width: 25,
+            expanded: vec!["src".into()],
+            ..FolderPanel::default()
+        };
+        local
+            .action(Action::SaveFolderPanel(target, saved.clone()))
+            .unwrap();
+        local.attach_session(None).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+        assert!(closed(&mut local, &inbox).is_ok());
+        assert!(sessions(&local).iter().all(|session| session.id != target));
+
+        local
+            .action(Action::SaveFolderPanel(target, saved))
+            .unwrap();
+        assert!(sessions(&local).iter().all(|session| session.id != target));
+        local.action(Action::OpenFolder(folder)).unwrap();
+        let reopened = local.session_row().unwrap();
+        assert_ne!(reopened.id, target);
+        assert_eq!(reopened.panel, Some(FolderPanel::default()));
+    }
+
     /// Q2. Move All captures unsaved scratch text and appends it to the destination in order.
     #[test]
     fn move_all_carries_unsaved_scratch_text_and_history() {
@@ -1167,6 +1341,34 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// F13: Move All refuses a folder session whose folder is missing, which
+    /// cannot be switched to; the scratch stays in the session being closed.
+    #[test]
+    fn move_all_refuses_a_folder_session_whose_folder_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        local.open_folder(&project).unwrap();
+        let folder = local.session_row().unwrap();
+        local.attach_session(Some(target)).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(folder.id, folder.membership),
+        ));
+        let error = closed(&mut local, &inbox).unwrap_err();
+        assert!(error.contains("Folder not found"), "{error}");
+        assert!(sessions(&local).iter().any(|session| session.id == target));
+        assert_eq!(local.session_scope(), Some(target));
+        assert_eq!(contents(&mut local), "kept");
     }
 
     /// A peer showing no tab selects the first row that Move All brings in.
@@ -1667,7 +1869,7 @@ pub(in crate::editor) mod tests {
             let mut early = 0usize;
             let mut switches = 0usize;
             let mut scope = peer.session_scope();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = crate::test_support::deadline();
             while peer.session_scope() != Some(default) || switches == 0 {
                 assert!(Instant::now() < deadline, "peer did not switch");
                 let released = peer_gate.release.load(Ordering::Acquire);
@@ -1698,7 +1900,7 @@ pub(in crate::editor) mod tests {
         // Release the sync only after the peer has polled across the gate.
         let releaser_gate = gate.clone();
         let releaser = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = crate::test_support::deadline();
             while releaser_gate.failures.load(Ordering::Acquire) < 6 {
                 assert!(Instant::now() < deadline, "sync gate was never reached");
                 thread::sleep(Duration::from_millis(5));
@@ -2500,7 +2702,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         let target = local.session_scope().unwrap();
         local.action(Action::New).unwrap();
         local.action(Action::Insert("base".into())).unwrap();
@@ -2656,7 +2858,7 @@ pub(in crate::editor) mod tests {
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.shared = Some(Shared::new(options.clone()).unwrap());
-        local.attach_startup(true).unwrap();
+        local.attach_startup(true, None).unwrap();
         let target = local.session_scope().unwrap();
         local.action(Action::New).unwrap();
         local.action(Action::Insert("base".into())).unwrap();

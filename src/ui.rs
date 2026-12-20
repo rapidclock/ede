@@ -20,6 +20,8 @@ use ratatui::{
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+mod folder;
+pub(crate) use folder::FolderLayout;
 mod search;
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
@@ -58,7 +60,24 @@ const MAX_ARROW: u16 = 3;
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
-const STATUS_BAR_STYLE: Style = Style::new().fg(Color::White).bg(Color::Black);
+/// Rules, the folder divider and the status row use the terminal's own
+/// foreground and background, so they read on light and dark themes alike.
+/// Blue for folders and for switching (Tabs, Switch): a fixed shade from
+/// xterm's 256-colour cube (#0087d7), so a theme cannot fade it the way
+/// light themes fade cyan.
+pub(crate) const ACCENT_BLUE: Color = Color::Indexed(32);
+/// Orange for actions that change a name or place (Rename, Move, Replace
+/// All) and for path separators and folder markers: a fixed shade (#d75f00)
+/// that stays legible on light themes, unlike yellow.
+pub(crate) const ACCENT_ORANGE: Color = Color::Indexed(166);
+
+const STATUS_BAR_STYLE: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
+
+/// Every focused control: bold reverse video in the terminal's own colors.
+/// A fixed accent such as cyan can vanish against a light background;
+/// reversing the terminal's own colors always contrasts.
+pub(crate) const FOCUS_STYLE: Style =
+    Style::new().add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 
 /// Stable visible control; text byte positions live in the prepared document view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +173,8 @@ pub(crate) enum Control {
     PickerRow(usize),
     PickerUp,
     PickerOpen,
+    /// Open mode's Open Folder: open a folder as a new folder session.
+    PickerOpenFolder,
     PickerPrevious,
     PickerNext,
     HelpQuit,
@@ -168,12 +189,49 @@ pub(crate) enum Control {
     ConfirmSave,
     ConfirmDiscard,
     ConfirmCancel,
+    /// **Delete** in the folder panel's Delete confirmation.
+    FolderDeleteConfirm,
+    /// **Delete Anyway** when the deletion would lose unsaved edits.
+    FolderDeleteAnyway,
+    /// **Cancel** in the Delete confirmation.
+    FolderDeleteCancel,
     DetailsClose,
+    /// **Close Tab** in an alert or Tab Details about a tab marked `!`.
+    DetailsCloseTab,
     SaveErrorAs,
     KeepEditing,
     OpenSavedVersion,
     KeepSeparateScratch,
     DiscardScratchEdits,
+    /// The side panel header's **⚙** button: open Folder Options.
+    FolderOptions,
+    /// The orange **‹** tab on the open panel's divider: collapse the panel.
+    FolderCollapse,
+    /// The collapsed panel's strip and its orange **›** tab: reopen the panel.
+    FolderExpand,
+    /// An action row button: 0 **+File**, 1 **+Dir**, 2 **Ren**, 3 **Del**.
+    FolderAction(u8),
+    /// The tree area; the keyboard focus target of the panel.
+    FolderTree,
+    /// The visible tree row with this index into the panel's rows.
+    FolderRow(usize),
+    /// The column between the panel and the document; drag to resize.
+    FolderDivider,
+    /// Folder Options: **Show hidden files**.
+    FolderOptionHidden,
+    /// Folder Options: **Show action buttons**.
+    FolderOptionButtons,
+    /// Folder Options: **Refresh**.
+    FolderOptionsRefresh,
+    /// Folder Options: **Close**.
+    FolderOptionsClose,
+    /// **Retry** under the missing-folder message that replaces the tree.
+    FolderRetry,
+    /// The side panel's inline name field (New File, New Folder, Rename).
+    FolderName,
+    /// A context menu item: 0 **New File**, 1 **New Folder**, 2 **Rename**,
+    /// 3 **Delete**, 4 **Refresh**.
+    FolderMenuItem(u8),
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -197,7 +255,16 @@ impl Control {
             | Self::TabClose(_)
             | Self::TabDivider
             | Self::TabStripPrev
-            | Self::TabStripNext => None,
+            | Self::TabStripNext
+            | Self::FolderAction(_)
+            | Self::FolderTree
+            | Self::FolderRow(_)
+            | Self::FolderDivider
+            | Self::FolderName
+            | Self::FolderMenuItem(_) => None,
+            Self::FolderOptions => Some(Command::FolderOptions),
+            Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
+            Self::FolderRetry => Some(Command::RefreshFolderPanel),
             Self::UseDefaults => Some(Command::Cancel),
             Self::Search(0 | 1) => None,
             Self::Search(_) | Self::SearchList | Self::SearchResult(_) => Some(Command::Activate),
@@ -308,12 +375,14 @@ impl Control {
             Self::TabListDetails => "Details",
             Self::PickerUp => "Up",
             Self::PickerOpen => "Open",
+            Self::PickerOpenFolder => PICKER_OPEN_FOLDER,
             Self::PickerPrevious => "Prev",
             Self::PickerNext => "Next",
             Self::Menu => "Menu",
             Self::Quit | Self::HelpQuit => "Quit",
             Self::HelpSuspend => "Suspend",
             Self::HelpClose | Self::DetailsClose => "Close",
+            Self::DetailsCloseTab => "Close Tab",
             Self::MenuCategory(index) => menu::GROUPS[index].0,
             Self::MenuItem(_) => "",
             Self::PathSubmit => "OK",
@@ -325,6 +394,23 @@ impl Control {
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
+            Self::FolderDeleteConfirm => "Delete",
+            Self::FolderDeleteAnyway => "Delete Anyway",
+            Self::FolderDeleteCancel => "Cancel",
+            Self::FolderOptions => "⚙",
+            Self::FolderCollapse => "‹",
+            Self::FolderExpand => "›",
+            Self::FolderAction(index) => folder::ACTION_LABELS[usize::from(index) % 4],
+            Self::FolderTree | Self::FolderRow(_) | Self::FolderDivider => "",
+            Self::FolderOptionHidden => "Show hidden files",
+            Self::FolderOptionButtons => "Show action buttons",
+            Self::FolderOptionsRefresh => "Refresh",
+            Self::FolderOptionsClose => "Close",
+            Self::FolderRetry => "Retry",
+            Self::FolderName => "",
+            Self::FolderMenuItem(index) => {
+                folder::MENU_LABELS[usize::from(index) % folder::MENU_LABELS.len()]
+            }
         }
     }
 }
@@ -359,6 +445,17 @@ pub(crate) struct Signature {
     session: Option<String>,
     /// First tab of a scrolled tab strip; `None` follows the active tab.
     strip_first: Option<TabId>,
+    /// The side panel's session, chosen width, collapsed flag, action row,
+    /// tree revision and first row: everything that moves its targets or
+    /// the document.
+    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
+}
+
+impl Signature {
+    /// Help, or the kind of dialog shown: what a scrolled text view belongs to.
+    pub(crate) fn scroll_view(&self) -> (bool, u8) {
+        (self.help, self.modal)
+    }
 }
 
 /// The tab strip's visible window, kept for scrolling and arrow labels.
@@ -391,6 +488,8 @@ pub(crate) struct LayoutSnapshot {
     search_bar: Option<Rect>,
     search_list: Option<Rect>,
     pub(crate) search_details_scroll_limit: u16,
+    /// Last scroll offset of a scrolling text dialog (Replace All); 0 when it fits.
+    pub(crate) dialog_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
     /// The file picker's separator row between its list and Path field, when
@@ -398,6 +497,8 @@ pub(crate) struct LayoutSnapshot {
     picker_rule: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
+    /// The folder side panel, when a folder session shows one.
+    pub(crate) folder: Option<FolderLayout>,
 }
 impl LayoutSnapshot {
     /// The non-modal window covers part of the editor's otherwise full viewport.
@@ -420,6 +521,13 @@ impl LayoutSnapshot {
         let mut before = self.signature.clone();
         before.welcome = next.signature.welcome;
         before.session.clone_from(&next.signature.session);
+        // Tree rows arriving or scrolling move only panel targets; the
+        // caller's exact target comparison still guards a press on them.
+        if let (Some(old), Some(new)) = (&mut before.folder, &next.signature.folder)
+            && (old.0, old.1, old.2, old.3) == (new.0, new.1, new.2, new.3)
+        {
+            (old.4, old.5) = (new.4, new.5);
+        }
         before == next.signature
     }
 
@@ -450,14 +558,34 @@ impl LayoutSnapshot {
             .is_some_and(|list| list.contains((x, y).into()))
     }
 
+    /// Whether the window is too small for the workspace (under 40x8): only
+    /// a hint to resize is drawn, and no document rows are visible.
+    pub(crate) fn too_small(&self) -> bool {
+        self.area.width < 40 || self.area.height < 8
+    }
+
+    /// The document's rows as the editor should lay them out: none while the
+    /// window is too small to draw the workspace.
+    pub(crate) fn document_size(&self) -> (u16, u16) {
+        if self.too_small() {
+            (0, 0)
+        } else {
+            let content = self.content();
+            (content.width, content.height)
+        }
+    }
+
     /// Document viewport, including cells underneath an expanded search window.
+    ///
+    /// A folder session's side panel takes columns from its left.
     pub(crate) fn content(&self) -> Rect {
         let top = self.upper_rule().bottom();
         let bottom = self.lower_rule().y - u16::from(self.search_bar.is_some());
+        let left = self.folder.map_or(0, |folder| folder.left);
         Rect::new(
-            self.area.x,
+            self.area.x + left,
             top,
-            self.area.width,
+            self.area.width.saturating_sub(left),
             bottom.saturating_sub(top),
         )
     }
@@ -509,9 +637,11 @@ impl LayoutSnapshot {
             search_bar: None,
             search_list: None,
             search_details_scroll_limit: 0,
+            dialog_scroll_limit: 0,
             dialog_button_rows: 1,
             picker_rule: None,
             tab_scroll: None,
+            folder: None,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -540,14 +670,36 @@ impl LayoutSnapshot {
             Some(Modal::GoTo(_)) => (2, 0),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
-            Some(Modal::Details(_)) => (4, u64::from(app.details_refresh_target().is_some())),
+            // The buttons depend on the named tab's state, which can
+            // arrive after the dialog opened.
+            Some(Modal::Details(..)) => (
+                4,
+                u64::from(app.details_refresh_target().is_some())
+                    | u64::from(app.details_close_tab_target().is_some()) << 1,
+            ),
             Some(Modal::SearchDetails(_)) => (18, 0),
             Some(Modal::TabDetails { tab, .. }) => (
                 13,
-                tab.map_or(0, |tab| tab.0.wrapping_mul(2))
-                    | u64::from(app.details_refresh_target().is_some()),
+                tab.map_or(0, |tab| tab.0.wrapping_mul(4))
+                    | u64::from(app.details_refresh_target().is_some())
+                    | u64::from(app.details_close_tab_target().is_some()) << 1,
             ),
             Some(Modal::About { .. }) => (16, 0),
+            Some(Modal::FolderOptions) => (24, 0),
+            Some(Modal::FolderDelete(dialog)) => (
+                26,
+                dialog.id << 3
+                    | match dialog.stage {
+                        crate::app::folder::delete::Stage::Confirm => 0,
+                        crate::app::folder::delete::Stage::Checking => 2,
+                        crate::app::folder::delete::Stage::Unsaved(_) => 4,
+                    }
+                    | u64::from(dialog.ready().is_some()),
+            ),
+            Some(Modal::FolderMenu(menu)) => (
+                25,
+                u64::from(menu.anchor.0) << 16 | u64::from(menu.anchor.1),
+            ),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
             Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
@@ -625,6 +777,16 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
+            folder: app.folder.as_ref().map(|panel| {
+                (
+                    panel.session,
+                    panel.width,
+                    panel.collapsed,
+                    panel.show_buttons,
+                    panel.tree.revision(),
+                    panel.top,
+                )
+            }),
         }
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
@@ -645,6 +807,16 @@ impl LayoutSnapshot {
         if area.width < 40 || area.height < 8 {
             return result;
         }
+        // The panel keeps its columns under dialogs, so opening one never
+        // resizes the document behind it.
+        result.folder = app.folder.as_ref().and_then(|panel| {
+            folder::place(
+                area,
+                result.upper_rule().bottom(),
+                result.lower_rule().y,
+                panel,
+            )
+        });
         if app.modal.is_none() {
             if !app.help {
                 result.targets.retain(|target| {
@@ -663,12 +835,13 @@ impl LayoutSnapshot {
                         .into_iter()
                         .enumerate()
                     {
+                        let content = result.content();
                         result.add(
                             control,
                             Rect::new(
-                                area.x + 2,
-                                result.content().y + offset as u16,
-                                area.width - 4,
+                                content.x + 2,
+                                content.y + offset as u16,
+                                content.width.saturating_sub(4),
                                 1,
                             ),
                         );
@@ -676,11 +849,22 @@ impl LayoutSnapshot {
                 } else {
                     result.add(Control::Content, result.content());
                 }
+                if let Some(panel) = &app.folder {
+                    result.add_folder_targets(panel);
+                }
                 if let Some(stream) = &app.screen.stream {
                     result.add_stream_controls(app, stream.remote.is_some());
                 }
                 if app.search.open {
                     result.add_search_window(app);
+                    // The empty-session prompt sits under the window: drop the rows it
+                    // covers so they neither draw over its title nor take its clicks.
+                    if let Some(window) = result.search_bounds() {
+                        result.targets.retain(|target| {
+                            !matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew)
+                                || target.area.intersection(window).is_empty()
+                        });
+                    }
                 } else if app.search.minimized {
                     result.add_search_bar(app);
                 }
@@ -705,6 +889,12 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
+        } else if matches!(app.modal, Some(Modal::FolderOptions)) {
+            result.overlay_rect(40, 8)
+        } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
+            result.overlay_rect(64, 12)
+        } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
+            folder::menu_rect(area, menu)
         } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
@@ -718,6 +908,16 @@ impl LayoutSnapshot {
             result.overlay_rect(76, 22)
         };
         result.overlay = Some(overlay);
+        if let Some(Modal::ReplaceAll(request)) = &app.modal {
+            // Home, End and paging stop at the text's ends; see `move_replace_all_text`.
+            let width = overlay.width.saturating_sub(2);
+            let lines = Paragraph::new(replace_all_text(app, request))
+                .wrap(Wrap { trim: false })
+                .line_count(width);
+            result.dialog_scroll_limit = lines
+                .saturating_sub(usize::from(overlay.height.saturating_sub(3)))
+                .min(usize::from(u16::MAX)) as u16;
+        }
         let y = overlay.bottom() - 2;
         match &app.modal {
             Some(Modal::Settings) => {
@@ -951,7 +1151,13 @@ impl LayoutSnapshot {
                 let (dismiss, slots) = if moving {
                     (
                         Control::TabListBack,
-                        vec![(Control::MoveHere, highlighted.is_some() && !dialog.busy())],
+                        // A session whose folder is missing cannot be entered,
+                        // so it takes no tabs either.
+                        vec![(
+                            Control::MoveHere,
+                            highlighted.is_some_and(|row| row.folder_error.is_none())
+                                && !dialog.busy(),
+                        )],
                     )
                 } else {
                     (
@@ -959,7 +1165,10 @@ impl LayoutSnapshot {
                         vec![
                             (Control::SessionNew, true),
                             (Control::SessionRename, regular),
-                            (Control::SessionSwitch, !dialog.rows.is_empty()),
+                            (
+                                Control::SessionSwitch,
+                                highlighted.is_some_and(|row| row.folder_error.is_none()),
+                            ),
                             (Control::SessionClose, regular),
                         ],
                     )
@@ -1106,6 +1315,18 @@ impl LayoutSnapshot {
                     result.add(Control::RecoveryNext, Rect::new(overlay.x + 8, y, 6, 1));
                 }
             }
+            Some(Modal::FolderDelete(dialog)) => {
+                use crate::app::folder::delete::Stage;
+                let confirm = match (&dialog.stage, dialog.ready()) {
+                    (Stage::Confirm, Some(_)) => Some(Control::FolderDeleteConfirm),
+                    (Stage::Unsaved(_), Some(_)) => Some(Control::FolderDeleteAnyway),
+                    _ => None,
+                };
+                if dialog.stage != Stage::Checking {
+                    let group: Vec<_> = confirm.into_iter().map(button).collect();
+                    result.add_dialog_buttons(overlay, Some(Control::FolderDeleteCancel), &group);
+                }
+            }
             Some(Modal::DiscardRecovery(..)) => {
                 result.add(Control::ConfirmDiscard, Rect::new(overlay.x + 1, y, 10, 1));
                 result.add(Control::ConfirmCancel, Rect::new(overlay.x + 13, y, 10, 1));
@@ -1226,8 +1447,24 @@ impl LayoutSnapshot {
                     group.push((Control::PickerNext, 3));
                 }
                 group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
+                if dialog.mode == picker::Mode::Open {
+                    group.push(button(Control::PickerOpenFolder));
+                }
                 group.push(button(Control::PathCancel));
                 let up = dialog.parent().map(|_| button(Control::PickerUp));
+                // Shorten Open Folder (`[Folder]`, then `[Dir]`) rather than wrap the row.
+                if let Some(index) = group
+                    .iter()
+                    .position(|(control, _)| *control == Control::PickerOpenFolder)
+                {
+                    for label in PICKER_OPEN_FOLDER_LABELS {
+                        group[index].1 = label.width() as u16 + 2;
+                        let span = up.iter().chain(&group).map(|(_, w)| w + 1).sum::<u16>();
+                        if span <= width + 1 {
+                            break;
+                        }
+                    }
+                }
                 let (buttons, _) = dialog_buttons(Rect::new(x, overlay.y, width, 1), y, up, &group);
                 for (control, area) in buttons {
                     result.add(control, area);
@@ -1290,6 +1527,38 @@ impl LayoutSnapshot {
                     ),
                 );
             }
+            Some(Modal::FolderMenu(_)) => {
+                for index in 0..crate::app::folder::MENU_ITEMS {
+                    result.add(
+                        Control::FolderMenuItem(index),
+                        Rect::new(
+                            overlay.x + 1,
+                            overlay.y + 1 + u16::from(index),
+                            overlay.width.saturating_sub(2),
+                            1,
+                        ),
+                    );
+                }
+            }
+            Some(Modal::FolderOptions) => {
+                let inner = overlay.width.saturating_sub(4);
+                result.add(
+                    Control::FolderOptionHidden,
+                    Rect::new(overlay.x + 2, overlay.y + 1, inner, 1),
+                );
+                result.add(
+                    Control::FolderOptionButtons,
+                    Rect::new(overlay.x + 2, overlay.y + 2, inner, 1),
+                );
+                result.add(
+                    Control::FolderOptionsRefresh,
+                    Rect::new(overlay.x + 2, y, 9, 1),
+                );
+                result.add(
+                    Control::FolderOptionsClose,
+                    Rect::new(overlay.x + 12, y, 7, 1),
+                );
+            }
             Some(Modal::PersistenceError(_)) => {
                 result.add(
                     Control::RecoveryErrorRetry,
@@ -1302,28 +1571,56 @@ impl LayoutSnapshot {
                 );
             }
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
                 | Modal::SettingsDiagnostic { .. },
             ) => {
-                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, 9, 1));
-                if app.details_refresh_target().is_some() {
-                    result.add(Control::RetryRefresh, Rect::new(overlay.x + 13, y, 17, 1));
-                } else if matches!(app.modal, Some(Modal::TabDetails { .. }))
-                    && let Some(stream) = app.details_stream()
-                {
-                    let controls: &[(Control, u16)] = if stream.remote.is_some() {
+                let close = details_close_label(app).width() as u16 + 2;
+                result.add(Control::DetailsClose, Rect::new(overlay.x + 2, y, close, 1));
+                // Close Tab, when offered, comes next; it is left out first
+                // when the frame is too narrow for it and what follows.
+                let mut start = overlay.x + 13;
+                let refresh = app.details_refresh_target().is_some();
+                let stream = if refresh {
+                    None
+                } else {
+                    app.details_stream()
+                        .filter(|_| matches!(app.modal, Some(Modal::TabDetails { .. })))
+                };
+                let controls: &[(Control, u16)] = match stream {
+                    Some(stream) if stream.remote.is_some() => {
                         &[(Control::DetailsPoll, 15), (Control::DetailsRefresh, 9)]
-                    } else {
-                        &[(Control::DetailsFollow, 13)]
-                    };
+                    }
+                    Some(_) => &[(Control::DetailsFollow, 13)],
+                    None => &[],
+                };
+                // What follows Close Tab, packed: Retry refresh, or the live
+                // source's buttons. Close Tab is left out first when they
+                // would not all fit inside the frame.
+                let following: u16 = if refresh {
+                    17
+                } else {
+                    controls
+                        .iter()
+                        .map(|&(control, _)| stream_label(app, control).width() as u16 + 3)
+                        .sum::<u16>()
+                        .saturating_sub(1)
+                };
+                if app.details_close_tab_target().is_some()
+                    && start + 13 + following < overlay.right()
+                {
+                    result.add(Control::DetailsCloseTab, Rect::new(start, y, 11, 1));
+                    start += 13;
+                }
+                if refresh {
+                    result.add(Control::RetryRefresh, Rect::new(start, y, 17, 1));
+                } else if !controls.is_empty() {
                     // Fixed slots keep buttons still while labels change;
                     // a narrow dialog packs them instead, and a button that
                     // still does not fit inside the frame is left out.
                     let inner = overlay.right().saturating_sub(1);
-                    let start = overlay.x + 13;
                     let slots: u16 = controls.iter().map(|(_, slot)| slot + 1).sum();
                     let packed = start + slots > inner + 1;
                     let mut x = start;
@@ -1732,6 +2029,14 @@ impl LayoutSnapshot {
                     )
                     | Control::SearchResult(_)
                     | Control::TabDivider
+                    | Control::FolderOptions
+                    | Control::FolderCollapse
+                    | Control::FolderExpand
+                    | Control::FolderAction(_)
+                    | Control::FolderRetry
+                    | Control::FolderTree
+                    | Control::FolderRow(_)
+                    | Control::FolderDivider
             )
         })
     }
@@ -2037,6 +2342,39 @@ fn compact_width(control: Control, width: u16) -> u16 {
     compact_label(control).map_or(width, |label| label.width() as u16 + 2)
 }
 
+/// After a folder session's name, show its folder dimmed, or in red with a
+/// `!` the reason it cannot be used. Clipped with `…` to the row.
+fn render_session_folder(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    label_width: u16,
+    row: &crate::editor::shared::SessionRow,
+) {
+    let Some(folder) = &row.folder else {
+        return;
+    };
+    let start = label_width.saturating_add(2);
+    let Some(cells) = area.width.checked_sub(start).filter(|&cells| cells > 0) else {
+        return;
+    };
+    let (text, style) = match &row.folder_error {
+        Some(error) => (
+            format!("! {}", safe(error)),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        None => (
+            safe(&folder.to_string_lossy()),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    };
+    let text = fit_cells(&text, cells);
+    buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
+}
+
+/// Open mode's folder button label, then its compact forms for narrow dialogs.
+const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
+const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
+
 /// Button width for a label: the text plus its two bracket cells.
 fn button(control: Control) -> (Control, u16) {
     (control, control.label().width() as u16 + 2)
@@ -2047,6 +2385,9 @@ fn fit_cells(text: &str, cells: u16) -> String {
     let cells = usize::from(cells);
     if text.width() <= cells {
         return text.to_owned();
+    }
+    if cells == 0 {
+        return String::new();
     }
     let mut fitted = String::new();
     for grapheme in text.graphemes(true) {
@@ -2230,7 +2571,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
 /// Paint workspace surfaces and controls before applying the full status row colors.
 fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let area = layout.area;
-    if area.width < 40 || area.height < 8 {
+    if layout.too_small() {
         let context = app.key_context();
         let (context, command) = if context.has_global() {
             (Context::Global, Command::Quit)
@@ -2422,6 +2763,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             frame.set_cursor_position(cursor);
         }
     }
+    folder::render(frame, app, layout);
     render_status_bar(frame, app, layout);
     if let Some(window) = layout.search_bounds() {
         search::render(frame, app, layout, window);
@@ -2485,7 +2827,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
-            Some(Modal::Details(_)) => " Details ",
+            Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
             Some(Modal::About { .. }) => " About ",
@@ -2494,6 +2836,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::SaveConflict(..)) => " Save conflict — work retained ",
             Some(Modal::ScratchConflict(..)) => " Scratch conflict — work retained ",
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
+            Some(Modal::FolderOptions) => " Folder Options ",
+            Some(Modal::FolderMenu(_)) => "",
+            Some(Modal::FolderDelete(dialog)) => dialog.title(),
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
@@ -2504,16 +2849,24 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     app.marked_tabs.len(),
                     app.screen.tabs.len()
                 ))
-                .border_style(Style::default().fg(Color::Cyan));
+                .border_style(Style::default().fg(ACCENT_BLUE));
         } else if matches!(
             app.modal,
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
         ) {
-            block = block.border_style(Style::default().fg(Color::Blue));
+            block = block.border_style(Style::default().fg(ACCENT_ORANGE));
         }
         frame.render_widget(block, overlay);
         if let Some(Modal::Menu(menu)) = app.modal {
             render_actions(frame, app, layout, overlay, menu);
+            return;
+        }
+        if matches!(app.modal, Some(Modal::FolderOptions)) {
+            folder::render_options(frame, app, layout);
+            return;
+        }
+        if let Some(Modal::FolderMenu(menu)) = &app.modal {
+            folder::render_menu(frame, app, layout, menu);
             return;
         }
         let inner = Rect::new(
@@ -2532,18 +2885,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         );
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
-            Some(Modal::ReplaceAll(request)) => format!(
-                "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\nOne undo step per changed document; no disk save.",
-                if request.all {
-                    "All open documents"
-                } else {
-                    "Current document"
-                },
-                crate::app::search::display(&request.query.literal),
-                crate::app::search::display(&request.replacement),
-                request.query.match_case,
-                request.query.whole_word
-            ),
+            Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
             Some(
                 Modal::Menu(_)
                 | Modal::Language { .. }
@@ -2553,7 +2895,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::OpenUrl(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
-                | Modal::Tabs(_),
+                | Modal::Tabs(_)
+                | Modal::FolderOptions
+                | Modal::FolderMenu(_),
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
                 if dialog.loading {
@@ -2571,6 +2915,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
             }
             Some(Modal::CloseSession(dialog)) => dialog.text(),
+            Some(Modal::FolderDelete(dialog)) => dialog.text(),
             Some(Modal::Recovery(dialog)) => {
                 if dialog.loading {
                     "Loading retained scratches…".into()
@@ -2630,7 +2975,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::About { .. }) => app.about(),
             Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
             Some(
-                Modal::Details(text)
+                Modal::Details(text, _)
                 | Modal::SaveError(text)
                 | Modal::SaveConflict(_, text)
                 | Modal::ScratchConflict(_, text)
@@ -2761,7 +3106,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         || matches!(
                             app.modal,
                             Some(
-                                Modal::Details(_)
+                                Modal::Details(..)
                                     | Modal::SearchDetails(_)
                                     | Modal::TabDetails { .. }
                                     | Modal::About { .. }
@@ -2796,6 +3141,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         }
         if target.control == Control::TabDivider {
             frame.render_widget(Paragraph::new("│"), target.area);
+            continue;
+        }
+        if AppState::folder_control(target.control) {
+            // Drawn by `folder::render`.
             continue;
         }
         if let (Control::TabStripPrev | Control::TabStripNext, Some(scroll)) =
@@ -2875,6 +3224,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         index == dialog.highlight,
                     )
                 }),
+            (Control::PickerOpenFolder, Some(Modal::Open(_))) => {
+                let cells = layout
+                    .target_area(Control::PickerOpenFolder)
+                    .map_or(0, |area| area.width);
+                let label = PICKER_OPEN_FOLDER_LABELS
+                    .into_iter()
+                    .find(|label| label.width() as u16 + 2 <= cells)
+                    .unwrap_or(PICKER_OPEN_FOLDER_LABELS[2]);
+                let focused = app.focus == Some(Control::PickerOpenFolder);
+                let text = if focused {
+                    format!(">{label}<")
+                } else {
+                    format!("[{label}]")
+                };
+                Some((text, focused))
+            }
             (Control::PickerOpen, Some(Modal::Open(dialog))) => {
                 let label = dialog.mode.label();
                 let focused = app.focus == Some(Control::PickerOpen);
@@ -2967,13 +3332,18 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 ) {
                 HIGHLIGHT_STYLE
             } else if focused {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                FOCUS_STYLE
             } else {
                 Style::default()
             };
+            let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
+            if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
+                (target.control, &app.modal)
+                && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
+            {
+                render_session_folder(frame.buffer_mut(), target.area, label_width, row);
+            }
             // The Tabs bar spans the whole row, checkbox and gap included.
             if let (true, Control::TabListRow(id)) = (focused, target.control)
                 && let Some(mark) = layout.target_area(Control::TabMark(id))
@@ -3021,7 +3391,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 } else {
                     format!("[{arrow}]")
                 };
-                (text, button_style(focused.then_some(Color::Cyan), focused))
+                (text, button_style(None, focused))
             };
             frame.render_widget(Paragraph::new(text).style(style), target.area);
             continue;
@@ -3034,13 +3404,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 format!("[{label}]")
             };
-            let color = if index == 15 {
-                Some(Color::Yellow)
-            } else if focused {
-                Some(Color::Cyan)
-            } else {
-                None
-            };
+            let color = (index == 15).then_some(ACCENT_ORANGE);
             frame.render_widget(
                 Paragraph::new(text).style(button_style(color, focused)),
                 target.area,
@@ -3054,7 +3418,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         } else {
             format!("[{title}]")
         };
-        let color = button_color(app, target.control).or(focused.then_some(Color::Cyan));
+        let color = button_color(app, target.control);
         let style = button_style(color, focused);
         frame.render_widget(Paragraph::new(label).style(style), target.area);
     }
@@ -3176,7 +3540,12 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             messages.push_str(" | ");
             messages.push_str(&message);
         }
-    } else if !app.search.open && !app.search.minimized && !app.screen.search.message.is_empty() {
+    } else if !app.search.open
+        && !app.search.minimized
+        && !app.screen.search.message.is_empty()
+        // The idle instruction is for the search fields, which are closed.
+        && app.screen.search.message != crate::editor::search::IDLE_MESSAGE
+    {
         messages.push_str(" | ");
         messages.push_str(&app.screen.search.message);
     }
@@ -3198,9 +3567,7 @@ fn render_actions(
     for target in &layout.targets {
         let focused = app.focus == Some(target.control);
         let style = if focused {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            FOCUS_STYLE
         } else {
             Style::default()
         };
@@ -3243,6 +3610,9 @@ fn render_actions(
             let mut keys = map.shortcuts(Context::Global, command);
             if keys.is_empty() {
                 keys = map.shortcuts(Context::Editor, command);
+            }
+            if keys.is_empty() {
+                keys = map.shortcuts(Context::Folder, command);
             }
             if keys.is_empty() {
                 command.label().into()
@@ -3313,6 +3683,7 @@ pub(crate) fn stream_label(app: &AppState, control: Control) -> String {
 fn button_label(app: &AppState, target: &Target) -> String {
     let cells = target.area.width.saturating_sub(2);
     match target.control {
+        Control::DetailsClose => details_close_label(app).to_owned(),
         Control::ToggleFollow
         | Control::TogglePoll
         | Control::RefreshRemote
@@ -3330,34 +3701,46 @@ fn button_label(app: &AppState, target: &Target) -> String {
     }
 }
 
+/// The details dialogs' close button: **Dismiss** on an alert (an open or
+/// close error), which leaves any tab it is about open, else **Close**.
+fn details_close_label(app: &AppState) -> &'static str {
+    if matches!(app.modal, Some(Modal::Details(..))) {
+        "Dismiss"
+    } else {
+        Control::DetailsClose.label()
+    }
+}
+
 /// Role colors for buttons; `None` keeps the terminal's default foreground.
 fn button_color(app: &AppState, control: Control) -> Option<Color> {
     Some(match control {
-        Control::Sessions => Color::Blue,
-        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => Color::Cyan,
+        // The theme's blue is unreadably dark on some profiles (Terminal.app's
+        // default dark); Tabs already takes the fixed blue.
+        Control::Sessions => ACCENT_ORANGE,
+        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => ACCENT_BLUE,
         Control::Menu => Color::Magenta,
         Control::Quit
         | Control::SessionClose
         | Control::TabListClose
         | Control::CloseDiscardAll
-        | Control::CloseConfirm => Color::Red,
+        | Control::CloseConfirm
+        | Control::FolderDeleteConfirm
+        | Control::FolderDeleteAnyway => Color::Red,
         Control::SessionNew | Control::MoveHere => Color::Green,
         Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
-        Control::SessionRename | Control::TabMove => Color::Yellow,
+        Control::SessionRename | Control::TabMove => ACCENT_ORANGE,
         _ => return None,
     })
 }
 
-/// Preserve button meaning and a distinct focus indicator in any terminal palette.
+/// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
+/// meaning and a distinct focus indicator survive any terminal palette.
 fn button_style(color: Option<Color>, focused: bool) -> Style {
-    let mut style = Style::default();
-    if let Some(color) = color {
-        style = style.fg(color);
-    }
     if focused {
-        style = style.add_modifier(Modifier::BOLD);
+        FOCUS_STYLE
+    } else {
+        color.map_or_else(Style::default, |color| Style::default().fg(color))
     }
-    style
 }
 
 /// Display the right end of an editable field using the prepared hit geometry.
@@ -3433,13 +3816,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
     }
     for target in &layout.targets {
         let focus = app.focus == Some(target.control);
-        let style = if focus {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
+        let style = if focus { FOCUS_STYLE } else { Style::default() };
         match target.control {
             Control::SettingsButton(button) => {
                 use settings_ui::Button as B;
@@ -3721,14 +4098,14 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
         let at = start + offset;
         let mut style = Style::default();
         if part == "/" {
-            style = style.fg(Color::Yellow);
+            style = style.fg(ACCENT_ORANGE);
         } else if let Some(segment) = dialog
             .paint
             .iter()
             .find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
         {
             style = style.fg(match segment.tint {
-                picker::Tint::Directory => Color::Cyan,
+                picker::Tint::Directory => ACCENT_BLUE,
                 picker::Tint::File => Color::Green,
                 picker::Tint::Invalid => Color::Red,
             });
@@ -3788,16 +4165,20 @@ fn render_field(frame: &mut Frame<'_>, app: &AppState, field: &str, area: Rect) 
     }
 }
 
-/// Keep the basename visible in a clipped directory without splitting a scalar.
+/// Keep the basename visible in a clipped directory: the text's tail after
+/// `…`, never splitting a grapheme cluster and never wider than `width`
+/// (empty at width 0).
 fn tail_cells(text: &str, width: u16) -> String {
-    use unicode_width::UnicodeWidthChar;
     if text.width() <= usize::from(width) {
         return text.to_owned();
     }
-    let mut left = usize::from(width.saturating_sub(1));
+    if width == 0 {
+        return String::new();
+    }
+    let mut left = usize::from(width - 1);
     let mut start = text.len();
-    for (index, ch) in text.char_indices().rev() {
-        let cells = ch.width().unwrap_or(0);
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        let cells = grapheme.width();
         if cells > left {
             break;
         }
@@ -3939,9 +4320,91 @@ fn paint_syntax(
         }
     }
 }
+/// Body of the Replace All confirmation, shared by drawing and the scroll limit.
+fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
+    format!(
+        "{}\nFind: {}\nReplace: {}\nMatch case: {} | Whole word: {}\n{}",
+        replace_all_scope(app, request),
+        crate::app::search::display(&request.query.literal),
+        crate::app::search::display(&request.replacement),
+        request.query.match_case,
+        request.query.whole_word,
+        if request.count.is_some() {
+            "Unopened files open as tabs; one undo step each; no disk save."
+        } else {
+            "One undo step per changed document; no disk save."
+        }
+    )
+}
+
+/// The first line of the Replace All confirmation: its scope, or for
+/// Current session in a folder session, the count of what will change.
+fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
+    use crate::editor::search::folder::{grouped, plural};
+    let Some(token) = request.count else {
+        return if request.all {
+            "Current session"
+        } else {
+            "Current tab"
+        }
+        .into();
+    };
+    match app.screen.search.counted {
+        Some((counted, counts)) if counted == token => {
+            let matches = counts.tab_matches + counts.file_matches;
+            if !counts.complete {
+                "Counting stopped; search again before replacing".into()
+            } else if matches == 0 {
+                "No matches to replace".into()
+            } else {
+                let question = format!(
+                    "Replace {} {} in {} {} and {} unopened {}?",
+                    grouped(matches),
+                    plural(matches, "match", "matches"),
+                    grouped(counts.tabs),
+                    plural(counts.tabs, "tab", "tabs"),
+                    grouped(counts.files),
+                    plural(counts.files, "file", "files")
+                );
+                if counts.limited {
+                    // Files past the limit are neither counted nor changed.
+                    format!(
+                        "{question}\n{}; later files are not changed.",
+                        crate::editor::search::limit_notice()
+                    )
+                } else {
+                    question
+                }
+            }
+        }
+        _ => format!(
+            "Counting matches… {} so far",
+            grouped(app.screen.search.rows.live)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O02: after Find closes, the footer does not keep the search fields'
+    /// idle instruction, which invalidating the search leaves behind; a
+    /// real result (such as a replacement count) still shows there.
+    #[test]
+    fn closed_find_leaves_no_field_instruction_in_the_footer() {
+        let mut app = AppState::new();
+        let area = Rect::new(0, 0, 80, 24);
+        std::sync::Arc::make_mut(&mut app.screen.search).message =
+            crate::editor::search::IDLE_MESSAGE.into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(!footer.contains("press Find"), "{footer:?}");
+        std::sync::Arc::make_mut(&mut app.screen.search).message = "Replaced 3 matches".into();
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        let footer = footer_messages(&app, &layout, 80);
+        assert!(footer.ends_with(" | Replaced 3 matches"), "{footer:?}");
+    }
     use crate::app::Intent;
     use crate::editor::{Action, After};
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -3949,6 +4412,25 @@ mod tests {
 
     const WIDE: Rect = Rect::new(0, 0, 80, 24);
     const COMPACT: Rect = Rect::new(0, 0, 40, 8);
+
+    /// N2: below 40x8 only the resize hint is drawn, so the editor is told
+    /// the document has no rows; at a drawable size it gets the content area.
+    #[test]
+    fn document_size_is_empty_while_only_the_resize_hint_is_drawn() {
+        let app = AppState::new();
+        for (width, height) in [(30, 5), (39, 24), (80, 7), (1, 1), (0, 0)] {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, height), &app, 1);
+            assert!(layout.too_small(), "{width}x{height}");
+            assert_eq!(layout.document_size(), (0, 0), "{width}x{height}");
+        }
+        for area in [COMPACT, WIDE] {
+            let layout = LayoutSnapshot::for_app(area, &app, 1);
+            let content = layout.content();
+            assert!(!layout.too_small(), "{area:?}");
+            assert!(content.height > 0, "{area:?}");
+            assert_eq!(layout.document_size(), (content.width, content.height));
+        }
+    }
 
     /// Only the welcome flag and session label count as background changes;
     /// any other signature input or a resize does not.
@@ -3985,6 +4467,9 @@ mod tests {
             label: label.into(),
             name: Some(label.into()),
             default: false,
+            folder: None,
+            folder_error: None,
+            panel: None,
         }
     }
 
@@ -4058,6 +4543,96 @@ mod tests {
     /// U6. Headings show up to 30 cells and truncate with an ellipsis; when
     /// tabs do not fit, headings shrink toward 16 cells and counted arrows
     /// mark the hidden sides.
+    /// A1b: only Open offers Open Folder; Save, Export, Follow and a remote
+    /// tab's Save never do, at any size.
+    #[test]
+    fn only_the_open_picker_offers_open_folder() {
+        use crate::picker::{Dialog, Mode};
+        for (width, height) in [(80, 24), (40, 8)] {
+            for mode in [
+                Mode::Open,
+                Mode::Save,
+                Mode::Export,
+                Mode::Follow,
+                Mode::SaveRemote,
+            ] {
+                let mut app = AppState::new();
+                app.modal = Some(Modal::Open(Box::new(Dialog::new("/tmp".into(), mode))));
+                let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, height), &app, 1);
+                assert_eq!(
+                    layout.contains(Control::PickerOpenFolder),
+                    mode == Mode::Open,
+                    "{mode:?} at {width}×{height}"
+                );
+            }
+        }
+    }
+
+    /// The accents come from xterm's fixed 256-colour cube, which themes do
+    /// not repaint, and each keeps at least 3:1 contrast (WCAG's floor for
+    /// non-text and large text) on black, white, and common near-black and
+    /// near-white backgrounds.
+    #[test]
+    fn accents_are_fixed_shades_that_read_on_light_and_dark() {
+        fn rgb(index: u8) -> [f64; 3] {
+            const LEVELS: [f64; 6] = [0.0, 95.0, 135.0, 175.0, 215.0, 255.0];
+            let cube = usize::from(index - 16);
+            [LEVELS[cube / 36], LEVELS[cube / 6 % 6], LEVELS[cube % 6]]
+        }
+        fn luminance([r, g, b]: [f64; 3]) -> f64 {
+            let linear = |c: f64| {
+                let c = c / 255.0;
+                if c <= 0.039_28 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for accent in [ACCENT_BLUE, ACCENT_ORANGE] {
+            let Color::Indexed(index) = accent else {
+                panic!("{accent:?} is a themed color");
+            };
+            assert!((16..=231).contains(&index), "{index} is outside the cube");
+            let accent = luminance(rgb(index));
+            for background in [0.0, 30.0, 245.0, 255.0] {
+                let background = luminance([background; 3]);
+                let (high, low) = (accent.max(background), accent.min(background));
+                let ratio = (high + 0.05) / (low + 0.05);
+                assert!(ratio >= 3.0, "{index} on {background}: {ratio:.2}");
+            }
+        }
+    }
+
+    /// Dialog buttons show focus as bold reverse video in the terminal's own
+    /// colors, whatever their role color, so focus reads on light themes.
+    #[test]
+    fn focused_dialog_buttons_use_reverse_video() {
+        use crate::picker::Mode;
+        for control in [
+            Control::PickerOpen,
+            Control::PickerOpenFolder,
+            Control::PathCancel,
+        ] {
+            let mut app = picker_app(Mode::Open, false, false);
+            app.focus = Some(control);
+            let (layout, buffer) = draw(&mut app, WIDE);
+            let rect = layout.target_area(control).unwrap();
+            let cell = &buffer[(rect.x, rect.y)];
+            assert_eq!(cell.symbol(), ">", "{control:?}");
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED | Modifier::BOLD),
+                "{control:?}"
+            );
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Reset, Color::Reset),
+                "{control:?}"
+            );
+        }
+    }
+
     #[test]
     fn tab_strip_truncates_and_marks_hidden_tabs() {
         let mut app = long_tabs();
@@ -4597,8 +5172,10 @@ mod tests {
         let mut app = workspace("Work", &["a.txt", "b.txt"]);
         let (layout, buffer) = draw(&mut app, WIDE);
         for (control, color) in [
-            (Control::Sessions, Color::Blue),
-            (Control::Tabs, Color::Cyan),
+            // Orange, not the theme's blue, which is too dark to read on
+            // some dark profiles (Terminal.app's default).
+            (Control::Sessions, ACCENT_ORANGE),
+            (Control::Tabs, ACCENT_BLUE),
             (Control::Menu, Color::Magenta),
             (Control::Quit, Color::Red),
         ] {
@@ -4614,12 +5191,12 @@ mod tests {
         let overlay = layout.overlay.unwrap();
         assert_eq!(
             buffer[(overlay.x, overlay.y)].fg,
-            Color::Cyan,
+            ACCENT_BLUE,
             "Tabs border"
         );
         for (control, color) in [
-            (Control::TabListSwitch, Some(Color::Cyan)),
-            (Control::TabMove, Some(Color::Yellow)),
+            (Control::TabListSwitch, Some(ACCENT_BLUE)),
+            (Control::TabMove, Some(ACCENT_ORANGE)),
             (Control::TabListClose, Some(Color::Red)),
             (Control::TabListDetails, None),
             (Control::TabAll, None),
@@ -4878,7 +5455,7 @@ mod tests {
                 }
                 if (0..width).any(|x| {
                     let cell = &buffer[(x, 23)];
-                    cell.fg != Color::White || cell.bg != Color::Black
+                    cell.fg != Color::Reset || cell.bg != Color::Reset
                 }) {
                     failures.push(format!("{width} {state}: incomplete footer colors"));
                 }
@@ -5212,7 +5789,14 @@ mod tests {
         assert!(!path.contains("[Tab]"), "{path:?}");
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
         assert!(buttons.starts_with("[Up] "), "{buttons:?}");
-        assert!(buttons.ends_with(" [Open] [Cancel]"), "{buttons:?}");
+        assert!(
+            buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            "{buttons:?}"
+        );
+        assert_eq!(
+            layout.next(Some(Control::PickerOpen), false),
+            Some(Control::PickerOpenFolder)
+        );
         assert_eq!(
             layout.target_area(Control::PathCancel).unwrap().right(),
             overlay.right() - 1
@@ -5262,10 +5846,10 @@ mod tests {
             let overlay = layout.overlay.unwrap();
             let y = overlay.bottom() - 3;
             let x = overlay_column(&buffer, overlay, y, "/tmp");
-            assert_eq!(buffer[(x, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 1, y)].fg, Color::Cyan);
-            assert_eq!(buffer[(x + 4, y)].fg, Color::Yellow);
-            assert_eq!(buffer[(x + 5, y)].fg, Color::Cyan);
+            assert_eq!(buffer[(x, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 1, y)].fg, ACCENT_BLUE);
+            assert_eq!(buffer[(x + 4, y)].fg, ACCENT_ORANGE);
+            assert_eq!(buffer[(x + 5, y)].fg, ACCENT_BLUE);
             let Some(Modal::Open(dialog)) = &mut app.modal else {
                 unreachable!()
             };
@@ -5273,7 +5857,7 @@ mod tests {
             let (_, buffer) = draw(&mut app, WIDE);
             let x = overlay_column(&buffer, overlay, y, "a.txt");
             assert_eq!(buffer[(x, y)].fg, file, "{mode:?}");
-            assert_eq!(buffer[(x - 1, y)].fg, Color::Yellow);
+            assert_eq!(buffer[(x - 1, y)].fg, ACCENT_ORANGE);
         }
     }
 
@@ -5358,7 +5942,10 @@ mod tests {
             "{rule:?}"
         );
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
-        assert!(buttons.starts_with("[Up] ") && buttons.ends_with(" [Open] [Cancel]"));
+        assert!(
+            buttons.starts_with("[Up] ") && buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            "{buttons:?}"
+        );
     }
 
     /// A6. Paging links sit on the rule and take focus before the Path field.
@@ -5396,7 +5983,7 @@ mod tests {
     /// to compact buttons beside Open and Cancel.
     #[test]
     fn picker_minimum_size_keeps_a_list_row_and_compact_paging() {
-        for (mode, label) in [(Mode::Open, "[Open]"), (Mode::Follow, "[Follow]")] {
+        for (mode, label) in [(Mode::Open, "[Open] [Dir]"), (Mode::Follow, "[Follow]")] {
             let mut app = picker_app(mode, true, true);
             let (layout, buffer) = draw(&mut app, COMPACT);
             let overlay = layout.overlay.unwrap();
@@ -5533,6 +6120,7 @@ mod tests {
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(1)),
             from_tabs: false,
+            resolved: None,
         });
         for width in [40, 41, 42, 80] {
             for activity in [Activity::Idle, Activity::Waiting] {
@@ -5560,6 +6148,41 @@ mod tests {
         }
     }
 
+    /// An alert (an open or close error) offers **Dismiss**, since it
+    /// leaves the tab open; information dialogs keep **Close**. The focus
+    /// highlight covers exactly the bracketed label, no trailing cells.
+    #[test]
+    fn details_buttons_name_what_they_do_and_fit_their_label() {
+        let mut app = AppState::new();
+        for (modal, label) in [
+            (
+                Modal::Details("x: Cannot open binary file".into(), None),
+                "Dismiss",
+            ),
+            (
+                Modal::About {
+                    settings_focus: None,
+                },
+                "Close",
+            ),
+        ] {
+            app.modal = Some(modal);
+            app.focus = Some(Control::DetailsClose);
+            let (layout, buffer) = draw(&mut app, Rect::new(0, 0, 80, 24));
+            let rect = layout.target_area(Control::DetailsClose).unwrap();
+            assert_eq!(rect.width as usize, label.len() + 2, "{label}");
+            let text: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol().to_owned())
+                .collect();
+            assert_eq!(text, format!(">{label}<"));
+            let after = &buffer[(rect.right(), rect.y)];
+            assert!(
+                !after.modifier.contains(Modifier::REVERSED),
+                "{label}: highlight runs past the button"
+            );
+        }
+    }
+
     fn layout_has_refresh(app: &mut AppState, width: u16) -> bool {
         use crate::editor::polling::Activity;
         app.screen
@@ -5573,6 +6196,40 @@ mod tests {
         draw(app, Rect::new(0, 0, width, 24))
             .0
             .contains(Control::DetailsRefresh)
+    }
+
+    /// Close Tab never crowds a live tab's Poll and Refresh out of Tab
+    /// Details: it is left out first when they would not all fit, and shown
+    /// when there is room.
+    #[test]
+    fn close_tab_never_crowds_out_live_source_buttons() {
+        use crate::editor::polling::PollStatus;
+        let mut app = AppState::new();
+        app.screen.tab = Some(TabId(1));
+        let mut parked = TabSummary::sample(TabId(2), "data.json");
+        parked.attention = true;
+        parked.stream = Some(remote_stream(PollStatus {
+            enabled: true,
+            delay: 90,
+            ..Default::default()
+        }));
+        app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
+        app.modal = Some(crate::app::Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+            resolved: None,
+        });
+        for width in [40u16, 50, 60, 80] {
+            let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 24));
+            let poll = layout.contains(Control::DetailsPoll);
+            let refresh = layout.contains(Control::DetailsRefresh);
+            if layout.contains(Control::DetailsCloseTab) {
+                assert!(poll && refresh, "{width}: Close Tab crowded them out");
+            }
+            if width == 80 {
+                assert!(layout.contains(Control::DetailsCloseTab), "room at 80");
+            }
+        }
     }
 
     /// Tab Details shows a remote tab's polling state and offers Poll and
@@ -5594,6 +6251,7 @@ mod tests {
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(2)),
             from_tabs: false,
+            resolved: None,
         });
         let text = app.tab_details();
         assert!(text.contains("Poll: on; delay 90 s"), "{text}");
@@ -5940,7 +6598,15 @@ mod tests {
             .target_area(Control::SettingsDomainRemove(0))
             .unwrap();
         assert_eq!(buffer[(plus.x + 2, plus.y)].symbol(), "+");
-        assert_eq!(buffer[(plus.x + 2, plus.y)].fg, Color::Green);
+        // Focused, `[ + ]` trades its green for the shared focus look.
+        assert_eq!(app.focus, Some(Control::SettingsDomainAdd));
+        let plus_cell = &buffer[(plus.x + 2, plus.y)];
+        assert_eq!(plus_cell.fg, Color::Reset);
+        assert!(plus_cell.modifier.contains(Modifier::REVERSED));
+        let focus = app.focus.replace(Control::SettingsDomainRemove(0));
+        let (_, unfocused) = draw(&mut app, area);
+        assert_eq!(unfocused[(plus.x + 2, plus.y)].fg, Color::Green);
+        app.focus = focus;
         assert_eq!(buffer[(minus.x + 2, minus.y)].symbol(), "-");
         assert_eq!(buffer[(minus.x + 2, minus.y)].fg, Color::Red);
         let row = line(&buffer, minus.y);
@@ -5995,5 +6661,96 @@ mod tests {
                 "cell {x}"
             );
         }
+    }
+}
+
+/// Tests added by the coverage review: clipping helpers and dialogs that no
+/// other test draws.
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    /// Clipped text never splits a grapheme cluster and never exceeds its
+    /// width; at width 0 nothing is drawn, not even the ellipsis.
+    #[test]
+    fn clipping_keeps_graphemes_whole_and_within_width() {
+        for (text, width, tail, fit) in [
+            ("abcde\u{301}fgh", 4, "…fgh", "abc…"),
+            ("abcde\u{301}fgh", 5, "…e\u{301}fgh", "abcd…"),
+            // The ZWJ sequence is one grapheme two cells wide.
+            ("xx👩\u{200d}👧yy", 4, "…yy", "xx…"),
+            ("xx👩\u{200d}👧yy", 5, "…👩\u{200d}👧yy", "xx👩\u{200d}👧…"),
+            ("界界界", 4, "…界", "界…"),
+            ("abc", 0, "", ""),
+            ("abc", 3, "abc", "abc"),
+            ("a界", 2, "…", "a…"),
+        ] {
+            let width: u16 = width;
+            assert_eq!(tail_cells(text, width), tail, "tail {text:?} {width}");
+            assert_eq!(fit_cells(text, width), fit, "fit {text:?} {width}");
+            assert!(tail_cells(text, width).width() <= usize::from(width));
+            assert!(fit_cells(text, width).width() <= usize::from(width));
+        }
+    }
+    /// The Replace All confirmation's first line names the scope, and for a
+    /// folder session's count it refuses an incomplete or empty count.
+    #[test]
+    fn replace_all_scope_names_scope_and_count_state() {
+        use crate::editor::search::{Counts, Operation};
+        let mut app = AppState::new();
+        app.search.query.literal = "a".into();
+        let mut request = app.search_request(Operation::ReplaceAll);
+        request.count = None;
+        request.all = false;
+        assert_eq!(replace_all_scope(&app, &request), "Current tab");
+        request.all = true;
+        assert_eq!(replace_all_scope(&app, &request), "Current session");
+
+        request.count = Some(5);
+        let counted = |app: &mut AppState, token, counts| {
+            std::sync::Arc::make_mut(&mut app.screen.search).counted = Some((token, counts));
+        };
+        let found = Counts {
+            tabs: 1,
+            tab_matches: 2,
+            files: 1,
+            file_matches: 1,
+            complete: true,
+            limited: false,
+        };
+        counted(
+            &mut app,
+            5,
+            Counts {
+                complete: false,
+                ..found
+            },
+        );
+        assert_eq!(
+            replace_all_scope(&app, &request),
+            "Counting stopped; search again before replacing"
+        );
+        counted(
+            &mut app,
+            5,
+            Counts {
+                tab_matches: 0,
+                file_matches: 0,
+                ..found
+            },
+        );
+        assert_eq!(replace_all_scope(&app, &request), "No matches to replace");
+        counted(&mut app, 5, found);
+        assert!(
+            replace_all_scope(&app, &request)
+                .starts_with("Replace 3 matches in 1 tab and 1 unopened file?"),
+            "{}",
+            replace_all_scope(&app, &request)
+        );
+        counted(&mut app, 4, found);
+        assert!(
+            !replace_all_scope(&app, &request).starts_with("Replace"),
+            "a count for an earlier request is not shown"
+        );
     }
 }

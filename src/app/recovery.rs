@@ -442,7 +442,7 @@ mod tests {
         let mut app = AppState::new();
         app.screen.tab = Some(TabId(7));
         app.screen.path = Some(PathBuf::from("/fixture"));
-        app.modal = Some(Modal::Details("fixture".into()));
+        app.modal = Some(Modal::Details("fixture".into(), None));
         app.focus = Some(Control::DetailsClose);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
         app.command(Command::Tab, &layout);
@@ -451,5 +451,75 @@ mod tests {
             app.command(Command::Activate, &layout),
             Some(Intent::Editor(Action::RetryRefresh(TabId(7))))
         ));
+    }
+
+    /// The screen text of `app` drawn at 80x24, one string per row.
+    fn screen(app: &AppState) -> Vec<String> {
+        let layout = wide(app, 9);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, &layout))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn shows(app: &AppState, text: &str) -> bool {
+        screen(app).iter().any(|row| row.contains(text))
+    }
+
+    /// The Recovery list draws its title, loading and empty text and the
+    /// highlight marker; the Discard confirmation names the highlighted
+    /// scratch, the one it removes.
+    #[test]
+    fn recovery_list_and_discard_confirmation_name_the_right_scratch() {
+        let mut app = AppState::new();
+        app.open_recovery();
+        assert!(shows(&app, " Recovery — retained scratches "));
+        assert!(shows(&app, "Loading retained scratches…"));
+        let (app, _) = listed(0, |_| {});
+        assert!(shows(&app, "No unloaded scratches on this page"));
+
+        let (mut app, ids) = listed(3, |_| {});
+        assert!(shows(&app, "> Scratch 1"));
+        assert!(shows(&app, "  Scratch 2"));
+        app.command(Command::Move(Movement::Down, false), &wide(&app, 1));
+        assert!(shows(&app, "> Scratch 2"));
+        assert!(!shows(&app, "> Scratch 1"));
+        // The remapped Discard and Retry commands need their own control
+        // focused, as Discard's button does.
+        app.focus = Some(Control::RecoveryList);
+        for command in [Command::RecoveryDiscard, Command::RecoveryRetry] {
+            assert!(app.command(command, &wide(&app, 2)).is_none());
+            assert!(matches!(app.modal, Some(Modal::Recovery(_))), "{command:?}");
+        }
+        app.focus = Some(Control::RecoveryDiscard);
+        assert!(
+            app.command(Command::RecoveryDiscard, &wide(&app, 3))
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::DiscardRecovery(_, id)) if id == ids[1]));
+        assert_eq!(app.focus, Some(Control::ConfirmCancel));
+        let rows = screen(&app);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(" Discard retained scratch? "))
+        );
+        let named = rows
+            .iter()
+            .position(|row| row.contains("Scratch 2"))
+            .expect("named");
+        assert!(
+            rows[named + 1].contains("Permanently remove these retained contents?"),
+            "{rows:#?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("Scratch 1") || row.contains("Scratch 3"))
+        );
     }
 }

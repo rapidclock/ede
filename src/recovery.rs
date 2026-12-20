@@ -806,6 +806,12 @@ pub(crate) fn lock_file<'a>(file: &'a File, cancel: &Cancellation) -> io::Result
         thread::sleep(Duration::from_millis(5));
     }
 }
+/// Take exclusive ownership if nobody holds it; `None` when another
+/// holder has it. Never waits.
+pub(crate) fn try_lock_file(file: &File) -> io::Result<Option<Lock<'_>>> {
+    Ok(try_lock(file)?.then_some(Lock(file)))
+}
+
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         unlock(self.0);
@@ -1521,12 +1527,16 @@ mod tests {
     fn process_death_during_checkpoint_recovers_only_complete_publication() {
         for point in ["write", "sync", "publish", "directory"] {
             let root = tempfile::tempdir().unwrap();
+            // The killed child cannot remove its document working
+            // directories, so they go in a directory this test removes.
+            let scratch = tempfile::tempdir().unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "recovery::tests::crash_checkpoint_child",
                     "--nocapture",
                 ])
+                .env("TMPDIR", scratch.path())
                 .env("EDE_RECOVERY_CRASH_ROOT", root.path())
                 .env("EDE_RECOVERY_CRASH_POINT", point)
                 .stdout(std::process::Stdio::null())

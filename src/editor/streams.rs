@@ -93,9 +93,16 @@ pub(super) struct Export {
     /// the copy is published, with its reservations. `None` for Export
     /// Retained Copy.
     replace: Option<super::remote_copy::RemoteCopy>,
+    /// The file being written.
+    written: PathBuf,
 }
 
 impl Export {
+    /// The file this export is writing.
+    pub(super) fn written(&self) -> &Path {
+        &self.written
+    }
+
     /// The file a remote copy is writing, reserved until the copy settles.
     pub(super) fn destination(&self) -> Option<&Arc<Path>> {
         self.replace.as_ref().map(|copy| &copy.path)
@@ -140,6 +147,15 @@ impl Coordinator {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
+        // A copy into a folder that is being deleted could be removed right
+        // after it reports success.
+        if self.deleting(&path) {
+            if let Some(copy) = replace {
+                self.abandon_remote_copy(copy);
+            }
+            return Err(shared::wait_for_delete());
+        }
+        let written = path.clone();
         match self.spawn_export(tab, path) {
             Ok((worker, cancel)) => {
                 self.export = Some(Export {
@@ -148,6 +164,7 @@ impl Coordinator {
                     cancel,
                     deferred: None,
                     replace,
+                    written,
                 });
                 Ok(())
             }
@@ -282,15 +299,19 @@ impl Coordinator {
             return Err(error);
         }
         self.view_cancel.streamed.store(true, Ordering::Release);
-        let reader =
-            match stream::Reader::spawn(source, self.service.captures(), &self.reader_slots) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    self.retire_shared_tab(id)?;
-                    self.remove_tab(id)?;
-                    return Err(error);
-                }
-            };
+        let reader = match stream::Reader::spawn(
+            source,
+            self.service.captures(),
+            &self.reader_slots,
+            &self.capture_threads,
+        ) {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.retire_shared_tab(id)?;
+                self.remove_tab(id)?;
+                return Err(error);
+            }
+        };
         if let Some((url, _)) = &remote {
             self.label_tab(id, Arc::from(url.label()));
         } else if path.is_none() {
@@ -1074,6 +1095,8 @@ mod tests {
                 operation: search::Operation::ReplaceAll,
                 browse: false,
                 expected: None,
+                folder: None,
+                count: None,
             }))
             .unwrap();
         while owner.search.status.busy {
@@ -1127,5 +1150,335 @@ mod tests {
             assert!(Instant::now() < end);
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// A coordinator with one downloaded, read-only remote tab holding
+    /// `text`, whose saves pass through `faults`, and the receiver for its
+    /// events. The server is returned so it outlives the download.
+    fn stopped_stream(
+        faults: Arc<dyn document::FaultInjector>,
+        text: &'static [u8],
+    ) -> (
+        Coordinator,
+        mpsc::Receiver<Event>,
+        TabId,
+        crate::remote::test_server::Server,
+    ) {
+        use crate::remote::{
+            Policy, Request, Url,
+            test_server::{Route, Server},
+        };
+        let server = Server::http(vec![Route::ok("/body.txt", Some("text/plain"), text)]);
+        let policy = Arc::new(Policy {
+            enabled: true,
+            http: true,
+            domains: vec!["127.0.0.1".into()],
+            ..Policy::default()
+        });
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/body.txt")).unwrap(),
+            policy,
+            env_proxy: false,
+            validators: Default::default(),
+        };
+        let mut owner = super::super::tests::coordinator(OpenOptions {
+            faults: Some(faults),
+            ..OpenOptions::default()
+        });
+        let (events, inbox) = mpsc::sync_channel(256);
+        owner.events = events;
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let end = crate::test_support::deadline();
+        while owner
+            .state(tab)
+            .and_then(|state| state.screen.stream.as_ref())
+            .is_none_or(|status| !status.stopped)
+        {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "download did not finish");
+            thread::sleep(Duration::from_millis(2));
+        }
+        while inbox.try_recv().is_ok() {}
+        (owner, inbox, tab, server)
+    }
+
+    /// Poll until the running export settles.
+    fn settle_export(owner: &mut Coordinator) {
+        let end = crate::test_support::deadline();
+        while !owner.poll_export().unwrap() {
+            assert!(Instant::now() < end, "export did not settle");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// F6: Quit while "Export retained copy" is writing waits for the export.
+    /// The export is cancelled before it publishes, so no destination (or
+    /// staged file) is left, and only then is Quit answered, under the
+    /// sequence it was asked with. Cancelling the guard while it waits means
+    /// it is not replayed.
+    #[test]
+    fn guard_during_export_is_deferred_then_replayed() {
+        let gate = super::super::tests::SaveGate::pause_publication();
+        let (mut owner, inbox, tab, _server) = stopped_stream(gate.clone(), b"retained");
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("copy.txt");
+        owner
+            .action(Action::ExportRetained(tab, target.clone()))
+            .unwrap();
+        gate.wait_until_blocked();
+
+        owner.active_sequence = 7;
+        owner.action(Action::Guard(After::Quit)).unwrap();
+        owner.active_sequence = 9;
+        assert!(
+            inbox.try_recv().is_err(),
+            "Quit was answered while the export was still writing"
+        );
+        assert!(owner.stream_guard.is_none());
+        gate.release();
+        settle_export(&mut owner);
+
+        let events: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Exported(text), Event::StreamGuard(7, After::Quit, _)]
+                    if text.starts_with("Export did not publish")
+            ),
+            "{events:?}"
+        );
+        assert_eq!(owner.active_sequence, 9);
+        assert_eq!(owner.stream_guard, Some(After::Quit));
+        assert!(!target.exists(), "a cancelled export published");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            0,
+            "a cancelled export left a staged file"
+        );
+
+        // Cancelling the guard while it waits drops it: the export settles
+        // and nothing else is answered.
+        let gate = super::super::tests::SaveGate::pause_publication();
+        let (mut owner, inbox, tab, _server) = stopped_stream(gate.clone(), b"retained");
+        owner
+            .action(Action::ExportRetained(tab, target.clone()))
+            .unwrap();
+        gate.wait_until_blocked();
+        owner.action(Action::Guard(After::Close(tab))).unwrap();
+        owner.action(Action::CancelGuard).unwrap();
+        gate.release();
+        settle_export(&mut owner);
+        let events: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(), [Event::Exported(_)]),
+            "{events:?}"
+        );
+        assert!(owner.stream_guard.is_none());
+        assert!(owner.state(tab).is_some());
+    }
+
+    /// F10: when finishing a clean stdin capture fails, the tab says
+    /// "Finish failed" and offers Retry; Retry Finish then turns it into an
+    /// editable scratch with exactly the bytes that were read.
+    #[test]
+    fn retry_after_a_failed_finish_promotes_the_exact_bytes() {
+        use std::sync::atomic::AtomicBool;
+
+        /// Fails the next capture write once it is armed.
+        #[derive(Debug, Default)]
+        struct FailWrite(AtomicBool);
+        impl document::FaultInjector for FailWrite {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Write && self.0.swap(false, Ordering::AcqRel) {
+                    return Err(std::io::Error::other("injected finish failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let fault = Arc::new(FailWrite::default());
+        let mut owner = super::super::tests::coordinator(OpenOptions {
+            faults: Some(fault.clone()),
+            ..OpenOptions::default()
+        });
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let text = "first line\r\nsecond 界\n";
+        writer.write_all(text.as_bytes()).unwrap();
+        let end = crate::test_support::deadline();
+        while owner
+            .tab
+            .info
+            .as_ref()
+            .is_none_or(|info| info.len != text.len() as u64)
+        {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "stdin was not read");
+            thread::sleep(Duration::from_millis(2));
+        }
+        fault.0.store(true, Ordering::Release);
+        drop(writer);
+        let status = |owner: &Coordinator| owner.state(tab).unwrap().screen.stream.clone();
+        while status(&owner).is_none_or(|status| !status.retry) {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "the finish did not fail");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let failed = status(&owner).unwrap();
+        assert_eq!(failed.phase, "Finish failed");
+        assert!(failed.stopped);
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("injected finish failure")),
+            "{failed:?}"
+        );
+        assert!(
+            owner
+                .state(tab)
+                .unwrap()
+                .input
+                .read_only
+                .load(Ordering::Acquire)
+        );
+        assert!(!fault.0.load(Ordering::Acquire), "the fault fired once");
+
+        owner.action(Action::RetryFinish(tab)).unwrap();
+        while owner.tab.screen.stream.is_some() {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "Retry Finish did not promote");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.screen.message, "Editable scratch");
+        assert!(!owner.tab.input.read_only.load(Ordering::Acquire));
+        assert_eq!(super::super::tests::contents(&mut owner), text);
+    }
+
+    /// F10: when installing a finished capture as a scratch fails, the tab
+    /// offers Retry Finish, and the retry installs the same capture with its
+    /// exact bytes. The fault fires where the document service would refuse
+    /// the new document's buffer permit, before the capture is taken.
+    #[test]
+    fn retry_after_a_failed_adoption_promotes_the_exact_bytes() {
+        use std::sync::atomic::AtomicBool;
+
+        /// Fails the next adoption once it is armed.
+        #[derive(Debug, Default)]
+        struct FailAdopt(AtomicBool);
+        impl document::FaultInjector for FailAdopt {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Adopt && self.0.swap(false, Ordering::AcqRel) {
+                    return Err(std::io::Error::other("injected adoption failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let fault = Arc::new(FailAdopt(AtomicBool::new(true)));
+        let mut owner = super::super::tests::coordinator(OpenOptions {
+            faults: Some(fault.clone()),
+            ..OpenOptions::default()
+        });
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let text = "first line\r\nsecond 界\n";
+        writer.write_all(text.as_bytes()).unwrap();
+        drop(writer);
+        let end = crate::test_support::deadline();
+        let status = |owner: &Coordinator| owner.state(tab).unwrap().screen.stream.clone();
+        while status(&owner).is_none_or(|status| !status.retry) {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "the adoption did not fail");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let failed = status(&owner).unwrap();
+        assert_eq!(failed.phase, "Finish failed");
+        assert!(failed.stopped);
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("injected adoption failure")),
+            "{failed:?}"
+        );
+        assert!(owner.tab.input.read_only.load(Ordering::Acquire));
+        assert!(!fault.0.load(Ordering::Acquire), "the fault fired once");
+
+        owner.action(Action::RetryFinish(tab)).unwrap();
+        while owner.tab.screen.stream.is_some() {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "Retry Finish did not promote");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.screen.message, "Editable scratch");
+        assert!(!owner.tab.input.read_only.load(Ordering::Acquire));
+        assert_eq!(super::super::tests::contents(&mut owner), text);
+    }
+
+    /// N2: a capture that ends while the document area has no rows keeps the
+    /// position it had at its last real height, so the text shows when the
+    /// terminal is full size again. Following at zero rows used to place the
+    /// top past the last line, and the promoted scratch then drew nothing
+    /// until a key moved the view.
+    #[test]
+    fn a_capture_ending_at_zero_rows_shows_its_text_after_the_resize() {
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let size = |owner: &mut Coordinator, height: u16, generation: u64| {
+            owner
+                .action(Action::Size {
+                    width: if height == 0 { 0 } else { 80 },
+                    height,
+                    generation,
+                    search_cover: 0,
+                })
+                .unwrap();
+        };
+        size(&mut owner, 22, 1);
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let text = "first line\n";
+        writer.write_all(text.as_bytes()).unwrap();
+        let end = crate::test_support::deadline();
+        while owner
+            .tab
+            .info
+            .as_ref()
+            .is_none_or(|info| info.len != text.len() as u64)
+        {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "stdin was not read");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.top, 0);
+        size(&mut owner, 0, 2);
+        drop(writer);
+        while owner.tab.screen.stream.is_some() {
+            owner.poll_streams().unwrap();
+            assert!(Instant::now() < end, "the capture was not promoted");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(owner.tab.screen.message, "Editable scratch");
+        size(&mut owner, 22, 3);
+        assert_eq!(owner.tab.top, 0, "the view starts past the text");
+        let view = owner.tab.screen.view.clone().expect("a view at full size");
+        assert!(
+            format!("{view:?}").contains("first line"),
+            "the text is not in the view: {view:?}"
+        );
     }
 }

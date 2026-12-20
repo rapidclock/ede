@@ -30,11 +30,14 @@ cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
 cargo run --locked -- https://example.com/notes.md
 cargo run --locked -- --safe-config path/to/file.txt
+cargo run --locked -- path/to/project
 ```
 
 Run in a terminal with a usable `TERM`, at least 40 columns by 8 rows. Smaller
 windows preserve work and show a resize prompt; return to a supported size to
-answer unsaved-change prompts. `--help` and `--version` work without a terminal.
+answer unsaved-change prompts. A terminal that reports no cells, as some do
+before their first resize, is treated as too small, and ede draws once it
+reports a size. `--help` and `--version` work without a terminal.
 
 A plain launch opens the `default` session. File arguments, stdin, and
 `--follow` each start a new session. The header button left of **Tabs** shows
@@ -42,6 +45,89 @@ the current session's name; click it to switch, create, rename, or close
 sessions. Long names are shortened there and shown in full in the Sessions
 list. **Back**, Escape, or a click outside closes the Sessions pane. An empty session shows **Open File** (Ctrl+O) and **New Scratch**
 (Ctrl+N).
+
+### Folder sessions
+
+`ede path/to/project` or **Open Folder** in the Open dialog opens a folder in a
+new folder session named after it. Opening the same folder again creates
+another session, `project (2)`, so separate windows can work on one folder
+without affecting each other. A folder argument must be the only path, without
+stdin or `--follow`. Rename a folder session like any other; clearing its name
+restores the folder's name. The Sessions list shows each folder session's
+folder after its name. If the folder is missing or unreadable, the row shows
+why in red and the session can be renamed or closed but not opened until the
+folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
+
+A folder session shows the folder's tree in a panel on the left. Folders show an
+orange `>` (collapsed) or `v` (expanded) and a blue name; files show a magenta
+`-`. Folders list their contents when first expanded; a large folder shows its
+first 5,000 entries. Click a row to select it, click a folder's `>`/`v` or
+double-click it to expand or collapse it, and double-click a file to open it
+(or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
+the panel, or press Alt+Left / Alt+Right in the panel. The orange **‹** tab
+on the middle of the divider (Ctrl+B) collapses the panel to a narrow strip
+with an orange **›** tab; click the strip to reopen it. Ctrl+E moves focus to the panel and
+back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
+Right and Left expand, collapse or move to a child or parent, Enter opens, and
+Escape returns to the document. **⚙** opens Folder Options: **Show hidden
+files** and **Show action buttons**. Each window keeps its own panel; its
+width, collapsed state, options and expanded folders are saved with the session
+and restored after Quit. Closing the session discards them.
+
+Right-click a row, or press Shift+F10 in the panel, for **New File**, **New
+Folder**, **Rename** and **Delete**; right-click empty space below the tree to
+create in the folder itself. iTerm2 keeps right-clicks for its own menu
+unless Settings › Pointer › **Right click reported to apps, does not open
+menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
+works either way. The **+File**, **+Dir**, **Ren** and **Del**
+buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
+way. On a folder, New
+creates inside it; on a file, next to it. Type the name in the tree and press
+Enter; Escape cancels, as does moving focus away, and a click elsewhere in the
+panel keeps a valid name. Names may not be empty, `.` or `..`, or contain `/`
+or control characters. The file system decides how long a name and its path
+may be; a name it finds too long, or an existing name, is refused under the
+field, and a rename never replaces another entry. Spaces around a typed name are
+trimmed; a Rename that leaves the name as it was shown renames nothing. A new
+file opens in a tab.
+Renaming a file or folder moves every tab open on it, in every window and
+session, unsaved edits included; a file that is still saving must finish first.
+
+Delete removes a file, or a folder with everything in it, permanently; there is
+no trash. The confirmation focuses **Cancel** and, for a folder, counts all the
+files and subfolders inside it first (**Delete** is offered once counting has finished). If
+open tabs in any window or session have unsaved edits inside it, a second
+confirmation lists them and asks for **Delete Anyway**; a file that is still
+saving must finish first. Escape, **Cancel** or a click outside backs out.
+Symlinks are removed, never followed: deleting a link to a folder removes only
+the link. If the entry changed after you confirmed, nothing is deleted. A
+deletion stops at the first error and reports how much was removed; a long one
+shows its progress in the status line. Tabs for deleted files stay open with
+the missing-file error, and unsaved edits are kept: Save reports a conflict
+rather than recreating the file, and Save As still works. The folder itself
+cannot be renamed or deleted from its panel, also where a link to a folder
+above it lists the folder again.
+
+Symlinks show an italic name followed by a dim `→`, colored by what they point
+to. A link chain is followed at most three links deep; a broken link, a longer
+chain or an unreadable target shows a red `-` and the reason in the status line
+when selected. A linked folder expands one level at a time like any other, and
+may lead outside the opened folder; one that leads back to the opened folder or
+a folder above it is marked `loop`, does not expand, and refuses New File and
+New Folder. Opening a file through
+a link keeps the link's path, and Tab Details also shows the resolved path. New
+File, New Folder, Rename and Delete work inside a linked folder outside the
+opened folder too; they warn with the real path, and Delete's confirmation
+names it.
+
+The tree follows changes made outside ede: folders on screen (or shown within
+the last minute) are checked every two seconds and listed again when they
+change. **Refresh** in the context menu or Folder Options (or
+`refresh_folder_panel`) lists every expanded folder at once, and expanding a
+folder again lists it again. The selection stays on its entry, or moves to the
+nearest one that remains. If the opened folder disappears, the panel shows
+`Folder not found` with **Retry**; tabs and editing carry on, and the tree comes
+back with its expanded folders once the folder returns.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -98,7 +184,7 @@ also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
 Now**).
 
 To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
-(F4) on a remote tab opens the file browser in the launch directory with no
+(F4) on a remote tab opens the file browser where Save As starts with no
 file name filled in. Like every Save As, it only creates a new file. The copy
 holds the downloaded bytes unchanged, and the tab, in the same place, becomes
 that editable local file: polling stops and the session restores the file.
@@ -124,7 +210,10 @@ opens the session shows that copy with Poll off and
 `Remote | Cached copy · saved YYYY-MM-DD HH:MM · read-only`. Nothing is
 fetched until you press Refresh or turn Poll on. Closing the tab deletes its
 copy, and Quit does not ask about remote tabs that will come back. Stdin and
-followed files are not restored.
+followed files are not restored. On exit, ede waits up to 200 ms for stdin,
+followed files and downloads to stop and remove their working files under
+`TMPDIR`; one still blocked reading, such as a stalled download, may leave its
+folder behind.
 
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
@@ -154,12 +243,16 @@ status bar, and Tab Details names the hosts that were not verified. The tab
 strip does not change.
 
 Opening validates a private UTF-8 snapshot in the background. Its initial preview
-is read-only; Escape cancels preparation. Once ready, files remain editable
+is read-only; Escape cancels preparation. Clicks and typing in the document are
+not applied until the status row says Ready; until then the status row adds
+`Input ignored until Ready`. Once ready, files remain editable
 regardless of total size. Lines do not wrap; horizontal scrolling follows the
 caret. Enter uses the document's first LF or CRLF, or the configured default if
 the document has no line endings. Tab inserts a
 literal tab, and existing bytes are not normalized. Unsupported encodings and
-binary data report errors.
+binary data report errors in an alert. **Dismiss** closes the alert and leaves
+the failed tab, marked `!`; **Close Tab** also closes that tab. Tab Details
+for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 
 ## Controls
 
@@ -175,7 +268,7 @@ binary data report errors.
 | Undo / Redo | Ctrl+Z / Ctrl+Y | Cmd+Z / Cmd+Shift+Z |
 | Move / extend selection | Arrows, Home, End, Page Up/Down; Shift extends | Same |
 | Document start / end | Ctrl+Home / Ctrl+End | Same |
-| Go to line or line:cell | Ctrl+G; numbers start at 1 | Same |
+| Go to line or line:cell | Ctrl+G; numbers start at 1; an empty field asks for a line number | Same |
 | Find / Find & Replace | Ctrl+F / Ctrl+H | Cmd+F / Shift+Cmd+H |
 | Help / actions | F1 / F2 | Same |
 | Leave text / previous control | F6 / Shift+F6 | Same |
@@ -259,11 +352,20 @@ show fewer rows. In `config.toml`, set `find_match_rows` under `[editor]`.
 Enter the query and press Enter or click **Find** to select the first match and
 focus the results. Expand **Options** with a click, Enter, or Right to change
 **Match case**, **Match Whole Word**, or the search
-scope. **Current tab** searches the active tab. **All open tabs** also includes
-the unsaved text in other tabs. Queries are literal, with optional Unicode case
+scope. **Current tab** searches the active tab. **Current session** searches
+every tab in the session, on its unsaved text. In a folder session it also
+searches the folder's files that are not open, in tree order after the tabs:
+anything named `.git` (the folder, or the pointer file of a linked worktree or
+submodule), binary files, files over 16 MiB, files that are not UTF-8 text and,
+while **Show hidden files** is off, hidden files are skipped, and the walk
+stops after 100,000 files. Results appear as they are found; the status shows
+`Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
+what it found. Selecting a result from an unopened file opens it in the session
+at the match. Queries are literal, with optional Unicode case
 folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
-uses DEL (`0x7f`).
+uses DEL (`0x7f`). In every text field, Backspace removes one whole displayed
+character, such as a letter with its combining accent.
 Ctrl+H (`0x08`) opens Find & Replace.
 
 Use Tab or Shift+Tab to switch between the form and results. Use Up and Down
@@ -271,8 +373,16 @@ to navigate the focused section, including every expanded option in the form.
 Click a result or use the arrow keys in the list to jump to its exact match.
 Page Up, Page Down, Home and End browse the list. The mouse wheel scrolls it
 without moving the caret. F6 returns to editor text. **Previous** and **Next**
-wrap through live matches. **Summary** opens Search Details with per-tab counts
-and outcomes.
+wrap through live matches in open tabs. **Summary** opens Search Details with
+per-tab and per-file counts, outcomes, and how many files were skipped and why.
+
+**Replace All** asks for confirmation first, with **Cancel** focused. Across the
+Current session of a folder session it counts first, for example `Replace 42
+matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
+tab with the change unsaved, one Undo step per file. Nothing is written to disk
+until you save. If the files would not fit in the session's 64 tabs, nothing is
+changed. When the search stopped at its 100,000-file limit, the confirmation
+says so: files past the limit are not changed.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -284,14 +394,19 @@ closes the idle window.
 
 **Replace Next** reveals a match before changing it and advances without
 wrapping. **Replace All** confirms the scope with Cancel focused. **Replaced**
-and **Removed** mark the latest committed changes in the result list. Each
+and **Removed** mark the latest committed changes in the result list until
+the next **Find**, which lists only current matches. Each
 changed document gets one Undo step, and saving remains a separate action.
 Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement
 range.
 
 Open and Follow File start in the active file's parent or the launch directory.
-Save As and Export Retained Copy start in the launch directory. Arrows, the
+In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
+in Path, else the highlighted folder, else the folder being browsed.
+Save As starts in the opened folder in a folder session (unless that folder
+is missing) and in the launch directory otherwise; Export Retained Copy
+starts in the launch directory. Arrows, the
 wheel, and clicks select a row and fill the Path field. Enter or double-click a
 directory to browse it. **Up** at the bottom left opens the parent directory,
 and the primary button and **Cancel** sit at the bottom right. A directory with
@@ -299,11 +414,11 @@ more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
 Path field (compact **‹** and **›** buttons at the smallest size). The top row
 of the dialog shows errors on a red bar and notes such as Export's extent.
 
-The Path field colors what each part names: `/` separators are yellow,
-existing directories cyan, and an existing file green in Open and Follow.
+The Path field colors what each part names: `/` separators are orange,
+existing directories blue, and an existing file green in Open and Follow.
 A missing or unusable part, and everything after it, is red, as is an existing
 file chosen as a Save As or Export destination. A partial name that still has
-matches, and a new destination name, stay uncolored. Click a cyan directory,
+matches, and a new destination name, stay uncolored. Click a blue directory,
 or the leading `/`, to browse it; clicks elsewhere place the caret.
 
 Type or paste to edit the displayed path. Use Ctrl+A to replace it or enter
@@ -348,6 +463,12 @@ and pick KB, MB, or GB from the dropdown beside it. The units are decimal and
 the limit counts UTF-8 bytes before encoding. Over-limit selections stay
 available for Paste in ede. A sent request means ede handed it to the tty or
 tmux. Your terminal can impose its own limit.
+If the terminal stops accepting a copy part way through, ede waits up to 1
+second for progress and 10 seconds in all, then ends the partial copy with CAN
+and ST so the terminal leaves it, and keeps running. The text stays available
+for Paste in ede and the status row reports `Terminal copy failed: terminal not
+keeping up`. A terminal that ignores CAN inside a clipboard sequence may still
+end the copy at ST and apply its partial text to the clipboard.
 The Ubuntu desktop route uses X11 CLIPBOARD through Xorg or through the GNOME
 Wayland session's Xwayland clipboard bridge.
 
@@ -429,8 +550,9 @@ A crash restores the last complete checkpoint.
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
-absolute `EDE_STATE_DIR` to use another profile. Unusable state or a corrupt
-catalog stops startup with a diagnostic. Failed objects remain listed with their
+absolute `EDE_STATE_DIR` to use another profile. Unusable state or a damaged
+or truncated catalog stops startup with a diagnostic that names the profile
+directory; the existing data is left untouched. Failed objects remain listed with their
 location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
@@ -504,10 +626,15 @@ the next time Settings saves. Setting a key in both layouts is rejected.
 Every binding list replaces that command's defaults in its context. Leave the
 entry out to inherit defaults or set it to `[]` to unbind it. Each entry accepts
 up to eight chords. Unrecognized fields, conflicting chords and settings larger
-than 64 KiB are rejected together. Workspace contexts are `editor`, `controls`
-and `search`. They share eligible `global` bindings. The `picker`, `dialog`
-and `settings` contexts own input while they are on top. Keep portable routes
+than 64 KiB are rejected together. Workspace contexts are `editor`, `controls`,
+`search` and `folder` (the folder panel). They share eligible `global`
+bindings. The `picker`, `dialog` and `settings` contexts own input while they
+are on top. Keep portable routes
 to Actions and Quit, and through each surface's focus, Activate and Cancel.
+A `folder` default steps aside for a chord the file gives a `global` command,
+so a file written before the panel existed still loads; if that takes the
+panel's Cancel, focus or Activate keys, it uses the `controls` keys for them.
+A chord the file gives a `folder` command itself must not conflict.
 
 Modifiers are Ctrl, Alt, Shift and Cmd in canonical display order. Modifier and
 key names are ASCII case-insensitive. `Super` is accepted as `Cmd`. Supported
@@ -591,18 +718,23 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
 | `global` | `find_previous` | — |
+| `global` | `focus_folder_panel` | Ctrl+E |
+| `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
 | `global` | `go_to` | Ctrl+G |
 | `global` | `help` | F1 |
 | `global` | `language` | — |
 | `global` | `mouse_capture` | — |
 | `global` | `new` | Ctrl+N / Cmd+N |
+| `global` | `new_folder_directory` | — |
+| `global` | `new_folder_file` | — |
 | `global` | `next_tab` | F8 |
 | `global` | `open` | Ctrl+O / Cmd+O |
 | `global` | `open_url` | — |
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
 | `global` | `recovery` | — |
+| `global` | `refresh_folder_panel` | — |
 | `global` | `refresh_remote` | — |
 | `global` | `reload_highlighting` | — |
 | `global` | `reload_settings` | — |
@@ -620,6 +752,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `syntax_theme` | — |
 | `global` | `tab_details` | — |
 | `global` | `tabs` | — |
+| `global` | `toggle_folder_panel` | Ctrl+B |
 | `global` | `toggle_follow` | — |
 | `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
@@ -684,6 +817,25 @@ that a command starts unbound and is available when its surface permits it.
 | `search` | `toggle_match_case` | — |
 | `search` | `toggle_search_scope` | — |
 | `search` | `toggle_whole_word` | — |
+| `folder` | `activate` | Enter |
+| `folder` | `cancel` | Escape |
+| `folder` | `delete_folder_entry` | Delete |
+| `folder` | `focus_next` | Tab / F6 |
+| `folder` | `focus_previous` | Shift+Tab / Shift+F6 |
+| `folder` | `folder_context_menu` | Shift+F10 |
+| `folder` | `move_document_end` | Ctrl+End / Ctrl+Shift+End |
+| `folder` | `move_document_start` | Ctrl+Home / Ctrl+Shift+Home |
+| `folder` | `move_down` | Down / Shift+Down |
+| `folder` | `move_end` | End / Shift+End |
+| `folder` | `move_home` | Home / Shift+Home |
+| `folder` | `move_left` | Left / Shift+Left |
+| `folder` | `move_page_down` | PageDown / Shift+PageDown |
+| `folder` | `move_page_up` | PageUp / Shift+PageUp |
+| `folder` | `move_right` | Right / Shift+Right |
+| `folder` | `move_up` | Up / Shift+Up |
+| `folder` | `narrow_folder_panel` | Alt+Left |
+| `folder` | `rename_folder_entry` | Ctrl+R |
+| `folder` | `widen_folder_panel` | Alt+Right |
 | `picker` | `activate` | Enter |
 | `picker` | `cancel` | Escape |
 | `picker` | `delete` | Delete |

@@ -113,6 +113,29 @@ pub(crate) enum Command {
     DiscardDraft,
     SettingsOptions,
     SettingsInfo,
+    /// Show or collapse a folder session's side panel.
+    ToggleFolderPanel,
+    /// Move focus to the side panel, or back to the document.
+    FocusFolderPanel,
+    /// Open the side panel's Folder Options.
+    FolderOptions,
+    /// Widen the side panel by two columns.
+    WidenFolderPanel,
+    /// Narrow the side panel by two columns.
+    NarrowFolderPanel,
+    /// Open the side panel's context menu for the selected row.
+    FolderContextMenu,
+    /// Create a file next to or inside the selected row, named inline.
+    NewFolderFile,
+    /// Create a folder next to or inside the selected row, named inline.
+    NewFolderDirectory,
+    /// Rename the selected row inline.
+    RenameFolderEntry,
+    /// Delete the selected row after confirmation.
+    DeleteFolderEntry,
+    /// List the opened folder and its expanded folders again, or retry a
+    /// missing root.
+    RefreshFolderPanel,
 }
 /// Exact default chord before contextual routing.
 pub(crate) struct Binding {
@@ -295,6 +318,17 @@ impl Command {
             Self::DiscardDraft => "discard_draft",
             Self::SettingsOptions => "settings_options",
             Self::SettingsInfo => "settings_info",
+            Self::ToggleFolderPanel => "toggle_folder_panel",
+            Self::FocusFolderPanel => "focus_folder_panel",
+            Self::FolderOptions => "folder_options",
+            Self::WidenFolderPanel => "widen_folder_panel",
+            Self::NarrowFolderPanel => "narrow_folder_panel",
+            Self::FolderContextMenu => "folder_context_menu",
+            Self::NewFolderFile => "new_folder_file",
+            Self::NewFolderDirectory => "new_folder_directory",
+            Self::RenameFolderEntry => "rename_folder_entry",
+            Self::DeleteFolderEntry => "delete_folder_entry",
+            Self::RefreshFolderPanel => "refresh_folder_panel",
         }
     }
 
@@ -396,6 +430,17 @@ impl Command {
             Self::DiscardDraft => "Confirm discarding the draft",
             Self::SettingsOptions => "Open Settings Options",
             Self::SettingsInfo => "View configuration details",
+            Self::ToggleFolderPanel => "Show/Collapse Folder Panel",
+            Self::FocusFolderPanel => "Focus Folder Panel",
+            Self::FolderOptions => "Folder Options…",
+            Self::WidenFolderPanel => "Widen Folder Panel",
+            Self::NarrowFolderPanel => "Narrow Folder Panel",
+            Self::FolderContextMenu => "Folder Context Menu",
+            Self::NewFolderFile => "New File in Folder",
+            Self::NewFolderDirectory => "New Folder in Folder",
+            Self::RenameFolderEntry => "Rename in Folder",
+            Self::DeleteFolderEntry => "Delete in Folder",
+            Self::RefreshFolderPanel => "Refresh Folder Panel",
         }
     }
     /// Only local, repeatable interactions accept enhanced-key repeat events.
@@ -412,6 +457,8 @@ impl Command {
                 | Self::FocusSearch
                 | Self::FocusEditor
                 | Self::FieldBackspace
+                | Self::WidenFolderPanel
+                | Self::NarrowFolderPanel
         )
     }
 }

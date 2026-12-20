@@ -150,4 +150,69 @@ mod tests {
         assert_eq!(within("a\r\n🌍".as_bytes(), 2), 1);
         assert_eq!(within("a\r\n🌍".as_bytes(), 5), 3);
     }
+
+    /// Decode `reads` in order (an empty read is end of input) and return
+    /// the retained text and the first error.
+    fn decode_all(reads: &[&[u8]]) -> (Vec<u8>, Option<String>) {
+        let mut decoder = Decoder::default();
+        let mut block = [0; 64];
+        let mut retained = Vec::new();
+        for bytes in reads {
+            block[PREFIX..PREFIX + bytes.len()].copy_from_slice(bytes);
+            let decoded = decoder.decode(&mut block, bytes.len(), bytes.is_empty());
+            retained.extend_from_slice(&block[decoded.bytes]);
+            if decoded.error.is_some() {
+                return (retained, decoded.error);
+            }
+        }
+        (retained, None)
+    }
+
+    /// UTF-16 and UTF-32 byte-order marks are refused at byte 0, also when
+    /// the mark arrives split across reads; text after the first read keeps
+    /// absolute byte offsets in its NUL and invalid UTF-8 errors, and the
+    /// valid text before the error is kept.
+    #[test]
+    fn unsupported_marks_and_late_errors_report_absolute_offsets() {
+        for reads in [
+            &[b"\xff\xfeh\0".as_slice()][..],
+            &[b"\xfe\xff\0h"],
+            &[b"\0\0\xfe\xff"],
+            &[b"\xff", b"\xfe", b"h"],
+            &[b"\0", b"\0\xfe", b"\xff"],
+        ] {
+            assert_eq!(
+                decode_all(reads),
+                (
+                    Vec::new(),
+                    Some("Unsupported text encoding at byte 0".into())
+                ),
+                "{reads:02x?}"
+            );
+        }
+        assert_eq!(
+            decode_all(&[b"first ", b"line\0rest"]),
+            (b"first line".to_vec(), Some("NUL at byte 10".into()))
+        );
+        assert_eq!(
+            decode_all(&[b"\xef\xbb\xbfab", b"cd\xffe"]),
+            (
+                b"abcd".to_vec(),
+                Some("Invalid or incomplete UTF-8 at byte 7".into())
+            )
+        );
+        // A scalar cut off by the end of input.
+        assert_eq!(
+            decode_all(&[b"ok", b"\xf0\x9f", b""]),
+            (
+                b"ok".to_vec(),
+                Some("Invalid or incomplete UTF-8 at byte 2".into())
+            )
+        );
+        // A lone byte that might start a mark, then plain text.
+        assert_eq!(
+            decode_all(&[b"\xef", b"x", b""]).1.as_deref(),
+            Some("Invalid or incomplete UTF-8 at byte 0")
+        );
+    }
 }

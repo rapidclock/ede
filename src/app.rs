@@ -25,11 +25,32 @@ use std::{
 };
 pub(crate) mod closing;
 mod dialogs;
+pub(crate) mod folder;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
+
+/// Status prefix shown when a document press or typed text arrives while the
+/// active tab is still opening (or a tab switch is in flight).
+///
+/// The editor does not admit input until the document is validated, even
+/// though a read-only preview of its text may already be drawn. Rather than
+/// drop that input without a trace, the status row keeps this prefix ahead
+/// of the load's progress until the tab is ready, so the person knows to
+/// retry. Deferring the input instead would replay it against a view that
+/// replaced the one it was aimed at.
+pub(crate) const INPUT_WHILE_LOADING: &str = "Input ignored until Ready";
+
+/// Scroll a text view one line, or to its top for Home and document start.
+fn scroll_text(scroll: u16, movement: Movement) -> u16 {
+    match movement {
+        Movement::Home | Movement::Start => 0,
+        Movement::Up | Movement::PageUp => scroll.saturating_sub(1),
+        _ => scroll.saturating_add(1),
+    }
+}
 
 /// Share the one-based display and unavailable state between footer and details.
 fn format_cursor_position(coordinates: Option<(u64, u64)>) -> String {
@@ -158,6 +179,9 @@ pub(crate) enum Modal {
     TabDetails {
         tab: Option<TabId>,
         from_tabs: bool,
+        /// The active file's path with links resolved, read when the dialog
+        /// opened, when it differs from the path the tab uses.
+        resolved: Option<String>,
     },
     About {
         settings_focus: Option<Control>,
@@ -166,7 +190,9 @@ pub(crate) enum Modal {
         text: String,
         settings_focus: Control,
     },
-    Details(String),
+    /// An alert: its text, and the tab it is about when it names one (an
+    /// open failure that left a `!` tab), which **Close Tab** closes.
+    Details(String, Option<TabId>),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
     SaveConflict(NamedConflict, String),
@@ -175,6 +201,12 @@ pub(crate) enum Modal {
     Recovery(Box<recovery::Dialog>),
     DiscardRecovery(Box<recovery::Dialog>, crate::recovery::Id),
     Settings,
+    /// The folder side panel's options.
+    FolderOptions,
+    /// The folder side panel's context menu.
+    FolderMenu(folder::Menu),
+    /// The folder side panel's Delete confirmation.
+    FolderDelete(Box<folder::delete::Dialog>),
 }
 /// Captured pointer target and its geometry; text capture never activates crossed controls.
 #[derive(Clone, Copy)]
@@ -286,11 +318,23 @@ struct ClipboardFeedback {
     source: String,
     message: String,
 }
+
+impl ClipboardFeedback {
+    /// The outcome still belongs to `screen`: the same copy, on the same tab,
+    /// whose message the outcome extends.
+    fn applies_to(&self, screen: &Screen) -> bool {
+        Some(self.sequence) == screen.clipboard_sequence
+            && self.tab == screen.tab
+            && self.source == screen.message
+    }
+}
 /// Shell state contains only bounded prepared data; document bytes remain with storage.
 pub(crate) struct AppState {
     pub search: search::Panel,
     pub help: bool,
     pub help_scroll: u16,
+    /// Help or dialog kind that `help_scroll` belongs to; a new one starts at the top.
+    scroll_view: (bool, u8),
     pub modal: Option<Modal>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
@@ -326,7 +370,7 @@ pub(crate) struct AppState {
     paste: Option<(Cancellation, PasteTarget)>,
     launch_directory: PathBuf,
     picker_generation: u64,
-    open_errors: VecDeque<String>,
+    open_errors: VecDeque<(String, Option<TabId>)>,
     pub save_error_tab: Option<TabId>,
     persistence_retry: After,
     path_tab: Option<TabId>,
@@ -356,6 +400,9 @@ pub(crate) struct AppState {
     guard_after: Option<After>,
     save_dialog: Option<u64>,
     guard_request: Option<u64>,
+    /// The tab (if any) that a document press or typed text was aimed at while
+    /// it was still opening; the status row reports it until that tab is ready.
+    ignored_input: Option<Option<TabId>>,
     last_drag: Duration,
     field_generation: u64,
     field_paste: Option<FieldPaste>,
@@ -363,6 +410,15 @@ pub(crate) struct AppState {
     search_submit_field: Option<u8>,
     pub field_error: Option<String>,
     pub stream_confirmation: Option<String>,
+    /// The side panel of the attached folder session, if any.
+    pub(crate) folder: Option<folder::Panel>,
+    /// The session `folder` was last built for, folder session or not.
+    pub(crate) folder_attached: Option<crate::recovery::Id>,
+    /// Saves of panels this window has left that the editor has not
+    /// accepted yet.
+    pub(crate) folder_saves: folder::PartingSaves,
+    /// The last panel request id used by a panel this window has left.
+    pub(crate) folder_requests: u64,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -371,6 +427,7 @@ impl AppState {
             search: search::Panel::default(),
             help: false,
             help_scroll: 0,
+            scroll_view: (false, 0),
             modal: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
@@ -427,6 +484,7 @@ impl AppState {
             guard_after: None,
             save_dialog: None,
             guard_request: None,
+            ignored_input: None,
             last_drag: Duration::ZERO,
             field_generation: 0,
             field_paste: None,
@@ -434,6 +492,10 @@ impl AppState {
             search_submit_field: None,
             field_error: None,
             stream_confirmation: None,
+            folder: None,
+            folder_attached: None,
+            folder_saves: folder::PartingSaves::default(),
+            folder_requests: 0,
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -572,6 +634,13 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        if let Some(Modal::TabDetails {
+            resolved: Some(resolved),
+            ..
+        }) = &self.modal
+        {
+            label.push_str(&format!("\nResolved path: {resolved}"));
+        }
         let (language, auto) = self.details_language(active, summary);
         let fields = self.document_fields(active, summary, language);
         label.push('\n');
@@ -687,6 +756,7 @@ impl AppState {
             self.modal,
             Some(Modal::GoTo(_) | Modal::OpenUrl(_) | Modal::Open(_) | Modal::SessionName { .. })
         ) || self.search_field_focused()
+            || self.folder_naming()
             || matches!(self.modal, Some(Modal::Settings))
                 && self
                     .settings_ui
@@ -695,7 +765,19 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        let view = layout.signature.scroll_view();
+        if view != self.scroll_view {
+            self.scroll_view = view;
+            self.help_scroll = 0;
+        }
         self.settle_tab_strip(None);
+        if let Some(panel) = &mut self.folder
+            && let Some(geometry) = layout.folder
+            && !geometry.collapsed
+        {
+            panel.set_rows_shown(usize::from(geometry.tree.height));
+        }
+        self.folder_deferred_menu(layout);
         // Once every tab fits, a scroll position means nothing; keeping it
         // would hide the active tab again after the window narrows.
         if layout
@@ -708,6 +790,10 @@ impl AppState {
         self.search_resize_results(layout.search_result_rows());
         if matches!(self.modal, Some(Modal::SearchDetails(_))) {
             self.help_scroll = self.help_scroll.min(layout.search_details_scroll_limit);
+        }
+        if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+            // A resize or a newly counted scope can shorten the text.
+            self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
         }
         if let Some(Modal::Open(picker)) = &mut self.modal {
             picker.top = picker.list_start(layout.list_rows());
@@ -726,7 +812,17 @@ impl AppState {
                 Control::MenuCategory(menu.category)
             });
         }
-        if !self.focus.is_some_and(|focus| layout.contains(focus)) {
+        // A layout built before a resize scrolled the name field back into
+        // view lacks its target for one pass; the field keeps the focus.
+        let naming = self.focus == Some(Control::FolderName)
+            && self.modal.is_none()
+            && !self.help
+            && self.folder.as_ref().is_some_and(|panel| {
+                layout.folder.is_some_and(|geometry| {
+                    !geometry.collapsed && panel.edit_in_view(usize::from(geometry.tree.height))
+                })
+            });
+        if !naming && !self.focus.is_some_and(|focus| layout.contains(focus)) {
             if layout.search_bounds().is_some()
                 && matches!(
                     self.focus,
@@ -870,7 +966,20 @@ impl AppState {
         {
             self.capture = None;
         }
-        if self.screen.tab.is_none() && screen.tab.is_some() && self.modal.is_none() && !self.help {
+        // The first tab of an empty session takes the focus, unless the
+        // search window holds it: choosing an unopened file's result opens
+        // that tab, and the keys must keep moving through the results.
+        let searching = self.search.open
+            && matches!(
+                self.focus,
+                Some(Control::Search(_) | Control::SearchList | Control::SearchResult(_))
+            );
+        if self.screen.tab.is_none()
+            && screen.tab.is_some()
+            && self.modal.is_none()
+            && !self.help
+            && !searching
+        {
             self.focus = Some(Control::Content);
         }
         if self
@@ -882,18 +991,18 @@ impl AppState {
         {
             self.dirty = true;
         }
-        self.clipboard_feedback = self.clipboard_feedback.take().filter(|feedback| {
-            Some(feedback.sequence) == screen.clipboard_sequence
-                && feedback.tab == screen.tab
-                && feedback.source == screen.message
-        });
-        let message = self
+        self.clipboard_feedback = self
             .clipboard_feedback
-            .as_ref()
-            .map_or(screen.message.as_str(), |feedback| {
-                feedback.message.as_str()
-            });
-        self.notify(StatusMessage::new(Severity::Info, message));
+            .take()
+            .filter(|feedback| feedback.applies_to(&screen));
+        if self
+            .ignored_input
+            .is_some_and(|tab| tab != screen.tab || (!screen.loading && self.switching.is_none()))
+        {
+            self.ignored_input = None;
+        }
+        let status = self.screen_status(&screen);
+        self.notify(status);
         self.sync_search_selection(&screen.search.rows);
         if !self
             .screen
@@ -954,7 +1063,10 @@ impl AppState {
             Event::CloseCommitting(plan) => self.close_committing(plan),
             Event::CloseWaiting(plan, note) => self.close_waiting(plan, note),
             Event::Closed(plan, result) => self.close_reply(plan, result),
-            Event::Sessions(rows, next) => self.sessions_reply(rows, next),
+            Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
+            Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
+            Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
@@ -1044,7 +1156,7 @@ impl AppState {
                 self.guard_request = None;
                 self.save_dialog = None;
                 self.help = false;
-                self.modal = Some(Modal::Details(message));
+                self.modal = Some(Modal::Details(message, None));
                 self.help_scroll = 0;
                 self.capture = None;
                 self.dirty = true;
@@ -1054,7 +1166,13 @@ impl AppState {
             }
             Event::OpenFailed(message) => {
                 if self.open_errors.len() < crate::TAB_LIMIT {
-                    self.open_errors.push_back(message);
+                    self.open_errors.push_back((message, None));
+                }
+                self.show_open_error();
+            }
+            Event::TabOpenFailed(tab, message) => {
+                if self.open_errors.len() < crate::TAB_LIMIT {
+                    self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
             }
@@ -1473,7 +1591,7 @@ impl AppState {
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
                     if self.open_errors.len() < crate::TAB_LIMIT {
-                        self.open_errors.push_back(message);
+                        self.open_errors.push_back((message, None));
                     }
                 }
             }
@@ -1576,10 +1694,10 @@ impl AppState {
         if self.modal.is_none()
             && self.guard_request.is_none()
             && !self.help
-            && let Some(error) = self.open_errors.pop_front()
+            && let Some((error, tab)) = self.open_errors.pop_front()
         {
             self.opener = self.focus;
-            self.modal = Some(Modal::Details(error));
+            self.modal = Some(Modal::Details(error, tab));
             self.focus = Some(Control::DetailsClose);
             self.help_scroll = 0;
             self.capture = None;
@@ -1630,6 +1748,7 @@ impl AppState {
         let focused = self.editor_focused();
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
+            self.folder_end_drag();
         }
         let intent = self.input_inner(input, layout);
         if focused && !self.editor_focused() {
@@ -1639,6 +1758,14 @@ impl AppState {
     }
 
     fn input_inner(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        if match &input {
+            Input::Key(key) => key.kind != KeyEventKind::Release,
+            Input::Pointer(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            Input::Paste(_) => true,
+            _ => false,
+        } {
+            self.folder_drop_deferred_menu();
+        }
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
@@ -1680,6 +1807,10 @@ impl AppState {
             Input::Key(key) => self.key(key, layout),
             Input::Command(command) => self.command(command, layout),
             Input::Text(text) => {
+                if self.folder_naming() {
+                    self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
+                    return None;
+                }
                 if text == " "
                     && layout.overlay.is_some()
                     && let Some(Modal::Tabs(Some(id))) = self.modal
@@ -1704,9 +1835,17 @@ impl AppState {
                                 | Control::TabClose(_)
                                 | Control::WelcomeOpen
                                 | Control::WelcomeNew
+                                | Control::FolderOptions
+                                | Control::FolderCollapse
+                                | Control::FolderAction(_)
+                                | Control::FolderRetry
+                                | Control::FolderTree
                         )
                     )
                 {
+                    return self.command(Command::Activate, layout);
+                }
+                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
@@ -1730,6 +1869,8 @@ impl AppState {
                     self.edit_field(FieldEdit::Text(text));
                 } else if self.editor_focused() && self.ready() && self.guard_request.is_none() {
                     return Some(Intent::Editor(Action::Insert(text)));
+                } else if self.editor_focused() {
+                    self.report_ignored_input();
                 }
                 None
             }
@@ -1847,11 +1988,17 @@ impl AppState {
                 Context::Search
             }
             None if self.focus == Some(Control::Content) => Context::Editor,
+            None if self.folder_focused() => Context::Folder,
             None => Context::Controls,
         }
     }
 
     fn key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.folder_naming()
+            && let Some(intent) = self.folder_name_key(key)
+        {
+            return intent;
+        }
         let context = self.key_context();
         let map = &self.settings.applied.map;
         let command = if context == Context::Picker && self.focus == Some(Control::PathField) {
@@ -2049,6 +2196,9 @@ impl AppState {
         if matches!(self.modal, Some(Modal::Settings)) {
             return self.settings_command(command, layout);
         }
+        if let Some(result) = self.folder_command(command, layout) {
+            return result;
+        }
         if matches!(
             command,
             Command::DialogSave
@@ -2058,7 +2208,7 @@ impl AppState {
         ) || command == Command::RetryRefresh
             && matches!(
                 self.modal,
-                Some(Modal::Details(_) | Modal::TabDetails { .. })
+                Some(Modal::Details(..) | Modal::TabDetails { .. })
             )
         {
             let target = match (&self.modal, command) {
@@ -2070,7 +2220,7 @@ impl AppState {
                     Control::RecoveryErrorRetry
                 }
                 (
-                    Some(Modal::Details(_) | Modal::TabDetails { .. }),
+                    Some(Modal::Details(..) | Modal::TabDetails { .. }),
                     Command::DialogRetry | Command::RetryRefresh,
                 ) => Control::RetryRefresh,
                 (Some(Modal::ReplaceAll(_)), Command::ConfirmReplaceAll) => Control::Search(15),
@@ -2137,7 +2287,7 @@ impl AppState {
             );
             let error = matches!(
                 self.modal,
-                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(_))
+                Some(Modal::SaveError(_) | Modal::PersistenceError(_) | Modal::Details(..))
             );
             if self.modal.take().is_some() || self.help || guarded {
                 self.help = false;
@@ -2217,12 +2367,9 @@ impl AppState {
             return self.recovery_command(command, layout);
         }
         if self.help && matches!(command, Command::Move(..)) {
-            self.help_scroll =
-                if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                    self.help_scroll.saturating_sub(1)
-                } else {
-                    self.help_scroll.saturating_add(1).min(2048)
-                };
+            if let Command::Move(movement, _) = command {
+                self.help_scroll = scroll_text(self.help_scroll, movement).min(2048);
+            }
             self.dirty = true;
             return None;
         }
@@ -2275,7 +2422,7 @@ impl AppState {
                         return None;
                     }
                     if field.is_empty() {
-                        self.field_message("Enter a path or line number");
+                        self.field_message("Enter a line number");
                         return None;
                     }
                     let mut values = field.split(':');
@@ -2422,12 +2569,9 @@ impl AppState {
         }
         if let Some(Modal::SaveError(_)) = self.modal {
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
                 return None;
             }
@@ -2461,7 +2605,7 @@ impl AppState {
         if matches!(
             self.modal,
             Some(
-                Modal::Details(_)
+                Modal::Details(..)
                     | Modal::SearchDetails(_)
                     | Modal::TabDetails { .. }
                     | Modal::About { .. }
@@ -2478,7 +2622,7 @@ impl AppState {
             }
             let details_tab = match self.modal {
                 Some(Modal::TabDetails { tab, .. }) => tab,
-                Some(Modal::Details(_)) => self.screen.tab,
+                Some(Modal::Details(..)) => self.screen.tab,
                 _ => None,
             };
             let activate = matches!(command, Command::Activate | Command::Newline);
@@ -2522,12 +2666,9 @@ impl AppState {
                 return None;
             }
             if matches!(command, Command::Move(..)) {
-                self.help_scroll =
-                    if matches!(command, Command::Move(Movement::Up | Movement::PageUp, _)) {
-                        self.help_scroll.saturating_sub(1)
-                    } else {
-                        self.help_scroll.saturating_add(1)
-                    };
+                if let Command::Move(movement, _) = command {
+                    self.help_scroll = scroll_text(self.help_scroll, movement);
+                }
                 self.dirty = true;
             }
             if matches!(command, Command::Activate | Command::Newline)
@@ -2535,6 +2676,21 @@ impl AppState {
                 && layout.contains(Control::DetailsClose)
             {
                 return self.command(Command::Cancel, layout);
+            }
+            if matches!(command, Command::Activate | Command::Newline)
+                && self.focus == Some(Control::DetailsCloseTab)
+                && layout.contains(Control::DetailsCloseTab)
+            {
+                let tab = self.details_close_tab_target()?;
+                if let Some(intent) = self.command(Command::Cancel, layout) {
+                    return Some(intent);
+                }
+                if matches!(self.modal, Some(Modal::Tabs(_))) {
+                    // Opened from Tabs: close as Tabs' own Close does, so a
+                    // cancelled prompt or the finished close returns there.
+                    return self.close_tab_from_tabs(tab);
+                }
+                return self.close_tab(tab);
             }
             return None;
         }
@@ -2605,6 +2761,10 @@ impl AppState {
                 Some(Control::Content)
             };
             self.dirty = true;
+            // A folder command chosen in Actions runs like its shortcut.
+            if let Some(result) = self.folder_command(command, layout) {
+                return result;
+            }
         }
         if self.guard_request.is_some() {
             return None;
@@ -2960,6 +3120,12 @@ impl AppState {
                 _ => picker.reset_click(),
             }
         }
+        if self.modal.is_none()
+            && !self.help
+            && let Some(result) = self.folder_pointer(mouse, hit, layout)
+        {
+            return result;
+        }
         if matches!(self.modal, Some(Modal::Settings))
             && layout.overlay.is_some()
             && matches!(
@@ -3041,7 +3207,7 @@ impl AppState {
                 || matches!(
                     self.modal,
                     Some(
-                        Modal::Details(_)
+                        Modal::Details(..)
                             | Modal::TabDetails { .. }
                             | Modal::About { .. }
                             | Modal::SettingsDiagnostic { .. }
@@ -3055,11 +3221,17 @@ impl AppState {
                 } else {
                     self.help_scroll.saturating_add(3)
                 };
+                if matches!(self.modal, Some(Modal::ReplaceAll(_))) {
+                    self.help_scroll = self.help_scroll.min(layout.dialog_scroll_limit);
+                }
             }
             self.dirty = true;
             return None;
         }
         if hit == Some(Control::Content) && (!self.ready() || self.guard_request.is_some()) {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.report_ignored_input();
+            }
             return None;
         }
         match mouse.kind {
@@ -3316,6 +3488,11 @@ impl AppState {
                             if self.guard_request.is_none() {
                                 return self.close_tab(tab);
                             }
+                        } else if matches!(
+                            capture.control,
+                            Control::FolderMenuItem(_) | Control::FolderAction(_)
+                        ) {
+                            return self.command(Command::Activate, layout);
                         } else if let Some(command) = capture.control.command() {
                             return self.command(command, layout);
                         }
@@ -3372,12 +3549,20 @@ impl AppState {
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
                 | Modal::OpenUrl(_)
-                | Modal::Details(_)
+                | Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
                 | Modal::About { .. }
-                | Modal::SettingsDiagnostic { .. },
+                | Modal::SettingsDiagnostic { .. }
+                | Modal::FolderOptions
+                | Modal::FolderMenu(_),
             ) => layout.overlay,
+            // A confirmed delete being checked waits for its answer.
+            Some(Modal::FolderDelete(dialog))
+                if dialog.stage != folder::delete::Stage::Checking =>
+            {
+                layout.overlay
+            }
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {
@@ -3460,6 +3645,9 @@ impl AppState {
                 self.finish_settings_field(layout);
                 return None;
             }
+            if self.folder_naming() {
+                return self.folder_commit();
+            }
             self.focus = self
                 .search_submit_field
                 .take()
@@ -3539,7 +3727,53 @@ impl AppState {
             }
         })
     }
+    /// The status row for `screen`. A folder name edit outside the opened
+    /// folder keeps its warning until the edit ends. Otherwise the row shows
+    /// the clipboard outcome reported for the tab's message, or the message
+    /// itself, through [`Self::input_status`]. Every path that redraws the
+    /// row from the published screen uses this, so they show the same text.
+    fn screen_status(&self, screen: &Screen) -> StatusMessage {
+        if let Some(warning) = self
+            .folder
+            .as_ref()
+            .and_then(|panel| panel.edit.as_ref())
+            .and_then(|edit| edit.warning.clone())
+        {
+            return warning;
+        }
+        let message = self
+            .clipboard_feedback
+            .as_ref()
+            .filter(|feedback| feedback.applies_to(screen))
+            .map_or(screen.message.as_str(), |feedback| {
+                feedback.message.as_str()
+            });
+        self.input_status(message)
+    }
     /// Short feedback escapes through StatusMessage's safe bounded representation.
+    /// The status row for the published `message`, prefixed with
+    /// [`INPUT_WHILE_LOADING`] while input aimed at an opening tab is reported.
+    fn input_status(&self, message: &str) -> StatusMessage {
+        if self.ignored_input.is_some() {
+            StatusMessage::new(
+                Severity::Info,
+                &format!("{INPUT_WHILE_LOADING} · {message}"),
+            )
+        } else {
+            StatusMessage::new(Severity::Info, message)
+        }
+    }
+    /// Report document input that the editor cannot take yet because the
+    /// active tab is still opening or a tab switch is in flight. Other reasons
+    /// input is not admitted (a pending guard, an unreadable restored tab)
+    /// already show their own dialog or message.
+    fn report_ignored_input(&mut self) {
+        if self.screen.loading || self.switching.is_some() {
+            self.ignored_input = Some(self.screen.tab);
+            let status = self.screen_status(&self.screen);
+            self.notify(status);
+        }
+    }
     fn message(&mut self, text: &str) {
         self.notify(StatusMessage::new(Severity::Info, text));
     }
@@ -3584,6 +3818,13 @@ impl AppState {
     fn apply_target_field_edit(&mut self, target: Option<u8>, edit: FieldEdit) -> bool {
         use unicode_segmentation::UnicodeSegmentation;
 
+        if target.is_none() && self.folder_naming() {
+            return self.folder_name_edit(match edit {
+                FieldEdit::Text(text) => picker::FieldEdit::Text(text),
+                FieldEdit::Backspace => picker::FieldEdit::Backspace,
+                FieldEdit::Picker(edit) => edit,
+            });
+        }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
         {
@@ -3644,17 +3885,15 @@ impl AppState {
                 offset + text.len()
             }
             FieldEdit::Backspace => {
-                if let Some(offset) = offset {
-                    let start = field[..offset]
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(start, _)| start);
-                    field.replace_range(start..offset, "");
-                    start
-                } else {
-                    field.pop();
-                    field.len()
-                }
+                // Fields without a caret edit at their end; either way a
+                // whole grapheme goes, so `e` + combining accent is one key.
+                let offset = offset.unwrap_or(field.len());
+                let start = field[..offset]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |(start, _)| start);
+                field.replace_range(start..offset, "");
+                start
             }
             FieldEdit::Picker(_) => return false,
         };
@@ -3987,14 +4226,14 @@ mod tests {
         app.settings.starting = false;
         app.poll_settings(None);
         assert!(app.startup_urls.is_empty());
-        let Some(Modal::Details(first)) = &app.modal else {
+        let Some(Modal::Details(first, _)) = &app.modal else {
             panic!("expected an open error");
         };
         assert!(first.contains(crate::remote::Policy::DISABLED), "{first}");
         assert!(
             app.open_errors
                 .front()
-                .is_some_and(|error| error.contains("unsupported scheme")),
+                .is_some_and(|(error, _)| error.contains("unsupported scheme")),
             "{:?}",
             app.open_errors
         );
@@ -4200,6 +4439,7 @@ mod tests {
             id: selected,
             label: Arc::from("selected"),
             path_hint: None,
+            path: None,
             modified: false,
             waiting: false,
             loading: false,
@@ -4254,7 +4494,7 @@ mod tests {
         screen.message = "Ready".into();
         app.update(screen, false);
         assert!(
-            matches!(&app.modal, Some(Modal::Details(message)) if message.contains("paste rejected"))
+            matches!(&app.modal, Some(Modal::Details(message, _)) if message.contains("paste rejected"))
         );
     }
     /// Cancel revokes asynchronous close/path replies, and a waiting Discard keeps editing modal.
@@ -4534,5 +4774,811 @@ mod settings_guard_tests {
         );
         assert!(!app.settings.starting);
         assert!(app.settings.base.is_none());
+    }
+}
+
+/// Tests added by the coverage review: input gates while a guard or a hidden
+/// dialog waits, field editing, Go To, and paste feedback.
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    const WIDE: Rect = Rect::new(0, 0, 80, 24);
+
+    /// Two named tabs with the first active and the document focused.
+    fn two_tabs() -> AppState {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.screen.tabs = vec![
+            crate::editor::TabSummary::sample(TabId(1), "one.txt"),
+            crate::editor::TabSummary::sample(TabId(2), "two.txt"),
+        ]
+        .into();
+        app.screen.tab = Some(TabId(1));
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.focus = Some(Control::Content);
+        app
+    }
+
+    fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
+        let layout = LayoutSnapshot::for_app(area, app, 1);
+        app.sync_layout(&layout);
+        layout
+    }
+
+    /// Press and release the left button on `control`; the release's intent.
+    fn click(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> Option<Intent> {
+        let area = layout.target_area(control).expect("visible control");
+        let mut intent = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            intent = app.input(
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column: area.x,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                layout,
+            );
+        }
+        intent
+    }
+
+    fn spool(text: &str) -> Arc<crate::spool::Spool> {
+        let mut spool = crate::spool::Spool::new().unwrap();
+        spool.append(text.as_bytes()).unwrap();
+        Arc::new(spool)
+    }
+
+    /// The text of the open single-line field dialog.
+    fn field(app: &AppState) -> String {
+        match &app.modal {
+            Some(Modal::GoTo(text) | Modal::OpenUrl(text) | Modal::SessionName { text, .. }) => {
+                text.clone()
+            }
+            other => panic!("no field dialog: {other:?}"),
+        }
+    }
+
+    /// While a quit or close guard waits for the editor's answer, header
+    /// buttons, tab switches, tab closes and the menu do nothing, and a paste
+    /// cannot reach the document after its dirty check.
+    #[test]
+    fn guard_in_flight_ignores_header_tab_close_and_paste() {
+        for control in [
+            Control::Tabs,
+            Control::Sessions,
+            Control::Menu,
+            Control::Tab(TabId(2)),
+            Control::TabClose(TabId(2)),
+        ] {
+            let mut app = two_tabs();
+            let layout = layout(&mut app, WIDE);
+            if layout.target_area(control).is_none() {
+                // Sessions is drawn only with a profile; the rest always are.
+                assert!(matches!(control, Control::Sessions), "{control:?} is drawn");
+                continue;
+            }
+            app.expect_guard(9);
+            let intent = click(&mut app, &layout, control);
+            assert!(intent.is_none(), "{control:?}: {intent:?}");
+            assert!(app.modal.is_none(), "{control:?} opened {:?}", app.modal);
+            assert_eq!(app.screen.tab, Some(TabId(1)));
+        }
+        let mut app = two_tabs();
+        let layout = layout(&mut app, WIDE);
+        assert!(matches!(app.paste_target(), PasteTarget::Tab(Some(_))));
+        app.expect_guard(3);
+        assert!(!matches!(app.paste_target(), PasteTarget::Tab(_)));
+        let intent = app.input(Input::Paste(spool("late")), &layout);
+        assert!(intent.is_none(), "{intent:?}");
+        // Commands such as Tabs, Settings and Close Tab wait too.
+        for command in [Command::Tabs, Command::CloseTab, Command::Settings] {
+            assert!(app.input(Input::Command(command), &layout).is_none());
+            assert!(app.modal.is_none(), "{command:?}");
+        }
+    }
+
+    /// Keys sent to a dialog the terminal is too small to draw do nothing:
+    /// no invisible button is pressed and focus does not move.
+    #[test]
+    fn hidden_dialog_keys_are_ignored_at_tiny_size() {
+        let keys = [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+        ];
+        let mut failures = Vec::new();
+        for setup in 0..6 {
+            for key in keys {
+                let mut app = two_tabs();
+                let name = match setup {
+                    0 => {
+                        app.modal = Some(Modal::Tabs(Some(TabId(2))));
+                        app.focus = Some(Control::TabListClose);
+                        "tabs"
+                    }
+                    1 => {
+                        app.help = true;
+                        app.focus = Some(Control::HelpQuit);
+                        "help"
+                    }
+                    2 => {
+                        app.open_go_to();
+                        if let Some(Modal::GoTo(field)) = &mut app.modal {
+                            field.push('3');
+                        }
+                        "go to"
+                    }
+                    3 => {
+                        app.modal = Some(Modal::Details("x".into(), Some(TabId(2))));
+                        app.focus = Some(Control::DetailsCloseTab);
+                        "details"
+                    }
+                    4 => {
+                        app.expect_guard(1);
+                        app.event(Event::Guard(1, After::Close(TabId(1)), true));
+                        app.focus = Some(Control::ConfirmDiscard);
+                        "confirm"
+                    }
+                    _ => {
+                        app.open_url_field();
+                        if let Some(Modal::OpenUrl(field)) = &mut app.modal {
+                            field.push_str("https://example.com/a");
+                        }
+                        "open url"
+                    }
+                };
+                let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
+                let state = |app: &AppState| {
+                    format!(
+                        "{:?} {:?} {}",
+                        app.modal.as_ref().map(std::mem::discriminant),
+                        app.focus,
+                        app.help
+                    )
+                };
+                let before = state(&app);
+                let intent = app.input(Input::Key(key), &tiny);
+                let after = state(&app);
+                if intent.is_some() || before != after {
+                    failures.push(format!(
+                        "{name} {:?}: {intent:?} ({before} => {after})",
+                        key.code
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Tab presses at a size too small for the unsaved-changes prompt leave
+    /// its focus on Cancel, so Enter after a resize cancels.
+    #[test]
+    fn tiny_confirmation_keeps_focus_on_cancel() {
+        let mut app = two_tabs();
+        app.expect_guard(1);
+        app.event(Event::Guard(1, After::Quit, true));
+        let focus = app.focus;
+        let tiny = layout(&mut app, Rect::new(0, 0, 20, 4));
+        for _ in 0..3 {
+            assert!(app.input(Input::Command(Command::Tab), &tiny).is_none());
+        }
+        assert_eq!(app.focus, focus);
+        let wide = layout(&mut app, WIDE);
+        let intent = app.input(Input::Command(Command::Activate), &wide);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::CancelGuard))),
+            "{intent:?}"
+        );
+    }
+
+    /// A paste started for one field is dropped when that field closes and
+    /// another opens before the pasted text arrives.
+    #[test]
+    fn field_paste_for_a_closed_dialog_is_dropped() {
+        let mut app = two_tabs();
+        app.open_url_field();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::PasteStarted(Cancellation::default()), &wide);
+        assert!(matches!(app.paste, Some((_, PasteTarget::Field(_)))));
+        // The dialog closes some other way (Escape would cancel the paste)
+        // and another field opens before the pasted text arrives.
+        app.modal = None;
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        let intent = app.input(Input::Paste(spool("https://late.example")), &wide);
+        assert!(intent.is_none(), "{intent:?}");
+        assert_eq!(field(&app), "");
+        assert!(app.field_paste.is_none());
+    }
+
+    /// Paste feedback: cancelled, busy, read-only and unfocused pastes say
+    /// why and change nothing.
+    #[test]
+    fn paste_feedback_for_cancelled_busy_read_only_and_unfocused() {
+        // Cancelled while it was received.
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        let cancel = Cancellation::default();
+        app.input(Input::PasteStarted(cancel.clone()), &wide);
+        cancel.cancel();
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(app.status.text(), "Paste cancelled");
+        // A second field paste while one is pending.
+        let mut app = two_tabs();
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        assert!(matches!(
+            app.input(Input::Paste(spool("1")), &wide),
+            Some(Intent::Editor(Action::FieldPaste(..)))
+        ));
+        assert!(app.input(Input::Paste(spool("2")), &wide).is_none());
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Busy: field paste rejected; retry when ready")
+        );
+        // A stream tab is read-only.
+        let mut app = two_tabs();
+        app.screen.stream = Some(Default::default());
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(app.status.text(), "Document is read-only");
+        // Nothing focused that takes a paste.
+        let mut app = two_tabs();
+        app.focus = Some(Control::Menu);
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(Input::Paste(spool("x")), &wide).is_none());
+        assert_eq!(
+            app.status.text(),
+            "Paste requires editor or path field focus"
+        );
+    }
+
+    /// Go To takes LINE[:CELL] counted from 1; everything else is refused
+    /// with a message, and the dialog stays open.
+    #[test]
+    fn go_to_parses_line_and_cell_from_one() {
+        for (text, expected) in [
+            ("3", Some((2, 0))),
+            ("3:5", Some((2, 4))),
+            ("1", Some((0, 0))),
+            ("+3", Some((2, 0))),
+            ("18446744073709551615", Some((u64::MAX - 1, 0))),
+            ("0", None),
+            ("3:0", None),
+            ("3:", None),
+            (":3", None),
+            ("1:2:3", None),
+            ("-1", None),
+            (" 3", None),
+            ("x", None),
+            ("18446744073709551616", None),
+        ] {
+            let mut app = two_tabs();
+            app.open_go_to();
+            let wide = layout(&mut app, WIDE);
+            app.input(Input::Text(text.into()), &wide);
+            let intent = app.input(Input::Command(Command::Activate), &wide);
+            let got = match intent {
+                Some(Intent::Editor(Action::GoTo { line, column })) => Some((line, column)),
+                other => {
+                    assert!(other.is_none(), "{text:?}: {other:?}");
+                    None
+                }
+            };
+            assert_eq!(got, expected, "{text:?}");
+            if expected.is_some() {
+                assert!(app.modal.is_none());
+                assert_eq!(app.focus, Some(Control::Content));
+            } else {
+                assert_eq!(
+                    app.field_error.as_deref(),
+                    Some("Use LINE[:CELL], starting at 1"),
+                    "{text:?}"
+                );
+                assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+            }
+        }
+    }
+
+    /// An empty Go To field asks for a line number (it takes no path).
+    #[test]
+    fn empty_go_to_asks_for_a_line_number() {
+        let mut app = two_tabs();
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        assert!(
+            app.input(Input::Command(Command::Activate), &wide)
+                .is_none()
+        );
+        assert_eq!(app.field_error.as_deref(), Some("Enter a line number"));
+    }
+
+    /// Backspace in the Go To, Open URL and session-name fields deletes a
+    /// whole grapheme, as the search and path fields do. (Settings fields:
+    /// `settings_ui::tests::backspace_deletes_a_whole_grapheme_in_a_settings_field`.)
+    #[test]
+    fn backspace_deletes_a_whole_grapheme_in_every_field() {
+        for setup in 0..3 {
+            let mut app = two_tabs();
+            match setup {
+                0 => app.open_go_to(),
+                1 => app.open_url_field(),
+                _ => {
+                    app.modal = Some(Modal::SessionName {
+                        session: None,
+                        text: String::new(),
+                    });
+                    app.focus = Some(Control::PathField);
+                }
+            }
+            let wide = layout(&mut app, WIDE);
+            app.input(Input::Text("ae\u{301}".into()), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "a", "setup {setup}");
+            app.input(Input::Text("👩\u{200d}👧".into()), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "a", "setup {setup}");
+            app.input(Input::Command(Command::Backspace), &wide);
+            app.input(Input::Command(Command::Backspace), &wide);
+            assert_eq!(field(&app), "", "setup {setup}");
+        }
+    }
+
+    /// Close Tab for a tab that has gone meanwhile sends nothing.
+    #[test]
+    fn closing_a_tab_that_is_gone_sends_nothing() {
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::TabClose(TabId(2)));
+        app.screen.tabs = vec![crate::editor::TabSummary::sample(TabId(1), "one.txt")].into();
+        let intent = app.input(Input::Command(Command::Activate), &wide);
+        assert!(intent.is_none(), "{intent:?}");
+    }
+
+    /// Escape while a document is still being prepared cancels that open:
+    /// the active open while switching or before any tab exists, otherwise
+    /// the loading tab's open. Escape during a slow settings load uses the
+    /// defaults instead.
+    #[test]
+    fn escape_cancels_preparation_and_bypasses_a_slow_settings_load() {
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(TabId(1))))
+        ));
+        app.switching = Some(4);
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(Some(4))))
+        ));
+        app.switching = None;
+        app.screen.tab = None;
+        assert!(matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelActiveOpen(None)))
+        ));
+        // A stream tab still receiving data is not an open to cancel.
+        let mut app = two_tabs();
+        app.screen.loading = true;
+        app.screen.stream = Some(Default::default());
+        let wide = layout(&mut app, WIDE);
+        assert!(!matches!(
+            app.input(Input::Command(Command::Cancel), &wide),
+            Some(Intent::Editor(Action::CancelOpen(_)))
+        ));
+
+        let mut app = AppState::new();
+        app.settings.starting = true;
+        let wide = layout(&mut app, WIDE);
+        assert!(app.command(Command::Cancel, &wide).is_none());
+        assert!(!app.settings.starting);
+        assert!(app.settings.base.is_none());
+    }
+
+    fn wheel(app: &mut AppState, layout: &LayoutSnapshot, up: bool) {
+        let area = layout.overlay.unwrap_or(layout.area);
+        app.input(
+            Input::Pointer(MouseEvent {
+                kind: if up {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                },
+                column: area.x + area.width / 2,
+                row: area.y + area.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            layout,
+        );
+    }
+
+    /// Help scrolls a line per arrow or page key and three per wheel step,
+    /// up to its cap; Details scrolls by the wheel; Replace All's text stops
+    /// at its end.
+    #[test]
+    fn help_and_dialog_text_scroll_with_keys_and_wheel() {
+        let mut app = two_tabs();
+        app.help = true;
+        let wide = layout(&mut app, WIDE);
+        let scroll = |app: &mut AppState, movement| {
+            app.input(Input::Command(Command::Move(movement, false)), &wide);
+            app.help_scroll
+        };
+        assert_eq!(scroll(&mut app, Movement::Down), 1);
+        assert_eq!(scroll(&mut app, Movement::PageDown), 2);
+        assert_eq!(scroll(&mut app, Movement::Up), 1);
+        assert_eq!(scroll(&mut app, Movement::Home), 0);
+        assert_eq!(scroll(&mut app, Movement::Up), 0);
+        app.help_scroll = 2048;
+        assert_eq!(scroll(&mut app, Movement::Down), 2048, "capped");
+        app.help_scroll = 0;
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 3);
+        wheel(&mut app, &wide, true);
+        wheel(&mut app, &wide, true);
+        assert_eq!(app.help_scroll, 0);
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("line\n".repeat(200), None));
+        app.focus = Some(Control::DetailsClose);
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        wheel(&mut app, &wide, false);
+        assert_eq!(app.help_scroll, 6);
+
+        let mut app = two_tabs();
+        app.search.query.literal = "a".into();
+        let request = app.search_request(crate::editor::search::Operation::ReplaceAll);
+        app.modal = Some(Modal::ReplaceAll(request));
+        let small = layout(&mut app, Rect::new(0, 0, 40, 10));
+        let limit = small.dialog_scroll_limit;
+        assert!(limit > 0, "the Replace All text overflows a 40x10 screen");
+        for _ in 0..(limit / 3 + 4) {
+            wheel(&mut app, &small, false);
+        }
+        assert_eq!(app.help_scroll, limit, "clamped to the text's end");
+
+        // The tab list moves its highlight three rows per wheel step.
+        let mut app = two_tabs();
+        app.screen.tabs = (1..=6)
+            .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("{id}.txt")))
+            .collect::<Vec<_>>()
+            .into();
+        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        let wide = layout(&mut app, WIDE);
+        wheel(&mut app, &wide, false);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(4))))));
+        wheel(&mut app, &wide, true);
+        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+    }
+
+    fn screen(app: &AppState, layout: &LayoutSnapshot) -> Vec<String> {
+        let area = layout.area;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, layout))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Syntax Theme opens on the active theme and marks it current; moving
+    /// and Enter apply the highlighted theme and return focus to the opener.
+    #[test]
+    fn syntax_theme_picker_opens_on_current_and_applies_choice() {
+        let mut app = two_tabs();
+        let themes: Vec<String> = app
+            .screen
+            .syntax_config
+            .themes()
+            .map(str::to_owned)
+            .collect();
+        assert!(themes.len() >= 2, "bundled themes: {themes:?}");
+        app.screen.syntax_theme = Arc::from(themes[1].as_str());
+        let wide = layout(&mut app, WIDE);
+        assert!(
+            app.input(Input::Command(Command::SyntaxTheme), &wide)
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 1, .. })));
+        assert_eq!(app.focus, Some(Control::LanguageRow(1)));
+        let wide = layout(&mut app, WIDE);
+        let rows = screen(&app, &wide);
+        let current = format!("{} (current)", themes[1]);
+        assert!(rows.iter().any(|row| row.contains(&current)), "{rows:#?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains(&format!("{} (current)", themes[0]))),
+            "only the active theme is current"
+        );
+
+        app.input(Input::Command(Command::Move(Movement::Up, false)), &wide);
+        assert!(matches!(app.modal, Some(Modal::SyntaxTheme { row: 0, .. })));
+        let intent = app.input(Input::Command(Command::Newline), &wide);
+        match intent {
+            Some(Intent::Editor(Action::SyntaxTheme(name))) => {
+                assert_eq!(name.as_ref(), themes[0]);
+            }
+            other => panic!("expected a theme change: {other:?}"),
+        }
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Some(Control::Content));
+    }
+    /// Enter on a focused strip tab switches to it and on its × asks to
+    /// close it; Tab moves through Help's controls.
+    #[test]
+    fn keyboard_activates_strip_tabs_closes_and_help_controls() {
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::Tab(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Newline), &wide),
+            Some(Intent::Editor(Action::Switch(TabId(2))))
+        ));
+        let mut app = two_tabs();
+        let wide = layout(&mut app, WIDE);
+        app.focus = Some(Control::TabClose(TabId(2)));
+        assert!(matches!(
+            app.input(Input::Command(Command::Activate), &wide),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        assert_eq!(
+            app.focus,
+            Some(Control::Content),
+            "the × is gone with its tab"
+        );
+
+        let mut app = two_tabs();
+        app.help = true;
+        app.focus = None;
+        let wide = layout(&mut app, WIDE);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            app.input(Input::Command(Command::Tab), &wide);
+            let focus = app.focus.expect("Tab focuses a Help control");
+            assert!(wide.contains(focus), "{focus:?} is drawn");
+            seen.push(focus);
+        }
+        assert!(app.help, "Tab does not leave Help");
+        assert!(seen.windows(2).any(|pair| pair[0] != pair[1]), "{seen:?}");
+    }
+
+    /// Cancelling the unsaved-changes prompt of a Quit or Close Tab chosen
+    /// from the Actions menu returns to the menu where it was chosen.
+    #[test]
+    fn menu_quit_and_close_tab_return_to_the_menu_on_cancel() {
+        for (target, after) in [
+            (Command::Quit, After::Quit),
+            (Command::CloseTab, After::Close(TabId(1))),
+        ] {
+            let mut app = two_tabs();
+            let (category, row) = (0..menu::GROUPS.len())
+                .find_map(|category| {
+                    let menu = menu::Menu {
+                        category,
+                        row: 0,
+                        commands_focused: true,
+                    };
+                    let row = menu.commands().iter().position(|&c| c == target)?;
+                    Some((category, row))
+                })
+                .expect("the menu offers the command");
+            let chosen = menu::Menu {
+                category,
+                row,
+                commands_focused: true,
+            };
+            app.modal = Some(Modal::Menu(chosen));
+            let wide = layout(&mut app, WIDE);
+            let intent = app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(asked))) if asked == after),
+                "{target:?}: {intent:?}"
+            );
+            app.expect_guard_for(5, after);
+            app.event(Event::Guard(5, after, true));
+            assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+            let wide = layout(&mut app, WIDE);
+            app.focus = Some(Control::ConfirmCancel);
+            app.input(Input::Command(Command::Newline), &wide);
+            assert!(
+                matches!(app.modal, Some(Modal::Menu(menu)) if menu == chosen),
+                "{target:?}: {:?}",
+                app.modal
+            );
+        }
+    }
+    /// A scratch conflict during a guard cancels the guard in the editor
+    /// and asks about the conflict; without a guard it only waits behind an
+    /// open dialog.
+    #[test]
+    fn scratch_conflict_during_a_guard_cancels_it() {
+        let conflict = || crate::editor::NamedConflict::sample(TabId(1));
+        let mut app = two_tabs();
+        app.expect_guard_for(3, After::Close(TabId(1)));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+        assert_eq!(app.focus, Some(Control::KeepEditing));
+        assert!(app.guard_request.is_none());
+
+        // The guard's own prompt is replaced too.
+        let mut app = two_tabs();
+        app.expect_guard_for(4, After::Quit);
+        app.event(Event::Guard(4, After::Quit, true));
+        app.expect_guard_for(5, After::Quit);
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        assert!(matches!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into())),
+            Some(Intent::Editor(Action::CancelGuard))
+        ));
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::ScratchConflict(..))));
+
+        let mut app = two_tabs();
+        app.modal = Some(Modal::Details("busy".into(), None));
+        assert!(
+            app.event(Event::ScratchConflict(conflict(), "changed".into()))
+                .is_none()
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::Details(..))),
+            "not replaced"
+        );
+    }
+
+    /// A skipped removal ends a Close Tab(s) batch only when it is that
+    /// batch's last removal.
+    #[test]
+    fn remove_skipped_ends_only_its_own_batch() {
+        let batch = || TabCloseBatch {
+            remaining: Default::default(),
+            position: 2,
+            total: 2,
+            removing: Some(TabId(2)),
+        };
+        let mut app = two_tabs();
+        app.tab_close = Some(batch());
+        app.guard_return = Some(Modal::Tabs(Some(TabId(2))));
+        assert!(app.event(Event::RemoveSkipped(TabId(1))).is_none());
+        assert!(
+            app.tab_close.is_some(),
+            "another tab's skip changes nothing"
+        );
+        assert!(app.guard_return.is_some());
+        app.event(Event::RemoveSkipped(TabId(2)));
+        assert!(app.tab_close.is_none());
+        assert!(app.guard_return.is_none());
+    }
+
+    /// Open failures show one at a time and queue at most a tab limit's worth.
+    #[test]
+    fn open_errors_are_capped_at_the_tab_limit() {
+        let mut app = two_tabs();
+        for index in 0..crate::TAB_LIMIT + 5 {
+            if index % 2 == 0 {
+                app.event(Event::OpenFailed(index.to_string()));
+            } else {
+                app.event(Event::TabOpenFailed(TabId(1), index.to_string()));
+            }
+        }
+        assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
+        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.front().unwrap().0, "1");
+        assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
+        assert_eq!(
+            app.open_errors.back().unwrap().0,
+            crate::TAB_LIMIT.to_string()
+        );
+    }
+
+    /// N5: a document click or typed text while the active tab is still
+    /// opening (its read-only preview drawn, input not yet admitted) is not
+    /// dropped silently. The status row says it was ignored, keeps saying so
+    /// across progress frames, and clears once the tab is ready. Hovering
+    /// does not raise it.
+    #[test]
+    fn input_while_opening_is_reported_until_the_tab_is_ready() {
+        let mut app = two_tabs();
+        let mut screen = app.screen.clone();
+        screen.loading = true;
+        screen.document = None;
+        screen.message = "Loading 163 bytes (read-only preview)".into();
+        app.update(screen.clone(), false);
+        let wide = layout(&mut app, WIDE);
+        let area = wide.target_area(Control::Content).expect("document area");
+        let pointer = |kind| {
+            Input::Pointer(MouseEvent {
+                kind,
+                column: area.x,
+                row: area.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(app.input(pointer(MouseEventKind::Moved), &wide).is_none());
+        assert_eq!(app.status.text(), "Loading 163 bytes (read-only preview)");
+        assert!(click(&mut app, &wide, Control::Content).is_none());
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Loading 163 bytes (read-only preview)")
+        );
+        screen.message = "Preparing 163/163 bytes".into();
+        app.update(screen.clone(), false);
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Preparing 163/163 bytes")
+        );
+        let mut ready = screen.clone();
+        ready.loading = false;
+        ready.document = Some(crate::document::DocumentId(1));
+        ready.message = "Ready".into();
+        app.update(ready, false);
+        assert_eq!(app.status.text(), "Ready");
+        // Typed text while opening is reported the same way.
+        app.update(screen.clone(), false);
+        assert!(app.input(Input::Text("x".into()), &wide).is_none());
+        assert_eq!(
+            app.status.text(),
+            format!("{INPUT_WHILE_LOADING} · Preparing 163/163 bytes")
+        );
+        // Switching to another tab ends the report for the opening one.
+        let mut other = screen;
+        other.tab = Some(TabId(2));
+        app.update(other, false);
+        assert_eq!(app.status.text(), "Preparing 163/163 bytes");
+    }
+
+    /// Ignored input is reported on the same status row that the next frame
+    /// draws: a reported clipboard outcome is kept behind the prefix both
+    /// when the input arrives and when the screen is published again.
+    #[test]
+    fn ignored_input_keeps_the_clipboard_outcome_on_every_path() {
+        let mut app = two_tabs();
+        let mut screen = app.screen.clone();
+        screen.loading = true;
+        screen.document = None;
+        screen.message = COPIED_INTERNALLY.into();
+        screen.clipboard_sequence = Some(7);
+        app.update(screen.clone(), false);
+        let outcome =
+            format!("{COPIED_INTERNALLY} | Terminal copy failed: terminal not keeping up");
+        app.report_clipboard(7, outcome.clone());
+        assert_eq!(app.status.text(), outcome);
+        let wide = layout(&mut app, WIDE);
+        assert!(click(&mut app, &wide, Control::Content).is_none());
+        let expected = format!("{INPUT_WHILE_LOADING} · {outcome}");
+        assert_eq!(app.status.text(), expected, "when the input arrives");
+        app.update(screen, false);
+        assert_eq!(
+            app.status.text(),
+            expected,
+            "when the screen is republished"
+        );
     }
 }

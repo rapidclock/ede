@@ -248,6 +248,177 @@ mod tests {
         }
     }
 
+    /// A window whose events arrive in the returned inbox, with `name`
+    /// containing `base` open in the active tab.
+    fn window(root: &Path) -> (Coordinator, Receiver<Event>, PathBuf, TabId) {
+        let path = root.join("notes.txt");
+        fs::write(&path, b"base").unwrap();
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.open_and_switch(&path).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let tab = local.tab.screen.tab.unwrap();
+        (local, inbox, path, tab)
+    }
+
+    /// F3: text typed after Save Copy, while the original is being
+    /// reloaded from disk, survives: the reload is abandoned and the tab
+    /// says why. The copy holds the private text and the original on disk
+    /// is untouched.
+    #[test]
+    fn later_edits_survive_conflict_copy_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, inbox, path, source) = window(root.path());
+        let conflict = conflict(&mut local, &inbox, b"disk");
+        let copy = root.path().join("copy.txt");
+        local
+            .action(Action::SaveConflictCopy(conflict, copy.clone()))
+            .unwrap();
+        // Take only the save's completion: the copy is written and the
+        // original's reload is queued, but no open is started yet.
+        let deadline = crate::test_support::deadline();
+        while local
+            .state(source)
+            .is_none_or(|state| state.reopen.is_none())
+        {
+            assert!(Instant::now() < deadline, "the reload was never queued");
+            local.receive().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(local.tab.screen.tab, Some(source));
+        local.action(Action::Insert("later ".into())).unwrap();
+        settle(&mut local, |local| {
+            local.opening.is_none()
+                && local
+                    .state(source)
+                    .is_some_and(|state| state.screen.message.contains("Later local work"))
+        });
+        assert_eq!(
+            local.tab.screen.message,
+            format!(
+                "Saved copy to {}. Later local work is still in this tab.",
+                copy.display()
+            )
+        );
+        assert_eq!(contents(&mut local), "local later base");
+        assert!(local.tab.screen.modified);
+        assert_eq!(fs::read(&path).unwrap(), b"disk");
+        assert_eq!(fs::read(&copy).unwrap(), b"local base");
+    }
+
+    /// F3: with no later edits, Save Copy reloads the original from disk
+    /// and says so.
+    #[test]
+    fn conflict_copy_reloads_the_original_when_nothing_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, inbox, path, source) = window(root.path());
+        let conflict = conflict(&mut local, &inbox, b"disk");
+        let copy = root.path().join("copy.txt");
+        local
+            .action(Action::SaveConflictCopy(conflict, copy.clone()))
+            .unwrap();
+        settle(&mut local, |local| {
+            local.opening.is_none()
+                && local
+                    .state(source)
+                    .is_some_and(|state| state.screen.message == "Copy saved; original reloaded")
+        });
+        local.switch_tab(source).unwrap();
+        assert_eq!(contents(&mut local), "disk");
+        assert!(!local.tab.screen.modified);
+        assert_eq!(fs::read(&path).unwrap(), b"disk");
+        assert_eq!(fs::read(&copy).unwrap(), b"local base");
+    }
+
+    /// F3: an edit typed while the copy is being written is kept, whether
+    /// it lands before the copy finishes or before its reload does.
+    #[test]
+    fn an_edit_during_the_conflict_copy_cancels_the_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, inbox, _path, source) = window(root.path());
+        let conflict = conflict(&mut local, &inbox, b"disk");
+        let copy = root.path().join("copy.txt");
+        local
+            .action(Action::SaveConflictCopy(conflict, copy.clone()))
+            .unwrap();
+        local.action(Action::Insert("more ".into())).unwrap();
+        settle(&mut local, |local| {
+            local.saving.is_none()
+                && local.saves.is_empty()
+                && local.opening.is_none()
+                && copy.exists()
+        });
+        local.switch_tab(source).unwrap();
+        assert!(
+            contents(&mut local).contains("more "),
+            "{}",
+            contents(&mut local)
+        );
+        assert!(local.tab.screen.modified);
+        // Whether the edit landed before the copy finished (no reload is
+        // queued) or after it (the queued reload is abandoned), the tab
+        // keeps it and the message names the copy.
+        let saved = format!("Saved copy to {}", copy.display());
+        let message = &local.tab.screen.message;
+        assert!(
+            *message == saved
+                || *message == format!("{saved}. Later local work is still in this tab."),
+            "{message}"
+        );
+        assert_eq!(fs::read(&copy).unwrap(), b"local base");
+    }
+
+    /// F3: Open Saved Version a second time refreshes the same comparison
+    /// tab in place with the current disk text; a missing file reports
+    /// that the saved version could not be refreshed.
+    #[test]
+    fn saved_version_refreshes_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, inbox, path, source) = window(root.path());
+        let conflict = conflict(&mut local, &inbox, b"first disk");
+        local.action(Action::OpenSavedVersion(conflict)).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let comparison = local.tab.screen.tab.unwrap();
+        assert_ne!(comparison, source);
+        assert_eq!(contents(&mut local), "first disk");
+        fs::write(&path, b"second disk").unwrap();
+        local.action(Action::OpenSavedVersion(conflict)).unwrap();
+        settle(&mut local, |local| {
+            local.opening.is_none()
+                && local
+                    .state(comparison)
+                    .is_some_and(|state| !state.screen.loading)
+        });
+        assert_eq!(local.tab.screen.tab, Some(comparison));
+        assert_eq!(contents(&mut local), "second disk");
+        assert_eq!(local.tab.screen.message, "Saved version (read-only)");
+        let comparisons = local
+            .tabs
+            .iter()
+            .filter(|tab| tab.comparison_of == Some(source))
+            .count();
+        assert_eq!(comparisons, 1);
+        // The file is gone: the comparison cannot be refreshed.
+        while inbox.try_recv().is_ok() {}
+        fs::remove_file(&path).unwrap();
+        local.action(Action::OpenSavedVersion(conflict)).unwrap();
+        let deadline = crate::test_support::deadline();
+        let message = loop {
+            if let Ok(Event::OpenFailed(message)) = inbox.try_recv() {
+                break message;
+            }
+            assert!(Instant::now() < deadline, "no refresh failure");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(
+            message.starts_with("Could not refresh saved version"),
+            "{message}"
+        );
+        assert_eq!(contents(&mut local), "second disk", "the old view is kept");
+    }
+
     /// Open Saved Version shows the tab's current file after Save As moved
     /// it, not the file an earlier comparison was opened for.
     #[test]

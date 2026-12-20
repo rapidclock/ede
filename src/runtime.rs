@@ -347,11 +347,32 @@ fn event_loop_impl(
         }
         if let Some(bridge) = editor.as_deref()
             && let Some(transfer) = bridge.take_clipboard(app.screen.acknowledged)
-            && deliver_clipboard(host, app, transfer) == ClipboardWrite::Lost
         {
-            return Ok(Exit {
-                code: host.termination().map_or(1, |signal| 128 + signal),
-            });
+            match deliver_clipboard(host, app, transfer) {
+                ClipboardWrite::Lost => {
+                    return Ok(Exit {
+                        code: host.termination().map_or(1, |signal| 128 + signal),
+                    });
+                }
+                // The terminal held part of a cancelled frame: draw everything again.
+                ClipboardWrite::Cancelled => {
+                    host.clear()?;
+                    rendered_generation = None;
+                }
+                _ => {}
+            }
+        }
+        // Follow the attached session's side panel: listings, and debounced
+        // saves of its state.
+        if let Some(intent) = app.folder_tick(host.now()) {
+            let rejections = app.editor_rejections;
+            if effect(intent, host, app, editor.as_deref_mut(), picker)? {
+                return Ok(Exit { code: 0 });
+            }
+            // A save the busy queue refused is tried again later.
+            if app.editor_rejections != rejections {
+                app.folder_tick_refused();
+            }
         }
         reconcile_layout(area, app, &mut layout);
         if let Some(intent) = app.tick(host.now(), &layout) {
@@ -363,15 +384,7 @@ fn event_loop_impl(
         // A timer can submit a pasted path and close its dialog. Reconcile that
         // change before drawing or reading another key, just like input effects.
         reconcile_layout(area, app, &mut layout);
-        let content = layout.content();
-        let geometry = (
-            content.width,
-            content.height,
-            layout.document_generation,
-            layout
-                .search_bounds()
-                .map_or(0, |window| content.bottom() - window.y),
-        );
+        let geometry = editor_geometry(&layout);
         if requested_geometry != Some(geometry) {
             if let Some(bridge) = editor.as_deref_mut() {
                 if bridge.submit(Action::Size {
@@ -485,6 +498,9 @@ fn deliver_clipboard(
                 failure.message()
             )
         }
+        ClipboardWrite::Cancelled => {
+            format!("{retained} | Terminal copy failed: terminal not keeping up")
+        }
         ClipboardWrite::Lost => return outcome,
     };
     app.report_clipboard(transfer.sequence, message);
@@ -543,6 +559,14 @@ fn effect(
         }
         Intent::Quit => {
             if let Some(editor) = editor {
+                // Save the side panel first; actions run in order. The save
+                // is skipped unless Quit still fits after it.
+                if editor.has_room(2)
+                    && let Some(save) = app.folder_flush()
+                    && !editor.submit(save)
+                {
+                    app.folder_retry();
+                }
                 if editor.submit(Action::FinishQuit) {
                     app.expect_guard(editor.sequence());
                 }
@@ -624,6 +648,7 @@ fn effect(
                         | Action::Open(_)
                         | Action::SelectSession(_)
                         | Action::NewSession(_)
+                        | Action::OpenFolder(_)
                         | Action::Follow(_)
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
@@ -648,6 +673,10 @@ fn effect(
                 );
                 let move_gate = match &action {
                     Action::MoveTabs(request) => Some(request.gate.clone()),
+                    _ => None,
+                };
+                let folder_entry = match &action {
+                    Action::FolderEntry(request) => Some(request.id),
                     _ => None,
                 };
                 let tab_switch = matches!(
@@ -685,6 +714,11 @@ fn effect(
                     // replaces the status row with its next ordinary completion.
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else if let Some(id) = folder_entry {
+                        // The side panel waits for the answer to its create
+                        // or rename: without one it would refuse every
+                        // later change.
+                        app.event(crate::editor::Event::FolderEntry(id, Err(message.into())));
                     } else {
                         app.event(crate::editor::Event::Failure(message.into()));
                     }
@@ -783,12 +817,46 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
     Ok(())
 }
 
+/// The document geometry the editor lays out for `layout`: width, height,
+/// layout generation, and the rows the search window covers at the bottom.
+///
+/// Nothing of the document is drawn while the window is too small, so the
+/// editor lays out no rows rather than the one or two the rules leave:
+/// following input then keeps its place for the full size.
+fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
+    let content = layout.content();
+    let (width, height) = layout.document_size();
+    (
+        width,
+        height,
+        layout.document_generation,
+        layout
+            .search_bounds()
+            .map_or(0, |window| content.bottom() - window.y),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{command::Command, status};
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use std::{cell::Cell, collections::VecDeque};
+
+    /// N2: the editor is told of no document rows while only the resize
+    /// hint is drawn, and of the content area at a drawable size.
+    #[test]
+    fn editor_geometry_has_no_rows_while_the_window_is_too_small() {
+        let app = AppState::new();
+        let small = LayoutSnapshot::for_app(Rect::new(0, 0, 30, 5), &app, 3);
+        assert_eq!(editor_geometry(&small), (0, 0, 3, 0));
+        let full = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 3);
+        let content = full.content();
+        assert_eq!(
+            editor_geometry(&full),
+            (content.width, content.height, 3, 0)
+        );
+    }
 
     /// A sequence stops at the first rejected or quitting step, so a batch
     /// close never guards the next tab after the previous removal was refused.
@@ -826,6 +894,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -849,6 +918,81 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
+    /// A create or rename the busy editor refuses is answered to the panel
+    /// as a failed request. Without an answer the panel would wait for one
+    /// forever: the name field frozen, Escape ignored in it, and every
+    /// later New, Rename, Delete and context menu refused.
+    #[test]
+    fn a_refused_folder_entry_request_is_answered_to_the_panel() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.path().join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut editor = Editor::new(
+            root.path().to_owned(),
+            crate::stream::Startup {
+                folder: None,
+                urls: Vec::new(),
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut host = Fake::new(Vec::new());
+        let folder = root.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = AppState::new();
+        app.screen.session = Some(crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: "project".into(),
+            name: Some("project".into()),
+            default: false,
+            folder: Some(folder),
+            folder_error: None,
+            panel: Some(Default::default()),
+        });
+        app.folder_tick(Duration::ZERO);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.sync_layout(&layout);
+        let key = |app: &mut AppState, code| {
+            app.input(Input::Key(KeyEvent::new(code, KeyModifiers::NONE)), &layout)
+        };
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        for ch in "new.txt".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        let request = key(&mut app, KeyCode::Enter).expect("a create request");
+        assert!(matches!(request, Intent::Editor(Action::FolderEntry(_))));
+
+        editor.set_queue_full(true);
+        assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1);
+        assert!(app.modal.is_none(), "no alert over the field");
+        let edit = app.folder.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(
+            edit.error.as_deref(),
+            Some("Busy: input rejected; retry when ready")
+        );
+        assert_eq!(app.status.severity, Severity::Warning);
+        // The field is the user's again: Enter asks once more.
+        editor.set_queue_full(false);
+        let again = key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            again,
+            Some(Intent::Editor(Action::FolderEntry(_)))
+        ));
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
     /// The strip's heading switch is tied to the sequence the editor
     /// accepted, so its position survives screens sent before the editor
     /// handles it; any other switch forgets the position.
@@ -866,6 +1010,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -963,6 +1108,7 @@ mod tests {
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
                 crate::stream::Startup {
+                    folder: None,
                     urls: Vec::new(),
                     paths: Vec::new(),
                     source: None,
@@ -1070,6 +1216,7 @@ mod tests {
         let mut editor = Editor::new(
             root.path().to_owned(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: Vec::new(),
                 source: None,
@@ -1143,6 +1290,44 @@ mod tests {
             ClipboardWrite::Unavailable
         );
         assert!(host.clipboard_frames.is_empty());
+    }
+
+    /// D5: a copy the terminal did not keep up with is reported as failed,
+    /// with the text kept for Paste in ede.
+    #[test]
+    fn a_cancelled_terminal_copy_is_reported() {
+        for (cut, retained) in [
+            (false, crate::editor::COPIED_INTERNALLY),
+            (true, crate::editor::CUT_INTERNALLY),
+        ] {
+            let mut host = Fake::new(Vec::new());
+            host.clipboard_outcome = Some(ClipboardWrite::Cancelled);
+            let mut app = AppState::new();
+            app.settings.applied.values.clipboard_override =
+                Some(crate::settings::ClipboardMode::Automatic);
+            let mut copied = app.screen.clone();
+            copied.message = retained.into();
+            copied.acknowledged = 12;
+            copied.clipboard_sequence = Some(11);
+            app.update(copied, false);
+            let transfer = ClipboardTransfer {
+                epoch: app.system_clipboard_epoch().unwrap(),
+                cut,
+                sequence: 11,
+                spool: test_spool(b"test frame"),
+                settings: crate::settings::Values::default(),
+                generation: 0,
+                authority: std::sync::Arc::default(),
+            };
+            assert_eq!(
+                deliver_clipboard(&mut host, &mut app, transfer),
+                ClipboardWrite::Cancelled
+            );
+            assert_eq!(
+                app.status.text(),
+                format!("{retained} | Terminal copy failed: terminal not keeping up")
+            );
+        }
     }
 
     /// A size acknowledgement can coalesce away the older copy acknowledgement.
@@ -1335,6 +1520,7 @@ mod tests {
                 id: TabId(1),
                 label: Arc::from("Untitled 1"),
                 path_hint: None,
+                path: None,
                 modified: false,
                 waiting: false,
                 loading: false,
@@ -1546,6 +1732,8 @@ mod tests {
         fail_draw: bool,
         keyboards: usize,
         clipboard_frames: Vec<Vec<u8>>,
+        /// What the fake tty reports for a copy instead of taking it.
+        clipboard_outcome: Option<ClipboardWrite>,
         terminate_at: Duration,
     }
 
@@ -1559,6 +1747,7 @@ mod tests {
                 fail_draw: false,
                 keyboards: 0,
                 clipboard_frames: Vec::new(),
+                clipboard_outcome: None,
                 terminate_at: Duration::from_millis(100),
             }
         }
@@ -1573,6 +1762,9 @@ mod tests {
 
     impl Host for Fake {
         fn clipboard(&mut self, transfer: &ClipboardTransfer) -> ClipboardWrite {
+            if let Some(outcome) = self.clipboard_outcome {
+                return outcome;
+            }
             match transfer.admit(|| {
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut transfer.spool.reader(), &mut bytes)?;
@@ -1739,6 +1931,7 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
+                folder: None,
                 urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()
@@ -2023,6 +2216,54 @@ mod tests {
         let (_, inbox) = status::mailbox();
         assert_eq!(event_loop(&mut host, inbox).unwrap().code, 0);
         assert_eq!(host.keyboards, 0);
+    }
+
+    /// F15: a producer that keeps the status mailbox full cannot hold off
+    /// input or termination. Quit still exits 0 and an idle loop still stops
+    /// at termination, and the flood's messages do reach the status line.
+    #[test]
+    fn a_flooded_status_mailbox_does_not_starve_input_or_signals() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for quit in [true, false] {
+            let (sender, inbox) = status::mailbox();
+            let message = |n: u64| StatusMessage::new(Severity::Info, &format!("flood {n}"));
+            for n in 0..64 {
+                sender.try_send(message(n)).unwrap();
+            }
+            assert!(sender.try_send(message(64)).is_err(), "the mailbox is full");
+            let stop = Arc::new(AtomicBool::new(false));
+            let producer = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut n = 64;
+                    while !stop.load(Ordering::Acquire) {
+                        if sender.try_send(message(n)).is_ok() {
+                            n += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            };
+            let mut host = Fake::new(if quit {
+                vec![Input::Command(Command::Quit)]
+            } else {
+                vec![]
+            });
+            let mut app = AppState::new();
+            let exit = event_loop_impl(&mut host, inbox, None, None, &mut app).unwrap();
+            stop.store(true, Ordering::Release);
+            producer.join().unwrap();
+            assert_eq!(exit.code, if quit { 0 } else { 143 });
+            assert!(
+                app.status.text().starts_with("flood "),
+                "{}",
+                app.status.text()
+            );
+        }
     }
 
     /// Backend failures propagate out of the event loop to the terminal cleanup boundary.

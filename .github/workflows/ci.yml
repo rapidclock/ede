@@ -73,9 +73,11 @@ jobs:
 
       # These tests are #[ignore]d because they need tmux 3.4+ or Xvfb. Run them
       # on Linux so the tmux clipboard route and the X11 backend stay covered.
-      # tmux_mouse_copy_reaches_attached_client is skipped: tmux 3.4 on Linux
-      # does not deliver its Alt-click press to the pane (see
-      # specs/defects/unrun_ignored_tests.md).
+      # Only tmux_mouse_copy_reaches_attached_client is skipped: it holds just
+      # the Alt-click check, which tmux 3.4 on Linux does not deliver to the
+      # pane (see specs/defects/unrun_ignored_tests.md). The copy modes and
+      # client limits from the same fixture run in
+      # tmux_mouse_copy_modes_and_client_limits.
       - name: Run tmux and X11 integration tests (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -84,6 +86,12 @@ jobs:
           tmux -V
           cargo test --locked --test desktop_clipboard -- --ignored
           cargo test --locked --test terminal -- --ignored tmux --skip tmux_mouse_copy_reaches_attached_client
+
+      # Ignored because it replaces the system pasteboard; the runner's is
+      # disposable.
+      - name: Run pasteboard integration test (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --test macos_pasteboard -- --ignored
 
       - name: Build storage benchmark (Linux)
         if: runner.os == 'Linux'
@@ -143,6 +151,16 @@ jobs:
             "$EDE_REFRESH_PROBE" --ignored --exact \
             document::refresh::tests::large_refresh_storage_measurements --nocapture
 
+      # Ignored for its size: the editor's managed-resource and incorporation
+      # bounds over 64 MiB of each corpus, with the release lib test binary.
+      - name: Measure editor resources and incorporation (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EDE_RESOURCE_MIB: "64"
+        run: |
+          "$EDE_REFRESH_PROBE" --ignored --exact \
+            editor::tests::interactive_resource_and_incorporation_measurements --nocapture
+
       - name: Validate search and replacement with constrained memory (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -187,3 +205,127 @@ jobs:
               --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
               "$EDE_TERMINAL_TEST" --ignored --exact large_file_interactive_benchmark --nocapture
           done
+
+      # PTY tests quote only the end of the raw output in a failure and save
+      # the full transcript; keep those transcripts when any step fails. Last, so a
+      # failure in any earlier step, the benchmarks included, still uploads.
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-${{ matrix.os }}
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Line and function coverage of the whole test suite on Linux, including the
+  # ignored tmux and X11 tests the check job runs. It reports and does not
+  # enforce a threshold: read the summary on the run page or the lcov file.
+  coverage:
+    name: Coverage report (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain with LLVM tools
+        run: |
+          rustup show active-toolchain
+          rustup component add llvm-tools
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+
+      - name: Install tmux and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux xvfb
+
+      - name: Measure coverage
+        shell: bash
+        run: |
+          ulimit -Sn 256
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --workspace --locked
+          cargo llvm-cov --no-report --locked --test desktop_clipboard -- --ignored
+          cargo llvm-cov --no-report --locked --test terminal -- --ignored tmux --skip tmux_mouse_copy_reaches_attached_client
+          # A process that a test kills while it writes its profile at exit
+          # (a helper in a killed process group) leaves a torn file, which
+          # would stop the merge. Drop those and say how many.
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          dropped=0
+          for profile in target/llvm-cov-target/*.profraw; do
+            if ! "$profdata" show "$profile" > /dev/null 2>&1; then
+              echo "Dropping unreadable profile: $profile"
+              rm -f "$profile"
+              dropped=$((dropped + 1))
+            fi
+          done
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          cargo llvm-cov report --lcov --output-path lcov.info
+          {
+            echo '## Coverage (report only)'
+            echo '```'
+            tail -n 1 coverage-summary.txt
+            echo '```'
+            echo "Unreadable profiles dropped: $dropped"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-linux
+          path: |
+            coverage-summary.txt
+            lcov.info
+          retention-days: 14
+
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-coverage
+          path: target/llvm-cov-target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The tmux clipboard route on macOS, with tmux from Homebrew.
+  tmux-macos:
+    name: tmux integration tests (macOS)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install tmux
+        env:
+          # Skip Homebrew's self-update: slow, and unrelated to the test.
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install tmux
+          tmux -V
+
+      - name: Run tmux integration tests
+        run: |
+          ulimit -Sn 256
+          cargo test --locked --test terminal -- --ignored tmux
+
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-tmux-macos
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14

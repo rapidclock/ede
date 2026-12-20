@@ -43,6 +43,8 @@ pub(crate) struct TabSummary {
     pub id: TabId,
     pub label: Arc<str>,
     pub path_hint: Option<Arc<str>>,
+    /// The tab's file path, native and unescaped; `None` for scratches.
+    pub path: Option<PathBuf>,
     pub modified: bool,
     pub waiting: bool,
     pub loading: bool,
@@ -69,6 +71,7 @@ impl TabSummary {
             id,
             label: Arc::from(label),
             path_hint: None,
+            path: None,
             modified: false,
             waiting: false,
             loading: false,
@@ -113,8 +116,20 @@ pub(super) struct TabState {
     pub(super) scratch: Option<RetainedScratch>,
     pub(super) watch: Watch,
     pub(super) view_retry: Option<std::time::Instant>,
+    /// A caret reveal was asked for while the document had no rows or
+    /// columns (a window too small to draw it). Revealing then would pin the
+    /// caret to the top-left corner, so the next layout with room reveals it.
+    pub(super) reveal_pending: bool,
     reopen: Option<Reopen>,
     pub(super) pending_shared_save: Option<PendingSave>,
+    /// The tab's document failed to load: it will not get document info,
+    /// so work waiting for it to load (a Replace All opening its files)
+    /// stops waiting. Cleared when document info arrives.
+    pub(super) open_failed: bool,
+    /// The status to show when the pending load finishes, instead of
+    /// "Ready": the report of what replaced the tab, such as a remote
+    /// tab's saved local copy, which can arrive before its load ends.
+    pub(super) loaded_message: Option<String>,
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.
@@ -140,12 +155,18 @@ pub(super) struct OpenJob {
     shared: Option<super::shared::LoadAuthority>,
 }
 
+/// How often a save waiting for the profile's file-save lock tries again.
+const SAVE_RETRY: Duration = Duration::from_millis(20);
+
 /// The destination and its charge are retained until the save outcome is reconciled.
 pub(super) struct SaveIntent {
     pub(super) tab: TabId,
     destination: Option<(Arc<Path>, document::Permit)>,
     copy: Option<NamedConflict>,
     close_membership: Option<(u64, TabAuthority)>,
+    /// The text captured when the save was first admitted but had to wait
+    /// for the profile's file-save lock; the save writes this revision.
+    captured: Option<Snapshot>,
 }
 
 pub(super) struct RunningSave {
@@ -153,6 +174,8 @@ pub(super) struct RunningSave {
     request: u64,
     pub(super) intent: SaveIntent,
     reservation: Option<SaveReservation>,
+    /// The tab's authority while peers see this save in place.
+    in_place: Option<TabAuthority>,
 }
 
 pub(super) struct WaitingGuard {
@@ -227,6 +250,9 @@ impl Coordinator {
         self.poll_opens()?;
         let deadline = crate::test_support::deadline();
         while self.opening.is_some() {
+            // A foreground service wait may already hold this job's
+            // completion; `receive` settles only when another one arrives.
+            self.settle_completions()?;
             self.receive()?;
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
@@ -397,6 +423,7 @@ impl Coordinator {
                     id: tab.id,
                     label: tab.label.clone(),
                     path_hint: tab.path_hint.clone(),
+                    path: state.screen.path.clone(),
                     modified: state.screen.modified,
                     waiting: state.screen.loading && !opening,
                     loading: state.screen.loading && opening,
@@ -593,6 +620,21 @@ impl Coordinator {
     pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
         self.service
             .reserve_interaction(4096 + path.as_os_str().len().saturating_mul(8))
+    }
+
+    /// Name tab `id` after `path` in the strip and in Close and Quit
+    /// prompts, moving its path charge to the new path. If the larger
+    /// charge cannot be reserved, the old charge is kept: the tab still works
+    /// and only the accounting is approximate until it is reopened.
+    pub(super) fn rename_tab_path(&mut self, id: TabId, path: &Path) {
+        let charge = self.reserve_path(path).ok();
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.label = path_label(path);
+            tab.path_hint = Some(tab_path_hint(path));
+            if charge.is_some() {
+                tab.path_charge = charge;
+            }
+        }
     }
 
     pub(super) fn label_tab(&mut self, id: TabId, label: Arc<str>) {
@@ -962,11 +1004,7 @@ impl Coordinator {
     }
 
     pub(super) fn open_error(&self, path: &Path, error: &Error) {
-        self.event(Event::OpenFailed(format!(
-            "Open {}: {error} — {}",
-            path_label(path),
-            crate::text::safe(&path.to_string_lossy()),
-        )));
+        self.event(Event::OpenFailed(open_error_message(path, error)));
     }
 
     /// Recognize completion even if the originating tab was closed in the meantime.
@@ -1019,8 +1057,12 @@ impl Coordinator {
                 state.screen.document = Some(document);
                 state.screen.loading = false;
                 state.screen.preview = None;
-                state.screen.message = "Ready".into();
+                state.screen.message = state
+                    .loaded_message
+                    .take()
+                    .unwrap_or_else(|| "Ready".into());
                 state.info = Some(info);
+                state.open_failed = false;
                 state.parked_cursor = Some((0, 0));
                 let restored = self.restore_view(id)?;
                 self.acknowledge_shared_open(id);
@@ -1174,6 +1216,13 @@ impl Coordinator {
             Some((path.into(), charge))
         } else {
             if pending {
+                // A save still waiting for the file-save lock saves the
+                // latest text once it runs, as this request asks.
+                for save in self.saves.iter_mut() {
+                    if save.tab == id && save.copy.is_none() {
+                        save.captured = None;
+                    }
+                }
                 return Ok(());
             }
             if state.screen.path.is_none() && !running_as {
@@ -1182,13 +1231,45 @@ impl Coordinator {
             }
             None
         };
+        // A save into a folder that is being deleted could be removed by
+        // the deletion right after it reports success.
+        let written: Option<PathBuf> = destination
+            .as_ref()
+            .map(|(path, _): &(Arc<Path>, document::Permit)| path.to_path_buf())
+            .or_else(|| self.state(id).and_then(|state| state.screen.path.clone()));
+        if written.is_some_and(|path| self.deleting(&path)) {
+            return Err(super::shared::wait_for_delete());
+        }
         self.saves.push_back(SaveIntent {
             tab: id,
             destination,
             copy,
             close_membership,
+            captured: None,
         });
         self.start_next_save()
+    }
+
+    /// Where this window's running and queued saves, and a running export
+    /// or remote-tab copy, write to: a Save As destination, or the tab's own
+    /// path.
+    pub(super) fn save_destinations(&self) -> Vec<PathBuf> {
+        let export = self
+            .export
+            .as_ref()
+            .map(|export| export.written().to_path_buf());
+        self.saving
+            .iter()
+            .map(|save| &save.intent)
+            .chain(self.saves.iter())
+            .filter_map(|intent| match &intent.destination {
+                Some((path, _)) => Some(path.to_path_buf()),
+                None => self
+                    .state(intent.tab)
+                    .and_then(|state| state.screen.path.clone()),
+            })
+            .chain(export)
+            .collect()
     }
 
     fn running_save_as(&self, id: TabId) -> bool {
@@ -1268,7 +1349,7 @@ impl Coordinator {
     /// Capture the latest acknowledged state when the single save worker becomes available.
     pub(super) fn start_next_save(&mut self) -> Result<(), Error> {
         while self.saving.is_none() {
-            let Some(intent) = self.saves.pop_front() else {
+            let Some(mut intent) = self.saves.pop_front() else {
                 break;
             };
             if let Some((after, sequence)) = self
@@ -1312,33 +1393,57 @@ impl Coordinator {
                     SaveTarget::New(path.to_path_buf())
                 });
             let mut reservation = None;
-            let result = self.snapshot_of(document).and_then(|snapshot| {
-                self.settle_pending_save(intent.tab, intent.destination.is_some())?;
-                reservation = self.admit_shared_save(
-                    intent.tab,
-                    intent
-                        .destination
-                        .as_ref()
-                        .filter(|_| intent.copy.is_none())
-                        .map(|(path, _)| path.to_path_buf()),
-                    intent.copy.is_some(),
-                )?;
-                self.counter += 1;
-                if let Some(copy) = intent.copy {
-                    if copy.document != document || copy.revision != snapshot.revision() {
-                        return Err(Error::StaleRevision);
+            let mut in_place = None;
+            let mut waiting = None;
+            let retry = intent.captured.is_some();
+            let captured = intent.captured.take();
+            let result = captured
+                .map_or_else(|| self.snapshot_of(document), Ok)
+                .and_then(|snapshot| {
+                    self.settle_pending_save(intent.tab, intent.destination.is_some())?;
+                    let Some(admitted) = self.admit_shared_save(
+                        intent.tab,
+                        intent
+                            .destination
+                            .as_ref()
+                            .filter(|_| intent.copy.is_none())
+                            .map(|(path, _)| path.to_path_buf()),
+                        intent.copy.is_some(),
+                    )?
+                    else {
+                        // Another window's save or rename holds the file-save
+                        // lock: keep this revision and try again shortly,
+                        // without stalling edits meanwhile.
+                        waiting = Some(snapshot);
+                        return Err(Error::Busy);
+                    };
+                    (reservation, in_place) = admitted;
+                    self.counter += 1;
+                    if let Some(copy) = intent.copy {
+                        if copy.document != document || copy.revision != snapshot.revision() {
+                            return Err(Error::StaleRevision);
+                        }
+                        let (path, _) = intent.destination.as_ref().ok_or(Error::InvalidRange)?;
+                        return self.service.submit_save_copy(
+                            self.counter,
+                            snapshot,
+                            path.to_path_buf(),
+                        );
                     }
-                    let (path, _) = intent.destination.as_ref().ok_or(Error::InvalidRange)?;
-                    return self.service.submit_save_copy(
-                        self.counter,
-                        snapshot,
-                        path.to_path_buf(),
-                    );
+                    self.service
+                        .submit(self.counter, Request::Save { snapshot, target })
+                        .map_err(|error| error.error)
+                });
+            if let Some(snapshot) = waiting {
+                intent.captured = Some(snapshot);
+                // Say so once; a retry leaves any newer message alone.
+                if !retry && let Some(state) = self.state_mut(intent.tab) {
+                    state.screen.message = "Waiting for another save to finish".into();
                 }
-                self.service
-                    .submit(self.counter, Request::Save { snapshot, target })
-                    .map_err(|error| error.error)
-            });
+                self.saves.push_front(intent);
+                self.save_retry = Some(Instant::now() + SAVE_RETRY);
+                break;
+            }
             match result {
                 Ok(job) => {
                     if let Some(state) = self.state_mut(intent.tab) {
@@ -1349,25 +1454,56 @@ impl Coordinator {
                         intent,
                         request: self.counter,
                         reservation,
+                        in_place,
                     });
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
+                    let pending = self.end_save_in_place(in_place).unwrap_or_default();
                     let release = reservation.and_then(|reservation| {
                         self.release_finished_save(intent.tab, reservation).err()
                     });
                     self.saves.retain(|next| next.tab != intent.tab);
                     self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
-                    self.report_save(
-                        intent.tab,
-                        SaveResult::Failed,
-                        release.map_or_else(|| format!("Save failed: {error}. Use Save As (F4)."),
-                            |release| format!("Save failed: {error}. Save As reservation release pending: {release}")),
-                    );
+                    let mut message = match release {
+                        // Another window is moving the file or working on
+                        // the tab: saving again later works, Save As is not
+                        // needed.
+                        None if matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock) =>
+                        {
+                            format!("Save failed: {error}.")
+                        }
+                        None => format!("Save failed: {error}. Use Save As (F4)."),
+                        Some(release) => format!(
+                            "Save failed: {error}. Save As reservation release pending: {release}."
+                        ),
+                    };
+                    message.push_str(&pending);
+                    self.report_save(intent.tab, SaveResult::Failed, message);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Admit a save that waited for the file-save lock, once it is due.
+    /// Returns whether anything changed.
+    pub(super) fn poll_save_retry(&mut self) -> Result<bool, Error> {
+        if self.saving.is_some() || self.save_retry.is_none_or(|due| Instant::now() < due) {
+            return Ok(false);
+        }
+        self.save_retry = None;
+        self.start_next_save()?;
+        Ok(self.save_retry.is_none())
+    }
+
+    /// Stop advertising an in-place save to peers. Returns the status
+    /// suffix for a failed release, which leaves the advertisement until
+    /// this window exits or saves the tab again: a peer's rename or delete
+    /// above the file then waits, and nothing is lost.
+    fn end_save_in_place(&self, in_place: Option<TabAuthority>) -> Option<String> {
+        let error = self.release_save_in_place(in_place?).err()?;
+        Some(format!(" Save reservation release pending: {error}"))
     }
 
     /// Answer a guard even when the queue drained without starting its save.
@@ -1452,6 +1588,8 @@ impl Coordinator {
     fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
         let saving = self.saving.take().expect("matching save job");
         let id = saving.intent.tab;
+        // Published or not, the file no longer needs peers to wait.
+        let pending = self.end_save_in_place(saving.in_place);
         let current = self.state(id).and_then(|state| state.info.as_ref());
         let (mut result, mut message) = match completion.result {
             Ok(Response::Saved(report)) => match report.outcome {
@@ -1566,6 +1704,10 @@ impl Coordinator {
             && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
+        }
+        if let Some(pending) = pending {
+            message.push('.');
+            message.push_str(&pending);
         }
         if result != SaveResult::Saved {
             self.saves.retain(|next| next.tab != id);
@@ -1890,7 +2032,18 @@ impl TabState {
         self.screen.modified =
             info.dirty && (info.path.is_some() || info.len != 0 || self.uncertain.is_some());
         self.info = Some(info);
+        // A tab whose document is in hand is no longer a failed open.
+        self.open_failed = false;
     }
+}
+
+/// The alert text for a file that could not be opened.
+pub(super) fn open_error_message(path: &Path, error: &Error) -> String {
+    format!(
+        "Open {}: {error} — {}",
+        path_label(path),
+        crate::text::safe(&path.to_string_lossy()),
+    )
 }
 
 #[cfg(test)]
@@ -1955,6 +2108,70 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// F1: input addressed to a tab the window has just left (the UI had
+    /// not yet drawn the switch, or a paste finished after it) lands in
+    /// that tab, never in the newly active one. Pointer input for a parked
+    /// tab is dropped, as its geometry is gone.
+    #[test]
+    fn input_for_a_parked_tab_lands_in_that_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let path_a = temp.path().join("a");
+        let path_b = temp.path().join("b");
+        std::fs::write(&path_a, "alpha").unwrap();
+        std::fs::write(&path_b, "beta").unwrap();
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        worker.open_and_switch(&path_a).unwrap();
+        let a = worker.tab.screen.tab.unwrap();
+        worker.open_and_switch(&path_b).unwrap();
+        let b = worker.tab.screen.tab.unwrap();
+        worker
+            .action(Action::ForTab(a, Box::new(Action::Insert("X".into()))))
+            .unwrap();
+        worker
+            .action(Action::ForTab(a, Box::new(Action::Scroll(0, 3))))
+            .unwrap();
+        assert_eq!(
+            worker.tab.screen.tab,
+            Some(b),
+            "the active tab is unchanged"
+        );
+        assert_eq!(crate::editor::tests::contents(&mut worker), "beta");
+        worker.switch_tab(a).unwrap();
+        until(&mut worker, |w| !w.tab.screen.loading);
+        assert_eq!(crate::editor::tests::contents(&mut worker), "Xalpha");
+    }
+
+    /// F1: input for a parked tab that is still opening is dropped rather
+    /// than applied to another document.
+    #[test]
+    fn input_for_a_parked_tab_still_opening_is_dropped() {
+        let (mut worker, entered, release) = gated(document::IoPoint::Read);
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow");
+        std::fs::write(&slow, "blocked open").unwrap();
+        worker.add_new().unwrap();
+        let first = worker.tab.screen.tab.unwrap();
+        worker.add_named(&slow, true).unwrap();
+        let opening = worker.tab.screen.tab.unwrap();
+        worker.poll_opens().unwrap();
+        entered
+            .recv_timeout(crate::test_support::timeout())
+            .unwrap();
+        worker.switch_tab(first).unwrap();
+        worker
+            .action(Action::ForTab(
+                opening,
+                Box::new(Action::Insert("lost".into())),
+            ))
+            .unwrap();
+        assert_eq!(crate::editor::tests::contents(&mut worker), "");
+        release.send(()).unwrap();
+        until(&mut worker, |w| !w.state(opening).unwrap().screen.loading);
+        worker.switch_tab(opening).unwrap();
+        until(&mut worker, |w| !w.tab.screen.loading);
+        assert_eq!(crate::editor::tests::contents(&mut worker), "blocked open");
     }
 
     /// Active editing proceeds behind a blocked open; the removed tab cannot reappear.
@@ -2106,5 +2323,86 @@ mod tests {
         worker.cancel_active_open(Some(10)).unwrap();
         assert!(worker.tab.screen.tab.is_none());
         assert!(worker.tabs.is_empty());
+    }
+
+    /// Fails the next recovery-store sync once armed, on any thread.
+    #[derive(Debug, Default)]
+    struct FailSync(std::sync::atomic::AtomicBool);
+
+    impl document::FaultInjector for FailSync {
+        fn check(&self, point: document::IoPoint) -> io::Result<()> {
+            if point == document::IoPoint::Sync && self.0.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::other("injected catalog failure"));
+            }
+            Ok(())
+        }
+    }
+
+    /// A window attached to the shared profile at `options`.
+    fn shared_window(options: &crate::recovery::Options) -> Coordinator {
+        let mut local = crate::editor::tests::coordinator(OpenOptions::default());
+        local.shared = Some(crate::editor::shared::Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
+        local
+    }
+
+    /// The window's tab ids and active tab, to compare before and after a
+    /// refused tab.
+    fn tab_ids(local: &Coordinator) -> (Vec<TabId>, Option<TabId>) {
+        (
+            local.tabs.iter().map(|entry| entry.id).collect(),
+            local.tab.screen.tab,
+        )
+    }
+
+    /// F15: when the catalog refuses a new scratch, or a stdin tab's reader
+    /// cannot start, the half-made tab is rolled back: the window's tabs
+    /// and active tab are as before, the catalog has no row for it, and the
+    /// next attempt works.
+    #[test]
+    fn a_refused_new_or_stream_tab_is_rolled_back() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            faults: Some(fault.clone()),
+            ..Default::default()
+        };
+        let mut local = shared_window(&options);
+        local.add_new().unwrap();
+        let before = tab_ids(&local);
+        let rows = local.catalog_rows().len();
+
+        fault.0.store(true, Ordering::Release);
+        let refused = local.add_new().unwrap_err();
+        assert!(
+            refused.to_string().contains("injected catalog failure"),
+            "{refused}"
+        );
+        assert!(!fault.0.load(Ordering::Acquire), "the catalog was asked");
+        assert_eq!(tab_ids(&local), before);
+        assert_eq!(local.catalog_rows().len(), rows);
+
+        // Every live-source slot is taken: the reader cannot start.
+        local.reader_slots.store(4, Ordering::Release);
+        let (read, _write) = nix::unistd::pipe().unwrap();
+        let refused = local
+            .add_stream(
+                crate::stream::Source::Stdin(std::fs::File::from(read)),
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(refused, Error::ResourceLimit(_)), "{refused}");
+        assert_eq!(tab_ids(&local), before);
+        assert_eq!(
+            local.catalog_rows().len(),
+            rows,
+            "the stream row was retired"
+        );
+        local.reader_slots.store(0, Ordering::Release);
+
+        local.add_new().unwrap();
+        assert_eq!(local.tabs.len(), before.0.len() + 1);
+        assert_eq!(local.catalog_rows().len(), rows + 1);
     }
 }

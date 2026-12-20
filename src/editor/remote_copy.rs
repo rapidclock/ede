@@ -166,6 +166,13 @@ impl Coordinator {
         {
             text.push_str(&format!("; Save As reservation release pending: {error}"));
         }
+        // The local copy may still be loading; when it finishes, its status
+        // repeats this report instead of replacing it with "Ready".
+        if let Some(state) = self.state_mut(tab)
+            && state.info.is_none()
+        {
+            state.loaded_message = Some(text.clone());
+        }
         text
     }
 
@@ -259,7 +266,7 @@ mod tests {
         let (events, inbox) = std::sync::mpsc::sync_channel(256);
         owner.events = events;
         owner.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
-        owner.attach_startup(false).unwrap();
+        owner.attach_startup(false, None).unwrap();
         owner.apply_remote_settings(RemoteSettings {
             policy: policy(),
             poll: false,
@@ -394,6 +401,9 @@ mod tests {
                     .is_some_and(|state| !state.screen.loading && state.screen.document.is_some())
         });
         assert_eq!(exported(&inbox), ["Saved local copy as copy.txt"]);
+        // The local copy finishes loading after the copy is reported; its
+        // status keeps the report rather than a bare "Ready".
+        assert_eq!(owner.tab.screen.message, "Saved local copy as copy.txt");
         assert_eq!(std::fs::read(&target).unwrap(), BODY);
         assert_eq!(owner.tabs[index].id, tab, "the tab keeps its place");
         assert_eq!(&*owner.tabs[index].label, "copy.txt");
@@ -592,6 +602,68 @@ mod tests {
         owner.action(Action::SaveRemoteCopy(tab, target)).unwrap();
         assert_eq!(exported(&inbox), [NOTHING_TO_SAVE]);
         assert!(owner.export.is_none());
+    }
+
+    /// F14: a copy into a folder being deleted is refused before its
+    /// worker starts, and gives back what it reserved: the catalog's claim
+    /// (another window can take the path) and the window's own hold.
+    #[test]
+    fn a_copy_refused_before_writing_releases_its_reservation() {
+        let server = Server::http(vec![Route::ok("/files/feed.txt", None, BODY)]);
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let (mut owner, inbox) = window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/files/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Default::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        pump(&mut owner, "the download", |owner| {
+            stream(owner, tab).is_some_and(|status| status.stopped)
+        });
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let target = folder.join("copy.txt");
+        owner.hold_test_deletion(&folder);
+        let refused = owner
+            .action(Action::SaveRemoteCopy(tab, target.clone()))
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "Wait for the delete to finish.");
+        assert!(owner.export.is_none());
+        assert!(!target.exists());
+        assert!(!owner.reserved(&target));
+        assert!(
+            !inbox
+                .try_iter()
+                .any(|event| matches!(event, Event::Failure(_))),
+            "the release succeeded"
+        );
+        assert!(owner.state(tab).unwrap().live.is_some(), "still remote");
+
+        let (mut peer, _peer_inbox) = window(&options);
+        peer.add_new().unwrap();
+        let scratch = peer.tab.screen.tab.unwrap();
+        let held = peer
+            .reserve_shared_copy(scratch, &target)
+            .expect("the abandoned copy released the path")
+            .expect("the peer's scratch has a row");
+        peer.release_shared_copy(held).unwrap();
+
+        owner.deletions.clear();
+        owner
+            .action(Action::SaveRemoteCopy(tab, target.clone()))
+            .unwrap();
+        pump(&mut owner, "the local tab", |owner| owner.export.is_none());
+        assert_eq!(exported(&inbox), ["Saved local copy as copy.txt"]);
+        assert_eq!(std::fs::read(&target).unwrap(), BODY);
     }
 
     /// In a session, a path another window reserved for its Save As is

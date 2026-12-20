@@ -135,7 +135,15 @@ fn supported_formats_round_trip_and_preserve_paths() {
 /// Prefix success never allows editing a late invalid UTF-8/binary file.
 #[test]
 fn preview_precedes_complete_validation_and_cancellation() {
-    for suffix in [vec![0], vec![0xff], vec![0xf0, 0x9f]] {
+    for (suffix, expected) in [
+        (vec![0], Error::Binary),
+        (vec![0xff], Error::UnsupportedEncoding { offset: 4096 }),
+        // Truncated at end of file: a sequence that can never complete.
+        (
+            vec![0xf0, 0x9f],
+            Error::UnsupportedEncoding { offset: 4096 },
+        ),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("input");
         let mut bytes = vec![b'a'; 4096];
@@ -154,10 +162,12 @@ fn preview_precedes_complete_validation_and_cancellation() {
             },
         );
         assert!(preview);
-        assert!(matches!(
-            result,
-            Err(Error::Binary | Error::UnsupportedEncoding { .. })
-        ));
+        let error = result.err();
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", Some(&expected)),
+            "{suffix:02x?}"
+        );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
     let directory = tempfile::tempdir().unwrap();
@@ -2095,4 +2105,761 @@ fn owner_panic_does_not_detach_an_in_flight_save() {
     );
     assert!(outcome.is_err());
     assert_eq!(fs::read(&path).unwrap(), b"before");
+}
+
+/// A first CRLF split by a validation page still selects CRLF.
+#[test]
+fn first_crlf_split_across_validation_pages_is_detected() {
+    let mut first = "a".repeat(63);
+    first.push_str("\r\nb\n");
+    let (_directory, document) = fixture(first.as_bytes());
+    assert_eq!(document.snapshot().unwrap().format().newline, Newline::CrLf);
+    let (_directory, document) = fixture(format!("{}\rb\nc", "a".repeat(63)).as_bytes());
+    assert_eq!(document.snapshot().unwrap().format().newline, Newline::Lf);
+}
+
+/// Free-space headroom is enforced before private storage grows: an open
+/// without it is refused and writes nothing. (Save and Save As headroom is
+/// tested exactly in `document::save::tests`, with a free-space seam.)
+#[test]
+fn insufficient_disk_headroom_refuses_open_without_side_effects() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"kept").unwrap();
+    let mut low = options(directory.path());
+    low.limits.disk_reserve_bytes = u64::MAX / 2;
+    assert!(matches!(
+        Document::open(&path, low, &Cancellation::default(), |_| {}),
+        Err(Error::ResourceLimit("insufficient working disk space"))
+    ));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+/// A symlink into another filesystem stages beside the target, never beside the link.
+#[cfg(target_os = "linux")]
+#[test]
+fn save_through_cross_device_symlink_replaces_the_target() {
+    let shm = std::path::Path::new("/dev/shm");
+    let links = tempfile::tempdir().unwrap();
+    let Ok(targets) = tempfile::tempdir_in(shm) else {
+        eprintln!("skipped: no writable /dev/shm");
+        return;
+    };
+    if fs::metadata(links.path()).unwrap().dev() == fs::metadata(targets.path()).unwrap().dev() {
+        eprintln!("skipped: /dev/shm is on the temporary directory's file system");
+        return;
+    }
+    let target = targets.path().join("target");
+    fs::write(&target, b"before").unwrap();
+    let link = links.path().join("link");
+    symlink(&target, &link).unwrap();
+    let mut document = Document::open(
+        &link,
+        options(links.path()),
+        &Cancellation::default(),
+        |_| {},
+    )
+    .unwrap();
+    replace(&mut document, 0, 6, "after");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::Current,
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    assert_eq!(fs::read(&target).unwrap(), b"after");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!document.is_dirty());
+}
+
+/// The byte budget drops the oldest whole transactions and keeps newer undo usable.
+#[test]
+fn undo_byte_budget_prunes_oldest_transactions_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, "abcdefgh".repeat(128)).unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.undo_bytes = 300;
+    let mut document =
+        Document::open(&path, configuration, &Cancellation::default(), |_| {}).unwrap();
+    let mut states = vec![text(&document.snapshot().unwrap())];
+    for _ in 0..4 {
+        replace(&mut document, 0, 128, "");
+        states.push(text(&document.snapshot().unwrap()));
+    }
+    let pruned = document.take_history_pruned();
+    assert!(pruned > 0, "byte budget never pruned");
+    let mut undone = 0;
+    loop {
+        let revision = document.revision();
+        if document.undo(revision).unwrap() == revision {
+            break;
+        }
+        undone += 1;
+        assert_eq!(text(&document.snapshot().unwrap()), states[4 - undone]);
+    }
+    assert_eq!(undone as u64 + pruned, 4);
+    assert!(undone >= 1);
+}
+
+/// Save As stages on its destination's file system, so that file system's
+/// free space is what the headroom is checked against: a Save As there is
+/// refused before anything is written, while the source opened elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_refuses_without_headroom_on_its_destination_filesystem() {
+    use nix::sys::statvfs::statvfs;
+    let free = |path: &Path| {
+        let stat = statvfs(path).unwrap();
+        stat.blocks_available() * stat.fragment_size()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let Ok(destinations) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no writable /dev/shm");
+        return;
+    };
+    // Leave 64 MiB of slack for the source's file system; skip unless the
+    // destination has clearly less free space than the headroom.
+    let headroom = free(directory.path()).saturating_sub(64 << 20);
+    if free(destinations.path()) + (64 << 20) >= headroom {
+        eprintln!("skipped: /dev/shm does not have clearly less free space");
+        return;
+    }
+    let path = directory.path().join("source");
+    fs::write(&path, b"kept").unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.disk_reserve_bytes = headroom;
+    let mut document =
+        Document::open(&path, configuration, &Cancellation::default(), |_| {}).unwrap();
+    let destination = destinations.path().join("copy");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::New(destination.clone()),
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(
+            report.error,
+            Some(Error::ResourceLimit("insufficient working disk space"))
+        ),
+        "{:?}",
+        report.error
+    );
+    assert_eq!(fs::read_dir(destinations.path()).unwrap().count(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"kept");
+}
+
+/// A file with setuid, setgid or the sticky bit cannot be replaced in place
+/// without losing them, so Save asks for Save As and leaves it untouched.
+#[test]
+fn save_requires_save_as_for_special_mode_bits() {
+    let mut checked = 0;
+    for mode in [0o4755, 0o2755, 0o1755] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source");
+        fs::write(&path, b"special").unwrap();
+        // BSD refuses or silently clears some bits for an unprivileged user
+        // (sticky on a file, setgid for a group the user is not in).
+        if fs::set_permissions(&path, fs::Permissions::from_mode(mode)).is_err()
+            || fs::metadata(&path).unwrap().mode() & 0o7777 != mode
+        {
+            eprintln!("skipped {mode:o}: this user cannot set it on a file");
+            continue;
+        }
+        checked += 1;
+        let mut document = Document::open(
+            &path,
+            options(directory.path()),
+            &Cancellation::default(),
+            |_| {},
+        )
+        .unwrap();
+        replace(&mut document, 0, 7, "changed");
+        let report = document.save(
+            &document.snapshot().unwrap(),
+            SaveTarget::Current,
+            &Cancellation::default(),
+        );
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{mode:o}");
+        assert!(
+            matches!(report.error, Some(Error::SaveAsRequired(_))),
+            "{mode:o}: {:?}",
+            report.error
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"special");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
+        assert!(document.is_dirty());
+    }
+    // Setuid on a file it owns is open to every user, so one mode always runs.
+    assert!(checked > 0, "no special mode could be set");
+}
+
+/// As root, Save keeps a file another user owns owned by them, with its
+/// mode. (An unprivileged user cannot make such a file to test with.)
+#[test]
+fn save_preserves_a_foreign_owner_as_root() {
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: needs root to make a file another user owns");
+        return;
+    }
+    let (directory, document) = fixture(b"owned");
+    drop(document);
+    let path = directory.path().join("source");
+    std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut document = Document::open(
+        &path,
+        options(directory.path()),
+        &Cancellation::default(),
+        |_| {},
+    )
+    .unwrap();
+    replace(&mut document, 0, 5, "saved");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::Current,
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!((metadata.uid(), metadata.gid()), (65534, 65534));
+    assert_eq!(metadata.mode() & 0o7777, 0o640);
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+}
+
+/// Holds every I/O check at its point while armed, and reports when one is
+/// waiting.
+#[derive(Debug)]
+struct PointGate {
+    point: IoPoint,
+    state: Mutex<(bool, usize)>,
+    changed: std::sync::Condvar,
+}
+impl PointGate {
+    fn new(point: IoPoint) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            state: Mutex::default(),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+    fn arm(&self) {
+        self.state.lock().unwrap().0 = true;
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.changed.notify_all();
+    }
+    /// Wait until `count` checks have reached the gate in all.
+    fn wait_for(&self, count: usize) {
+        let deadline = support::deadline();
+        let mut state = self.state.lock().unwrap();
+        while state.1 < count {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            assert!(!timeout.is_zero(), "no check reached the gate");
+            state = self.changed.wait_timeout(state, timeout).unwrap().0;
+        }
+    }
+}
+impl FaultInjector for PointGate {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point == self.point {
+            let mut state = self.state.lock().unwrap();
+            state.1 += 1;
+            self.changed.notify_all();
+            while state.0 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Open `path` through `service` and return its document.
+fn open_in(service: &mut StorageService, path: &Path) -> DocumentId {
+    service.submit(1, Request::Open(path.to_owned())).unwrap();
+    match receive(service).result {
+        Ok(Response::Ready { document, .. }) => document,
+        other => panic!("open failed: {:?}", other.err()),
+    }
+}
+
+/// Prepare an unverified refresh of `document` from its file on disk.
+fn prepare_in(service: &mut StorageService, document: DocumentId) -> Box<PreparedRefresh> {
+    service
+        .submit(2, Request::PrepareRefresh(document))
+        .unwrap();
+    let task = match receive(service).result {
+        Ok(Response::RefreshTask(task)) => task,
+        other => panic!("prepare failed: {:?}", other.err()),
+    };
+    Box::new(task.run(&Cancellation::default()).unwrap())
+}
+
+/// A refresh prepared outside the editor is validated off the owner thread:
+/// a second one while the first validates is Busy; the first then
+/// publishes; a file changed after preparation is SourceChanged; a refresh
+/// whose document closes or whose job is cancelled while validating
+/// publishes nothing.
+#[test]
+fn service_validates_an_unverified_refresh_off_thread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"one").unwrap();
+    let gate = PointGate::new(IoPoint::Verify);
+    let mut configuration = options(directory.path());
+    configuration.faults = Some(gate.clone());
+    let mut service = StorageService::new(configuration).unwrap();
+    let document = open_in(&mut service, &path);
+    let text_of = |service: &mut StorageService| {
+        service.submit(9, Request::Snapshot(document)).unwrap();
+        match receive(service).result {
+            Ok(Response::Snapshot(snapshot)) => text(&snapshot),
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+
+    // Busy while another validation is running; the first then publishes.
+    fs::write(&path, b"two").unwrap();
+    let first = prepare_in(&mut service, document);
+    let second = prepare_in(&mut service, document);
+    gate.arm();
+    service
+        .submit(
+            3,
+            Request::Refresh {
+                document,
+                prepared: first,
+            },
+        )
+        .unwrap();
+    gate.wait_for(1);
+    service
+        .submit(
+            4,
+            Request::Refresh {
+                document,
+                prepared: second,
+            },
+        )
+        .unwrap();
+    let busy = receive(&mut service);
+    assert_eq!(busy.request, 4);
+    assert!(
+        matches!(busy.result, Err(Error::Busy)),
+        "{:?}",
+        busy.result.as_ref().err()
+    );
+    gate.release();
+    let done = receive(&mut service);
+    assert_eq!(done.request, 3);
+    match done.result {
+        Ok(Response::Refreshed(report)) => assert!(report.changed),
+        other => panic!("refresh failed: {:?}", other.err()),
+    }
+    assert_eq!(text_of(&mut service), "two");
+
+    // The file changed again after preparation.
+    fs::write(&path, b"three").unwrap();
+    let stale = prepare_in(&mut service, document);
+    fs::write(&path, b"four!").unwrap();
+    service
+        .submit(
+            5,
+            Request::Refresh {
+                document,
+                prepared: stale,
+            },
+        )
+        .unwrap();
+    let changed = receive(&mut service);
+    assert!(
+        matches!(changed.result, Err(Error::SourceChanged)),
+        "{:?}",
+        changed.result.as_ref().err()
+    );
+    assert_eq!(text_of(&mut service), "two");
+
+    // The job is cancelled while its source is checked.
+    let prepared = prepare_in(&mut service, document);
+    gate.arm();
+    let job = service
+        .submit(6, Request::Refresh { document, prepared })
+        .unwrap();
+    gate.wait_for(3);
+    job.cancel();
+    gate.release();
+    let cancelled = receive(&mut service);
+    assert!(
+        cancelled.result.is_err(),
+        "{:?}",
+        cancelled.result.as_ref().err()
+    );
+    assert_eq!(text_of(&mut service), "two");
+
+    // The document closes while its source is checked.
+    let prepared = prepare_in(&mut service, document);
+    gate.arm();
+    service
+        .submit(7, Request::Refresh { document, prepared })
+        .unwrap();
+    gate.wait_for(4);
+    service.close(document);
+    gate.release();
+    let closed = receive(&mut service);
+    assert!(
+        matches!(closed.result, Err(Error::Closed)),
+        "{:?}",
+        closed.result.as_ref().err()
+    );
+    service.shutdown().wait().unwrap();
+}
+
+/// Only one save runs at a time: a second Save while one is in flight is
+/// Busy and leaves the first to finish. Shutting the service down while a
+/// save waits before publishing cancels it and leaves the file untouched.
+#[test]
+fn service_runs_one_save_at_a_time_and_shutdown_cancels_a_pending_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    fs::write(&path, b"original").unwrap();
+    let gate = PointGate::new(IoPoint::Publish);
+    let mut configuration = options(directory.path());
+    configuration.faults = Some(gate.clone());
+    let mut service = StorageService::new(configuration).unwrap();
+    let document = open_in(&mut service, &path);
+    let edit = |service: &mut StorageService, revision: u64, text: &str| {
+        service
+            .submit(
+                10,
+                Request::Replace {
+                    document,
+                    expected: Revision(revision),
+                    range: TextRange::new(0, 8).unwrap(),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
+        assert!(receive(service).result.is_ok());
+        service.submit(11, Request::Snapshot(document)).unwrap();
+        match receive(service).result {
+            Ok(Response::Snapshot(snapshot)) => snapshot,
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+    let snapshot = edit(&mut service, 0, "replaced");
+    let second = {
+        service.submit(15, Request::Snapshot(document)).unwrap();
+        match receive(&mut service).result {
+            Ok(Response::Snapshot(snapshot)) => snapshot,
+            other => panic!("snapshot failed: {:?}", other.err()),
+        }
+    };
+    gate.arm();
+    service
+        .submit(
+            12,
+            Request::Save {
+                snapshot,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    gate.wait_for(1);
+    service
+        .submit(
+            13,
+            Request::Save {
+                snapshot: second,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    let busy = receive(&mut service);
+    assert_eq!(busy.request, 13);
+    assert!(
+        matches!(busy.result, Err(Error::Busy)),
+        "{:?}",
+        busy.result.as_ref().err()
+    );
+    gate.release();
+    let saved = receive(&mut service);
+    assert_eq!(saved.request, 12);
+    match saved.result {
+        Ok(Response::Saved(report)) => {
+            assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error)
+        }
+        other => panic!("save failed: {:?}", other.err()),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"replaced");
+
+    let snapshot = edit(&mut service, 1, "shutdown");
+    gate.arm();
+    service
+        .submit(
+            14,
+            Request::Save {
+                snapshot,
+                target: SaveTarget::Current,
+            },
+        )
+        .unwrap();
+    gate.wait_for(2);
+    let shutdown = service.shutdown();
+    gate.release();
+    shutdown.wait().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replaced");
+    assert_eq!(
+        fs::read_dir(directory.path())
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ede-save"))
+            .count(),
+        0,
+        "no staged save is left behind"
+    );
+}
+
+/// Swaps the Save As destination directory for a new one at [`IoPoint::Publish`], once.
+///
+/// The save's staging directory moves into the replacement so that its staged file stays
+/// reachable by path: only the parent-identity check can then stop publication into a
+/// directory the user never chose.
+#[derive(Debug)]
+struct ParentSwap {
+    parent: std::path::PathBuf,
+    done: std::sync::atomic::AtomicBool,
+}
+impl FaultInjector for ParentSwap {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point != IoPoint::Publish || self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let old = self.parent.with_extension("old");
+        fs::rename(&self.parent, &old)?;
+        fs::create_dir(&self.parent)?;
+        for entry in fs::read_dir(&old)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(".ede-save") {
+                fs::rename(entry.path(), self.parent.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+}
+/// Names in `directory`, sorted, so leftovers show in assertion messages.
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+/// Save As refuses to publish once its destination directory was replaced after preflight.
+#[test]
+fn save_as_refuses_a_destination_directory_swapped_before_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("destination");
+    fs::create_dir(&parent).unwrap();
+    let mut configuration = options(root.path());
+    configuration.faults = Some(Arc::new(ParentSwap {
+        parent: parent.clone(),
+        done: Default::default(),
+    }));
+    let mut document = Document::new(configuration).unwrap();
+    replace(&mut document, 0, 0, "unsaved");
+    let report = document.save(
+        &document.snapshot().unwrap(),
+        SaveTarget::New(parent.join("copy")),
+        &Cancellation::default(),
+    );
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(report.error, Some(Error::SaveConflict)),
+        "{:?}",
+        report.error
+    );
+    assert!(entries(&parent).is_empty(), "{:?}", entries(&parent));
+    let old = parent.with_extension("old");
+    assert!(entries(&old).is_empty(), "{:?}", entries(&old));
+    assert!(document.is_dirty());
+}
+
+/// Records the fault points a save passes and can fail the first [`IoPoint::Sync`].
+#[derive(Debug, Default)]
+struct SyncRecorder {
+    log: Mutex<Option<Vec<IoPoint>>>,
+    fail_first_sync: std::sync::atomic::AtomicBool,
+}
+impl FaultInjector for SyncRecorder {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if let Some(log) = self.log.lock().unwrap().as_mut() {
+            log.push(point);
+        }
+        if point == IoPoint::Sync
+            && self
+                .fail_first_sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+}
+/// Saving more than 8 MiB syncs staged bytes while still writing, and a failed periodic
+/// sync leaves the source, the directory and the dirty state as they were.
+#[test]
+fn large_saves_sync_periodically_and_fail_atomically() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large");
+    let original = vec![b'a'; 17 << 20];
+    fs::write(&path, &original).unwrap();
+    let recorder = Arc::new(SyncRecorder::default());
+    let mut config = options(directory.path());
+    config.limits.text_page_bytes = 65536;
+    config.limits.text_cache_bytes = 1 << 20;
+    config.limits.buffer_bytes = 4 << 20;
+    config.faults = Some(recorder.clone());
+    let mut document = Document::open(&path, config, &Cancellation::default(), |_| {}).unwrap();
+    replace(&mut document, 0, 1, "b");
+    let snapshot = document.snapshot().unwrap();
+
+    *recorder.log.lock().unwrap() = Some(Vec::new());
+    recorder
+        .fail_first_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = document.save(&snapshot, SaveTarget::Current, &Cancellation::default());
+    let log = recorder.log.lock().unwrap().take().unwrap();
+    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+    assert!(
+        matches!(report.error, Some(Error::Io(_))),
+        "{:?}",
+        report.error
+    );
+    assert!(
+        log.ends_with(&[IoPoint::Write, IoPoint::Sync]),
+        "the failed sync interrupts writing: {:?}",
+        &log[log.len().saturating_sub(4)..]
+    );
+    assert!(fs::read(&path).unwrap() == original, "source unchanged");
+    let staged = |name: &String| name.starts_with(".ede-save");
+    assert!(!entries(directory.path()).iter().any(staged));
+    assert!(document.is_dirty());
+
+    *recorder.log.lock().unwrap() = Some(Vec::new());
+    let report = document.save(&snapshot, SaveTarget::Current, &Cancellation::default());
+    let log = recorder.log.lock().unwrap().take().unwrap();
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    let first = log
+        .iter()
+        .position(|point| *point == IoPoint::Write)
+        .unwrap();
+    let last = log
+        .iter()
+        .rposition(|point| *point == IoPoint::Write)
+        .unwrap();
+    let periodic = log[first..last]
+        .iter()
+        .filter(|point| **point == IoPoint::Sync)
+        .count();
+    assert_eq!(periodic, 2, "17 MiB of writes carry two 8 MiB syncs");
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(saved.len(), original.len());
+    assert_eq!(saved[0], b'b');
+    assert!(saved[1..].iter().all(|byte| *byte == b'a'));
+    assert!(!document.is_dirty());
+}
+
+/// Compaction of a document with more text pages and tree pages than the bitmap keeps
+/// resident (4-byte pages, >128 KiB) preserves the current text and every undo and redo state.
+#[test]
+fn compaction_with_small_pages_preserves_every_history_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    let initial: String = (0..15_000)
+        .map(|line| format!("line {line:05}\n"))
+        .collect();
+    assert!(
+        initial.len() > 128 << 10,
+        "more text pages than eight resident bitmap blocks"
+    );
+    fs::write(&path, &initial).unwrap();
+    let mut configuration = options(directory.path());
+    configuration.limits.text_page_bytes = 4;
+    configuration.limits.undo_transactions = 8;
+    let cancel = Cancellation::default();
+    let mut document = Document::open(&path, configuration, &cancel, |_| {}).unwrap();
+    let mut states = vec![initial];
+    let mut random = 0x5eed_u64;
+    let mut next = |bound: usize| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (random >> 33) as usize % bound
+    };
+    for step in 0..40 {
+        let current = states.last().unwrap().clone();
+        let (start, end, insertion) = match step % 4 {
+            // A large insertion that the next step deletes leaves unreachable text pages.
+            0 => {
+                let at = next(current.len());
+                (at, at, "big ".repeat(2048))
+            }
+            1 => {
+                let at = current.find("big ").unwrap();
+                (at, at + 4 * 2048, String::new())
+            }
+            _ => {
+                let start = next(current.len());
+                let end = (start + next(64)).min(current.len());
+                (start, end, format!("[edit {step}]"))
+            }
+        };
+        replace(&mut document, start as u64, end as u64, &insertion);
+        let mut updated = current;
+        updated.replace_range(start..end, &insertion);
+        states.push(updated);
+    }
+    let before = document.stats().unwrap();
+    document.compact(&cancel).unwrap();
+    let after = document.stats().unwrap();
+    assert!(
+        after.text_bytes < before.text_bytes,
+        "unreachable text was reclaimed: {before:?} -> {after:?}"
+    );
+    let current = |document: &Document| text(&document.snapshot().unwrap());
+    let newest = states.len() - 1;
+    assert!(current(&document) == states[newest], "current text differs");
+    let mut undone = 0;
+    loop {
+        let revision = document.revision();
+        if document.undo(revision).unwrap() == revision {
+            break;
+        }
+        undone += 1;
+        assert!(
+            current(&document) == states[newest - undone],
+            "undo state {undone} differs"
+        );
+    }
+    assert_eq!(
+        undone, 8,
+        "the configured undo transactions survive compaction"
+    );
+    for state in &states[newest - undone + 1..] {
+        document.redo(document.revision()).unwrap();
+        assert!(current(&document) == *state, "redo state differs");
+    }
+    let report = document.save(&document.snapshot().unwrap(), SaveTarget::Current, &cancel);
+    assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    assert!(fs::read(&path).unwrap() == states[newest].as_bytes());
 }

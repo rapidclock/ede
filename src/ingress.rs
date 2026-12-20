@@ -98,6 +98,29 @@ fn send(
         }
     }
 }
+/// The number of bytes waiting in the terminal's input queue, or `None` when
+/// the descriptor cannot say.
+fn queued(input: &impl AsRawFd) -> Option<nix::libc::c_int> {
+    let mut queued: nix::libc::c_int = 0;
+    // SAFETY: the descriptor is borrowed for the call and FIONREAD stores an
+    // int in the live local it is given.
+    let result =
+        unsafe { nix::libc::ioctl(input.as_raw_fd(), nix::libc::FIONREAD as _, &mut queued) };
+    (result != -1).then_some(queued)
+}
+
+/// Whether a poll result means a read will return at once.
+///
+/// It will when bytes are queued, or when the terminal hung up or failed,
+/// so the read reports the end or the error. A macOS tty can report POLLIN
+/// with an empty queue; reading then blocks until the next key, and the
+/// reader stops checking the terminal size. A queue length the descriptor
+/// cannot report is trusted to the poll result.
+fn worth_reading(revents: PollFlags, queued: Option<nix::libc::c_int>) -> bool {
+    revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+        || (revents.contains(PollFlags::POLLIN) && queued.is_none_or(|queued| queued > 0))
+}
+
 /// Poll stdin and terminal geometry without consuming capability replies elsewhere.
 ///
 /// `baseline` is the size the runtime used for its first layout. Any later
@@ -135,7 +158,18 @@ fn read_terminal(
         let ready = {
             let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, 20u16) {
-                Ok(count) => count > 0,
+                Ok(0) => false,
+                Ok(_) => {
+                    let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+                    if worth_reading(revents, queued(&input)) {
+                        true
+                    } else {
+                        // Readiness with nothing queued: a read could block
+                        // until the next key and stop the size checks.
+                        thread::sleep(Duration::from_millis(5));
+                        false
+                    }
+                }
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -189,10 +223,27 @@ struct Paste {
     cancel: Cancellation,
     error: Option<String>,
 }
-/// Incremental VT parser. Escape sequences are bounded to 128 bytes.
+/// Introducers (after ESC) of terminal string replies: OSC, DCS, APC and
+/// PM. Their payload runs to BEL or ST (`ESC \\`) and is never input.
+const STRING_INTRODUCERS: &[u8] = b"]P_^";
+
+/// The longest terminal string reply kept; a longer one is dropped whole.
+const STRING_LIMIT: usize = 4 << 10;
+
+/// Incremental VT parser. Escape sequences are bounded to 128 bytes, and
+/// terminal string replies to [`STRING_LIMIT`].
 #[derive(Default)]
 struct Parser {
     pending: Vec<u8>,
+    /// A string reply longer than [`STRING_LIMIT`] is being skipped to its
+    /// terminator; the last byte seen was ESC when `Some(true)`.
+    skipping: Option<bool>,
+    /// An escape sequence longer than the 128-byte bound is being dropped:
+    /// its parameter and intermediate bytes (0x20..=0x3F) up to and
+    /// including its final byte (0x40..=0x7E), so none of its tail is typed.
+    /// Any other byte (a control byte, ESC, DEL or UTF-8 text) ends the
+    /// discard and is decoded, and so does input going quiet.
+    discarding: bool,
     paste: Option<Paste>,
     /// Keep the last file owned by this I/O thread until every consumer releases it.
     /// This also limits completed terminal pastes independently of event-channel capacity.
@@ -215,14 +266,113 @@ impl Parser {
             self.outstanding = None;
         }
     }
-    /// Resolve a lone Escape; retain bounded partial protocol replies across slow transport gaps.
+    /// Resolve a lone Escape or an unfinished string reply (typed Alt keys);
+    /// retain bounded partial CSI replies across slow transport gaps.
     fn expire(&mut self) -> Vec<Input> {
         self.reclaim();
+        // A terminal sends a sequence in one burst, so a discard still open
+        // when input goes quiet has ended; what follows is typed.
+        self.discarding = false;
         if self.paste.is_none() && self.pending == b"\x1b" {
             self.pending.clear();
             return vec![Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
         }
+        // A terminal sends a string reply in one burst. One left unfinished
+        // when input goes quiet was typed: Alt+] (or Alt+P, Alt+_, Alt+^)
+        // and whatever followed it, which is replayed as keys.
+        self.skipping = None;
+        if self.paste.is_none() && self.in_string() {
+            let mut events = self.replay_string();
+            events.extend(self.expire());
+            return events;
+        }
         vec![]
+    }
+
+    /// Whether `pending` holds the start of a terminal string reply.
+    fn in_string(&self) -> bool {
+        self.pending.len() >= 2
+            && self.pending[0] == 0x1b
+            && STRING_INTRODUCERS.contains(&self.pending[1])
+    }
+
+    /// Replay an unfinished string as the keys that were typed: Alt plus
+    /// its introducer, then each byte after it. A trailing ESC stays
+    /// pending as the start of the next key.
+    fn replay_string(&mut self) -> Vec<Input> {
+        let mut typed = std::mem::take(&mut self.pending);
+        let escape = typed.len() > 2 && typed.last() == Some(&0x1b);
+        if escape {
+            typed.pop();
+        }
+        let mut events = vec![Input::Key(KeyEvent::new(
+            KeyCode::Char(char::from(typed[1])),
+            KeyModifiers::ALT,
+        ))];
+        for byte in &typed[2..] {
+            events.extend(self.push(*byte));
+        }
+        if escape {
+            events.extend(self.push(0x1b));
+        }
+        events
+    }
+
+    /// Consume a byte of a terminal string reply (OSC, DCS, APC, PM), if
+    /// one is in progress. Returns `None` when the byte is not part of one.
+    /// The reply ends at BEL or ST and produces nothing. Another control
+    /// byte, or ESC not followed by `\\`, shows it was typed: its keys are
+    /// replayed and the byte is decoded as usual.
+    fn string_byte(&mut self, byte: u8) -> Option<Vec<Input>> {
+        if let Some(escaped) = self.skipping {
+            match (escaped, byte) {
+                (_, 0x07) | (true, b'\\') => self.skipping = None,
+                (true, _) => {
+                    // An Escape that does not start ST ends the skipped
+                    // string and starts the next sequence (a paste, a key).
+                    self.skipping = None;
+                    let mut events = self.push(0x1b);
+                    events.extend(self.push(byte));
+                    return Some(events);
+                }
+                (_, 0x1b) => self.skipping = Some(true),
+                (_, byte) if byte < 0x20 => {
+                    self.skipping = None;
+                    return None;
+                }
+                _ => self.skipping = Some(false),
+            }
+            return Some(vec![]);
+        }
+        if !self.in_string() {
+            return None;
+        }
+        let escaped = self.pending.last() == Some(&0x1b) && self.pending.len() > 2;
+        match byte {
+            0x07 => self.pending.clear(),
+            b'\\' if escaped => self.pending.clear(),
+            0x1b => self.pending.push(byte),
+            _ if escaped => {
+                // Not ST, so not a reply: replay what was typed, and this
+                // ESC starts the next key.
+                let mut events = self.replay_string();
+                events.extend(self.push(byte));
+                return Some(events);
+            }
+            byte if byte < 0x20 => {
+                // A control key cuts a typed "reply" short: replay its keys
+                // first, then decode the control key as usual.
+                let mut events = self.replay_string();
+                events.extend(self.push(byte));
+                return Some(events);
+            }
+            _ if self.pending.len() >= STRING_LIMIT => {
+                self.pending.clear();
+                self.skipping = Some(false);
+            }
+            _ => self.pending.push(byte),
+        }
+        Some(vec![])
     }
     /// Consume one byte; bracketed paste is staged before any String is constructed.
     fn push(&mut self, byte: u8) -> Vec<Input> {
@@ -252,6 +402,19 @@ impl Parser {
                 };
             }
             return vec![];
+        }
+        if let Some(events) = self.string_byte(byte) {
+            return events;
+        }
+        if self.discarding {
+            match byte {
+                0x20..=0x3f => return vec![],
+                0x40..=0x7e => {
+                    self.discarding = false;
+                    return vec![];
+                }
+                _ => self.discarding = false,
+            }
         }
         if self.pending == b"\x1b" && byte == 0x1b {
             // Two Escapes are two cancels, rather than an unbound Alt+Escape.
@@ -294,7 +457,16 @@ impl Parser {
         }
         if self.pending.len() > 128 {
             self.pending.clear();
-            return vec![Input::Notice("Unsupported terminal sequence".into())];
+            let mut events = vec![Input::Notice("Unsupported terminal sequence".into())];
+            match byte {
+                // Drop the rest of the sequence too.
+                0x20..=0x3f => self.discarding = true,
+                // This byte ended the sequence.
+                0x40..=0x7e => {}
+                // DEL or text cannot continue the sequence: decode it.
+                _ => events.extend(self.push(byte)),
+            }
+            return events;
         }
         let parsed = decode(&self.pending);
         match parsed {
@@ -427,6 +599,10 @@ fn decode(bytes: &[u8]) -> Decoded {
         return key(code, KeyModifiers::NONE, press);
     }
     if bytes.len() == 1 {
+        return Decoded::More;
+    }
+    if bytes.len() == 2 && STRING_INTRODUCERS.contains(&bytes[1]) {
+        // A terminal string reply, or Alt+] alone (see `Parser::expire`).
         return Decoded::More;
     }
     if bytes[1] != b'[' && bytes[1] != b'O' {
@@ -631,6 +807,25 @@ mod tests {
         report
     }
 
+    /// The reader reads only when the terminal holds bytes or has hung up.
+    /// A readiness report with an empty queue, as a macOS tty can give,
+    /// would otherwise block the read, and with it the size checks, until
+    /// the next key: a resize would go unseen.
+    #[test]
+    fn the_reader_reads_only_queued_bytes_or_a_hangup() {
+        assert!(worth_reading(PollFlags::POLLIN, Some(1)));
+        assert!(!worth_reading(PollFlags::POLLIN, Some(0)));
+        assert!(worth_reading(PollFlags::POLLIN, None));
+        assert!(worth_reading(
+            PollFlags::POLLIN | PollFlags::POLLHUP,
+            Some(0)
+        ));
+        assert!(worth_reading(PollFlags::POLLHUP, Some(0)));
+        assert!(worth_reading(PollFlags::POLLERR, Some(0)));
+        assert!(worth_reading(PollFlags::POLLNVAL, Some(0)));
+        assert!(!worth_reading(PollFlags::empty(), Some(1)));
+    }
+
     /// A resize between the runtime's size read and the reader's start is
     /// reported; an unchanged size is not (startup resize race).
     #[test]
@@ -644,6 +839,34 @@ mod tests {
             "an unchanged size must not produce a startup resize"
         );
     }
+    /// F14: a paste that would cut into the temporary-disk reserve is
+    /// rejected with the reason, none of it becomes input, and the bytes
+    /// after its terminator are decoded normally.
+    #[test]
+    fn paste_over_the_disk_reserve_is_rejected_whole() {
+        let mut parser = Parser::default();
+        let events = crate::spool::tests::with_available(0, || {
+            feed(&mut parser, b"\x1b[200~kept out\x11\x1b[201~a")
+        });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Input::PasteStarted(_),
+                    Input::PasteRejected(reason),
+                    Input::Key(key),
+                ] if reason == crate::spool::INSUFFICIENT_SPACE && key.code == KeyCode::Char('a')
+            ),
+            "{events:?}"
+        );
+        // The next paste, with room, is staged.
+        let events = feed(&mut parser, b"\x1b[200~fits\x1b[201~");
+        assert!(
+            matches!(events.as_slice(), [Input::PasteStarted(_), Input::Paste(spool)] if spool.len == 4),
+            "{events:?}"
+        );
+    }
+
     /// Completed paste files cannot fill the input queue; rejected payload controls remain data.
     #[test]
     fn one_outstanding_paste_and_reader_owned_cleanup() {
@@ -677,6 +900,223 @@ mod tests {
             next.as_slice(),
             [Input::PasteStarted(_), Input::Paste(_)]
         ));
+    }
+    /// Feed `bytes` and collect the inputs, with a final expiry.
+    fn feed(parser: &mut Parser, bytes: &[u8]) -> Vec<Input> {
+        let mut events: Vec<Input> = bytes.iter().flat_map(|byte| parser.push(*byte)).collect();
+        events.extend(parser.expire());
+        events
+    }
+
+    /// The decoded key of each `Input::Key`, for compact assertions.
+    fn keys(events: &[Input]) -> Vec<(KeyCode, KeyModifiers)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Input::Key(key) => Some((key.code, key.modifiers)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D3: a sequence longer than the 128-byte bound is dropped whole, up
+    /// to its final byte: none of its tail is typed. The notice is kept,
+    /// and the key after it decodes normally. A control key still cuts a
+    /// discarded sequence short, so Ctrl+Q always quits.
+    #[test]
+    fn overlong_csi_is_dropped_without_typing() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'1', 200));
+        bytes.extend(b"~a");
+        let events = feed(&mut parser, &bytes);
+        assert!(
+            matches!(events.first(), Some(Input::Notice(text)) if text == "Unsupported terminal sequence"),
+            "{events:?}"
+        );
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Char('a'), KeyModifiers::NONE)],
+            "{events:?}"
+        );
+        // Parameters and intermediates of any length are all skipped.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b';', 300));
+        bytes.extend(b" $m");
+        bytes.extend(b"\x1b[A");
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Up, KeyModifiers::NONE)],
+            "{events:?}"
+        );
+        // A control key ends the discard and is decoded.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'2', 150));
+        bytes.push(0x11);
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Char('q'), KeyModifiers::CONTROL)],
+            "{events:?}"
+        );
+        // A sequence of exactly the bound still decodes.
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'0', 124));
+        bytes.extend(b"1A");
+        let events = feed(&mut parser, &bytes);
+        assert_eq!(bytes.len(), 128);
+        assert_eq!(
+            keys(&events),
+            vec![(KeyCode::Up, KeyModifiers::NONE)],
+            "{events:?}"
+        );
+    }
+
+    /// D3: a discard ends at the first byte that cannot continue a CSI
+    /// sequence. DEL and UTF-8 text decode as typed, both right after the
+    /// bound and later in the discard.
+    #[test]
+    fn overlong_csi_discard_ends_on_del_and_text() {
+        let overlong = |tail: &[u8]| {
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend(std::iter::repeat_n(b'1', 200));
+            bytes.extend(tail);
+            bytes
+        };
+        let backspace = (KeyCode::Backspace, KeyModifiers::NONE);
+        let accent = (KeyCode::Char('é'), KeyModifiers::NONE);
+        for (tail, expected) in [
+            (&b"\x7f"[..], vec![backspace]),
+            ("é".as_bytes(), vec![accent]),
+            (
+                "é1".as_bytes(),
+                vec![accent, (KeyCode::Char('1'), KeyModifiers::NONE)],
+            ),
+        ] {
+            let mut parser = Parser::default();
+            let events = feed(&mut parser, &overlong(tail));
+            assert_eq!(keys(&events), expected, "{tail:?}: {events:?}");
+        }
+        // The byte that crosses the bound is itself DEL or text.
+        for (tail, expected) in [(&b"\x7f"[..], backspace), ("é".as_bytes(), accent)] {
+            let mut parser = Parser::default();
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend(std::iter::repeat_n(b'1', 126));
+            bytes.extend(tail);
+            let events = feed(&mut parser, &bytes);
+            assert!(
+                matches!(events.first(), Some(Input::Notice(text)) if text == "Unsupported terminal sequence"),
+                "{tail:?}: {events:?}"
+            );
+            assert_eq!(keys(&events), vec![expected], "{tail:?}: {events:?}");
+        }
+    }
+
+    /// D3: when input goes quiet in the middle of a discard, the sequence
+    /// is over. Digits, spaces and punctuation typed next are text.
+    #[test]
+    fn quiet_input_ends_an_unterminated_discard() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'1', 200));
+        let events = feed(&mut parser, &bytes);
+        assert!(keys(&events).is_empty(), "{events:?}");
+        let events = feed(&mut parser, b"2 ;");
+        assert_eq!(
+            keys(&events),
+            vec![
+                (KeyCode::Char('2'), KeyModifiers::NONE),
+                (KeyCode::Char(' '), KeyModifiers::NONE),
+                (KeyCode::Char(';'), KeyModifiers::NONE),
+            ],
+            "{events:?}"
+        );
+    }
+
+    /// F9: Ctrl+Q after a half-sent CSI or SS3 sequence still quits.
+    #[test]
+    fn control_key_interrupts_incomplete_csi() {
+        for prefix in [&b"\x1b[1"[..], b"\x1b[1;", b"\x1bO", b"\x1b[", b"\x1b[<0;1"] {
+            let mut parser = Parser::default();
+            let mut bytes = prefix.to_vec();
+            bytes.push(0x11);
+            let events = feed(&mut parser, &bytes);
+            assert_eq!(
+                keys(&events),
+                vec![(KeyCode::Char('q'), KeyModifiers::CONTROL)],
+                "{prefix:?}: {events:?}"
+            );
+        }
+    }
+
+    /// F9: legacy `~` keys, kitty keypad and functional codes, key
+    /// repeats and focus reports decode to the expected keys.
+    #[test]
+    fn decode_tilde_u_and_focus_sequences() {
+        let cases: &[(&[u8], KeyCode, KeyModifiers)] = &[
+            (b"\x1b[5~", KeyCode::PageUp, KeyModifiers::NONE),
+            (b"\x1b[6~", KeyCode::PageDown, KeyModifiers::NONE),
+            (b"\x1b[1~", KeyCode::Home, KeyModifiers::NONE),
+            (b"\x1b[7~", KeyCode::Home, KeyModifiers::NONE),
+            (b"\x1b[4~", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[8~", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[3~", KeyCode::Delete, KeyModifiers::NONE),
+            (b"\x1b[5;5~", KeyCode::PageUp, KeyModifiers::CONTROL),
+            (b"\x1b[6;2~", KeyCode::PageDown, KeyModifiers::SHIFT),
+            (b"\x1b[11~", KeyCode::F(1), KeyModifiers::NONE),
+            (b"\x1b[15~", KeyCode::F(5), KeyModifiers::NONE),
+            (b"\x1b[17~", KeyCode::F(6), KeyModifiers::NONE),
+            (b"\x1b[21~", KeyCode::F(10), KeyModifiers::NONE),
+            (b"\x1b[23~", KeyCode::F(11), KeyModifiers::NONE),
+            (b"\x1b[24~", KeyCode::F(12), KeyModifiers::NONE),
+            // Kitty keypad and functional codes.
+            (b"\x1b[57345u", KeyCode::Enter, KeyModifiers::NONE),
+            (b"\x1b[57350u", KeyCode::Left, KeyModifiers::NONE),
+            (b"\x1b[57353;5u", KeyCode::Down, KeyModifiers::CONTROL),
+            (b"\x1b[57354u", KeyCode::PageUp, KeyModifiers::NONE),
+            (b"\x1b[57357u", KeyCode::End, KeyModifiers::NONE),
+            (b"\x1b[57364u", KeyCode::F(1), KeyModifiers::NONE),
+            (b"\x1b[57398u", KeyCode::F(35), KeyModifiers::NONE),
+        ];
+        for (bytes, code, modifiers) in cases {
+            let mut parser = Parser::default();
+            let events = feed(&mut parser, bytes);
+            assert_eq!(
+                keys(&events),
+                vec![(*code, *modifiers)],
+                "{bytes:?}: {events:?}"
+            );
+        }
+        // Unsupported `~` keys (Insert) and functional keys are ignored.
+        for bytes in [&b"\x1b[2~"[..], b"\x1b[99~", b"\x1b[57399u"] {
+            let mut parser = Parser::default();
+            assert!(feed(&mut parser, bytes).is_empty(), "{bytes:?}");
+        }
+        // A kitty repeat is a Repeat; a release is a Release.
+        let mut parser = Parser::default();
+        let events = feed(&mut parser, b"\x1b[97;1:2u\x1b[97;1:3u");
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Input::Key(key) => Some((key.code, key.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (KeyCode::Char('a'), KeyEventKind::Repeat),
+                (KeyCode::Char('a'), KeyEventKind::Release)
+            ]
+        );
+        // Focus reports.
+        let mut parser = Parser::default();
+        let events = feed(&mut parser, b"\x1b[I\x1b[O");
+        assert!(
+            matches!(events.as_slice(), [Input::FocusGained, Input::FocusLost]),
+            "{events:?}"
+        );
     }
     /// Control/functional keys cannot insert spaces or private-use characters; repeated Escape cancels.
     #[test]
@@ -733,6 +1173,167 @@ mod tests {
             })]
         ));
     }
+    /// O01: terminal string replies (OSC colour reports ended by BEL or ST,
+    /// DCS, APC) are consumed whole: their text is not typed and a BEL
+    /// terminator is not Ctrl+G. A lone `ESC ]` that nothing follows is
+    /// still Alt+], and a control key interrupts an unterminated reply.
+    /// An overlong, unterminated string being skipped ends at an Escape
+    /// that does not start ST: a paste right behind it still arrives.
+    #[test]
+    fn a_skipped_overlong_string_does_not_swallow_a_paste() {
+        let mut parser = Parser::default();
+        let mut bytes = b"\x1b]52;c;".to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', 2 * STRING_LIMIT));
+        bytes.extend(b"\x1b[200~hello\x1b[201~");
+        let events: Vec<Input> = bytes.iter().flat_map(|byte| parser.push(*byte)).collect();
+        assert!(
+            matches!(events.as_slice(), [Input::PasteStarted(_), Input::Paste(_)]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_string_replies_are_not_typed() {
+        let mut parser = Parser::default();
+        let typed = |parser: &mut Parser, bytes: &[u8]| -> Vec<Input> {
+            bytes.iter().flat_map(|byte| parser.push(*byte)).collect()
+        };
+        for reply in [
+            &b"\x1b]10;rgb:d2d2/d2d2/d2d2\x07"[..],
+            b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+            b"\x1bP>|xterm(390)\x1b\\",
+            b"\x1b_Gi=1;OK\x1b\\",
+        ] {
+            let events = typed(&mut parser, reply);
+            assert!(events.is_empty(), "{reply:?}: {events:?}");
+            assert!(parser.expire().is_empty());
+        }
+        // Typing continues normally afterwards.
+        assert!(matches!(
+            typed(&mut parser, b"x").as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('x'),
+                ..
+            })]
+        ));
+        // Alt+] on its own.
+        assert!(typed(&mut parser, b"\x1b]").is_empty());
+        assert!(matches!(
+            parser.expire().as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char(']'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            })]
+        ));
+        // Alt+] typed with text right behind it: once input goes quiet the
+        // unfinished "reply" is replayed as the keys it was.
+        assert!(typed(&mut parser, b"\x1b]ab").is_empty());
+        assert!(matches!(
+            parser.expire().as_slice(),
+            [
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char(']'),
+                    modifiers: KeyModifiers::ALT,
+                    ..
+                }),
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char('a'),
+                    ..
+                }),
+                Input::Key(KeyEvent {
+                    code: KeyCode::Char('b'),
+                    ..
+                }),
+            ]
+        ));
+        // A control key cuts an unfinished string short: it was typed, so
+        // its keys are replayed before the control key (Escape, then
+        // "Please" and Enter arriving in one read keep every key).
+        let keys = |events: &[Input]| -> Vec<(KeyCode, KeyModifiers)> {
+            events
+                .iter()
+                .map(|event| match event {
+                    Input::Key(key) => (key.code, key.modifiers),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let none = KeyModifiers::NONE;
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1bPlease\r")),
+            [
+                (KeyCode::Char('P'), KeyModifiers::ALT),
+                (KeyCode::Char('l'), none),
+                (KeyCode::Char('e'), none),
+                (KeyCode::Char('a'), none),
+                (KeyCode::Char('s'), none),
+                (KeyCode::Char('e'), none),
+                (KeyCode::Enter, none),
+            ]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]x\x11")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('x'), none),
+                (KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ]
+        );
+        // Alt+] straight after Alt+] or before Alt+f keeps both keys.
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]\x1bf")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('f'), KeyModifiers::ALT),
+            ]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"\x1b]a\x1b]")),
+            [
+                (KeyCode::Char(']'), KeyModifiers::ALT),
+                (KeyCode::Char('a'), none),
+            ]
+        );
+        assert_eq!(
+            keys(&parser.expire()),
+            [(KeyCode::Char(']'), KeyModifiers::ALT)]
+        );
+        assert_eq!(
+            keys(&typed(&mut parser, b"y")),
+            [(KeyCode::Char('y'), none)]
+        );
+        // An overlong reply is skipped whole.
+        let mut long = b"\x1b]52;c;".to_vec();
+        long.extend(std::iter::repeat_n(b'A', 3 * STRING_LIMIT));
+        long.extend_from_slice(b"\x1b\\z");
+        assert!(matches!(
+            typed(&mut parser, &long).as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('z'),
+                ..
+            })]
+        ));
+        // Skipping an overlong string stops once input goes quiet.
+        let mut unfinished = b"\x1b]52;c;".to_vec();
+        unfinished.extend(std::iter::repeat_n(b'A', 2 * STRING_LIMIT));
+        assert!(typed(&mut parser, &unfinished).is_empty());
+        parser.expire();
+        assert_eq!(
+            keys(&typed(&mut parser, b"w")),
+            [(KeyCode::Char('w'), none)]
+        );
+        // Other Alt keys are unchanged.
+        assert!(matches!(
+            typed(&mut parser, b"\x1bf").as_slice(),
+            [Input::Key(KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            })]
+        ));
+    }
+
     /// A multi-megabyte paste never builds a payload-sized buffer and preserves embedded controls.
     #[test]
     fn streaming_paste_arbitrary_splits_and_controls() {

@@ -628,10 +628,16 @@ fn connector_and_policy_see_the_same_host() {
 
 /// A real IPv6 connection: a listed `[::1]` accepts the untrusted
 /// certificate and an unlisted one is verified. Hosts without IPv6 (some
-/// containers) cannot run it; CI runners can.
+/// containers, some self-hosted CI) cannot run it. GitHub-hosted runners
+/// have `::1`, so there (`RUNNER_ENVIRONMENT=github-hosted`) a missing IPv6
+/// loopback fails instead of skipping.
 #[test]
 fn ipv6_literals_skip_only_when_listed() {
     let Some(server) = Server::https_ipv6(vec![Route::ok("/x", None, b"secret")]) else {
+        assert!(
+            std::env::var_os("RUNNER_ENVIRONMENT").is_none_or(|runner| runner != "github-hosted"),
+            "GitHub-hosted runners must run this test, but this one has no IPv6 loopback"
+        );
         eprintln!("skipping the connection: this host has no IPv6 loopback");
         return;
     };
@@ -672,4 +678,70 @@ fn hops_note_leaving_the_allowlist_and_a_skipped_certificate() {
         details.contains("(left Allowed domains; certificate not verified)"),
         "{details}"
     );
+}
+
+/// A redirect without a `Location`, or with one that is not a usable URL,
+/// fails with the status and the reason instead of being followed.
+#[test]
+fn redirects_without_a_usable_location_fail() {
+    let server = Server::http(vec![
+        Route::status("/none", 302),
+        Route::redirect("/ftp", 301, "ftp://127.0.0.1/file"),
+        Route::redirect("/space", 307, "/a b"),
+        Route::ok("/", None, b"root"),
+    ]);
+    let rules = policy(&["127.0.0.1"]);
+    let error = fetch(&server.url("127.0.0.1", "/none"), rules.clone()).unwrap_err();
+    assert!(
+        error.ends_with("/none: redirect 302 without a location"),
+        "{error}"
+    );
+    let error = fetch(&server.url("127.0.0.1", "/ftp"), rules.clone()).unwrap_err();
+    assert!(
+        error.contains("/ftp: redirect: unsupported scheme"),
+        "{error}"
+    );
+    let error = fetch(&server.url("127.0.0.1", "/space"), rules).unwrap_err();
+    assert!(
+        error.contains("/space: redirect: redirect location contains spaces"),
+        "{error}"
+    );
+}
+
+/// With HTTPS to HTTP allowed, the hop that drops to HTTP is noted in the
+/// tab details. The hop that stays on HTTPS carries no drop note: its only
+/// note is the unverified certificate this test server needs.
+#[test]
+fn an_allowed_drop_from_https_to_http_is_noted() {
+    let plain = Server::http(vec![Route::ok("/x", None, b"plain")]);
+    let secure = Server::https(vec![
+        Route::redirect("/start", 302, &plain.url("127.0.0.1", "/x")),
+        Route::redirect("/same", 302, "/start"),
+    ]);
+    let rules = Policy {
+        https_to_http: true,
+        ..skipping(&["127.0.0.1"], &["127.0.0.1"])
+    };
+    let (fetched, body) = fetch(&secure.url("127.0.0.1", "/same"), rules).unwrap();
+    assert_eq!(body, "plain");
+    let notes: Vec<_> = fetched.hops.iter().map(|hop| hop.note).collect();
+    assert_eq!(
+        notes,
+        [
+            Some("certificate not verified"),
+            Some("dropped from HTTPS to HTTP")
+        ]
+    );
+}
+
+/// A URL may be exactly the length limit, surrounding whitespace aside,
+/// but not one byte longer.
+#[test]
+fn urls_are_limited_to_8_kib() {
+    let prefix = "http://example.com/";
+    let at_limit = format!("{prefix}{}", "a".repeat(MAX_URL - prefix.len()));
+    assert_eq!(at_limit.len(), MAX_URL);
+    assert!(Url::parse(&format!("  {at_limit}\n")).is_ok());
+    let error = Url::parse(&format!("{at_limit}a")).unwrap_err();
+    assert_eq!(error, "URL is longer than 8192 bytes");
 }

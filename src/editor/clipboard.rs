@@ -392,6 +392,92 @@ mod tests {
         assert_eq!(desktop.reads.load(Ordering::Relaxed), 0);
     }
 
+    /// F2: Cut whose desktop write fails keeps the selection, the text and
+    /// ede's previous copy: nothing is deleted that never reached the
+    /// desktop clipboard.
+    #[test]
+    fn failed_desktop_write_keeps_cut_selection() {
+        let desktop = Arc::new(Desktop::default());
+        desktop.failed.store(true, Ordering::Relaxed);
+        let mut owner = seeded(OpenOptions::default());
+        let target = owner.clipboard_target().unwrap();
+        owner
+            .action(Action::NativeCopy {
+                cut: true,
+                access: access(&desktop),
+            })
+            .unwrap();
+        assert_unchanged(&mut owner, target);
+        assert_eq!(
+            owner.tab.screen.message,
+            "Selection kept | desktop clipboard write failed"
+        );
+        assert_eq!(desktop.writes.load(Ordering::Relaxed), 1);
+    }
+
+    /// F2: a successful desktop Cut deletes the selection, keeps the text
+    /// in ede's clipboard and hands the same bytes to the desktop.
+    #[test]
+    fn successful_desktop_cut_commits() {
+        let desktop = Arc::new(Desktop::default());
+        let mut owner = seeded(OpenOptions::default());
+        owner
+            .action(Action::NativeCopy {
+                cut: true,
+                access: access(&desktop),
+            })
+            .unwrap();
+        let deadline = crate::test_support::deadline();
+        while !contents(&mut owner).is_empty() {
+            owner.receive().unwrap();
+            assert!(std::time::Instant::now() < deadline, "cut never committed");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(owner.tab.screen.message, "Cut to desktop and ede");
+        assert_eq!(
+            *desktop.bytes.lock().unwrap(),
+            "selected 界\r\nsecond".as_bytes()
+        );
+        let mut retained = String::new();
+        owner
+            .clipboard
+            .as_ref()
+            .unwrap()
+            .reader()
+            .read_to_string(&mut retained)
+            .unwrap();
+        assert_eq!(retained, "selected 界\r\nsecond");
+    }
+
+    /// A failed desktop Copy (not Cut) still updates ede's own clipboard and
+    /// says the desktop write failed.
+    #[test]
+    fn failed_desktop_copy_keeps_the_text_in_ede() {
+        let desktop = Arc::new(Desktop::default());
+        desktop.failed.store(true, Ordering::Relaxed);
+        let mut owner = seeded(OpenOptions::default());
+        owner
+            .action(Action::NativeCopy {
+                cut: false,
+                access: access(&desktop),
+            })
+            .unwrap();
+        assert_eq!(contents(&mut owner), "selected 界\r\nsecond");
+        assert_eq!(
+            owner.tab.screen.message,
+            format!("{COPIED_INTERNALLY} | desktop clipboard write failed")
+        );
+        let mut retained = String::new();
+        owner
+            .clipboard
+            .as_ref()
+            .unwrap()
+            .reader()
+            .read_to_string(&mut retained)
+            .unwrap();
+        assert_eq!(retained, "selected 界\r\nsecond");
+    }
+
     /// A superseded Copy cannot publish its staged selection to ede after handoff.
     #[test]
     fn superseded_native_copy_preserves_retained_data() {

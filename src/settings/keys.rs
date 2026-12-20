@@ -14,14 +14,17 @@ pub(crate) enum Context {
     Picker,
     Dialog,
     Settings,
+    /// A folder session's side panel has focus.
+    Folder,
 }
 
 impl Context {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Global,
         Self::Editor,
         Self::Controls,
         Self::Search,
+        Self::Folder,
         Self::Picker,
         Self::Dialog,
         Self::Settings,
@@ -37,12 +40,16 @@ impl Context {
             Self::Picker => "picker",
             Self::Dialog => "dialog",
             Self::Settings => "settings",
+            Self::Folder => "folder",
         }
     }
 
     /// Modals never dispatch to the covered workspace.
     pub const fn has_global(self) -> bool {
-        matches!(self, Self::Editor | Self::Controls | Self::Search)
+        matches!(
+            self,
+            Self::Editor | Self::Controls | Self::Search | Self::Folder
+        )
     }
 }
 
@@ -200,6 +207,10 @@ impl Row {
 pub(crate) struct Keymap {
     pub rows: Vec<Row>,
     dispatch: HashMap<(Context, Chord), Command>,
+    /// The `folder` context's bundled defaults by command. The rows'
+    /// own `defaults` are what is left of them for the current overrides
+    /// (see [`Keymap::apply_folder_defaults`]).
+    folder_defaults: Vec<(Command, Vec<Chord>)>,
 }
 
 use Command as C;
@@ -210,6 +221,7 @@ impl Default for Keymap {
         let mut map = Self {
             rows: Vec::new(),
             dispatch: HashMap::new(),
+            folder_defaults: Vec::new(),
         };
         // The legacy table remains the source of shipped workspace aliases.
         for binding in BINDINGS {
@@ -261,9 +273,48 @@ impl Default for Keymap {
             C::MouseCapture,
             C::Settings,
             C::ReloadSettings,
+            C::FolderOptions,
         ] {
             map.add(X::Global, command, None);
         }
+        map.add(
+            X::Global,
+            C::ToggleFolderPanel,
+            Some(Chord(K::Char('b'), M::CONTROL)),
+        );
+        map.add(
+            X::Global,
+            C::FocusFolderPanel,
+            Some(Chord(K::Char('e'), M::CONTROL)),
+        );
+        map.add(
+            X::Folder,
+            C::WidenFolderPanel,
+            Some(Chord(K::Right, M::ALT)),
+        );
+        map.add(
+            X::Folder,
+            C::NarrowFolderPanel,
+            Some(Chord(K::Left, M::ALT)),
+        );
+        map.add(
+            X::Folder,
+            C::FolderContextMenu,
+            Some(Chord(K::F(10), M::SHIFT)),
+        );
+        map.add(
+            X::Folder,
+            C::RenameFolderEntry,
+            Some(Chord(K::Char('r'), M::CONTROL)),
+        );
+        map.add(
+            X::Folder,
+            C::DeleteFolderEntry,
+            Some(Chord(K::Delete, M::NONE)),
+        );
+        map.add(X::Global, C::NewFolderFile, None);
+        map.add(X::Global, C::NewFolderDirectory, None);
+        map.add(X::Global, C::RefreshFolderPanel, None);
         for context in X::ALL.into_iter().filter(|context| *context != X::Global) {
             map.add(context, C::Cancel, Some(Chord(K::Esc, M::NONE)));
             if context == X::Editor {
@@ -306,7 +357,7 @@ impl Default for Keymap {
                 C::Move(movement, true),
                 Some(Chord(code, modifiers | M::SHIFT)),
             );
-            for context in [X::Search, X::Dialog, X::Picker, X::Settings] {
+            for context in [X::Search, X::Dialog, X::Picker, X::Settings, X::Folder] {
                 map.add(
                     context,
                     C::Move(movement, false),
@@ -393,6 +444,12 @@ impl Default for Keymap {
         }
         map.rows
             .sort_by_key(|row| (row.context.id(), row.command.id()));
+        map.folder_defaults = map
+            .rows
+            .iter()
+            .filter(|row| row.context == X::Folder)
+            .map(|row| (row.command, row.defaults.clone()))
+            .collect();
         map.revalidate().expect("bundled bindings must be usable");
         map
     }
@@ -447,6 +504,7 @@ impl Keymap {
             settings.defaults.push(f5);
         }
         self.apply_picker_field_defaults();
+        self.apply_folder_defaults();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -547,6 +605,139 @@ impl Keymap {
                 .find(|row| row.context == X::Picker && row.command == command)
                 .expect("picker field command")
                 .defaults = available;
+        }
+    }
+
+    /// The folder panel's defaults (added in 0.3.0) yield to shortcuts a
+    /// configuration already assigned, so a configuration written for an
+    /// earlier version still loads and its bindings keep working instead
+    /// of becoming conflicts with rows it could not know about.
+    ///
+    /// - The global `Ctrl+B` and `Ctrl+E` yield to an override of any
+    ///   global or workspace row.
+    /// - Every default of the `folder` context yields to an override of a
+    ///   `global` row, because the panel dispatches globals; the panel's
+    ///   own commands (resize, context menu, Rename, Delete) also yield to
+    ///   an override of another `folder` row.
+    /// - If that leaves the panel without a portable Cancel, focus or
+    ///   Activate, those rows take the `controls` context's keys, which the
+    ///   same configuration keeps clear of its globals, and the panel's
+    ///   other defaults yield to them as well.
+    ///
+    /// A row with an override of its own is never changed: a conflict there
+    /// was written for this version and is reported.
+    fn apply_folder_defaults(&mut self) {
+        for (command, chord) in [
+            (C::ToggleFolderPanel, Chord(K::Char('b'), M::CONTROL)),
+            (C::FocusFolderPanel, Chord(K::Char('e'), M::CONTROL)),
+        ] {
+            let taken = self.rows.iter().any(|row| {
+                (row.context == X::Global || row.context.has_global())
+                    && !(row.context == X::Global && row.command == command)
+                    && row
+                        .override_keys
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&chord))
+            });
+            let row = self
+                .rows
+                .iter_mut()
+                .find(|row| row.context == X::Global && row.command == command)
+                .expect("folder command row");
+            row.defaults = if taken { Vec::new() } else { vec![chord] };
+        }
+
+        let overrides = |context: X, except: Option<C>| -> Vec<Chord> {
+            self.rows
+                .iter()
+                .filter(|row| row.context == context && Some(row.command) != except)
+                .filter_map(|row| row.override_keys.as_ref())
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let overridden = |command: C| {
+            self.rows.iter().any(|row| {
+                row.context == X::Folder && row.command == command && row.override_keys.is_some()
+            })
+        };
+        // Chords the panel's defaults may not use.
+        let mut taken = overrides(X::Global, None);
+        // Recovery rows that fall back to the keys of `controls`.
+        let mut adopted: Vec<(C, Vec<Chord>)> = Vec::new();
+        let mut routes = vec![
+            &[C::Cancel][..],
+            &[C::FocusNext, C::FocusPrevious][..],
+            &[C::Activate][..],
+        ];
+        // Adopting keys takes them from the other rows, which can cost
+        // another route its last portable key: repeat until none is lost.
+        loop {
+            let lost = routes.iter().position(|route| {
+                !route.iter().any(|command| {
+                    self.rows
+                        .iter()
+                        .find(|row| row.context == X::Folder && row.command == *command)
+                        .is_some_and(|row| match &row.override_keys {
+                            Some(keys) => keys.iter().any(|chord| chord.portable()),
+                            None => self
+                                .folder_defaults
+                                .iter()
+                                .filter(|(shipped, _)| shipped == command)
+                                .flat_map(|(_, chords)| chords)
+                                .any(|chord| chord.portable() && !taken.contains(chord)),
+                        })
+                })
+            });
+            let Some(lost) = lost else {
+                break;
+            };
+            for command in routes.remove(lost) {
+                if overridden(*command) {
+                    continue;
+                }
+                let keys = self
+                    .rows
+                    .iter()
+                    .find(|row| row.context == X::Controls && row.command == *command)
+                    .map(|row| row.keys().to_vec())
+                    .unwrap_or_default();
+                taken.extend(&keys);
+                adopted.push((*command, keys));
+            }
+        }
+        let mut resolved = Vec::with_capacity(self.folder_defaults.len());
+        for (command, shipped) in &self.folder_defaults {
+            // The panel's own commands have always stepped aside for an
+            // override of another row of the panel.
+            let own = if matches!(
+                command,
+                C::WidenFolderPanel
+                    | C::NarrowFolderPanel
+                    | C::FolderContextMenu
+                    | C::RenameFolderEntry
+                    | C::DeleteFolderEntry
+            ) {
+                overrides(X::Folder, Some(*command))
+            } else {
+                Vec::new()
+            };
+            let defaults = match adopted.iter().find(|(row, _)| row == command) {
+                Some((_, keys)) => keys.clone(),
+                None => shipped
+                    .iter()
+                    .copied()
+                    .filter(|chord| !taken.contains(chord) && !own.contains(chord))
+                    .collect(),
+            };
+            resolved.push((*command, defaults));
+        }
+        for (command, defaults) in resolved {
+            self.rows
+                .iter_mut()
+                .find(|row| row.context == X::Folder && row.command == command)
+                .expect("folder command row")
+                .defaults = defaults;
         }
     }
 
@@ -778,6 +969,219 @@ mod tests {
             crate::input::text(KeyEvent::new(K::Char('界'), M::SHIFT)),
             Some('界')
         );
+    }
+
+    /// Configurations written before 0.3.0 that use Ctrl+B or Ctrl+E keep
+    /// them; the folder panel default steps aside.
+    #[test]
+    fn folder_defaults_yield_to_existing_shortcuts() {
+        let mut map = Keymap::default();
+        map.set_override(X::Global, "quit", vec!["Ctrl+B".parse().unwrap()])
+            .unwrap();
+        map.set_override(X::Editor, "select_all", vec!["Ctrl+E".parse().unwrap()])
+            .unwrap();
+        map.revalidate().unwrap();
+        let ctrl = |ch| KeyEvent::new(K::Char(ch), M::CONTROL);
+        assert_eq!(map.command(X::Editor, ctrl('b')), Some(C::Quit));
+        assert_eq!(map.command(X::Editor, ctrl('e')), Some(C::SelectAll));
+        assert_eq!(map.shortcuts(X::Global, C::ToggleFolderPanel), "");
+        assert_eq!(map.shortcuts(X::Global, C::FocusFolderPanel), "");
+        // Removing the competing override restores the default.
+        map.set_override(X::Global, "quit", vec!["Ctrl+Q".parse().unwrap()])
+            .unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(
+            map.command(X::Folder, ctrl('b')),
+            Some(C::ToggleFolderPanel)
+        );
+    }
+
+    /// A keymap with `overrides` (context, command id, space-separated
+    /// chords), validated.
+    fn configured(overrides: &[(X, &str, &str)]) -> Result<Keymap, String> {
+        let mut map = Keymap::default();
+        for (context, id, chords) in overrides {
+            let chords = chords
+                .split_whitespace()
+                .map(|chord| chord.parse().unwrap())
+                .collect();
+            map.set_override(*context, id, chords)?;
+        }
+        map.revalidate().map(|()| map)
+    }
+
+    fn press(text: &str) -> KeyEvent {
+        let Chord(code, modifiers) = text.parse().unwrap();
+        KeyEvent::new(code, modifiers)
+    }
+
+    /// The panel's own commands step aside for a global command on their
+    /// chord, as a configuration written before 0.3.0 may have, and return
+    /// when the override goes. They also step aside inside the panel.
+    #[test]
+    fn folder_command_defaults_yield_to_global_overrides() {
+        for (chord, command, editor) in [
+            ("Ctrl+R", C::RenameFolderEntry, None),
+            ("Shift+F10", C::FolderContextMenu, None),
+            ("Alt+Left", C::NarrowFolderPanel, None),
+            ("Alt+Right", C::WidenFolderPanel, None),
+            // The editor's own Delete has to move for this to be valid.
+            ("Delete", C::DeleteFolderEntry, Some("Ctrl+D")),
+        ] {
+            let quit = format!("Ctrl+Q {chord}");
+            let mut overrides = vec![(X::Global, "quit", quit.as_str())];
+            overrides.extend(editor.map(|keys| (X::Editor, "delete", keys)));
+            let mut map = configured(&overrides).unwrap_or_else(|error| panic!("{chord}: {error}"));
+            assert_eq!(map.command(X::Folder, press(chord)), Some(C::Quit));
+            assert_eq!(map.shortcuts(X::Folder, command), "", "{chord}");
+            map.set_override(X::Global, "quit", vec!["Ctrl+Q".parse().unwrap()])
+                .unwrap();
+            map.revalidate().unwrap();
+            assert_eq!(map.command(X::Folder, press(chord)), Some(command));
+        }
+        let map = configured(&[(X::Folder, "activate", "Enter Delete")]).unwrap();
+        assert_eq!(map.command(X::Folder, press("Delete")), Some(C::Activate));
+        assert_eq!(map.shortcuts(X::Folder, C::DeleteFolderEntry), "");
+    }
+
+    /// Configurations that 0.2.8 accepts put a global command on a chord
+    /// the workspace contexts use by default, after moving those contexts
+    /// off it. The `folder` context did not exist then, so its defaults on
+    /// that chord step aside instead of rejecting the whole file.
+    #[test]
+    fn folder_defaults_yield_to_a_global_override_on_any_chord() {
+        let mut map = configured(&[
+            (X::Global, "tabs", "Shift+F6"),
+            (X::Editor, "focus_previous", "Shift+Tab"),
+            (X::Controls, "focus_previous", "Shift+Tab"),
+            (X::Search, "focus_editor", "F6"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("Shift+F6")), Some(C::Tabs));
+        assert_eq!(map.shortcuts(X::Folder, C::FocusPrevious), "Shift+Tab");
+        // Without the override the default is back.
+        map.set_override(X::Global, "tabs", Vec::new()).unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(
+            map.shortcuts(X::Folder, C::FocusPrevious),
+            "Shift+Tab / Shift+F6"
+        );
+
+        let map = configured(&[
+            (X::Global, "quit", "Ctrl+Q PageDown"),
+            (X::Editor, "move_page_down", "Ctrl+D"),
+            (X::Search, "move_page_down", "Shift+PageDown"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("PageDown")), Some(C::Quit));
+        assert_eq!(
+            map.shortcuts(X::Folder, C::Move(Movement::PageDown, false)),
+            "Shift+PageDown"
+        );
+    }
+
+    /// The same for the keys every surface must keep: with a global command
+    /// on Escape, Enter or all four focus keys (and the workspace contexts
+    /// moved to other keys, which 0.2.8 accepts), the panel takes the
+    /// `controls` keys for that command, so it stays usable and the file
+    /// still loads. The panel's other defaults make room for those keys.
+    #[test]
+    fn folder_recovery_keys_follow_controls_when_globals_take_them() {
+        let map = configured(&[
+            (X::Global, "tabs", "Escape"),
+            (X::Editor, "cancel", "Ctrl+K"),
+            (X::Controls, "cancel", "Ctrl+K"),
+            (X::Search, "cancel", "Ctrl+K"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("Escape")), Some(C::Tabs));
+        assert_eq!(map.command(X::Folder, press("Ctrl+K")), Some(C::Cancel));
+
+        let map = configured(&[
+            (X::Global, "tabs", "Enter"),
+            (X::Editor, "insert_newline", "Ctrl+L"),
+            (X::Controls, "activate", "Ctrl+L"),
+            (X::Search, "activate", "Ctrl+L"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("Enter")), Some(C::Tabs));
+        assert_eq!(map.command(X::Folder, press("Ctrl+L")), Some(C::Activate));
+
+        let map = configured(&[
+            (X::Global, "tabs", "Tab F6 Shift+Tab Shift+F6"),
+            (X::Editor, "insert_tab", "Ctrl+T"),
+            (X::Editor, "focus_search", "Ctrl+K"),
+            (X::Editor, "focus_previous", "Ctrl+P"),
+            (X::Controls, "focus_next", "Ctrl+K"),
+            (X::Controls, "focus_previous", "Ctrl+P"),
+            (X::Search, "focus_next", "Ctrl+K"),
+            (X::Search, "focus_previous", "Ctrl+P"),
+            (X::Search, "focus_editor", "Ctrl+L"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("Tab")), Some(C::Tabs));
+        assert_eq!(map.shortcuts(X::Folder, C::FocusNext), "Ctrl+K");
+        assert_eq!(map.shortcuts(X::Folder, C::FocusPrevious), "Ctrl+P");
+
+        // The key taken over for Cancel is one the panel used for focus,
+        // and Rename's default is the key taken over for Activate.
+        let map = configured(&[
+            (X::Global, "tabs", "Escape Enter"),
+            (X::Editor, "cancel", "Ctrl+K"),
+            (X::Editor, "insert_newline", "Ctrl+L"),
+            (X::Controls, "cancel", "F6"),
+            (X::Controls, "focus_next", "Tab"),
+            (X::Controls, "activate", "Ctrl+R"),
+            (X::Search, "cancel", "Ctrl+K"),
+            (X::Search, "activate", "Ctrl+L"),
+        ])
+        .unwrap();
+        assert_eq!(map.command(X::Folder, press("F6")), Some(C::Cancel));
+        assert_eq!(map.shortcuts(X::Folder, C::FocusNext), "Tab");
+        assert_eq!(map.command(X::Folder, press("Ctrl+R")), Some(C::Activate));
+        assert_eq!(map.shortcuts(X::Folder, C::RenameFolderEntry), "");
+    }
+
+    /// Only defaults step aside. A shortcut written for the panel that
+    /// collides with a global command, with another row of the panel, or
+    /// that removes a key every surface needs is still rejected.
+    #[test]
+    fn explicit_folder_shortcuts_that_conflict_are_rejected() {
+        for (overrides, error) in [
+            (
+                &[(X::Folder, "rename_folder_entry", "Ctrl+Q")][..],
+                "folder.rename_folder_entry: Ctrl+Q conflicts with global.quit",
+            ),
+            (
+                &[
+                    (X::Global, "tabs", "Ctrl+T"),
+                    (X::Folder, "cancel", "Ctrl+T"),
+                ],
+                "folder.cancel: Ctrl+T conflicts with global.tabs",
+            ),
+            (
+                &[(X::Folder, "activate", "Escape")],
+                "folder.cancel: Escape conflicts with activate",
+            ),
+            (
+                &[(X::Folder, "cancel", "")],
+                "folder: Cancel requires a portable shortcut",
+            ),
+            (
+                // The key the panel takes from `controls` for Cancel is
+                // also given to Rename.
+                &[
+                    (X::Global, "tabs", "Escape"),
+                    (X::Editor, "cancel", "Ctrl+K"),
+                    (X::Controls, "cancel", "Ctrl+K"),
+                    (X::Search, "cancel", "Ctrl+K"),
+                    (X::Folder, "rename_folder_entry", "Ctrl+K"),
+                ],
+                "folder.rename_folder_entry: Ctrl+K conflicts with cancel",
+            ),
+        ] {
+            assert_eq!(configured(overrides).err().as_deref(), Some(error));
+        }
     }
 
     #[test]

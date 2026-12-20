@@ -35,8 +35,24 @@ const ATTRIBUTE: u8 = 13;
 
 /// Build a worker request from original logical bytes and one scalar-aligned viewport.
 fn request(language: u8, text: &str, rules: &[(u8, &str)]) -> Vec<u8> {
+    request_with_aliases(language, text, &[], rules)
+}
+
+/// [`request`] with Markdown fence aliases, as configured ones are sent:
+/// lowercase alias and target language code (0 for plain).
+fn request_with_aliases(
+    language: u8,
+    text: &str,
+    aliases: &[(&str, u8)],
+    rules: &[(u8, &str)],
+) -> Vec<u8> {
     let mut input = vec![b'O', language];
-    push(&mut input, 0); // no fence aliases
+    push(&mut input, aliases.len() as u32);
+    for (alias, target) in aliases {
+        push(&mut input, alias.len() as u32);
+        input.extend_from_slice(alias.as_bytes());
+        input.push(*target);
+    }
     push(&mut input, rules.len() as u32);
     for (id, source) in rules {
         input.push(*id);
@@ -75,8 +91,33 @@ fn push(packet: &mut Vec<u8>, number: u32) {
 }
 
 /// Exercise the production CLI before any terminal modes or configuration paths are opened.
+///
+/// A reply that only timed out is retried (see [`retry_timeouts`]).
 fn run_worker(packet: Vec<u8>) -> Output {
-    run_command(Command::new(env!("CARGO_BIN_EXE_ede")), packet)
+    retry_timeouts(|| run_command(Command::new(env!("CARGO_BIN_EXE_ede")), packet.clone()))
+}
+
+/// How many times a request that timed out is tried in all.
+const TIMEOUT_ATTEMPTS: usize = 5;
+
+/// Run a worker request, again in a fresh worker while it answers TIMEOUT.
+///
+/// Every request asks for the production maximum budget (250 ms). On a
+/// loaded test machine a correct worker can exceed it and answer `RRT`
+/// (READY, READY, TIMEOUT), the intended fallback, which says nothing about
+/// highlighting. Only that exact reply from a cleanly exiting worker is
+/// retried, at most [`TIMEOUT_ATTEMPTS`] times in all; any other reply, or
+/// the last timeout, is returned for the caller to judge.
+fn retry_timeouts(mut run: impl FnMut() -> Output) -> Output {
+    let mut output = run();
+    for _ in 1..TIMEOUT_ATTEMPTS {
+        if !(output.status.success() && output.stdout == b"RRT") {
+            break;
+        }
+        eprintln!("syntax worker timed out under load; retrying");
+        output = run();
+    }
+    output
 }
 
 fn run_command(mut command: Command, packet: Vec<u8>) -> Output {
@@ -139,6 +180,42 @@ impl Reply {
             .find(|&&(start, end, _)| start <= at && at < end)
             .map(|&(_, _, category)| category)
     }
+}
+
+/// A worker that times out is asked again; any other reply is final, and a
+/// worker that times out every time is judged on its last reply.
+#[test]
+fn timed_out_requests_are_retried_a_bounded_number_of_times() {
+    use std::os::unix::process::ExitStatusExt;
+    let reply = |stdout: &[u8]| Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: stdout.to_vec(),
+        stderr: Vec::new(),
+    };
+    let mut answers = vec![reply(b"RRT"), reply(b"RRT"), reply(b"RRD")].into_iter();
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        answers.next().unwrap_or_else(|| reply(b"RRD"))
+    });
+    assert_eq!((runs, output.stdout.as_slice()), (3, &b"RRD"[..]));
+
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        reply(b"RRI")
+    });
+    assert_eq!((runs, output.stdout.as_slice()), (1, &b"RRI"[..]));
+
+    let mut runs = 0;
+    let output = retry_timeouts(|| {
+        runs += 1;
+        reply(b"RRT")
+    });
+    assert_eq!(
+        (runs, output.stdout.as_slice()),
+        (TIMEOUT_ATTEMPTS, &b"RRT"[..])
+    );
 }
 
 /// H01: semantics and real native allocation routing with the bundled runtime on each platform.
@@ -914,4 +991,46 @@ fn incomplete_json_and_css_keep_distinct_styles() {
     for (token, category) in [("display", 5), ("grid", 8), ("red", 8)] {
         assert_eq!(reply.at(css, token), Some(category), "{token:?}: {reply:?}");
     }
+}
+
+/// Configured fence aliases reach the worker: a custom alias highlights its
+/// fence as the target language in any letter case, an alias to plain
+/// text keeps neutral a word that would otherwise select a language, the
+/// reserved `text` fence stays neutral, and an unknown fence word is not
+/// highlighted.
+#[test]
+fn configured_fence_aliases_select_the_fence_language() {
+    const RUST: u8 = 8;
+    let source = concat!(
+        "```rs-example\nfn first() {}\n```\n\n",
+        "```RS-Example\nfn second() {}\n```\n\n",
+        "```rs\nfn third() {}\n```\n\n",
+        "```text\nfn fourth() {}\n```\n\n",
+        "```unknown-word\nfn fifth() {}\n```\n",
+    );
+    // `rs` would select Rust by its extension; the plain alias overrides it.
+    let aliases = &[("rs-example", RUST), ("rs", 0)];
+    let reply = Reply::parse(run_worker(request_with_aliases(1, source, aliases, &[])));
+    let keyword = |token: &str| {
+        let at = source.find(token).unwrap() - 3;
+        reply.ranges.iter().any(|&(start, end, category)| {
+            start as usize <= at && at < end as usize && category == KEYWORD
+        })
+    };
+    assert!(keyword("first"), "{reply:?}");
+    assert!(keyword("second"), "{reply:?}");
+    assert!(!keyword("third"), "{reply:?}");
+    assert!(!keyword("fourth"), "{reply:?}");
+    assert!(!keyword("fifth"), "{reply:?}");
+    // Without the aliases the first fence is an unknown word, and `rs`
+    // selects Rust.
+    let reply = Reply::parse(run_worker(request(1, source, &[])));
+    let keyword = |token: &str| {
+        let at = source.find(token).unwrap() - 3;
+        reply.ranges.iter().any(|&(start, end, category)| {
+            start as usize <= at && at < end as usize && category == KEYWORD
+        })
+    };
+    assert!(!keyword("first"), "{reply:?}");
+    assert!(keyword("third"), "{reply:?}");
 }

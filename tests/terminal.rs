@@ -25,6 +25,14 @@ use nix::{
     unistd::{Pid, setsid},
 };
 
+/// Width argument for `vt100::Screen::rows` that reads every column of the
+/// current screen, whatever its width; `rows` stops at the last column.
+const ALL_COLUMNS: u16 = u16::MAX;
+
+/// Bytes of raw output quoted in a failure message. The full transcript is
+/// saved to a file named in the message; see [`PtyChild::transcript`].
+const TRANSCRIPT_TAIL: usize = 4096;
+
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
 fn search_minimize_restores_results_and_keeps_editor_focus() {
@@ -70,7 +78,17 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.send(b"\x1b[1;5F");
         process.expect_status("Ln 9, Col 10");
         process.expect_body("last line", support::timeout());
-        assert!(process.parser.screen().cursor_position().0 < 6);
+        // The caret's frame can follow the text's: wait for it.
+        let deadline = support::deadline();
+        while process.parser.screen().cursor_position().0 >= 6 {
+            assert!(
+                Instant::now() < deadline,
+                "the caret stayed under the search window: {:?}",
+                process.parser.screen().cursor_position()
+            );
+            thread::sleep(Duration::from_millis(5));
+            process.drain();
+        }
         process.click_label("[+]", 1);
         process.expect(">Find: apple");
         process.expect_absent("[+]");
@@ -196,7 +214,7 @@ fn search_details_use_separate_lines_and_a_soft_divider() {
     process.click_label("[Find]", 1);
     process.expect("2 matches");
     process.expect("2:1 apple tree");
-    let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+    let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
     let result = screen
         .iter()
         .position(|row| row.contains("2:1 apple tree"))
@@ -266,7 +284,7 @@ fn search_options_use_vertical_arrows() {
             process.expect(label);
         }
         process.send(b"\r");
-        process.expect(">All open tabs<");
+        process.expect(">Current session<");
         process.send(&b"\x1b[A".repeat(6));
         process.expect(">⌄ Options");
         process.send(b"\x1b[D");
@@ -297,27 +315,52 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let check_list = |process: &mut PtyChild, rows: usize, close: bool| {
         let last_result = format!("{rows}:1 apple");
         process.expect(&last_result);
-        // PTY reads may expose the result list before the rest of the pane arrives.
-        process.expect("Find: apple");
-        process.expect("─┘");
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
-        let form = screen.iter().position(|row| row.contains("Find:")).unwrap();
-        let last = screen
-            .iter()
-            .position(|row| row.contains(&last_result))
-            .unwrap();
-        assert!(
-            last + 1 < form,
-            "result list should be spaced above the form"
-        );
-        assert!(screen[last].find(&last_result).unwrap() >= 20);
-        assert!(screen[21].ends_with('┘'));
-        assert_eq!(screen[22], "─".repeat(80));
-        assert!(
-            !screen
+        // A PTY read can end part way through a frame: the list's rows are
+        // already new while the form below them is still the previous
+        // frame's. Wait for a screen on which the whole pane agrees.
+        let pane = |process: &PtyChild| -> Result<(), String> {
+            let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
+            let form = screen
+                .iter()
+                .position(|row| row.contains("Find:"))
+                .ok_or("no Find form")?;
+            let last = screen
+                .iter()
+                .position(|row| row.contains(&last_result))
+                .ok_or("no last result")?;
+            if last + 1 >= form {
+                return Err("result list should be spaced above the form".into());
+            }
+            if screen[last].find(&last_result).unwrap() < 20 {
+                return Err("result list should be in the bottom-right window".into());
+            }
+            if !screen[21].ends_with('┘') {
+                return Err("the window's corner should close row 21".into());
+            }
+            if screen[22] != "─".repeat(80) {
+                return Err("the rule should fill row 22".into());
+            }
+            if screen
                 .iter()
                 .any(|row| row.contains(&format!("{}:1 apple", rows + 1)))
-        );
+            {
+                return Err("the list shows more rows than the setting".into());
+            }
+            Ok(())
+        };
+        let deadline = support::deadline();
+        loop {
+            process.drain();
+            match pane(process) {
+                Ok(()) => break,
+                Err(problem) => assert!(
+                    Instant::now() < deadline,
+                    "{problem}:\n{}",
+                    process.parser.screen().contents()
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         if close {
             process.send(b"\x1b");
             process.expect_absent("Options");
@@ -372,7 +415,7 @@ fn find_match_rows_settings_stepper_controls_both_windows() {
     let row = restarted
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("1:1 apple"))
         .unwrap()
         + 1;
@@ -405,7 +448,7 @@ fn search_window_pages_and_replaces_a_deep_match() {
     let row = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("60:1"))
         .unwrap()
         + 1;
@@ -512,7 +555,7 @@ fn search_window_compact_results_survive_resize() {
     let last = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .position(|row| row.contains("3:1 apple"))
         .unwrap()
         + 1;
@@ -578,7 +621,7 @@ fn search_jump_reveals_match_above_anchored_window() {
     let deadline = support::deadline();
     loop {
         process.drain();
-        let screen: Vec<_> = process.parser.screen().rows(0, 80).collect();
+        let screen: Vec<_> = process.parser.screen().rows(0, ALL_COLUMNS).collect();
         if let Some(window) = screen.iter().position(|row| row.contains("┌ Find "))
             && screen[..window].iter().any(|row| {
                 row.get(60..)
@@ -663,10 +706,14 @@ fn tabs_details_preserves_active_document() {
     process.expect("Highlighting: analysis runs when the tab is active");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\r");
     process.expect("Language: Rust (Auto)");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b[<0;80;1M\x1b[<0;80;1m");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active document text", support::timeout());
@@ -688,6 +735,8 @@ fn tabs_details_preserves_active_document() {
     process.expect("Highlighting: Plain Text");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active document text", support::timeout());
@@ -898,6 +947,8 @@ fn tab_details_tracks_parked_stream_without_switching() {
     process.expect("Read-only retained history — 13 bytes");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active scratch", support::timeout());
@@ -1004,8 +1055,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.expect_status("Settings error");
     process.resize(40, 8);
     process.send(b"\x1b[15~");
-    process.click_label("[Details]", 1);
-    process.expect("Settings Details");
+    // The resize can still be redrawing: repeat the click on the new layout.
+    process.click_label_until("[Details]", "Settings Details");
     process.send(b"\x1b[B\x1b[B\x1b[B");
     process.expect("3600");
     process.send(b"\x1b");
@@ -1324,7 +1375,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .next()
             .unwrap()
             // Every heading ends in `×│` (the last one's divider may be the
@@ -1356,7 +1407,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_body("second document", support::timeout());
     process.send(b"\x1b[C\x1b[C");
     process.expect_status("Col 3");
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let first_close = strip.find('×').unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&strip[..first_close]) + 1;
     process.send(b"\x1bOQ");
@@ -1409,7 +1460,7 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\x1b[C");
     process.expect_status("Col 2");
     // The first × belongs to the active file. The second belongs to the parked scratch.
-    let strip = process.parser.screen().rows(0, 80).next().unwrap();
+    let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let offset = strip.match_indices('×').nth(1).unwrap().0;
     let column = unicode_width::UnicodeWidthStr::width(&strip[..offset]) + 1;
     process.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
@@ -1689,10 +1740,11 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
         process.expect_status(&suffix);
         let screen = process.parser.screen();
         assert!(screen.rows(0, width).last().unwrap().contains(&suffix));
+        // The terminal's own colors, so the footer reads on light themes.
         for x in 0..width {
             let cell = screen.cell(23, x).unwrap();
-            assert_eq!(cell.fgcolor(), vt100::Color::Idx(15), "column {x}");
-            assert_eq!(cell.bgcolor(), vt100::Color::Idx(0), "column {x}");
+            assert_eq!(cell.fgcolor(), vt100::Color::Default, "column {x}");
+            assert_eq!(cell.bgcolor(), vt100::Color::Default, "column {x}");
         }
     };
 
@@ -1721,6 +1773,8 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.expect_body("Ln 2, Col 2", support::timeout());
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.click_label("[Switch]", 1);
     process.expect_absent("Tabs — Enter to switch");
     check_footer(&mut process, 40, "Ln 2, Col 2");
@@ -1746,8 +1800,8 @@ fn workspace_dividers_reserve_their_rows() {
             );
             for x in 0..width {
                 let cell = screen.cell(row, x).unwrap();
-                assert_eq!(cell.fgcolor(), vt100::Color::Idx(15));
-                assert_eq!(cell.bgcolor(), vt100::Color::Idx(0));
+                assert_eq!(cell.fgcolor(), vt100::Color::Default);
+                assert_eq!(cell.bgcolor(), vt100::Color::Default);
             }
         }
     };
@@ -1937,6 +1991,8 @@ fn tab_details_tracks_parked_file_line_ending() {
     process.expect("Line ending: LF");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.send(b"\x1b");
     process.expect_absent("Tabs — Enter to switch");
     process.expect_body("active scratch", support::timeout());
@@ -1993,9 +2049,18 @@ fn literal_replace_all_confirmation_and_undo() {
     terminal.assert_restored();
 }
 
+/// Text that ede draws only while its initial settings load, when it drops
+/// every key but Escape: the bypass button and, below 40×8, the start of the
+/// "Escape uses defaults" notice.
+const SETTINGS_STARTING: [&str; 2] = ["Use defaults for this session", "Escape use"];
+
 /// Test terminal, retained slave attributes, process, and a bounded diagnostic transcript.
 struct PtyChild {
     _state_root: Option<tempfile::TempDir>,
+    /// The child's `TMPDIR`, unless the test set one: document working
+    /// directories an editor that is killed cannot remove are removed with
+    /// it, and a test can check what a normal exit left there.
+    temporary: Option<tempfile::TempDir>,
     child: Child,
     master: File,
     slave: File,
@@ -2014,6 +2079,13 @@ impl PtyChild {
 
     /// Attach a separate producer descriptor while keeping the PTY as the controlling tty.
     fn spawn_with_input(command: &mut Command, input: Option<Stdio>) -> Self {
+        Self::spawn_sized(command, input, 80, 24)
+    }
+
+    /// Spawn on a PTY of `width` columns and `height` rows; either may be
+    /// zero, as a terminal reports before its window is laid out. The screen
+    /// model keeps at least one row and column.
+    fn spawn_sized(command: &mut Command, input: Option<Stdio>, width: u16, height: u16) -> Self {
         let state_root = if command
             .get_envs()
             .any(|(name, value)| name == "EDE_STATE_DIR" && value.is_some())
@@ -2024,10 +2096,17 @@ impl PtyChild {
             command.env("EDE_STATE_DIR", directory.path().join("state"));
             Some(directory)
         };
+        let temporary = if command.get_envs().any(|(name, _)| name == "TMPDIR") {
+            None
+        } else {
+            let directory = tempfile::tempdir().unwrap();
+            command.env("TMPDIR", directory.path());
+            Some(directory)
+        };
         let pty = openpty(
             Some(&Winsize {
-                ws_row: 24,
-                ws_col: 80,
+                ws_row: height,
+                ws_col: width,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
@@ -2060,16 +2139,13 @@ impl PtyChild {
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         Self {
             _state_root: state_root,
+            temporary,
             child,
             master: File::from(pty.master),
             slave,
             original,
             output: Vec::new(),
-            parser: vt100::Parser::new(
-                NonZeroU16::new(24).unwrap(),
-                NonZeroU16::new(80).unwrap(),
-                0,
-            ),
+            parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
         }
@@ -2085,6 +2161,7 @@ impl PtyChild {
     /// Create the scratch needed by a fixture through the regular New command.
     fn new_scratch(&mut self) {
         self.expect_body("New Scratch", support::timeout());
+        self.expect_ready();
         self.send(b"\x0e");
         self.expect_status("Ready");
     }
@@ -2107,7 +2184,7 @@ impl PtyChild {
         let (row, column) = self
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .skip(1)
             .find_map(|(row, text)| {
@@ -2129,7 +2206,11 @@ impl PtyChild {
                 Ok(count) => {
                     self.parser.process(&bytes[..count]);
                     self.output.extend_from_slice(&bytes[..count]);
-                    assert!(self.output.len() < 1024 * 1024, "runaway terminal output");
+                    assert!(
+                        self.output.len() < 1024 * 1024,
+                        "runaway terminal output\n{}",
+                        self.transcript()
+                    );
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -2180,8 +2261,9 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "missing {text:?}: {}",
-                String::from_utf8_lossy(&self.output)
+                "missing {text:?} on screen:\n{}\nraw output: {}",
+                self.parser.screen().contents(),
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2214,7 +2296,7 @@ impl PtyChild {
             if self
                 .parser
                 .screen()
-                .rows(0, 80)
+                .rows(0, ALL_COLUMNS)
                 .skip(2)
                 .take(height.saturating_sub(4) as usize)
                 .any(|row| row.contains(text))
@@ -2240,7 +2322,12 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let top = self.parser.screen().rows(0, 80).nth(2).unwrap_or_default();
+            let top = self
+                .parser
+                .screen()
+                .rows(0, ALL_COLUMNS)
+                .nth(2)
+                .unwrap_or_default();
             if top.starts_with(text) {
                 return;
             }
@@ -2267,7 +2354,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "missing raw {text:?}: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2279,19 +2366,102 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
-            if self
-                .parser
-                .screen()
-                .rows(0, 80)
-                .last()
-                .unwrap()
-                .contains(text)
-            {
+            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+            // While settings are still starting, the row also holds the
+            // "Use defaults" button and keys other than Escape are dropped:
+            // the editor is not ready for the caller's next input yet.
+            if row.contains(text) && !self.settings_starting() {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "missing status {text:?}: {}",
+                "missing status {text:?}: {}\n{}",
+                self.parser.screen().contents(),
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until the editor takes keys: it has drawn its status row (or,
+    /// below 40×8, its "Resize to 40x8" notice) and no longer shows a
+    /// settings-starting marker. While settings are still loading, every key
+    /// but Escape is dropped, so text on screen (a file's body, a button) is
+    /// not enough before the first key.
+    #[track_caller]
+    fn expect_ready(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let screen = self.parser.screen();
+            let (height, width) = screen.size();
+            let drawn = if width.get() < 40 || height.get() < 8 {
+                screen.contents().contains("Resize to 40x8")
+            } else {
+                !screen
+                    .rows(0, ALL_COLUMNS)
+                    .last()
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+            };
+            if drawn && !self.settings_starting() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor never became ready: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the PTY currently has at least one row and one column, so the
+    /// editor can draw a frame.
+    fn has_cells(&self) -> bool {
+        let mut size = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: master is a valid PTY fd and size points to a writable winsize value.
+        let result =
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ as _, &mut size) };
+        assert_eq!(result, 0, "TIOCGWINSZ: {}", io::Error::last_os_error());
+        size.ws_row > 0 && size.ws_col > 0
+    }
+
+    /// Whether the last drawn frame shows that the initial settings load is
+    /// still running: the "Use defaults for this session" button at 40×8 and
+    /// up, or the "Escape uses defaults" notice below it (cut to its first
+    /// ten cells, which a 10-column screen still shows). Nothing else ede
+    /// draws contains either text.
+    fn settings_starting(&self) -> bool {
+        let contents = self.parser.screen().contents();
+        SETTINGS_STARTING
+            .iter()
+            .any(|marker| contents.contains(marker))
+    }
+
+    /// Hold input while the visible frame shows the settings load still
+    /// running, when ede drops every key but Escape and would silently lose
+    /// the caller's bytes (or, for a lone Escape, skip the settings the test
+    /// set up). A screen that shows no ede frame yet, such as a shell prompt
+    /// before launch, is not held. Neither is a PTY with no rows or columns:
+    /// ede draws nothing there, so the frame on screen is stale.
+    #[track_caller]
+    fn await_settings(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if !self.settings_starting() || !self.has_cells() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "settings never finished loading: {}",
                 self.parser.screen().contents()
             );
             thread::sleep(Duration::from_millis(5));
@@ -2315,7 +2485,7 @@ impl PtyChild {
                 if self
                     .parser
                     .screen()
-                    .rows(0, 80)
+                    .rows(0, ALL_COLUMNS)
                     .last()
                     .unwrap()
                     .contains(text)
@@ -2329,6 +2499,41 @@ impl PtyChild {
                 "missing status {text:?}: {}",
                 self.parser.screen().contents()
             );
+        }
+    }
+
+    /// Whether the status row, after reading pending output, holds `text`.
+    fn status_contains(&mut self, text: &str) -> bool {
+        self.drain();
+        self.parser
+            .screen()
+            .rows(0, ALL_COLUMNS)
+            .last()
+            .unwrap()
+            .contains(text)
+    }
+
+    /// Wait until zero-based screen `row` starts with a selected (inverse)
+    /// cell, as the folder panel draws its focused selection.
+    #[track_caller]
+    fn expect_selected_row(&mut self, row: u16) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if self
+                .parser
+                .screen()
+                .cell(row, 0)
+                .is_some_and(|cell| cell.inverse())
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "row {row} was never selected: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -2359,7 +2564,7 @@ impl PtyChild {
         loop {
             self.drain();
             let screen = self.parser.screen();
-            let strip = screen.rows(0, 80).next().unwrap();
+            let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(start) = strip.find(label)
                 && screen
                     .cell(
@@ -2384,13 +2589,12 @@ impl PtyChild {
         self.output.clear();
     }
 
-    /// Locate a visible label in one-based terminal coordinates.
-    #[track_caller]
-    fn label_position(&mut self, label: &str) -> (usize, usize) {
-        self.expect(label);
+    /// The one-based terminal coordinates of `label` on the screen as it
+    /// is now, or `None` when no single row holds it.
+    fn find_label(&self, label: &str) -> Option<(usize, usize)> {
         self.parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -2398,7 +2602,28 @@ impl PtyChild {
                     (row + 1, column + 1)
                 })
             })
-            .unwrap()
+    }
+
+    /// Locate a visible label in one-based terminal coordinates.
+    ///
+    /// Waits for the label within one row: the screen's text can also match
+    /// across a soft-wrapped row, for example in a frame drawn for the old
+    /// width while a resize is still reaching the editor.
+    #[track_caller]
+    fn label_position(&mut self, label: &str) -> (usize, usize) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if let Some(position) = self.find_label(label) {
+                return position;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing label {label:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Open Sessions with the header's session button, whatever name it shows.
@@ -2411,7 +2636,7 @@ impl PtyChild {
         let deadline = support::deadline();
         let column = loop {
             self.drain();
-            let header = self.parser.screen().rows(0, 80).next().unwrap();
+            let header = self.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
             if let Some(tabs) = header.find("Tabs")
                 && let Some(before) = header[..tabs].strip_suffix(|c| c == '[' || c == '>')
                 && let Some(button) = before.strip_suffix(' ')
@@ -2438,9 +2663,65 @@ impl PtyChild {
         self.send(click.repeat(count).as_bytes());
     }
 
-    /// Send actual bytes a conventional terminal would transmit.
+    /// Click `label` until the screen shows `text`.
+    ///
+    /// Use this while background loads can still reflow the row under the
+    /// pointer: a release that lands after the layout changed is ignored as
+    /// stale, as it should be, so the click is repeated on the new layout.
+    ///
+    /// `text` is checked before every click and the label is looked up on
+    /// the current screen without waiting, so a first click that only took
+    /// effect late is not followed by a wait for a label that is gone.
+    #[track_caller]
+    fn click_label_until(&mut self, label: &str, text: &str) {
+        let deadline = support::deadline();
+        let mut retry = Instant::now();
+        loop {
+            self.drain();
+            if self.parser.screen().contents().contains(text) {
+                return;
+            }
+            // A press whose release was dropped as stale leaves the button
+            // focused, drawn as `>Label<` in the same cells.
+            let focused = label
+                .strip_prefix('[')
+                .and_then(|label| label.strip_suffix(']'))
+                .map(|label| format!(">{label}<"));
+            let target = self
+                .find_label(label)
+                .or_else(|| focused.as_deref().and_then(|label| self.find_label(label)));
+            if Instant::now() >= retry
+                && let Some((row, column)) = target
+            {
+                let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
+                self.send(click.as_bytes());
+                retry = Instant::now() + Duration::from_millis(500);
+            }
+            thread::sleep(Duration::from_millis(5));
+            assert!(
+                Instant::now() < deadline,
+                "missing {text:?} after clicking {label:?}: {}",
+                self.parser.screen().contents()
+            );
+        }
+    }
+
+    /// Send actual bytes a conventional terminal would transmit, once the
+    /// visible frame no longer shows the initial settings load running (see
+    /// [`Self::await_settings`]).
+    #[track_caller]
     fn send(&mut self, bytes: &[u8]) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        self.await_settings();
+        self.reply(bytes);
+    }
+
+    /// Answer a terminal query at once, as the terminal itself does. ede
+    /// reads such replies whatever its settings state, and acts on some only
+    /// within a deadline (a keyboard capability reply within 500 ms of
+    /// start), so they must not wait for the settings load as keys do.
+    #[track_caller]
+    fn reply(&mut self, bytes: &[u8]) {
+        let deadline = support::deadline();
         let mut remaining = bytes;
         while !remaining.is_empty() {
             match self.master.write(&remaining[..remaining.len().min(8192)]) {
@@ -2452,7 +2733,11 @@ impl PtyChild {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => panic!("PTY write: {error}"),
             }
-            assert!(Instant::now() < deadline, "terminal input stalled");
+            assert!(
+                Instant::now() < deadline,
+                "terminal input stalled\n{}",
+                self.transcript()
+            );
         }
     }
 
@@ -2498,11 +2783,12 @@ impl PtyChild {
     }
 
     /// Change kernel dimensions and notify the foreground application.
+    ///
+    /// Either dimension may be zero; the screen model keeps at least one row
+    /// and column.
     fn resize(&mut self, width: u16, height: u16) {
-        self.parser.set_size(
-            NonZeroU16::new(height).unwrap(),
-            NonZeroU16::new(width).unwrap(),
-        );
+        self.parser
+            .set_size(screen_extent(height), screen_extent(width));
         let size = Winsize {
             ws_row: height,
             ws_col: width,
@@ -2535,7 +2821,7 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "process did not exit: {}",
-                String::from_utf8_lossy(&self.output)
+                self.transcript()
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -2564,10 +2850,203 @@ impl PtyChild {
                 self.output
                     .windows(sequence.len())
                     .any(|window| window == sequence.as_bytes()),
-                "missing restoration sequence {sequence:?}"
+                "missing restoration sequence {sequence:?}\n{}",
+                self.transcript()
             );
         }
+        // The sequences above prove only that each reset was sent once; the
+        // final terminal state shows that nothing enabled them again later.
+        let screen = self.parser.screen();
+        let modes = [
+            (screen.alternate_screen(), "alternate screen still active"),
+            (screen.hide_cursor(), "cursor left hidden"),
+            (
+                screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+                "mouse reporting left on",
+            ),
+            (screen.bracketed_paste(), "bracketed paste left on"),
+        ];
+        for (left_on, problem) in modes {
+            assert!(!left_on, "{problem}\n{}", self.transcript());
+        }
+        // The screen model does not track focus reporting or the keyboard
+        // protocol stack, so check that each last enable was undone after it.
+        for (enable, disable) in [("\x1b[?1004h", "\x1b[?1004l"), ("\x1b[>1u", "\x1b[<1u")] {
+            let last = |sequence: &str| {
+                self.output
+                    .windows(sequence.len())
+                    .rposition(|window| window == sequence.as_bytes())
+            };
+            if let Some(enabled) = last(enable) {
+                assert!(
+                    last(disable).is_some_and(|disabled| disabled > enabled),
+                    "{disable:?} does not follow the last {enable:?}\n{}",
+                    self.transcript()
+                );
+            }
+        }
     }
+
+    /// Save the whole raw output and return its tail for a failure message.
+    ///
+    /// The full transcript is written to
+    /// `CARGO_TARGET_TMPDIR/pty-transcripts/<test>-<pid>.log`, named after
+    /// libtest's thread name and the child's process id, and CI uploads that
+    /// folder when a job fails. Only the last [`TRANSCRIPT_TAIL`] bytes are
+    /// quoted, so a failure does not bury the panic under a megabyte of
+    /// escape sequences.
+    fn transcript(&self) -> String {
+        let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pty-transcripts");
+        let test = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace("::", "-");
+        let path = directory.join(format!("{test}-{}.log", self.child.id()));
+        let saved =
+            std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&path, &self.output));
+        let tail = &self.output[self.output.len().saturating_sub(TRANSCRIPT_TAIL)..];
+        let note = match saved {
+            Ok(()) => format!("full transcript: {}", path.display()),
+            Err(error) => format!("transcript not saved: {error}"),
+        };
+        format!(
+            "...{}\n[{} bytes of output; {note}]",
+            String::from_utf8_lossy(tail),
+            self.output.len()
+        )
+    }
+
+    /// Return once the editor has handled all input sent before this call.
+    ///
+    /// Use it before asserting that input had no visible effect: without it
+    /// such an assertion can pass only because the input was not read yet.
+    ///
+    /// The editor's single terminal reader reads input bytes, decodes them
+    /// and checks the terminal size in turn, queuing each event in order. Once
+    /// the kernel's input queue is empty, a size change is queued behind
+    /// every event already sent. The barrier makes the terminal one row
+    /// taller, waits for the frame drawn at that size, then restores the
+    /// height and waits for that frame too.
+    ///
+    /// Limits: a bare Escape is held for 40 ms in case more bytes follow and
+    /// can be decoded after the resize, so wait for its visible effect with
+    /// [`Self::expect_absent`] instead. The resize redraws the screen and
+    /// ends a pending shortcut capture, so use the barrier only where that
+    /// does not change what the test checks.
+    #[track_caller]
+    fn barrier(&mut self) {
+        self.expect_input_read();
+        let size = self.parser.screen().size();
+        let (height, width) = (size.0.get(), size.1.get());
+        for rows in [height + 1, height] {
+            let start = self.output.len();
+            self.resize(width, rows);
+            self.expect_redraw_since(start);
+        }
+    }
+
+    /// Wait until the editor's terminal reader has read every byte sent, so
+    /// the kernel's input queue is empty. The events may not be handled yet.
+    #[track_caller]
+    fn expect_input_read(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            // Bytes written to the master reach the slave's input queue
+            // asynchronously on Linux, so FIONREAD can read 0 before they
+            // arrive. Polling the slave first waits for that hand-off.
+            let mut fds = [nix::poll::PollFd::new(
+                std::os::fd::AsFd::as_fd(&self.slave),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).unwrap();
+            let mut queued: libc::c_int = 0;
+            // SAFETY: slave is an open terminal descriptor and queued is a
+            // valid c_int for FIONREAD to store the input queue length in.
+            let result =
+                unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+            assert_ne!(result, -1, "FIONREAD: {}", io::Error::last_os_error());
+            if queued == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor stopped reading input\n{}",
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Resize, then wait until the editor's terminal reader has queued the
+    /// new size, so a later resize cannot hide this one.
+    ///
+    /// The reader checks the size once per pass and reads input in between,
+    /// and the editor sees a size only when a check finds it, so two quick
+    /// resizes can look like none. Two focus reports, each read before the
+    /// next is sent, force a check between them. They have no effect beyond
+    /// a redraw. The editor may not have handled the new size yet; later
+    /// events are handled after it. Unlike [`Self::barrier`], this works at
+    /// sizes where the editor draws nothing.
+    #[track_caller]
+    fn resize_observed(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+        for _ in 0..2 {
+            self.send(b"\x1b[I");
+            self.expect_input_read();
+        }
+    }
+
+    /// Wait for a complete frame drawn after a resize, in output after `start`.
+    ///
+    /// A resize makes the editor clear the screen (`ESC [ J`) before drawing
+    /// at the new size, and every frame ends by hiding the cursor or by
+    /// showing it and moving it into place.
+    #[track_caller]
+    fn expect_redraw_since(&mut self, start: usize) {
+        fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+            bytes
+                .windows(sequence.len())
+                .position(|window| window == sequence)
+                .map(|at| at + sequence.len())
+        }
+        let complete = |output: &[u8]| {
+            let Some(cleared) = find(output, b"\x1b[J") else {
+                return false;
+            };
+            let frame = &output[cleared..];
+            find(frame, b"\x1b[?25l").is_some()
+                || find(frame, b"\x1b[?25h").is_some_and(|shown| {
+                    // The move ends in `H` after `ESC [ row ; column`.
+                    let after = &frame[shown..];
+                    find(after, b"\x1b[").is_some_and(|at| {
+                        after[at..]
+                            .iter()
+                            .find(|byte| !byte.is_ascii_digit() && **byte != b';')
+                            == Some(&b'H')
+                    })
+                })
+        };
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if complete(&self.output[start.min(self.output.len())..]) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame after the resize: {}\n{}",
+                self.parser.screen().contents(),
+                self.transcript()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A vt100 screen dimension for a terminal dimension, which may be zero.
+fn screen_extent(cells: u16) -> NonZeroU16 {
+    NonZeroU16::new(cells).unwrap_or(NonZeroU16::MIN)
 }
 
 /// A delayed producer is visible before EOF and the same tab saves exact bytes after EOF.
@@ -2680,6 +3159,664 @@ fn safe_config_stdin_becomes_recoverable_scratch() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Folder stage 01 (F3, F4): `ede DIR` starts in a folder session named after
+/// the folder. After relaunch the Sessions list shows its folder, and once the
+/// folder is gone the row reports it and Switch is unavailable.
+#[test]
+fn folder_argument_opens_a_named_folder_session_that_survives_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    // The session button shows the name; it may hold the initial focus (`>project<`).
+    process.expect("project");
+    process.expect("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("default");
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    // Long temporary paths (macOS) are clipped with `…`; check the start.
+    let shown: String = folder.display().to_string().chars().take(12).collect();
+    reopened.expect(&format!("project  {shown}"));
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    std::fs::remove_dir(&folder).unwrap();
+    reopened.open_sessions();
+    reopened.expect("project  ! Folder not found");
+    reopened.click_row("project");
+    reopened.expect_absent("[Switch]");
+    reopened.expect("[Rename]");
+    reopened.send(b"\r");
+    reopened.expect("Restore the folder or close the session.");
+    reopened.send(b"\x1b");
+    reopened.expect_absent("┌ Sessions");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
+/// Folders stage 07 (A1): `--follow DIR` from a terminal is the same usage
+/// error as a folder with piped input. It exits with status 2 before any
+/// session is created, instead of opening an empty session whose follower
+/// reports that it cannot open the folder.
+#[test]
+fn follow_of_a_folder_is_a_usage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut process = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), folder.as_os_str()],
+        Some(&state),
+    );
+    process.expect_raw("a folder cannot be opened with piped input or --follow");
+    assert_eq!(process.wait().code(), Some(2));
+    assert!(!state.exists(), "the usage error touched the profile");
+}
+
+/// Folders stage 02: the side panel shows the tree, opens a file from the
+/// keyboard, and its expanded folders, width and open tab come back after
+/// Quit and relaunch.
+#[test]
+fn folder_panel_opens_files_and_restores_after_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "panel readme body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Right expands `src`.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    // End selects README.md and Enter opens it.
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect("panel readme body");
+    // Opening the first tab focused the document. Ctrl+E returns to the
+    // panel, where Alt+Right widens it by two columns: 20 -> 22.
+    process.send(b"\x05");
+    process.send(b"\x1b[1;3C");
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let divider = process
+            .parser
+            .screen()
+            .rows(0, ALL_COLUMNS)
+            .nth(5)
+            .and_then(|row| row.chars().nth(22));
+        if divider == Some('│') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut reopened =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    reopened.expect("No open tabs");
+    reopened.open_sessions();
+    reopened.click_row("project");
+    reopened.send(b"\r");
+    reopened.expect("v src");
+    reopened.expect("  - main.rs");
+    reopened.expect("panel readme body");
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+    reopened.assert_restored();
+}
+
+/// Stage 03: Ctrl+R renames in place and Shift+F10 creates a file that opens in a tab.
+#[test]
+fn folder_panel_renames_and_creates_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "renamed body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, End selects README.md, Ctrl+R opens the
+    // field with the stem selected, so typing replaces only `README`.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\x12");
+    process.send(b"NOTES\r");
+    process.expect("- NOTES.md");
+    let deadline = support::deadline();
+    while !folder.join("NOTES.md").exists() {
+        assert!(Instant::now() < deadline, "rename did not reach the disk");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("README.md").exists());
+    // Shift+F10 opens the menu for the selection; Enter picks New File.
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\r");
+    process.send(b"todo.txt\r");
+    process.expect("- todo.txt");
+    // The new file opens in a focused tab.
+    process.expect("todo.txt ×");
+    assert_eq!(std::fs::read(folder.join("todo.txt")).unwrap(), b"");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A name longer than the file system allows is sent and refused by the
+/// file system, and the reason shows under the field, which stays open
+/// with the name; nothing is renamed. On Linux, a name that is not UTF-8
+/// and is longer as shown (U+FFFD for each invalid sequence) than on disk
+/// renames, keeping its bytes.
+#[test]
+fn folder_panel_leaves_name_length_to_the_file_system() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    #[cfg(target_os = "linux")]
+    let lossy = {
+        use std::os::unix::ffi::OsStringExt;
+        // Sorts after README.md, so End selects it.
+        let mut bytes = b"z".to_vec();
+        bytes.extend_from_slice(&[0xE9; 100]);
+        let name = std::ffi::OsString::from_vec(bytes.clone());
+        std::fs::write(folder.join(&name), "lossy\n").unwrap();
+        bytes
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects README.md, Ctrl+R selects its
+    // stem, which 300 typed letters replace.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x12");
+    process.send("a".repeat(300).as_bytes());
+    process.send(b"\r");
+    process.expect("Name too long.");
+    assert!(folder.join("README.md").exists(), "nothing was renamed");
+    // The field is still open with the name: Escape closes it.
+    process.send(b"\x1b");
+    process.expect_absent("Name too long.");
+    process.expect("- README.md");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // End selects the lossy name; End in the field moves past it.
+        process.send(b"\x1b[F");
+        process.send(b"\x12");
+        process.send(b"\x1b[F");
+        process.send(b".txt\r");
+        let mut renamed = lossy.clone();
+        renamed.extend_from_slice(b".txt");
+        let deadline = support::deadline();
+        loop {
+            let names: Vec<Vec<u8>> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            if names.contains(&renamed) {
+                assert!(!names.contains(&lossy));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rename did not reach the disk: {names:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A file that cannot open shows an alert whose button says **Dismiss**,
+/// highlighted over exactly its label; dismissing leaves the failed tab,
+/// and **Close Tab** closes it.
+#[test]
+fn an_open_failure_alert_is_dismissed() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("blob.bin"), b"\0\x01\x02binary\0").unwrap();
+    std::fs::write(folder.join("other.bin"), b"\0\x01\x02binary\0").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- blob.bin");
+    process.click_label("blob.bin", 2);
+    process.expect("Cannot open binary file");
+    process.expect(">Dismiss<");
+    let (row, column) = process.label_position(">Dismiss<");
+    let after = process
+        .parser
+        .screen()
+        .cell(row as u16 - 1, (column + 8) as u16)
+        .unwrap()
+        .inverse();
+    assert!(!after, "highlight runs past the button");
+    process.expect("[Close Tab]");
+    process.send(b"\r");
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin");
+    // Another binary file: Close Tab closes its tab and keeps the first.
+    process.click_label("- other.bin", 2);
+    process.expect(">Dismiss<");
+    process.click_label("[Close Tab]", 1);
+    process.expect_absent(">Dismiss<");
+    process.expect("! blob.bin ×");
+    process.expect_absent("other.bin ×");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The orange tab on the divider collapses the panel, and the tab on the
+/// strip reopens it; either of a tab's two cells works.
+#[test]
+fn folder_panel_tabs_collapse_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("‹");
+    let screen = process.parser.screen();
+    let background = |column: usize| {
+        screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .unwrap()
+            .bgcolor()
+    };
+    assert_eq!(background(column), vt100::Color::Idx(166));
+    assert_eq!(background(column - 1), vt100::Color::Idx(166));
+    assert_eq!(background(column + 1), vt100::Color::Default, "gutter");
+    // The tab's first cell, in the panel's last column.
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column - 1, column - 1).as_bytes());
+    process.expect_absent("abcdef.txt");
+    let (row, column) = process.label_position("›");
+    assert_eq!(column, 2, "the arrow is in the tab's outer cell");
+    // The tab's first cell, on the strip.
+    let column = column - 1;
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    process.expect("- abcdef.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A rename chosen from the right-click menu edits the field as typed:
+/// Backspace deletes the selected stem, the row shows only the new name,
+/// and Enter renames the file without opening it.
+#[test]
+fn folder_panel_menu_rename_edits_and_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("abcdef.txt"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- abcdef.txt");
+    let (row, column) = process.label_position("abcdef.txt");
+    // Pointer motion, then a right press and release, as terminals send them.
+    process.send(
+        format!("\x1b[<35;{column};{row}M\x1b[<2;{column};{row}M\x1b[<2;{column};{row}m")
+            .as_bytes(),
+    );
+    process.expect("New Folder");
+    process.click_label("Rename", 1);
+    process.expect_absent("New Folder");
+    process.send(b"\x7f");
+    process.expect_absent("abcdef");
+    process.send(b"a_b");
+    process.expect("- a_b.txt");
+    // Nothing of the old name is left on the row.
+    let screen = process.parser.screen().contents();
+    let row = screen
+        .lines()
+        .find(|row| row.contains("- a_b.txt"))
+        .unwrap();
+    let shown = row.split('│').next().unwrap().trim();
+    assert_eq!(shown, "- a_b.txt", "{screen}");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("a_b.txt").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "rename did not reach the disk: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folder.join("abcdef.txt").exists());
+    process.expect("No open tabs");
+    // Select the file with a click, then Ren: Enter renames it, and a
+    // second Enter (now in the tree) is what opens it.
+    process.click_label("a_b.txt", 1);
+    // Wait for the selection's redraw: a press made on the layout before it
+    // is (rightly) ignored as stale.
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let (row, column) = process.label_position("a_b.txt");
+        let screen = process.parser.screen();
+        if screen
+            .cell(row as u16 - 1, column as u16 - 1)
+            .is_some_and(|cell| cell.inverse())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the row was not selected");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.click_label("[Ren]", 1);
+    process.send(b"\x7fc");
+    process.expect("- c.txt");
+    process.send(b"\r");
+    let deadline = support::deadline();
+    while !folder.join("c.txt").exists() {
+        assert!(Instant::now() < deadline, "second rename did not land");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Ctrl+N is handled after the rename's Enter: once its scratch tab
+    // shows, a tab the rename had opened would show too.
+    process.send(b"\x0e");
+    process.expect("Untitled 1");
+    process.drain();
+    let screen = process.parser.screen().contents();
+    assert!(
+        !screen.contains("c.txt ×") && !screen.contains("a_b.txt ×"),
+        "the rename opened a tab:\n{screen}"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// D1 (terminal): Delete in the panel confirms with a count, Escape backs
+/// out, and Delete removes the folder and its row.
+#[test]
+fn folder_panel_deletes_after_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("build/obj")).unwrap();
+    std::fs::write(folder.join("build/obj/out.o"), "o").unwrap();
+    std::fs::write(folder.join("build/log.txt"), "l").unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel, Home selects `build`, Delete asks.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 subfolder");
+    process.expect(">Cancel<");
+    // Escape backs out; nothing changes.
+    process.send(b"\x1b");
+    process.expect_absent("2 files and 1 subfolder");
+    assert!(folder.join("build/obj/out.o").exists());
+    // Delete again, move to Delete and confirm.
+    process.send(b"\x1b[3~");
+    process.expect("2 files and 1 subfolder");
+    process.send(b"\t");
+    process.expect(">Delete<");
+    process.send(b"\r");
+    process.expect("Deleted build.");
+    let deadline = support::deadline();
+    while folder.join("build").exists() {
+        assert!(Instant::now() < deadline, "build was not deleted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(folder.join("README.md").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Stage 05: links are marked, outside changes appear by polling, and a
+/// root that vanishes is reported and comes back.
+#[test]
+fn folder_panel_follows_links_and_outside_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "body\n").unwrap();
+    std::os::unix::fs::symlink("README.md", folder.join("notes")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- notes →");
+    std::fs::write(folder.join("added.txt"), "").unwrap();
+    process.expect("- added.txt");
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    std::fs::rename(&moved, &folder).unwrap();
+    process.expect_absent("Folder not found:");
+    process.expect("- added.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Current session in a folder session, in a real terminal: Find lists an
+/// open tab's unsaved match first and then the matches in files that are
+/// not open. Replace All counts the tabs and unopened files for its
+/// confirmation, opens each affected file as a tab, changes it there and
+/// writes nothing to disk.
+#[test]
+fn folder_session_search_lists_and_replaces_in_unopened_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let files = [
+        ("sub/deep.txt", "x needle needle\n"),
+        ("alpha.txt", "needle one\n"),
+        ("zeta.txt", "zzz\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    let unchanged = |when: &str| {
+        for (name, text) in files {
+            let disk = std::fs::read_to_string(folder.join(name)).unwrap();
+            assert_eq!(disk, text, "{name} {when}");
+        }
+    };
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zeta.txt");
+    // Ctrl+E focuses the panel; End selects zeta.txt and Enter opens it.
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("zzz", support::timeout());
+    // A click puts the caret at the start of the document. The typed
+    // match exists only in the tab, not in the file.
+    process.click_label("zzz", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"needle ");
+    process.expect_body("needle zzz", support::timeout());
+    process.expect("* zeta.txt");
+
+    // Ctrl+H opens Find & Replace on its Find field. Three rows down are
+    // the options; Right expands them and the sixth is the scope.
+    process.send(b"\x08");
+    process.expect(">Find:");
+    process.send(&b"\x1b[B".repeat(3));
+    process.expect(">› Options");
+    process.send(b"\x1b[C");
+    process.send(&b"\x1b[B".repeat(6));
+    process.expect(">Current tab<");
+    process.send(b"\r");
+    process.expect(">Current session<");
+    process.send(&b"\x1b[A".repeat(8));
+    process.expect(">Replace:");
+    process.send(b"N");
+    process.expect("Replace: N");
+    process.send(b"\x1b[A");
+    process.expect(">Find:");
+    process.send(b"needle\r");
+
+    // The tab's unsaved match is listed first, then the unopened files in
+    // tree order (the fourth match, in alpha.txt, is below the list's rows).
+    process.expect("1 of 4 matches");
+    process.expect("1:1 zeta.txt");
+    process.expect("1:3 sub/deep.txt");
+    process.expect("1:10 sub/deep.txt");
+
+    // Find moved the focus to the results. Tab returns to the Find field;
+    // Replace All is two rows down, right of Replace Next.
+    process.expect_absent(">Find:");
+    process.send(b"\t");
+    process.expect(">Find:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace:");
+    process.send(b"\x1b[B");
+    process.expect(">Replace Next<");
+    process.send(b"\x1b[C");
+    process.expect(">Replace All<");
+    process.send(b"\r");
+    process.expect("Replace all — confirm scope");
+    process.expect("Replace 4 matches in 1 tab and 2 unopened files?");
+    process.expect("Unopened files open as tabs; one undo step each; no disk save.");
+    process.expect(">Cancel<");
+    unchanged("before the confirmation is accepted");
+    // Left moves from Cancel to Replace All.
+    process.send(b"\x1b[D\r");
+    process.expect("4 occurrences processed; 3 changed documents");
+    // Both files are open as modified tabs after the tab that was open.
+    process.expect("* zeta.txt ×│* deep.txt ×│* alpha.txt ×│");
+    process.expect_body("N zzz", support::timeout());
+    unchanged("after Replace All");
+
+    // Close the window and visit the opened tabs: F8 is the next tab.
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+    process.send(b"\x1b[19~");
+    process.expect_body("x N N", support::timeout());
+    process.send(b"\x1b[19~");
+    process.expect_body("N one", support::timeout());
+    unchanged("after visiting the tabs");
+
+    // Quit asks about each modified file; Tab, Tab, Enter discards it.
+    process.send(b"\x11");
+    for name in ["zeta.txt", "deep.txt", "alpha.txt"] {
+        process.expect_quit_confirmation(name);
+        process.send(b"\t\t\r");
+    }
+    assert!(process.wait().success());
+    process.assert_restored();
+    unchanged("after Quit");
+}
+
+/// T12: a dirty tab keeps its text, caret and history while its folder
+/// session root is missing and after Retry restores the expanded tree;
+/// the disk is untouched until Save.
+#[test]
+fn folder_root_loss_preserves_a_dirty_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    let moved = root.path().join("moved");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> src");
+    // Expand `src`, open main.rs and type at its start.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("  - main.rs");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body("fn main() {}", support::timeout());
+    // A click puts the caret at the start of the document.
+    process.click_label("fn main() {}", 1);
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"ab");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+
+    std::fs::rename(&folder, &moved).unwrap();
+    process.expect("Folder not found:");
+    process.expect("[Retry]");
+    process.expect_body("abfn main() {}", support::timeout());
+    // The caret stays after "ab". The status row cannot show it here: the
+    // tab's refresh error takes the row while the file is gone.
+    let (row, column) = process.label_position("abfn main");
+    process.expect_visible_cursor((row as u16 - 1, column as u16 + 1));
+    // Still modified (*), and marked for attention (!) while its file is gone.
+    process.expect("*! main.rs");
+    assert_eq!(
+        std::fs::read(moved.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    std::fs::rename(&moved, &folder).unwrap();
+    // Retry, if it is still offered: polling may restore the panel first,
+    // so the button is looked up on the current screen without waiting.
+    process.drain();
+    if let Some((row, column)) = process.find_label("[Retry]") {
+        process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    }
+    process.expect_absent("Folder not found:");
+    process.expect("v src");
+    process.expect("  - main.rs");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 3");
+    process.expect("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+
+    // Focus the document by clicking where the caret already is (after
+    // "ab"): a lone Escape would need a pause that a slow runner can lose.
+    let (row, column) = process.label_position("abfn main");
+    process.send(format!("\x1b[<0;{};{row}M\x1b[<0;{};{row}m", column + 2, column + 2).as_bytes());
+    process.expect_status("Ln 1, Col 3");
+    // Undo, Redo and Save act on the edit only.
+    process.send(b"\x1a");
+    process.expect_absent("abfn");
+    process.expect_body("fn main() {}", support::timeout());
+    process.send(b"\x19");
+    process.expect_body("abfn main() {}", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    process.expect_absent("* main.rs");
+    assert_eq!(
+        std::fs::read(folder.join("src/main.rs")).unwrap(),
+        b"abfn main() {}\n"
+    );
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// K07: a live reload reaches a stdin scratch even when the producer closes concurrently.
@@ -3265,9 +4402,40 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 }
 
 impl Drop for PtyChild {
-    /// Terminate the owned child and give it a bounded chance to reap.
+    /// Terminate the owned child and its jobs, then give it a bounded chance to reap.
+    ///
+    /// The wrapper leads its own session and process group. The terminal's
+    /// foreground group is the job it runs (an editor a shell started in its
+    /// own group, or the wrapper's own group), and a background job of a
+    /// shell without job control stays in the wrapper's group, so both groups
+    /// are signalled to end an editor a failed test left running, even after
+    /// the wrapper itself has exited.
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // Read the foreground group first, while the session most likely
+        // still owns the terminal. Darwin reports 0 for a terminal with no
+        // foreground group, and killpg(0) would signal this test process's
+        // own group.
+        let foreground = nix::unistd::tcgetpgrp(&self.master)
+            .ok()
+            .filter(|group| group.as_raw() > 1 && *group != nix::unistd::getpgrp());
+        // The wrapper's group is signalled before anything here reaps the
+        // wrapper. While the wrapper is unreaped (running or a zombie), its
+        // id names only its own group. Once reaped (by the test's `wait`),
+        // the id stays reserved as long as any member of the group lives, so
+        // the signal still reaches only that group; with no member left it
+        // fails with ESRCH, unless in that gap an unrelated process both
+        // took the id and made itself a group leader with it.
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        if let Some(foreground) = foreground {
+            let _ = nix::sys::signal::killpg(foreground, Signal::SIGKILL);
+        }
+        // Signal the wrapper's own id only while it is unreaped: a reaped
+        // process id may already belong to an unrelated process.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
         // A killed Darwin session leader can remain in tty revocation until
         // this fixture's slave handle closes. Never block a failed test here.
         let deadline = Instant::now() + Duration::from_millis(150);
@@ -3275,6 +4443,128 @@ impl Drop for PtyChild {
             thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// The harness: dropping a `PtyChild` ends the job in the terminal's
+/// foreground, even one a job-control shell started in its own process
+/// group that ignores the hangup, so a failed test leaves no editor running.
+#[test]
+fn dropping_a_pty_child_ends_its_foreground_job() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "set -m; sh -c 'trap \"\" HUP; echo \"job $$ ready\"; exec sleep 300'; :",
+    ]);
+    let mut process = PtyChild::spawn(command);
+    process.expect(" ready");
+    let screen = process.parser.screen().contents();
+    let pid: i32 = screen
+        .split_whitespace()
+        .skip_while(|word| *word != "job")
+        .nth(1)
+        .and_then(|word| word.parse().ok())
+        .unwrap_or_else(|| panic!("no job pid in {screen:?}"));
+    let job = Pid::from_raw(pid);
+    assert_ne!(
+        nix::unistd::getpgid(Some(job)).unwrap(),
+        Pid::from_raw(i32::try_from(process.child.id()).unwrap()),
+        "the job should run in its own process group"
+    );
+    drop(process);
+    let deadline = support::deadline();
+    // The job is not this process's child, so it vanishes once killed and
+    // reaped by init; until then signal 0 still reaches it.
+    while nix::sys::signal::kill(job, None).is_ok() {
+        assert!(Instant::now() < deadline, "the foreground job survived");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The harness: dropping a `PtyChild` whose wrapper has already exited, and
+/// been reaped by the test or left a zombie, still ends a job that the
+/// wrapper started in its own process group and that ignores the hangup.
+#[test]
+fn dropping_a_pty_child_ends_its_group_after_the_wrapper_exits() {
+    for reap in [true, false] {
+        let mut command = Command::new("/bin/sh");
+        // The ignored hangup is inherited by the job, which stays in the
+        // wrapper's group; the wrapper exits once the test has the job's pid.
+        command.args([
+            "-c",
+            "trap '' HUP; sleep 300 & echo \"job $! ready\"; read -r _",
+        ]);
+        let mut process = PtyChild::spawn(command);
+        process.expect(" ready");
+        let screen = process.parser.screen().contents();
+        let pid: i32 = screen
+            .split_whitespace()
+            .skip_while(|word| *word != "job")
+            .nth(1)
+            .and_then(|word| word.parse().ok())
+            .unwrap_or_else(|| panic!("no job pid in {screen:?}"));
+        let job = Pid::from_raw(pid);
+        process.send(b"\n");
+        let wrapper = Pid::from_raw(i32::try_from(process.child.id()).unwrap());
+        assert_eq!(
+            nix::unistd::getpgid(Some(job)).unwrap(),
+            wrapper,
+            "the job should run in the wrapper's process group"
+        );
+        // Wait for the wrapper to exit: reaped, as a test's `wait` does, or
+        // left a zombie for the drop to find. Keep reading the terminal: on
+        // macOS the last close of the terminal waits for its echoed output
+        // to be read, so the wrapper cannot finish exiting until then.
+        let deadline = support::deadline();
+        loop {
+            process.drain();
+            let exited = if reap {
+                process.child.try_wait().unwrap().is_some()
+            } else {
+                exited_unreaped(wrapper)
+            };
+            if exited {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the wrapper did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            nix::sys::signal::kill(job, None).is_ok(),
+            "the job should outlive its wrapper"
+        );
+        drop(process);
+        // The job is not this process's child, so it vanishes once killed
+        // and reaped by init; until then signal 0 still reaches it.
+        let deadline = support::deadline();
+        while nix::sys::signal::kill(job, None).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the job survived (wrapper reaped: {reap})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Whether `pid`, a child of this process, has exited, leaving it unreaped
+/// (`WNOWAIT`), so its process and group ids stay reserved.
+fn exited_unreaped(pid: Pid) -> bool {
+    // SAFETY: siginfo_t is plain old data for which all-zero bytes are valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a valid, writable siginfo_t; waitid only fills it.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            libc::id_t::try_from(pid.as_raw()).unwrap(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(result, 0, "waitid: {}", io::Error::last_os_error());
+    // With WNOHANG and no state change, waitid leaves si_pid zero.
+    // SAFETY: waitid filled info for a child state change, or left it zeroed.
+    let reported = unsafe { info.si_pid() };
+    reported == pid.as_raw()
 }
 
 /// Ctrl+S cannot freeze output, Ctrl+C is copy, and pasted control bytes never become commands.
@@ -3291,7 +4581,7 @@ fn real_shortcuts_paste_and_cleanup() {
     process.send(b"\x13");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x03");
     process.expect_status("No selection");
     process.send(b"\x1b[200~\x11\x13secret\x1b[201~");
@@ -3342,7 +4632,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         // The active heading starts after its left divider.
         assert_eq!(process.parser.screen().cell(0, 0).unwrap().contents(), "│");
         assert!(process.parser.screen().cell(0, 1).unwrap().inverse());
-        for (label, color) in [(session, 4), ("[Tabs]", 6), ("[Menu]", 5), ("[Quit]", 1)] {
+        for (label, color) in [(session, 166), ("[Tabs]", 32), ("[Menu]", 5), ("[Quit]", 1)] {
             let x = start + column(label);
             assert_eq!(
                 process.parser.screen().cell(0, x).unwrap().fgcolor(),
@@ -3360,8 +4650,9 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
                 process.send(b"\x1b[17~"); // F6 moves focus from the editor to the session button.
                 process.expect(&focused);
                 let focus = process.parser.screen().cell(0, start).unwrap();
-                assert!(focus.bold());
-                assert_eq!(focus.fgcolor(), vt100::Color::Idx(4));
+                // Focus is bold reverse video in the terminal's own colors.
+                assert!(focus.bold() && focus.inverse());
+                assert_eq!(focus.fgcolor(), vt100::Color::Default);
                 process.send(b"\x1b[Z"); // Shift+Tab returns focus to the editor.
                 process.expect_absent(&focused);
             }
@@ -3442,6 +4733,8 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.expect("Tab Details");
     process.send(b"\x1b");
     process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
     process.click_label("[Close]", 1);
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
@@ -3462,7 +4755,7 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
 fn real_mouse_overlay_and_resize() {
     let mut process = PtyChild::editor();
     process.expect("Ready");
-    let header = process.parser.screen().rows(0, 80).next().unwrap();
+    let header = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
     let quit = header.rfind("[Quit]").unwrap();
     let column = unicode_width::UnicodeWidthStr::width(&header[..quit]) + 1;
     process.reset_output();
@@ -3657,6 +4950,51 @@ fn replaced_scratch_is_restored_after_normal_quit() {
     second.assert_restored();
 }
 
+/// F8: Home and End in the Replace All confirmation go to its top and end;
+/// a confirmation that fits never scrolls its first line away.
+#[test]
+fn replace_all_confirmation_home_and_end_keep_fitting_text() {
+    let mut process = PtyChild::editor();
+    process.send(b"one two one\x08one\t1");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.expect("Current tab");
+    // Left and Right move the focus between the two buttons, a visible change
+    // that does not scroll. Each key is followed by the opposite one, so the
+    // focus marker flips only after the editor has read the key before it.
+    process.send(b"\x1b[C");
+    process.expect(">Cancel<");
+    for (index, key) in [
+        &b"\x1b[F"[..],
+        b"\x1b[H",
+        b"\x1bOF",
+        b"\x1bOH",
+        b"\x1b[1;5F",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        process.send(key);
+        if index % 2 == 0 {
+            process.send(b"\x1b[D");
+            process.expect(">Replace All<");
+        } else {
+            process.send(b"\x1b[C");
+            process.expect(">Cancel<");
+        }
+        let screen = process.parser.screen().contents();
+        assert!(
+            screen.contains("Current tab"),
+            "{key:?} scrolled the confirmation: {screen}"
+        );
+    }
+    process.send(b"\x1b");
+    process.expect_absent("confirm scope");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// F01: An external named-file save refreshes the displayed text without terminal input.
 #[test]
 fn clean_named_file_refreshes_without_user_input() {
@@ -3706,6 +5044,66 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse
+/// click on **New** or **Rename** opens the name form rather than
+/// dismissing the pane. Each click arrives as a terminal with any-motion
+/// tracking sends it: motion onto the button, then press and release, with
+/// a motion report between them at the same cell.
+#[test]
+fn sessions_new_and_rename_clicks_open_their_forms_at_80x24() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let mut editor = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    editor.expect_status("No open tabs");
+    // Make "Planning" the active session.
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Planning\r");
+    editor.expect_absent("New session");
+    // New attaches this window to the session. Wait for its button and for
+    // the switch to finish: a click sent meanwhile is dropped as stale.
+    editor.expect("Planning<");
+    editor.expect_absent("| working");
+    let native_click = |editor: &mut PtyChild, label: &str| {
+        let (row, column) = editor.label_position(label);
+        let click = format!(
+            "\x1b[<35;{column};{row}M\x1b[<0;{column};{row}M\x1b[<32;{column};{row}M\x1b[<0;{column};{row}m"
+        );
+        editor.send(click.as_bytes());
+    };
+    for (button, form, prefilled) in [
+        ("[Rename]", "Rename session", Some("Planning")),
+        ("[New]", "New session", None),
+    ] {
+        editor.open_sessions();
+        editor.expect("┌ Sessions");
+        native_click(&mut editor, button);
+        editor.expect(&format!("┌ {form}"));
+        editor.expect("[OK]");
+        if let Some(name) = prefilled {
+            let screen = editor.parser.screen().contents();
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.starts_with(&format!("    │{name} "))),
+                "{screen}"
+            );
+        }
+        // Escape leaves the form and the pane with it.
+        editor.send(b"\x1b");
+        editor.expect_absent(form);
+        editor.expect_absent("┌ Sessions");
+    }
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    editor.assert_restored();
 }
 
 /// Session naming, parking and reattachment use the same UI at the minimum size.
@@ -4129,7 +5527,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     let (row, col) = process
         .parser
         .screen()
-        .rows(0, 80)
+        .rows(0, ALL_COLUMNS)
         .enumerate()
         .find_map(|(row, line)| {
             line.contains("Path a/bogus").then(|| {
@@ -4253,19 +5651,30 @@ fn picker_retains_draft_through_resize_and_supports_controls_at_minimum_size() {
     process.click_label("entry-128", 1);
     process.send(b"\x1b[17~\x01entry-139");
     process.expect("> entry-139");
+    // The hidden picker keeps its highlighted row through a tiny size.
     process.resize(38, 7);
     process.expect_absent("Open file");
-    process.send(b"\r");
-    // An ignored Enter changes nothing on screen, and terminal input and the
-    // resize signal are delivered separately. Give the editor time to read the
-    // Enter at 38×7; read after the resize below, it would open the file.
-    thread::sleep(Duration::from_millis(300));
+    process.expect("Escape Cancel");
     process.resize(40, 8);
     process.expect("> entry-139");
-    process.click_label("[Cancel]", 1);
+    // An ignored Enter changes nothing on screen, and terminal input and the
+    // resize signal are delivered separately. Escape after it is the one key a
+    // hidden picker obeys: once the tiny screen's hint changes from Cancel to
+    // Quit, the editor has read the Enter before it at 38×7.
+    process.resize(38, 7);
+    process.expect("Escape Cancel");
+    process.send(b"\r\x1b");
+    process.expect_absent("Escape Cancel");
+    process.expect("Quit");
+    process.resize(40, 8);
     process.expect_absent("Open file");
-    process.expect_body("original document", support::timeout());
+    // Typing reaches the editor after any open the Enter might have asked
+    // for, so the text lands in original.txt only if Enter opened nothing.
+    process.send(b"X");
+    process.expect_body("Xoriginal document", support::timeout());
     process.send(b"\x11");
+    process.expect_quit_confirmation("original.txt");
+    process.send(b"\t\t\r");
     assert!(process.wait().success());
     process.assert_restored();
 }
@@ -4336,8 +5745,9 @@ fn picker_path_segment_click_browses_that_directory() {
     process.expect("> original.txt");
     let (row, column) = process.label_position("outer-dir");
     let (row, column) = (row as u16 - 1, column as u16 - 1);
-    syntax_color(&mut process, row, column, vt100::Color::Idx(6));
-    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(3));
+    // Fixed 256-colour accents: blue directories, orange separators.
+    syntax_color(&mut process, row, column, vt100::Color::Idx(32));
+    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(166));
     process.click_label("outer-dir", 1);
     process.expect("> inner-dir/");
     process.expect("sibling.txt");
@@ -4472,8 +5882,14 @@ fn maximum_clipboard_frame_survives_a_paced_terminal_reader() {
 }
 
 /// Backpressure during OSC delivery preserves external signal status and termios.
+///
+/// The selection is 1 MiB, far more than a PTY buffers, so the frame is
+/// certainly blocked when the signal arrives. The frame is never completed:
+/// after its start the output ends inside the payload, or the frame is
+/// cancelled (CAN) before any terminator.
 #[test]
 fn clipboard_backpressure_preserves_signal_exit_status() {
+    const SIZE: usize = 1 << 20;
     for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("ede");
@@ -4484,7 +5900,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         )
         .unwrap();
         let file = directory.path().join("clip.txt");
-        std::fs::write(&file, vec![b'x'; 8192]).unwrap();
+        std::fs::write(&file, vec![b'x'; SIZE]).unwrap();
         let mut process = PtyChild::editor_with_options(
             Some("xterm-256color"),
             [&file],
@@ -4496,7 +5912,7 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
         process.expect_status("Ready");
         let pid = process.editor_pid();
         process.send(b"\x01");
-        process.expect_status("Col 8193");
+        process.expect_status(&format!("Col {}", SIZE + 1));
         process.reset_output();
         process.send(b"\x03");
         let deadline = support::deadline();
@@ -4521,7 +5937,36 @@ fn clipboard_backpressure_preserves_signal_exit_status() {
             thread::sleep(Duration::from_millis(5));
         }
         process.parser.process(&prefix);
-        process.output.extend_from_slice(&prefix);
+        // Everything the editor wrote after the frame began.
+        let mut rest = Vec::new();
+        let mut bytes = vec![0; 64 * 1024];
+        loop {
+            match process.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(count) => rest.extend_from_slice(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        let payload = rest
+            .iter()
+            .position(|&byte| !byte.is_ascii_alphanumeric() && !b"+/=c;".contains(&byte))
+            .unwrap_or(rest.len());
+        assert!(
+            payload < SIZE / 3 * 4,
+            "the whole frame was sent before the signal"
+        );
+        // What follows is a cancellation or the launcher shell's own text
+        // after the editor exited, never a terminator (ESC \\) from ede.
+        assert_ne!(
+            rest.get(payload),
+            Some(&0x1b),
+            "the frame was ended without cancelling it: {:?}",
+            &rest[payload..(payload + 8).min(rest.len())]
+        );
+        process.parser.process(&rest);
+        process.output.extend_from_slice(&rest);
         assert_eq!(process.wait().code(), Some(128 + signal as i32));
         assert_eq!(process.restored.as_ref().unwrap(), &process.original);
     }
@@ -4812,8 +6257,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.send(b"\x1b[<0;14;1M\x1b[19~"); // Press the next tab, then switch via F8.
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
-    process.click_label("[Tabs]", 1);
-    process.expect("Tabs — Enter to switch");
+    // Later tabs may still be loading and reflow the strip under the click.
+    process.click_label_until("[Tabs]", "Tabs — Enter to switch");
     process.expect("tab-6");
     // Pending startup loads can still change the layout between a press and release.
     process.expect_absent("…");
@@ -4839,8 +6284,8 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect("[Details]");
     // At 40×8 the actions sit right-aligned above Back with compact labels.
     process.expect(" [Details] [Switch] [Move] [Close]│");
-    syntax_color(&mut process, 4, 14, vt100::Color::Idx(6));
-    syntax_color(&mut process, 4, 23, vt100::Color::Idx(3));
+    syntax_color(&mut process, 4, 14, vt100::Color::Idx(32));
+    syntax_color(&mut process, 4, 23, vt100::Color::Idx(166));
     syntax_color(&mut process, 4, 30, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
     process.expect_absent("Tabs — Enter to switch");
@@ -5209,15 +6654,17 @@ fn dirty_quit_at_tiny_size_requires_visible_confirmation() {
 /// Synthetic protocol delivery exercises Cmd/Super and exact Shift, then restores the pushed mode.
 #[test]
 fn enhanced_cmd_delivery_and_restoration() {
-    let mut process = PtyChild::editor();
+    // Answer the capability query before anything waits for settings: ede
+    // acquires the enhanced mode only for a reply within 500 ms of start.
+    let mut process = PtyChild::editor_with_term(Some("xterm-256color"));
     process.expect_raw("\x1b[?u");
-    process.send(b"\x1b[?1u");
+    process.reply(b"\x1b[?1u");
     process.expect_raw("\x1b[>1u");
-    process.expect("Ready");
+    process.new_scratch();
     process.send(b"\x1b[115;10u");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
-    thread::sleep(Duration::from_millis(60));
+    process.expect_absent("Save As (new path)");
     process.send(b"\x1b[113;9u");
     assert!(process.wait().success());
     process.assert_restored();
@@ -6129,12 +7576,10 @@ fn tmux_clipboard_fixture() -> (tempfile::TempDir, TmuxServer) {
     (directory, server)
 }
 
-/// Observe the decoded editor selection on the attached client's PTY, outside tmux.
-#[test]
-#[ignore = "requires tmux 3.4 or later"]
-fn tmux_mouse_copy_reaches_attached_client() {
-    use base64::Engine;
-
+/// A tmux server with the editor attached in one client, and a second client
+/// attached to an unrelated session. The editor's tmux buffer history holds one
+/// earlier buffer.
+fn tmux_mouse_copy_fixture() -> (tempfile::TempDir, TmuxServer, PtyChild, PtyChild) {
     let (directory, server) = tmux_clipboard_fixture();
     assert!(
         server
@@ -6156,17 +7601,41 @@ fn tmux_mouse_copy_reaches_attached_client() {
     ]);
     let mut other = server.attach("other");
     other.expect("unrelated-client");
-
     server.run(&["set-buffer", "previous tmux buffer"]);
-    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
-    let previous = buffers();
+    (directory, server, client, other)
+}
 
+/// tmux forwards the Alt-click endpoint gesture to the editor, whose copy then
+/// reaches the attached client. (tmux 3.4 on Linux does not deliver the press,
+/// so CI skips this test; the other copy paths are in
+/// `tmux_mouse_copy_modes_and_client_limits`.)
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_reaches_attached_client() {
+    use base64::Engine;
+
+    let (_directory, _server, mut client, _other) = tmux_mouse_copy_fixture();
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
-    // Verify that tmux forwards the alternate endpoint gesture to the editor.
     client.reset_output();
     client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
+}
+
+/// Observe the decoded editor selection on the attached client's PTY, outside
+/// tmux, in each `set-clipboard` mode: `external` and `on` deliver to this
+/// client only and leave tmux buffer history alone; Cut goes the same way;
+/// a second client on the same session makes the default refuse; `off`
+/// keeps the copy in ede.
+#[test]
+#[ignore = "requires tmux 3.4 or later"]
+fn tmux_mouse_copy_modes_and_client_limits() {
+    use base64::Engine;
+
+    let (directory, server, mut client, mut other) = tmux_mouse_copy_fixture();
+    let buffers = || server.run(&["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"]);
+    let previous = buffers();
+    let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
 
     for mode in ["external", "on"] {
         server.run(&["set-option", "-s", "set-clipboard", mode]);
@@ -6281,7 +7750,7 @@ fi"#,
     let deadline = support::deadline();
     let status = loop {
         client.drain();
-        let status = client.parser.screen().rows(0, 80).last().unwrap();
+        let status = client.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
         if status.contains("tmux clipboard target changed") || status.contains("Terminal copy sent")
         {
             break status;
@@ -6681,7 +8150,7 @@ fn enhanced_shift_tab_moves_dialog_focus() {
     std::fs::write(&path, b"original").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect_raw("\x1b[?u");
-    process.send(b"\x1b[?1u");
+    process.reply(b"\x1b[?1u");
     process.expect_raw("\x1b[>1u");
     process.expect("Ready");
     process.send(b"\x1b[14~");
@@ -7332,7 +8801,7 @@ fn picker_mismatched_release_interrupts_double_click() {
         process
             .parser
             .screen()
-            .rows(0, 80)
+            .rows(0, ALL_COLUMNS)
             .enumerate()
             .find_map(|(row, text)| {
                 text.find(label).map(|start| {
@@ -7839,4 +9308,1596 @@ fn close_session_compact_save_individually_moves_peer() {
     assert!(editor.wait().success());
     peer.send(b"\x11");
     assert!(peer.wait().success());
+}
+
+// ---- Coverage review: document ----
+
+/// copytruncate keeps the retained text, starts the rewritten file's text on its own line
+/// after an unterminated one, and Tab Details names the boundary.
+#[test]
+fn follow_survives_copytruncate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    std::fs::write(&path, b"kept line\nunterminated tail").unwrap();
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+    );
+    process.expect_body("unterminated tail", support::timeout());
+    process.expect_status("Waiting for more");
+    // copytruncate: the rotated copy is made elsewhere, then the followed file is
+    // truncated in place and the writer continues from offset zero.
+    let mut file = File::options().write(true).open(&path).unwrap();
+    file.set_len(0).unwrap();
+    file.write_all(b"fresh\n").unwrap();
+    drop(file);
+    process.expect_body("fresh", support::timeout());
+    let rows: Vec<String> = process.parser.screen().rows(0, 80).collect();
+    assert!(
+        !rows.iter().any(|row| row.contains("tailfresh")),
+        "new text was joined to the retained partial line:\n{}",
+        rows.join("\n")
+    );
+    process.expect_body("kept line", support::timeout());
+    process.expect_body("unterminated tail", support::timeout());
+    process.click_label("[Tabs]", 1);
+    process.click_label("[Details]", 1);
+    process.expect("Latest boundary: File truncated or rewritten");
+    process.send(b"\x1b");
+    process.expect(">Details<");
+    // `>Details<` is still drawn beside Tab Details; wait for it to close.
+    process.expect_absent("Tab Details");
+    process.send(b"\x1b");
+    process.expect_absent("Tabs — Enter to switch");
+    assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+// ---- Coverage review: recovery ----
+
+/// Start the editor in a PTY with only `profile` as its recovery state directory.
+fn recovery_editor(profile: &std::path::Path) -> PtyChild {
+    PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(profile),
+    )
+}
+
+/// Assert that `process` exited with status 1 after restoring the terminal and that the
+/// diagnostic containing every `needle` follows the alternate-screen exit.
+fn assert_profile_refused(process: &mut PtyChild, needles: &[&str]) {
+    assert_eq!(process.wait().code(), Some(1));
+    process.assert_restored();
+    let output = String::from_utf8_lossy(&process.output).into_owned();
+    let restored = output.rfind("\x1b[?1049l").unwrap_or(0);
+    for needle in needles {
+        let found = output.rfind(needle);
+        assert!(
+            found.is_some_and(|at| at >= restored),
+            "missing {needle:?} after restoration in {output:?}"
+        );
+    }
+}
+
+/// D7: a profile root beneath a regular file names that root and changes nothing.
+#[test]
+fn unusable_profile_root_is_reported_after_restoration() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("regular");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let profile = file.join("state");
+    let mut process = recovery_editor(&profile);
+    let expected = format!("Recovery profile at {} is unusable", profile.display());
+    assert_profile_refused(&mut process, &["ede: ", &expected]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a directory");
+}
+
+/// D7: a torn or newer catalog is refused at startup and every byte is retained.
+#[test]
+fn damaged_catalog_is_refused_and_retained() {
+    let state = tempfile::tempdir().unwrap();
+    let profile = state.path().join("state");
+    let mut first = recovery_editor(&profile);
+    first.new_scratch();
+    first.send(b"retained");
+    first.expect_body("retained", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    let catalog = profile.join("catalog");
+    let original = std::fs::read(&catalog).unwrap();
+    let mut future = original.clone();
+    future[..8].copy_from_slice(b"EDECAT03");
+    let truncated = original[..original.len() - 1].to_vec();
+    for (bytes, message) in [
+        (
+            truncated,
+            "Recovery catalog is damaged or truncated; existing data retained",
+        ),
+        (
+            future,
+            "Unsupported recovery catalog; existing data retained",
+        ),
+    ] {
+        std::fs::write(&catalog, &bytes).unwrap();
+        let mut process = recovery_editor(&profile);
+        let root = format!("Recovery profile at {} is unusable", profile.display());
+        assert_profile_refused(&mut process, &[&root, message]);
+        assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+    }
+    std::fs::write(&catalog, &original).unwrap();
+    let mut restored = recovery_editor(&profile);
+    restored.expect_body("retained", support::timeout());
+    restored.expect_ready();
+    restored.send(b"\x11");
+    assert!(restored.wait().success());
+}
+
+/// Editor-core F8: a window killed by SIGKILL or stopped by SIGTERM after a
+/// scratch checkpoint is restored with the checkpointed text on relaunch.
+#[test]
+fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
+    use nix::sys::signal::{Signal, kill};
+    for signal in [Signal::SIGKILL, Signal::SIGTERM] {
+        let state = tempfile::tempdir().unwrap();
+        let profile = state.path().join("state");
+        let config = state.path().join("config");
+        std::fs::create_dir_all(config.join("ede")).unwrap();
+        std::fs::write(
+            config.join("ede/config.toml"),
+            "[recovery]\ncheckpoint_interval_seconds = 1",
+        )
+        .unwrap();
+        let mut first = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+            Some(&config),
+            None,
+        );
+        first.new_scratch();
+        first.send(b"checkpointed before exit");
+        first.expect_body("checkpointed before exit", support::timeout());
+        first.expect_status("Scratch checkpoint retained");
+        // That notice can come from a checkpoint of only the keys read
+        // first, so wait for one that holds the whole text.
+        wait_for_published_checkpoint(&profile, b"checkpointed before exit");
+        kill(first.editor_pid(), signal).unwrap();
+        assert_eq!(first.wait().code(), Some(128 + signal as i32), "{signal}");
+        if signal == Signal::SIGTERM {
+            first.assert_restored();
+        }
+        let mut second = recovery_editor(&profile);
+        second.expect_body("checkpointed before exit", support::timeout());
+        second.expect_ready();
+        second.send(b"\x11");
+        assert!(second.wait().success(), "{signal}");
+        second.assert_restored();
+    }
+}
+
+/// Wait until a scratch object under the recovery `profile` holds `text`
+/// and a catalog was published after it was written, so an abnormal exit
+/// from then on restores that text.
+///
+/// An object is written in full and synced before it is renamed into place
+/// and before the catalog that refers to it replaces the old one.
+fn wait_for_published_checkpoint(profile: &std::path::Path, text: &[u8]) {
+    fn files(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let modified =
+        |path: &std::path::Path| std::fs::metadata(path).and_then(|meta| meta.modified());
+    let deadline = support::deadline();
+    loop {
+        let mut all = Vec::new();
+        files(profile, &mut all);
+        let written = all
+            .iter()
+            .filter(|path| {
+                path.parent().and_then(|parent| parent.file_name()) == Some("objects".as_ref())
+                    && !path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains("-stage-"))
+                    && std::fs::read(path)
+                        .is_ok_and(|bytes| bytes.windows(text.len()).any(|window| window == text))
+            })
+            .filter_map(|path| modified(path).ok())
+            .max();
+        let published = all
+            .iter()
+            .filter(|path| path.file_name() == Some("catalog".as_ref()))
+            .filter_map(|path| modified(path).ok())
+            .max();
+        if let (Some(written), Some(published)) = (written, published)
+            && published >= written
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no published checkpoint holds {:?} under {}",
+            String::from_utf8_lossy(text),
+            profile.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---- Coverage review: app-ui ----
+
+/// Go To moves the caret to a line and cell counted from 1, explains a
+/// zero, and asks for a line number when the field is empty.
+#[test]
+fn go_to_line_and_cell_moves_caret() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.txt");
+    std::fs::write(&path, "first\nsecond line\nthird\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x07");
+    process.expect("Go to line[:cell]");
+    process.send(b"2:3\r");
+    process.expect_absent("Go to line[:cell]");
+    process.expect_status("Ln 2, Col 3");
+    process.send(b"\x070\r");
+    process.expect("Use LINE[:CELL], starting at 1");
+    process.send(b"\x1b");
+    process.expect_absent("Go to line[:cell]");
+    process.send(b"\x07\r");
+    process.expect("Enter a line number");
+    process.send(b"\x1b");
+    process.expect_absent("Go to line[:cell]");
+    process.expect_status("Ln 2, Col 3");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Syntax Theme marks the active theme, applies the chosen one and marks
+/// it current the next time it opens.
+#[test]
+fn syntax_theme_picker_applies_and_marks_current() {
+    let mut process = PtyChild::editor();
+    process.expect("Ready");
+    run_action(&mut process, "Highlighting", 1);
+    process.expect("Syntax Theme — Enter to apply");
+    process.expect("Dark (current)");
+    process.send(b"\x1b[B\r");
+    process.expect_absent("Syntax Theme — Enter to apply");
+    run_action(&mut process, "Highlighting", 1);
+    process.expect("Light (current)");
+    process.expect_absent("Dark (current)");
+    process.send(b"\x1b");
+    process.expect_absent("Syntax Theme — Enter to apply");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Help scrolls with Down and Home and with the mouse wheel.
+#[test]
+fn help_scrolls_with_keys_and_wheel() {
+    let mut process = PtyChild::editor();
+    process.expect("Ready");
+    process.send(b"\x1bOP");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b[B");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x1b[H");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b[<65;40;10M");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x1b[<64;40;10M");
+    process.expect("Up/Down scroll help");
+    process.send(b"\x1b");
+    process.expect_absent("Up/Down scroll help");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The picker's Up button lists the parent folder.
+#[test]
+fn picker_up_button_opens_the_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = directory.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("inner.txt"), "inner").unwrap();
+    std::fs::write(directory.path().join("sibling.txt"), "").unwrap();
+    let mut process =
+        PtyChild::editor_with_path(Some("xterm-256color"), Some(&child.join("inner.txt")));
+    process.expect_body("inner", support::timeout());
+    process.expect_ready();
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.expect("> inner.txt");
+    process.click_label("[Up]", 1);
+    process.expect("sibling.txt");
+    process.expect("child/");
+    process.expect_absent("inner.txt ");
+    process.send(b"\x1b");
+    process.expect_absent("Open file");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// The Find field's caret moves by grapheme and the LF button inserts a
+/// newline at it, so a query can span lines.
+#[test]
+fn find_field_caret_and_newline_buttons() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.txt");
+    std::fs::write(&path, "first\nsecond line\n").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x06");
+    process.expect(">Find:");
+    process.send("firstsecond".as_bytes());
+    process.expect("firstsecond");
+    process.send(&b"\x1b[D".repeat(6));
+    process.click_label("› Options", 1);
+    process.expect("[LF]");
+    process.click_label("[LF]", 1);
+    process.expect("first\\nsecond");
+    process.click_label("[Find]", 1);
+    process.expect("1 of 1 match");
+    process.click_label("[×]", 1);
+    process.expect_absent("Find:");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Replace All over the current session changes both tabs; results from
+/// two tabs with the same name are told apart by tab number.
+#[test]
+fn replace_all_current_session_across_two_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let left = directory.path().join("a");
+    let right = directory.path().join("b");
+    for folder in [&left, &right] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("same.txt"), "foo\n").unwrap();
+    }
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [left.join("same.txt"), right.join("same.txt")],
+    );
+    process.expect_status("Ready");
+    process.send(b"\x08foo\tbar");
+    process.expect("bar");
+    process.click_label("› Options", 1);
+    process.expect("[Current tab]");
+    process.click_label("[Current tab]", 1);
+    process.expect("Current session<");
+    process.click_label("[Find]", 1);
+    process.expect("1 of 2 matches");
+    process.expect("same.txt #1");
+    process.expect("same.txt #2");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.expect("Current session");
+    process.send(b"\x1b[D\r");
+    process.expect_absent("confirm scope");
+    process.expect("2 changed documents");
+    process.expect("Replaced · 1:1 same.txt #2");
+    process.expect("* same.txt ×│* same.txt ×");
+    process.expect_body("bar", support::timeout());
+    for folder in [&left, &right] {
+        let text = std::fs::read_to_string(folder.join("same.txt")).unwrap();
+        assert_eq!(text, "foo\n", "Replace All does not save to disk");
+    }
+    process.send(b"\x11");
+    process.expect_quit_confirmation("a/same.txt");
+    process.send(b"\t\t\r");
+    process.expect_quit_confirmation("b/same.txt");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+// ---- Coverage review: folders and search ----
+
+/// Open `name` from the folder panel (Ctrl+E, End selects the last row,
+/// Enter opens it) and wait for its `body`.
+fn open_last_row(process: &mut PtyChild, body: &str) {
+    process.send(b"\x05");
+    process.send(b"\x1b[F");
+    process.send(b"\r");
+    process.expect_body(body, support::timeout());
+    // A tab still preparing makes a session search report itself
+    // incomplete, so wait until it is ready.
+    process.expect_status("Ready");
+}
+
+/// From a document, open Find & Replace, set the scope to Current session
+/// and find `query`.
+fn find_in_session(process: &mut PtyChild, query: &str) {
+    // Ctrl+H opens Find & Replace on its Find field. Three rows down are
+    // the options; Right expands them and the sixth is the scope.
+    process.send(b"\x08");
+    process.expect(">Find:");
+    process.send(&b"\x1b[B".repeat(3));
+    process.expect(">› Options");
+    process.send(b"\x1b[C");
+    process.send(&b"\x1b[B".repeat(6));
+    process.expect(">Current tab<");
+    process.send(b"\r");
+    process.expect(">Current session<");
+    process.send(&b"\x1b[A".repeat(9));
+    process.expect(">Find:");
+    process.send(query.as_bytes());
+    process.send(b"\r");
+}
+
+/// Search Details for a folder search lists each unopened file with its
+/// count and each reason files were skipped; Enter on an unopened file's
+/// result opens it in a tab at the match.
+#[test]
+fn folder_search_details_list_files_and_skips_and_a_result_opens() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("sub/deep.txt"), "x needle needle\n").unwrap();
+    std::fs::write(folder.join("a.txt"), "needle\n").unwrap();
+    std::fs::write(folder.join("bin.dat"), b"needle\0").unwrap();
+    std::fs::write(folder.join("latin.txt"), b"needle \xe9\n").unwrap();
+    nix::unistd::mkfifo(&folder.join("pipe"), nix::sys::stat::Mode::S_IRUSR).unwrap();
+    // Sorts last, so End selects it.
+    std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zz.txt");
+    open_last_row(&mut process, "zzz");
+    find_in_session(&mut process, "needle");
+    // No open tab matches, so no result is current yet.
+    process.expect("3 matches in 2 unopened files; none in open tabs");
+    process.expect("1:3 sub/deep.txt");
+    process.expect("1:1 a.txt");
+
+    process.click_label("[Summary]", 1);
+    process.expect("Search Details");
+    for line in [
+        "sub/deep.txt · 2 matches",
+        "a.txt · 1 match",
+        "Skipped 1 file: binary",
+        "Skipped 1 file: not UTF-8 text",
+        "Skipped 1 file: not regular files",
+    ] {
+        process.expect(line);
+    }
+    process.send(b"\x1b");
+    process.expect_absent("Search Details");
+
+    // Closing returns to Summary. Tab moves to the first result; Enter
+    // opens its file at the match.
+    process.expect(">Summary<");
+    process.send(b"\t");
+    process.expect_absent(">Summary<");
+    process.send(b"\r");
+    process.expect("deep.txt ×");
+    process.expect_status("Ln 1, Col 3");
+    process.expect_body("x needle needle", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A folder whose session search takes a couple of seconds even unloaded
+/// (about 6 million matches in 400 files of 105 KB), so a key sent once
+/// "Searching" shows arrives while the walk is still running. `zz.txt`
+/// sorts last and has no match.
+fn slow_search_folder(folder: &std::path::Path) {
+    grow_search_folder(folder, 400);
+}
+
+/// Make `folder` hold `files` files full of matches under `many/` (more
+/// than it already holds), and `zz.txt` last in tree order.
+fn grow_search_folder(folder: &std::path::Path, files: usize) {
+    std::fs::create_dir_all(folder.join("many")).unwrap();
+    let text = "needle ".repeat(15_000);
+    for index in 0..files {
+        let path = folder.join(format!("many/{index:05}.txt"));
+        if !path.exists() {
+            std::fs::write(path, &text).unwrap();
+        }
+    }
+    std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
+}
+
+/// Escape during a folder scan stops it, keeping the window and what was
+/// found; the status and Search Details say it was cancelled.
+#[test]
+fn escape_cancels_a_running_folder_search() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    // No fixed corpus is slow enough on every host. When the scan finishes
+    // before Escape reaches it (Escape then closes the finished window),
+    // the folder grows fourfold and the search runs again.
+    let mut files = 400;
+    let mut process = loop {
+        grow_search_folder(&folder, files);
+        let mut process =
+            PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+        process.expect("- zz.txt");
+        open_last_row(&mut process, "zzz");
+        find_in_session(&mut process, "needle");
+        process.expect("Searching ");
+        process.send(b"\x1b");
+        let deadline = support::deadline();
+        let cancelled = loop {
+            process.drain();
+            let screen = process.parser.screen().contents();
+            if screen.contains("Folder search cancelled; ") {
+                break true;
+            }
+            if !screen.contains("Find & Replace") {
+                break false;
+            }
+            assert!(Instant::now() < deadline, "Escape did nothing: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        if cancelled {
+            break process;
+        }
+        assert!(files < 400 * 64, "the scan always finished before Escape");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+        files *= 4;
+    };
+    // The window stays open; its border shows the start of the message.
+    process.expect("Find & Replace");
+    // Results still arriving can move the row under the pointer, so the
+    // click is repeated until Search Details opens.
+    process.click_label_until("[Summary]", "Search Details");
+    process.expect("Folder search cancelled after ");
+    process.send(b"\x1b");
+    process.expect_absent("Search Details");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Quit while a folder scan runs ends ede normally, without waiting for
+/// the walk, and restores the terminal.
+#[test]
+fn quit_during_a_folder_search_exits_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    slow_search_folder(&folder);
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- zz.txt");
+    open_last_row(&mut process, "zzz");
+    find_in_session(&mut process, "needle");
+    process.expect("Searching ");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Deleting a folder holding a file with unsaved edits asks a second time,
+/// naming the file; Delete Anyway removes the folder from disk and the
+/// file's tab keeps its edits, marked as having lost its file.
+#[test]
+fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Right expands `src`, Down selects main.rs.
+    process.send(b"\x05");
+    process.send(b"\x1b[C");
+    process.expect("  - main.rs");
+    process.send(b"\x1b[B\r");
+    process.expect_body("fn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"edit ");
+    process.expect("* main.rs");
+
+    // Back in the panel, Home selects `src` and Delete asks.
+    process.send(b"\x05");
+    process.send(b"\x1b[H");
+    process.send(b"\x1b[3~");
+    process.expect("1 file");
+    process.send(b"\t");
+    process.expect(">Delete<");
+    process.send(b"\r");
+    process.expect("Unsaved edits will be lost in 1 file:");
+    process.expect("main.rs in src");
+    process.expect(">Cancel<");
+    assert!(folder.join("src/main.rs").exists(), "deleted before asking");
+    process.send(b"\t");
+    process.expect(">Delete Anyway<");
+    process.send(b"\r");
+    process.expect("Deleted src.");
+    let deadline = support::deadline();
+    while folder.join("src").exists() {
+        assert!(Instant::now() < deadline, "src was not deleted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(folder.join("README.md").exists());
+    process.expect("! main.rs");
+    process.expect_body("edit fn main() {}", support::timeout());
+    process.send(b"\x11");
+    process.expect_quit_confirmation("main.rs");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// New Folder from the menu checks the name as it is typed, shows the file
+/// system's refusal of an existing name under the field, and creates the
+/// folder once the name is free.
+#[test]
+fn folder_panel_new_folder_shows_name_errors_inline() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    // Ctrl+E focuses the panel; Alt+Right four times widens it by eight
+    // columns, room for the messages under the field. Shift+F10 opens the
+    // menu for the selection; Down and Enter pick New Folder.
+    process.send(b"\x05");
+    process.send(&b"\x1b[1;3C".repeat(4));
+    process.expect("[Ren] [Del]  │");
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\x1b[B\r");
+    process.expect_absent("New Folder");
+    // The name is checked on Enter; the field stays open with the error.
+    process.send(b"a/b");
+    process.expect("> a/b");
+    process.send(b"\r");
+    process.expect("Names cannot contain /.");
+    process.send(b"\x7f\x7f\x7fREADME.md\r");
+    process.expect("README.md already exists.");
+    assert!(folder.join("README.md").is_file());
+    process.send(&b"\x7f".repeat(9));
+    process.send(b"docs\r");
+    process.expect_absent("already exists.");
+    let deadline = support::deadline();
+    while !folder.join("docs").is_dir() {
+        assert!(Instant::now() < deadline, "docs was not created");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.expect(" docs");
+    assert!(!folder.join("a").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Folder Options › Show hidden files (on by default) hides dot files when
+/// cleared and shows them again when checked.
+#[test]
+fn folder_options_show_hidden_files() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(".env"), "secret\n").unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- README.md");
+    process.expect("- .env");
+    process.click_label("[⚙]", 1);
+    // The first checkbox has the focus.
+    process.expect("[x] Show hidden files");
+    process.send(b"\r");
+    process.expect("[ ] Show hidden files");
+    process.expect_absent("- .env");
+    process.expect("- README.md");
+    process.send(b"\r");
+    process.expect("[x] Show hidden files");
+    process.expect("- .env");
+    process.send(b"\x1b");
+    process.expect_absent("Show hidden files");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A link back to a folder above it is marked `→ loop` and does not
+/// expand; selecting a broken link says where it pointed.
+#[test]
+fn folder_panel_explains_loops_and_broken_links() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "readme\n").unwrap();
+    std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+    std::os::unix::fs::symlink("missing.txt", folder.join("broken")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> loop → loop");
+    process.expect("- broken →");
+    // These notices are the window's own, and any screen the editor
+    // publishes replaces them; during startup it can publish just after a
+    // key. So each step waits for the selection it acts on, and repeats
+    // only what has no other effect.
+    //
+    // Ctrl+E (a toggle, so pressed once) focuses the panel on the first
+    // row, the loop; Enter does not expand it and says why.
+    process.send(b"\x05");
+    process.expect_selected_row(4);
+    process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
+    process.expect("> loop → loop");
+    // Selecting the broken link says where it pointed. Up and Down again
+    // select it anew if a publication replaced that notice.
+    process.send(b"\x1b[B");
+    process.expect_selected_row(5);
+    let deadline = support::deadline();
+    loop {
+        let retry = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < retry && !process.status_contains("Broken link to missing.txt") {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if process.status_contains("Broken link to missing.txt") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "selecting the broken link never explained it: {}",
+            process.parser.screen().contents()
+        );
+        process.send(b"\x1b[A");
+        process.expect_selected_row(4);
+        process.send(b"\x1b[B");
+        process.expect_selected_row(5);
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+// ---- Coverage review: editor-core ----
+
+/// F5: Discard in a shared-scratch conflict drops this window's edits and
+/// shows the winner's text; after a relaunch only the winner's text exists.
+#[test]
+fn shared_scratch_conflict_discard_keeps_only_the_winner() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        )
+    };
+    let mut seed = launch();
+    seed.new_scratch();
+    seed.send(b"base");
+    seed.expect_body("base", support::timeout());
+    seed.send(b"\x11");
+    assert!(seed.wait().success());
+    let mut winner = launch();
+    let mut peer = launch();
+    for editor in [&mut winner, &mut peer] {
+        editor.expect_body("base", support::timeout());
+        editor.expect_status("Ready");
+    }
+    winner.send(b"-winner");
+    winner.expect_body("base-winner", support::timeout());
+    peer.send(b"-private");
+    peer.expect_body("base-private", support::timeout());
+    winner.send(b"\x11");
+    assert!(winner.wait().success());
+    peer.send(b"\x11");
+    peer.expect("Keep as Separate Scratch");
+    peer.click_label("[Discard]", 1);
+    peer.expect_body("base-winner", support::timeout());
+    peer.expect_absent("base-private");
+    peer.send(b"\x11");
+    assert!(peer.wait().success());
+    peer.assert_restored();
+
+    let mut reopened = launch();
+    reopened.expect_body("base-winner", support::timeout());
+    reopened.expect_absent("base-private");
+    reopened.expect_absent("Untitled 2");
+    reopened.expect_ready();
+    reopened.send(b"\x11");
+    assert!(reopened.wait().success());
+}
+
+/// F12: `--follow` of a missing file reports the file, opens no tab and
+/// still exits cleanly; nothing is created at the path.
+#[test]
+fn follow_of_a_missing_file_reports_it_and_opens_no_tab() {
+    // A short parent keeps the whole path on one dialog row (a macOS
+    // temporary directory is long).
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let missing = directory.path().join("missing.log");
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), missing.as_os_str()],
+    );
+    process.expect("No such file");
+    process.expect("missing.log");
+    process.send(b"\r");
+    process.expect_absent("No such file");
+    process.expect_status("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert!(!missing.exists(), "following a missing file created it");
+}
+
+/// F12: stdin that is neither a terminal, a pipe nor a regular file
+/// (`ede < /dev/null`) is refused with exit 1 before the terminal is
+/// touched.
+#[test]
+fn null_device_stdin_is_refused_before_terminal_setup() {
+    let mut process = redirected_editor(Stdio::from(File::open("/dev/null").unwrap()));
+    process.expect_raw("interactive mode requires terminal, pipe, or regular-file stdin");
+    assert_eq!(process.wait().code(), Some(1));
+    assert_eq!(process.restored.clone().unwrap(), process.original);
+    assert!(
+        !process
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "the refused launch entered the alternate screen"
+    );
+}
+
+/// Run this test binary's `library_entry_point_child` under a PTY, in
+/// `mode`, behind a shell that stays until the test has read the terminal
+/// modes (macOS revokes a PTY once its session leader exits).
+fn library_child(mode: &str, paths: &[&std::path::Path]) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"
+"$@"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#,
+            "ede-library-test",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "library_entry_point_child",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("EDE_LIBRARY_CHILD", mode)
+        .env("EDE_LIBRARY_PATHS", std::env::join_paths(paths).unwrap());
+    let mut process = PtyChild::spawn(command);
+    process.keep_alive = true;
+    process
+}
+
+/// F15: the library's public entry points run a whole session on the
+/// caller's terminal and give it back as they found it: `run` starts with
+/// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
+/// and `run_with_paths` open their files in order, and more than 64 paths
+/// are refused with exit status 2 before the terminal is touched.
+#[test]
+fn library_entry_points_run_a_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.txt");
+    let second = directory.path().join("second.txt");
+    std::fs::write(&first, b"first text").unwrap();
+    std::fs::write(&second, b"second text").unwrap();
+
+    let mut process = library_child("run", &[]);
+    process.expect_status("No open tabs");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let trigger = directory.path().join("send-status");
+    let mut process = library_child("status", &[&trigger]);
+    process.expect_status("No open tabs");
+    std::fs::write(&trigger, b"").unwrap();
+    process.expect_status("Warning: hello from the caller");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("path", &[&first]);
+    process.expect_body("first text", support::timeout());
+    process.expect_active_tab("first.txt");
+    process.expect_ready();
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("paths", &[&first, &second]);
+    process.expect_body("first text", support::timeout());
+    process.expect_active_tab("first.txt");
+    process.expect("second.txt");
+    process.expect_ready();
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
+    let mut process = library_child("too-many", &[]);
+    process.expect_raw("Expected at most 64 startup paths");
+    assert_eq!(process.wait().code(), Some(2));
+    assert_eq!(process.restored.clone().unwrap(), process.original);
+    assert!(
+        !process
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "the refused session entered the alternate screen"
+    );
+}
+
+/// The child half of `library_entry_points_run_a_session`: runs one entry
+/// point and exits with its status. In `status` mode the one path is a
+/// file whose creation tells it to send its message. Without `EDE_LIBRARY_CHILD` it does
+/// nothing, so the ordinary suite passes over it.
+#[test]
+fn library_entry_point_child() {
+    let Ok(mode) = std::env::var("EDE_LIBRARY_CHILD") else {
+        return;
+    };
+    let paths: Vec<std::path::PathBuf> =
+        std::env::split_paths(&std::env::var_os("EDE_LIBRARY_PATHS").unwrap_or_default())
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+    let result = match mode.as_str() {
+        "run" => ede::run(),
+        "status" => {
+            // Send once the parent has seen the first screen, so the
+            // editor's own startup status does not replace the message.
+            let (sender, inbox) = ede::status::mailbox();
+            let trigger = paths[0].clone();
+            thread::spawn(move || {
+                while !trigger.exists() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                sender
+                    .try_send(ede::status::StatusMessage::new(
+                        ede::status::Severity::Warning,
+                        "hello from the caller",
+                    ))
+                    .unwrap();
+            });
+            ede::run_with_status(inbox)
+        }
+        "path" => ede::run_with_path(paths.into_iter().next()),
+        "paths" => ede::run_with_paths(paths),
+        "too-many" => ede::run_with_paths(vec!["file".into(); 65]),
+        other => panic!("unknown mode {other}"),
+    };
+    let code = match result {
+        Ok(exit) => i32::from(exit.code),
+        Err(failure) => {
+            eprintln!("{failure}");
+            i32::from(failure.code())
+        }
+    };
+    std::process::exit(code);
+}
+
+// ---- Coverage review: platform ----
+
+/// An editor on a large file with system copy on, with an OSC 52 frame for the
+/// whole file started and nothing read since its first bytes. The file starts
+/// with an unsaved `dirty ` edit.
+fn large_copy_stalled_mid_frame(
+    directory: &std::path::Path,
+) -> (PtyChild, std::path::PathBuf, Pid) {
+    let config = directory.join("ede");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n",
+    )
+    .unwrap();
+    let file = directory.join("clip.txt");
+    // 2 MiB: far more than a PTY buffers, so the frame blocks.
+    std::fs::write(&file, format!("{}\n", "x".repeat(1023)).repeat(2048)).unwrap();
+    let mut process =
+        PtyChild::editor_with_options(Some("xterm-256color"), [&file], None, Some(directory), None);
+    process.expect_status("Ready");
+    let pid = process.editor_pid();
+    process.send(b"dirty ");
+    process.expect_body("dirty xxx", support::timeout());
+    process.send(b"\x01");
+    process.expect_status("Ln 2049");
+    process.reset_output();
+    process.send(b"\x03");
+    let deadline = support::deadline();
+    let mut prefix = Vec::new();
+    while !prefix.ends_with(b"\x1b]52;") {
+        let mut byte = [0];
+        match process.master.read(&mut byte) {
+            Ok(1) => prefix.push(byte[0]),
+            Ok(_) => thread::sleep(Duration::from_millis(1)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(Instant::now() < deadline, "clipboard frame did not begin");
+    }
+    process.parser.process(&prefix);
+    (process, file, pid)
+}
+
+/// Read and parse terminal output without keeping it, until the status row
+/// shows `text`. Large clipboard frames exceed what `PtyChild::drain` keeps.
+fn parse_until_status(process: &mut PtyChild, text: &str) {
+    let deadline = support::deadline();
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        match process.master.read(&mut bytes) {
+            Ok(count) if count > 0 => process.parser.process(&bytes[..count]),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+                if row.contains(text) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => panic!("PTY read: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing status {text:?}: {}",
+            process.parser.screen().contents()
+        );
+    }
+}
+
+/// D5: a terminal that stops reading in the middle of a system copy does not
+/// end ede. The copy is cancelled, the screen comes back when the terminal
+/// reads again, the status says why, and unsaved edits are kept and saved.
+#[test]
+fn a_stalled_terminal_copy_is_cancelled_and_editing_continues() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut process, file, pid) = large_copy_stalled_mid_frame(directory.path());
+    // The terminal reads nothing for longer than ede's stall limit (1 s).
+    thread::sleep(Duration::from_millis(2500));
+    assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+    parse_until_status(
+        &mut process,
+        "Terminal copy failed: terminal not keeping up",
+    );
+    let row = process.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+    assert!(row.contains("Copied internally"), "{row}");
+    process.reset_output();
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"dirty xxx"));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// D5: a termination signal that arrives while the terminal is stalled in the
+/// middle of a system copy still ends ede with the signal's status and
+/// restores the terminal settings, once the terminal reads again. (Whether ede
+/// was still waiting to cancel the frame or already drawing is up to the
+/// kernel's buffering; both must end the same way.)
+#[test]
+fn a_stalled_terminal_copy_still_honours_termination_signals() {
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut process, _, pid) = large_copy_stalled_mid_frame(directory.path());
+        // Past the stall limit, so the frame has been given up.
+        thread::sleep(Duration::from_millis(1500));
+        assert!(kill(pid, None).is_ok(), "the stalled copy ended the editor");
+        kill(pid, signal).unwrap();
+        let deadline = support::deadline();
+        let mut bytes = vec![0; 64 * 1024];
+        while kill(pid, None).is_ok() {
+            assert!(Instant::now() < deadline, "signal did not stop the editor");
+            match process.master.read(&mut bytes) {
+                Ok(count) => process.parser.process(&bytes[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+        assert_eq!(process.wait().code(), Some(128 + signal as i32));
+        assert_eq!(process.restored.as_ref().unwrap(), &process.original);
+    }
+}
+
+/// ede under the usual job-control wrapper on a terminal that starts at
+/// `width` × `height`, either of which may be zero. With `input`, ede reads
+/// that descriptor as piped stdin, as `redirected_editor` does.
+fn sized_editor(
+    width: u16,
+    height: u16,
+    input: Option<Stdio>,
+    config: &std::path::Path,
+) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    let script = if input.is_some() {
+        // As in redirected_editor: keep only the tty open in the wrapper.
+        r#"
+exec 3<&0 0</dev/tty
+"$1" <&3 3<&- &
+pid=$!
+printf 'EDE_PID:%s\n' "$pid"
+exec 3<&-
+wait "$pid"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    } else {
+        r#"
+# shellcheck disable=SC2016
+/bin/sh -c 'printf "EDE_PID:%s\n" "$$"; exec "$1"' ede-child "$1"
+result=$?
+printf '\nEDE_EXIT:%s\n' "$result"
+read -r _completion
+exit "$result"
+"#
+    };
+    command
+        .args([
+            if input.is_some() { "-c" } else { "-ic" },
+            script,
+            "ede-sized-test",
+            env!("CARGO_BIN_EXE_ede"),
+        ])
+        .env("XDG_CONFIG_HOME", config);
+    let mut process = PtyChild::spawn_sized(&mut command, input, width, height);
+    process.keep_alive = true;
+    process
+}
+
+/// A pipe for `sized_editor`'s piped stdin: the read end and the write end.
+fn stdin_pipe() -> (Stdio, File) {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    for fd in [&reader, &writer] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    }
+    (Stdio::from(reader), File::from(writer))
+}
+
+/// F13 (and a defect it found): a terminal that briefly reports no rows or
+/// columns, as some do while resizing or minimized, or a single cell, does
+/// not end ede, whether stdin is the terminal or a pipe. Input typed at each
+/// size is kept, and once the terminal has a real size again the document is
+/// drawn as before.
+#[test]
+fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let mut process = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let mut process = sized_editor(80, 24, Some(input), config.path());
+            writer.write_all(b"sized text").unwrap();
+            drop(writer);
+            process.expect("Editable scratch");
+            process.expect_ready();
+            process.send(b"\x1b[F");
+            process
+        } else {
+            let mut process = sized_editor(80, 24, None, config.path());
+            process.new_scratch();
+            process.send(b"sized text");
+            process
+        };
+        process.expect_body("sized text", support::timeout());
+        let start = process.output.len();
+        for (key, (width, height)) in
+            ["0", "1", "2", "3"]
+                .into_iter()
+                .zip([(0, 0), (1, 1), (80, 0), (0, 24)])
+        {
+            process.resize_observed(width, height);
+            process.send(key.as_bytes());
+        }
+        process.resize_observed(80, 24);
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        // Leaving the alternate screen is the first sign of ede ending.
+        assert!(
+            !process.output[start..]
+                .windows(8)
+                .any(|window| window == b"\x1b[?1049l"),
+            "a tiny size ended the editor (piped: {piped})\n{}",
+            process.transcript()
+        );
+        process.expect_body("sized text0123", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// F13: ede started on a terminal that reports no cells yet takes over the
+/// terminal and draws once the terminal has a size, with stdin from the
+/// terminal or from a pipe that is still being written.
+#[test]
+fn an_editor_started_with_no_terminal_cells_draws_once_sized() {
+    for piped in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let (mut process, writer) = if piped {
+            let (input, mut writer) = stdin_pipe();
+            let process = sized_editor(0, 0, Some(input), config.path());
+            writer.write_all(b"started small\n").unwrap();
+            (process, Some(writer))
+        } else {
+            (sized_editor(0, 0, None, config.path()), None)
+        };
+        process.expect_raw("\x1b[?1049h");
+        process.resize(80, 24);
+        if let Some(writer) = writer {
+            process.expect_body("started small", support::timeout());
+            drop(writer);
+            process.expect("Editable scratch");
+        } else {
+            process.expect("New Scratch");
+        }
+        process.expect_ready();
+        process.send(b"\x11");
+        assert!(process.wait().success(), "piped: {piped}");
+        process.assert_restored();
+    }
+}
+
+/// An interactive job-control shell on the PTY, with `$EDE` naming the
+/// executable, waiting at its first prompt.
+fn job_control_shell(config: &std::path::Path) -> PtyChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-i")
+        .env("EDE", env!("CARGO_BIN_EXE_ede"))
+        .env("XDG_CONFIG_HOME", config)
+        .env("ENV", "/dev/null");
+    let mut shell = PtyChild::spawn(command);
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    // macOS's sh is bash, whose interactive history expansion would read the
+    // `!` of `$!` as an event; dash has no such option and ignores the error.
+    shell.reset_output();
+    shell.send(b"set +H 2>/dev/null; :\n");
+    // The prompt after the command's own line, not the one before it.
+    let deadline = support::deadline();
+    while !(shell.output.contains(&b'\n') && shell.output.ends_with(b"EDE_TEST_PROMPT> ")) {
+        assert!(Instant::now() < deadline, "{}", shell.transcript());
+        shell.drain();
+        thread::sleep(Duration::from_millis(2));
+    }
+    shell.reset_output();
+    shell
+}
+
+/// F13: `ede &` from a job-control shell stops when it reaches for the
+/// terminal instead of drawing over the shell, then runs normally after
+/// `fg` and leaves the terminal settings as the shell had them.
+#[test]
+fn a_background_launch_waits_for_fg_and_then_runs() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.send(b"saved=$(stty -g); \"$EDE\" &\n");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    let deadline = support::deadline();
+    loop {
+        let start = shell.output.len();
+        shell.send(b"jobs\n");
+        // The prompt that follows the job list, not an earlier one.
+        let prompt_by = support::deadline();
+        while !shell.output[start..].ends_with(b"EDE_TEST_PROMPT> ") {
+            assert!(Instant::now() < prompt_by, "{}", shell.transcript());
+            shell.drain();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let jobs = String::from_utf8_lossy(&shell.output[start..]).into_owned();
+        if jobs.contains("Stopped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ede did not stop: {jobs}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"fg\n");
+    shell.expect("New Scratch");
+    shell.expect_ready();
+    shell.reset_output();
+    shell.send(b"\x11");
+    shell.expect_raw("EDE_TEST_PROMPT> ");
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"[ \"$(stty -g)\" = \"$saved\" ] && echo SETTINGS\"_\"KEPT\n");
+    shell.expect_raw("SETTINGS_KEPT");
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
+}
+
+/// F13: piped input to ede started in the background is refused with a
+/// message, before ede touches the terminal, rather than stopping or
+/// drawing over the shell.
+#[test]
+fn piped_input_to_a_background_launch_is_refused() {
+    let config = tempfile::tempdir().unwrap();
+    let mut shell = job_control_shell(config.path());
+    shell.reset_output();
+    // The quotes keep the marker out of the echoed command line.
+    shell.send(b"echo data | \"$EDE\" & wait $!; echo \"EDE_\"\"STATUS:$?.\"\n");
+    shell.expect_raw("EDE_STATUS:1.");
+    let output = String::from_utf8_lossy(&shell.output).into_owned();
+    assert!(
+        output.contains(
+            "piped input requires a foreground controlling terminal: \
+             controlling terminal is not in the foreground"
+        ),
+        "{output}"
+    );
+    assert!(
+        !shell
+            .output
+            .windows(8)
+            .any(|window| window == b"\x1b[?1049h"),
+        "a background ede drew on the terminal"
+    );
+    shell.send(b"exit\n");
+    assert!(shell.wait().success());
+}
+
+// ---- Coverage review: leftovers ----
+
+/// N2: piped input that ends while the document area has no rows (a tiny
+/// terminal) is drawn once the terminal is full size again, without a key.
+///
+/// Nothing is drawn at these sizes, so the end of input cannot be observed
+/// there; several observed resizes at each size give the editor time to see
+/// it first. If it sees it later the test passes without testing the case;
+/// `editor::streams::tests::a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`
+/// and `runtime::tests::editor_geometry_has_no_rows_while_the_window_is_too_small`
+/// cover it deterministically.
+#[test]
+fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
+    for (width, height) in [(30, 5), (0, 0), (1, 1), (80, 0)] {
+        let config = tempfile::tempdir().unwrap();
+        let (input, mut writer) = stdin_pipe();
+        let mut process = sized_editor(80, 24, Some(input), config.path());
+        writer.write_all(b"first line\n").unwrap();
+        process.expect_body("first line", support::timeout());
+        process.resize_observed(width, height);
+        drop(writer);
+        for _ in 0..20 {
+            process.resize_observed(width, height);
+        }
+        process.resize_observed(80, 24);
+        process.expect_status("Editable scratch");
+        // The barrier's resizes redraw the whole screen at full size.
+        process.barrier();
+        process.expect_body("first line", support::timeout());
+        process.send(b"\x11");
+        assert!(process.wait().success(), "{width}x{height}");
+        process.assert_restored();
+    }
+}
+
+/// app-ui gap 2: a Tab read while the window is too small for the unsaved
+/// changes dialog leaves its focus on Cancel, so Enter at full size cancels
+/// the quit and saves nothing. The barrier proves the Tab was handled at
+/// 20x4 before the resize back.
+#[test]
+fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("original.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+    process.expect_status("Ready");
+    process.send(b"edited ");
+    process.expect_body("edited original", support::timeout());
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.resize_observed(20, 4);
+    process.send(b"\t");
+    process.barrier();
+    process.resize_observed(80, 24);
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.send(b"\r");
+    process.expect_absent("Unsaved changes");
+    process.expect_body("edited original", support::timeout());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+/// app-ui gap 10: a drag past the right edge scrolls the view right, and a
+/// drag into the folder panel scrolls it back left, without more motion.
+///
+/// SGR mouse reports can carry a column beyond the window, as terminals
+/// send while the button is held outside it. The document starts at the
+/// window's first column without a folder panel, so the panel is the only
+/// place to the left of the text.
+#[test]
+fn workspace_drag_autoscrolls_sideways_past_both_edges() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = format!("<start>{}<end>\n", "-".repeat(150));
+    std::fs::write(folder.join("long.txt"), &text).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("- long.txt");
+    // An empty match waits only until settings have loaded and keys are read.
+    process.expect_status("");
+    // Ctrl+E focuses the panel and Enter opens its only file.
+    process.send(b"\x05\r");
+    process.expect_body("<start>", support::timeout());
+    // The text is drawn first as a read-only preview, which takes no input;
+    // "Ready" says the file has finished opening, so one click lands.
+    process.expect_status("Ready");
+    let (row, column) = process.label_position("start>");
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    process.expect_status("Ln 1, Col 2");
+    process.send(format!("\x1b[<0;{column};{row}M\x1b[<32;95;{row}M").as_bytes());
+    process.expect_body("<end>", support::timeout());
+    process.expect_absent("<start>");
+    process.send(format!("\x1b[<32;1;{row}M").as_bytes());
+    process.expect_body("<start>", support::timeout());
+    process.send(format!("\x1b[<0;1;{row}m").as_bytes());
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("long.txt")).unwrap(),
+        text
+    );
+}
+
+/// app-ui gap 11: F6 moves keyboard focus onto the tab strip, where the
+/// focused tab is underlined; Enter switches to it, and Enter on its ×
+/// closes it.
+///
+/// Each F6 is followed by a barrier, so the screen checked afterwards was
+/// drawn after the key was handled.
+#[test]
+fn keyboard_switches_and_closes_a_tab_from_the_strip() {
+    let root = tempfile::tempdir().unwrap();
+    let one = root.path().join("one.txt");
+    let two = root.path().join("two.txt");
+    std::fs::write(&one, "first file\n").unwrap();
+    std::fs::write(&two, "second file\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&one, &two],
+        None,
+        Some(root.path()),
+        None,
+    );
+    process.expect_status("Ln 1, Col 1");
+    process.expect_body("first file", support::timeout());
+    // Whether the `width` cells from `offset` after `label` are underlined.
+    let underlined = |process: &PtyChild, label: &str, offset: usize, width: usize| {
+        process.find_label(label).is_some_and(|(row, column)| {
+            let screen = process.parser.screen();
+            (column + offset..column + offset + width).all(|column| {
+                screen
+                    .cell(row as u16 - 1, column as u16 - 1)
+                    .is_some_and(vt100::Cell::underline)
+            })
+        })
+    };
+    let focus = |process: &mut PtyChild, label: &str, offset: usize, width: usize| {
+        for _ in 0..40 {
+            process.send(b"\x1b[17~");
+            process.barrier();
+            if underlined(process, label, offset, width) {
+                return;
+            }
+        }
+        panic!(
+            "F6 never focused {label:?}: {}",
+            process.parser.screen().contents()
+        );
+    };
+    focus(&mut process, "two.txt", 0, 7);
+    process.send(b"\r");
+    process.expect_body("second file", support::timeout());
+    // The strip draws a tab's × one cell after its name.
+    focus(&mut process, "one.txt ×", 8, 1);
+    assert!(!underlined(&process, "one.txt", 0, 7));
+    process.send(b"\r");
+    process.expect_absent("one.txt");
+    process.expect_body("second file", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+// ---- Coverage review: startup races and exit cleanup ----
+
+/// Names left in `directory` that look like an ede document working
+/// directory (`ede-` followed by random characters).
+fn working_directories(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ede-"))
+        .collect()
+}
+
+/// Quitting with a followed file open, normally or by SIGTERM, removes every
+/// working directory ede made in `TMPDIR`, including the one the capture
+/// thread still owns when the editor shuts down. Several runs each, since
+/// the capture thread used to lose the race against process exit about
+/// half of the time.
+#[test]
+fn quitting_while_following_leaves_no_working_directory() {
+    for (run, terminate) in (0..8).map(|run| (run, run % 2 == 1)) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"followed line\n").unwrap();
+        let mut process = PtyChild::editor_with_args(
+            Some("xterm-256color"),
+            [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+        );
+        let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+        process.expect_body("followed line", support::timeout());
+        process.expect_status("Waiting for more");
+        assert!(
+            !working_directories(&temporary).is_empty(),
+            "the follow capture should work in TMPDIR"
+        );
+        if terminate {
+            nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+            assert_eq!(process.wait().code(), Some(143));
+        } else {
+            process.send(b"\x11");
+            process.expect("discard retained stream history");
+            process.send(b"\x1b[Z\r");
+            assert!(process.wait().success());
+        }
+        process.assert_restored();
+        assert_eq!(
+            working_directories(&temporary),
+            Vec::<String>::new(),
+            "run {run} (SIGTERM: {terminate}) left working directories"
+        );
+    }
 }

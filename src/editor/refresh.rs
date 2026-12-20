@@ -284,7 +284,12 @@ impl Coordinator {
                             watch.confirmed = false;
                             watch.retry = None;
                             watch.failures = 0;
-                            watch.warning = None;
+                            // A recovered file must not keep showing the old warning.
+                            if let Some(warning) = watch.warning.take()
+                                && state.screen.message == warning
+                            {
+                                state.screen.message = "Ready".into();
+                            }
                         }
                         Ok(observed) => {
                             if watch.observed.as_ref() != Some(&observed) {
@@ -937,6 +942,98 @@ mod tests {
         assert_eq!(
             worker.tab.watch.observed.as_ref(),
             Some(&document::observe(&path).unwrap())
+        );
+        shutdown(worker);
+    }
+
+    /// View history is pruned with storage history, and a budget reset clears it.
+    #[test]
+    fn refresh_keeps_view_history_aligned_with_pruned_and_reset_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "first").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let document = worker.document().unwrap();
+        for next in ["second", "third"] {
+            std::fs::write(&path, next).unwrap();
+            let candidate = prepared(&mut worker, document);
+            worker.install_refresh(tab, document, candidate).unwrap();
+        }
+        assert_eq!(worker.tab.screen.message, "Refreshed from disk");
+        assert_eq!(worker.tab.undo_views.len(), 1);
+        std::fs::write(&path, "x".repeat(70 << 10)).unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        std::fs::write(&path, "small").unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        assert_eq!(
+            worker.tab.screen.message,
+            "Refreshed from disk; previous contents exceeded the undo limit"
+        );
+        assert!(worker.tab.undo_views.is_empty());
+        shutdown(worker);
+    }
+
+    /// A change to the file's metadata only updates the baseline and adds no
+    /// undo step; a refresh that shortens the file below the caret clamps
+    /// the caret and view; a refresh to an empty file leaves an empty,
+    /// usable document; Retry on a tab with local edits explains why it
+    /// does not refresh.
+    #[test]
+    fn refresh_reports_baseline_updates_and_clamps_the_view() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        let lines = "line\n".repeat(200);
+        std::fs::write(&path, &lines).unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let document = worker.document().unwrap();
+        // Metadata only: same bytes, a later modification time.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(file);
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        assert_eq!(worker.tab.screen.message, "Disk baseline updated");
+        assert!(worker.tab.undo_views.is_empty());
+        // The caret on the last line; the file shrinks to one short line.
+        worker
+            .action(Action::Command(Command::Move(Movement::Finish, false)))
+            .unwrap();
+        assert_eq!(worker.tab.screen.position.caret, lines.len() as u64);
+        assert!(worker.tab.top > 0, "the view follows the caret");
+        std::fs::write(&path, "x").unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        assert_eq!(worker.tab.screen.message, "Refreshed from disk");
+        assert!(worker.tab.screen.position.caret <= 1);
+        assert!(worker.tab.screen.position.anchor <= 1);
+        assert_eq!(worker.tab.top, 0);
+        // An empty file.
+        std::fs::write(&path, "").unwrap();
+        let candidate = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, candidate).unwrap();
+        assert_eq!(worker.tab.screen.position, Position::default());
+        worker.action(Action::Insert("typed".into())).unwrap();
+        assert_eq!(
+            worker
+                .snapshot()
+                .unwrap()
+                .read_window(ByteOffset(0), 64)
+                .unwrap()
+                .text(),
+            "typed"
+        );
+        // Local edits: Retry explains instead of refreshing.
+        worker.retry_refresh(tab).unwrap();
+        assert_eq!(
+            worker.tab.screen.message,
+            "Local edits prevent refresh; use Save As or close/reopen"
         );
         shutdown(worker);
     }

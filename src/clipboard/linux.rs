@@ -1,5 +1,5 @@
 //! Associate a local Ubuntu GUI session with the PTY and its Xorg or Xwayland endpoint.
-use super::{same_env, transport_process};
+use super::transport_process;
 use nix::{libc, unistd::Uid};
 use std::{
     ffi::{CStr, CString, OsString, c_char, c_void},
@@ -143,24 +143,18 @@ pub(super) fn socket_peer(fd: RawFd) -> Option<(i32, u32)> {
     }
 }
 
-fn x_peer(number: &str) -> Option<(i32, u32)> {
-    let path = format!("/tmp/.X11-unix/X{number}");
-    peer(path.as_ref())
-}
-
-fn gnome_shell(pid: i32, session: &str, login: &Login) -> bool {
-    if !fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|path| path == Path::new("/usr/bin/gnome-shell"))
-    {
+fn gnome_shell(facts: &impl Facts, pid: i32, session: &str) -> bool {
+    if facts.executable(pid).as_deref() != Some(Path::new("/usr/bin/gnome-shell")) {
         return false;
     }
-    if let Some(owner) = login.pid_session(pid as u32) {
+    if let Some(owner) = facts.pid_session(pid as u32) {
         return owner == session;
     }
     // GNOME normally runs its compositor in a systemd user service outside
     // the logind scope. A nested GNOME Shell launched from the terminal does not.
-    fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|groups| compositor_service(&groups))
+    facts
+        .cgroup(pid)
+        .is_some_and(|groups| compositor_service(&groups))
 }
 
 fn compositor_service(groups: &str) -> bool {
@@ -180,92 +174,215 @@ fn x_display(display: &std::ffi::OsStr) -> Option<(&str, &str)> {
         .then_some((display, number))
 }
 
+/// Everything [`Endpoint::local`] asks of the machine.
+///
+/// [`System`] reads the live process tree, `/proc`, logind and the display
+/// sockets. Tests supply fixed facts instead, so each refusal of [`decide`]
+/// can be checked without a desktop session.
+trait Facts {
+    /// The real user id of this process.
+    fn uid(&self) -> u32;
+    /// The terminal emulator that owns this process's PTY, if it is one ede trusts.
+    fn terminal(&self, uid: u32) -> Option<u32>;
+    /// The environment of process `pid`.
+    fn environment(&self, pid: u32) -> Option<Vec<(OsString, OsString)>>;
+    /// This process's own value of `key`.
+    fn own_env(&self, key: &str) -> Option<OsString>;
+    /// Whether the logind library could be loaded.
+    fn logind(&self) -> bool;
+    /// The graphical session of user `uid`.
+    fn uid_display(&self, uid: u32) -> Option<String>;
+    /// The logind session of process `pid`.
+    fn pid_session(&self, pid: u32) -> Option<String>;
+    /// A boolean `sd_session_is_*` property of `session`.
+    fn flag(&self, name: &CStr, session: &str) -> Option<bool>;
+    /// A string `sd_session_get_*` property of `session`.
+    fn property(&self, name: &CStr, session: &str) -> Option<String>;
+    /// The (pid, uid) at the other end of the Unix socket at `path`.
+    fn peer(&self, path: &std::ffi::OsStr) -> Option<(i32, u32)>;
+    /// The executable of process `pid`.
+    fn executable(&self, pid: i32) -> Option<PathBuf>;
+    /// The parent of process `pid`.
+    fn parent(&self, pid: u32) -> Option<u32>;
+    /// The owner, whether it is a directory, and the mode of `path`, without
+    /// following a link.
+    fn directory(&self, path: &Path) -> Option<(u32, bool, u32)>;
+    /// The cgroup listing of process `pid`.
+    fn cgroup(&self, pid: i32) -> Option<String>;
+}
+
+/// The live machine. logind is loaded on first use.
+#[derive(Default)]
+struct System {
+    login: std::cell::OnceCell<Option<Login>>,
+}
+
+impl System {
+    fn login(&self) -> Option<&Login> {
+        self.login.get_or_init(Login::open).as_ref()
+    }
+}
+
+impl Facts for System {
+    fn uid(&self) -> u32 {
+        Uid::current().as_raw()
+    }
+
+    fn terminal(&self, uid: u32) -> Option<u32> {
+        terminal_process(uid)
+    }
+
+    fn environment(&self, pid: u32) -> Option<Vec<(OsString, OsString)>> {
+        process_environment(pid)
+    }
+
+    fn own_env(&self, key: &str) -> Option<OsString> {
+        std::env::var_os(key)
+    }
+
+    fn logind(&self) -> bool {
+        self.login().is_some()
+    }
+
+    fn uid_display(&self, uid: u32) -> Option<String> {
+        self.login()?.uid_display(uid)
+    }
+
+    fn pid_session(&self, pid: u32) -> Option<String> {
+        self.login()?.pid_session(pid)
+    }
+
+    fn flag(&self, name: &CStr, session: &str) -> Option<bool> {
+        self.login()?.flag(name, session)
+    }
+
+    fn property(&self, name: &CStr, session: &str) -> Option<String> {
+        self.login()?.property(name, session)
+    }
+
+    fn peer(&self, path: &std::ffi::OsStr) -> Option<(i32, u32)> {
+        peer(path)
+    }
+
+    fn executable(&self, pid: i32) -> Option<PathBuf> {
+        fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+
+    fn parent(&self, pid: u32) -> Option<u32> {
+        stat(pid).map(|(parent, _)| parent)
+    }
+
+    fn directory(&self, path: &Path) -> Option<(u32, bool, u32)> {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|metadata| (metadata.uid(), metadata.is_dir(), metadata.mode()))
+    }
+
+    fn cgroup(&self, pid: i32) -> Option<String> {
+        fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+    }
+}
+
+/// `key` from the terminal's environment, only when this process has the
+/// same value: environment-backed paths must come from the identified desktop.
+fn same_env(facts: &impl Facts, settings: &[(OsString, OsString)], key: &str) -> Option<OsString> {
+    let trusted = settings.iter().find(|(name, _)| name == key)?.1.clone();
+    (facts.own_env(key).as_ref() == Some(&trusted)).then_some(trusted)
+}
+
+/// Prove that this process runs in a terminal of the active, local, seat0
+/// graphical session of its own user, and find that session's Xorg or
+/// Xwayland endpoint. Any doubt is a refusal (`None`).
+fn decide(facts: &impl Facts, executable: &Path) -> Option<Endpoint> {
+    let uid = facts.uid();
+    let terminal = facts.terminal(uid)?;
+    let terminal_env = facts.environment(terminal)?;
+    if !facts.logind() {
+        return None;
+    }
+    let session = facts.uid_display(uid)?;
+    if facts
+        .pid_session(terminal)
+        .is_some_and(|owner| owner != session)
+        || !facts.flag(c"sd_session_is_active", &session)?
+        || facts.flag(c"sd_session_is_remote", &session)?
+        || facts.property(c"sd_session_get_seat", &session)? != "seat0"
+    {
+        return None;
+    }
+    let display = same_env(facts, &terminal_env, "DISPLAY")?;
+    let (_, number) = x_display(&display)?;
+    let authority = same_env(facts, &terminal_env, "XAUTHORITY");
+    if facts.own_env("XAUTHORITY") != authority
+        || authority
+            .as_ref()
+            .is_some_and(|path| !Path::new(path).is_absolute())
+    {
+        return None;
+    }
+    let authority = authority.or_else(|| {
+        let home = PathBuf::from(same_env(facts, &terminal_env, "HOME")?);
+        home.is_absolute()
+            .then(|| home.join(".Xauthority").into_os_string())
+    });
+    let (peer_pid, peer_uid) = facts.peer(format!("/tmp/.X11-unix/X{number}").as_ref())?;
+    match facts.property(c"sd_session_get_type", &session)?.as_str() {
+        "x11" => {
+            let declared = facts.property(c"sd_session_get_display", &session)?;
+            if x_display(declared.as_ref())?.1 != number
+                || !matches!(peer_uid, 0) && peer_uid != uid
+                || !facts.executable(peer_pid).is_some_and(|path| {
+                    ["/usr/lib/xorg/Xorg", "/usr/bin/Xorg"]
+                        .iter()
+                        .any(|server| path == Path::new(server))
+                })
+            {
+                return None;
+            }
+        }
+        "wayland" if peer_uid == uid => {
+            let runtime = same_env(facts, &terminal_env, "XDG_RUNTIME_DIR")?;
+            let wayland = same_env(facts, &terminal_env, "WAYLAND_DISPLAY")?;
+            let runtime_path = Path::new(&runtime);
+            let socket_name = wayland.to_str()?;
+            if runtime_path != Path::new(&format!("/run/user/{uid}"))
+                || !socket_name.strip_prefix("wayland-").is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                || !facts
+                    .directory(runtime_path)
+                    .is_some_and(|(owner, directory, mode)| {
+                        owner == uid && directory && mode & 0o077 == 0
+                    })
+            {
+                return None;
+            }
+            let (compositor, compositor_uid) =
+                facts.peer(runtime_path.join(wayland).as_os_str())?;
+            let same_server = peer_pid == compositor
+                || (facts.executable(peer_pid).as_deref() == Some(Path::new("/usr/bin/Xwayland"))
+                    && facts.parent(peer_pid as u32) == Some(compositor as u32));
+            if compositor_uid != uid || !same_server || !gnome_shell(facts, compositor, &session) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    // Keep the exact local display and credentials proved above. No inherited
+    // toolkit, Wayland socket, or forwarded-display variables reach the helper.
+    Some(Endpoint {
+        executable: executable.to_owned(),
+        session,
+        display,
+        authority,
+        peer: peer_pid,
+        terminal,
+    })
+}
+
 impl Endpoint {
     pub(super) fn local(executable: &Path) -> Option<Self> {
-        let uid = Uid::current().as_raw();
-        let terminal = terminal_process(uid)?;
-        let terminal_env = process_environment(terminal)?;
-        let login = Login::open()?;
-        let session = login.uid_display(uid)?;
-        if login
-            .pid_session(terminal)
-            .is_some_and(|owner| owner != session)
-            || !login.flag(c"sd_session_is_active", &session)?
-            || login.flag(c"sd_session_is_remote", &session)?
-            || login.property(c"sd_session_get_seat", &session)? != "seat0"
-        {
-            return None;
-        }
-        let display = same_env(&terminal_env, "DISPLAY")?;
-        let (_, number) = x_display(&display)?;
-        let authority = same_env(&terminal_env, "XAUTHORITY");
-        if std::env::var_os("XAUTHORITY") != authority
-            || authority
-                .as_ref()
-                .is_some_and(|path| !Path::new(path).is_absolute())
-        {
-            return None;
-        }
-        let authority = authority.or_else(|| {
-            let home = PathBuf::from(same_env(&terminal_env, "HOME")?);
-            home.is_absolute()
-                .then(|| home.join(".Xauthority").into_os_string())
-        });
-        let (peer_pid, peer_uid) = x_peer(number)?;
-        match login.property(c"sd_session_get_type", &session)?.as_str() {
-            "x11" => {
-                let declared = login.property(c"sd_session_get_display", &session)?;
-                if x_display(declared.as_ref())?.1 != number
-                    || !matches!(peer_uid, 0) && peer_uid != uid
-                    || !fs::read_link(format!("/proc/{peer_pid}/exe")).is_ok_and(|path| {
-                        ["/usr/lib/xorg/Xorg", "/usr/bin/Xorg"]
-                            .iter()
-                            .any(|server| path == Path::new(server))
-                    })
-                {
-                    return None;
-                }
-            }
-            "wayland" if peer_uid == uid => {
-                let runtime = same_env(&terminal_env, "XDG_RUNTIME_DIR")?;
-                let wayland = same_env(&terminal_env, "WAYLAND_DISPLAY")?;
-                let runtime_path = Path::new(&runtime);
-                let socket_name = wayland.to_str()?;
-                if runtime_path != Path::new(&format!("/run/user/{uid}"))
-                    || !socket_name.strip_prefix("wayland-").is_some_and(|number| {
-                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-                    || !fs::symlink_metadata(runtime_path).is_ok_and(|metadata| {
-                        metadata.uid() == uid && metadata.is_dir() && metadata.mode() & 0o077 == 0
-                    })
-                {
-                    return None;
-                }
-                let (compositor, compositor_uid) = peer(runtime_path.join(wayland).as_os_str())?;
-                let same_server = peer_pid == compositor
-                    || (fs::read_link(format!("/proc/{peer_pid}/exe"))
-                        .is_ok_and(|path| path == Path::new("/usr/bin/Xwayland"))
-                        && stat(peer_pid as u32)
-                            .is_some_and(|(parent, _)| parent == compositor as u32));
-                if compositor_uid != uid
-                    || !same_server
-                    || !gnome_shell(compositor, &session, &login)
-                {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-        // Keep the exact local display and credentials proved above. No inherited
-        // toolkit, Wayland socket, or forwarded-display variables reach the helper.
-        Some(Self {
-            executable: executable.to_owned(),
-            session,
-            display,
-            authority,
-            peer: peer_pid,
-            terminal,
-        })
+        decide(&System::default(), executable)
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -405,5 +522,512 @@ mod tests {
         assert!(!compositor_service(&format!(
             "{scope}/session.slice/nested-shell.scope"
         )));
+    }
+
+    use std::collections::HashMap;
+
+    /// Fixed answers for [`decide`], built as a valid session and then broken
+    /// one fact at a time.
+    #[derive(Clone, Default)]
+    struct Fake {
+        uid: u32,
+        terminal: Option<u32>,
+        terminal_env: Option<Vec<(OsString, OsString)>>,
+        own_env: HashMap<String, OsString>,
+        logind: bool,
+        uid_display: Option<String>,
+        sessions: HashMap<u32, String>,
+        flags: HashMap<String, bool>,
+        properties: HashMap<String, String>,
+        peers: HashMap<OsString, (i32, u32)>,
+        executables: HashMap<i32, PathBuf>,
+        parents: HashMap<u32, u32>,
+        directories: HashMap<PathBuf, (u32, bool, u32)>,
+        cgroups: HashMap<i32, String>,
+    }
+
+    impl Facts for Fake {
+        fn uid(&self) -> u32 {
+            self.uid
+        }
+        fn terminal(&self, uid: u32) -> Option<u32> {
+            assert_eq!(uid, self.uid);
+            self.terminal
+        }
+        fn environment(&self, pid: u32) -> Option<Vec<(OsString, OsString)>> {
+            (Some(pid) == self.terminal).then(|| self.terminal_env.clone())?
+        }
+        fn own_env(&self, key: &str) -> Option<OsString> {
+            self.own_env.get(key).cloned()
+        }
+        fn logind(&self) -> bool {
+            self.logind
+        }
+        fn uid_display(&self, uid: u32) -> Option<String> {
+            assert_eq!(uid, self.uid);
+            self.uid_display.clone()
+        }
+        fn pid_session(&self, pid: u32) -> Option<String> {
+            self.sessions.get(&pid).cloned()
+        }
+        fn flag(&self, name: &CStr, session: &str) -> Option<bool> {
+            assert_eq!(Some(session), self.uid_display.as_deref());
+            self.flags.get(name.to_str().unwrap()).copied()
+        }
+        fn property(&self, name: &CStr, session: &str) -> Option<String> {
+            assert_eq!(Some(session), self.uid_display.as_deref());
+            self.properties.get(name.to_str().unwrap()).cloned()
+        }
+        fn peer(&self, path: &std::ffi::OsStr) -> Option<(i32, u32)> {
+            self.peers.get(path).copied()
+        }
+        fn executable(&self, pid: i32) -> Option<PathBuf> {
+            self.executables.get(&pid).cloned()
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.parents.get(&pid).copied()
+        }
+        fn directory(&self, path: &Path) -> Option<(u32, bool, u32)> {
+            self.directories.get(path).copied()
+        }
+        fn cgroup(&self, pid: i32) -> Option<String> {
+            self.cgroups.get(&pid).cloned()
+        }
+    }
+
+    const ME: u32 = 1000;
+    const TERMINAL: u32 = 4242;
+
+    impl Fake {
+        fn both_env(&mut self, key: &str, value: &str) {
+            self.terminal_env
+                .get_or_insert_with(Vec::new)
+                .push((key.into(), value.into()));
+            self.own_env.insert(key.into(), value.into());
+        }
+        fn flag_value(&mut self, name: &str, value: bool) {
+            self.flags.insert(name.into(), value);
+        }
+        fn property_value(&mut self, name: &str, value: &str) {
+            self.properties.insert(name.into(), value.into());
+        }
+
+        /// A terminal in the active local seat0 Xorg session of user 1000.
+        fn x11() -> Self {
+            let mut facts = Self {
+                uid: ME,
+                terminal: Some(TERMINAL),
+                logind: true,
+                uid_display: Some("c1".into()),
+                ..Self::default()
+            };
+            facts.both_env("DISPLAY", ":0");
+            facts.both_env("HOME", "/home/u");
+            facts.sessions.insert(TERMINAL, "c1".into());
+            facts.flag_value("sd_session_is_active", true);
+            facts.flag_value("sd_session_is_remote", false);
+            facts.property_value("sd_session_get_seat", "seat0");
+            facts.property_value("sd_session_get_type", "x11");
+            facts.property_value("sd_session_get_display", ":0");
+            facts.peers.insert("/tmp/.X11-unix/X0".into(), (700, 0));
+            facts.executables.insert(700, "/usr/lib/xorg/Xorg".into());
+            facts
+        }
+
+        /// A terminal in GNOME's Wayland session, reaching Xwayland.
+        fn wayland() -> Self {
+            let mut facts = Self::x11();
+            facts.property_value("sd_session_get_type", "wayland");
+            facts.both_env("XDG_RUNTIME_DIR", "/run/user/1000");
+            facts.both_env("WAYLAND_DISPLAY", "wayland-0");
+            facts.peers.insert("/tmp/.X11-unix/X0".into(), (800, ME));
+            facts.executables.insert(800, "/usr/bin/Xwayland".into());
+            facts.parents.insert(800, 900);
+            facts
+                .peers
+                .insert("/run/user/1000/wayland-0".into(), (900, ME));
+            facts.executables.insert(900, "/usr/bin/gnome-shell".into());
+            facts.cgroups.insert(
+                900,
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/\
+                 org.gnome.Shell@ubuntu.service"
+                    .into(),
+            );
+            facts
+                .directories
+                .insert("/run/user/1000".into(), (ME, true, 0o40700));
+            facts
+        }
+
+        fn decide(&self) -> Option<Endpoint> {
+            decide(self, Path::new("/usr/bin/ede"))
+        }
+    }
+
+    fn endpoint(display: &str, authority: Option<&str>, peer: i32) -> Endpoint {
+        Endpoint {
+            executable: "/usr/bin/ede".into(),
+            session: "c1".into(),
+            display: display.into(),
+            authority: authority.map(Into::into),
+            peer,
+            terminal: TERMINAL,
+        }
+    }
+
+    /// A proved local session gives the exact display, authority file and
+    /// server: Xorg (root or the user's own), and Xwayland or a compositor
+    /// serving X itself under Wayland.
+    #[test]
+    fn local_sessions_are_accepted_with_their_proven_endpoint() {
+        let x11 = Fake::x11();
+        assert_eq!(
+            x11.decide(),
+            Some(endpoint(":0", Some("/home/u/.Xauthority"), 700))
+        );
+        let mut variant = x11.clone();
+        variant.peers.insert("/tmp/.X11-unix/X0".into(), (700, ME));
+        variant.executables.insert(700, "/usr/bin/Xorg".into());
+        assert!(variant.decide().is_some(), "the user's own Xorg");
+        let mut variant = x11.clone();
+        variant.both_env("XAUTHORITY", "/run/user/1000/gdm/Xauthority");
+        assert_eq!(
+            variant.decide(),
+            Some(endpoint(":0", Some("/run/user/1000/gdm/Xauthority"), 700))
+        );
+        let mut variant = x11.clone();
+        variant.sessions.clear();
+        assert!(
+            variant.decide().is_some(),
+            "a terminal outside any logind scope"
+        );
+        let mut variant = Fake::x11();
+        variant.terminal_env = Some(vec![("DISPLAY".into(), ":0.0".into())]);
+        variant.own_env.insert("DISPLAY".into(), ":0.0".into());
+        assert_eq!(
+            variant.decide(),
+            Some(endpoint(":0.0", None, 700)),
+            "no HOME: no authority file is guessed"
+        );
+        let mut variant = Fake::x11();
+        variant.both_env("HOME", "relative");
+        variant.terminal_env = Some(vec![
+            ("DISPLAY".into(), ":0".into()),
+            ("HOME".into(), "relative".into()),
+        ]);
+        assert_eq!(variant.decide(), Some(endpoint(":0", None, 700)));
+
+        let wayland = Fake::wayland();
+        assert_eq!(
+            wayland.decide(),
+            Some(endpoint(":0", Some("/home/u/.Xauthority"), 800))
+        );
+        let mut variant = wayland.clone();
+        variant.peers.insert("/tmp/.X11-unix/X0".into(), (900, ME));
+        assert_eq!(
+            variant.decide(),
+            Some(endpoint(":0", Some("/home/u/.Xauthority"), 900)),
+            "the compositor serves X itself"
+        );
+        let mut variant = wayland.clone();
+        variant.sessions.insert(900, "c1".into());
+        variant.cgroups.clear();
+        assert!(
+            variant.decide().is_some(),
+            "a compositor in the same logind session"
+        );
+    }
+
+    /// Every fact that is missing, remote, foreign or nested refuses the
+    /// native route.
+    #[test]
+    fn each_doubtful_fact_refuses_the_native_route() {
+        type Break = fn(&mut Fake);
+        let x11: &[(&str, Break)] = &[
+            ("no trusted terminal (an ssh or tmux ancestor)", |f| {
+                f.terminal = None
+            }),
+            ("terminal environment unreadable", |f| f.terminal_env = None),
+            ("no logind", |f| f.logind = false),
+            ("no graphical session", |f| f.uid_display = None),
+            ("terminal in another session", |f| {
+                f.sessions.insert(TERMINAL, "c2".into());
+            }),
+            ("session inactive", |f| {
+                f.flag_value("sd_session_is_active", false)
+            }),
+            ("activity unknown", |f| {
+                f.flags.remove("sd_session_is_active");
+            }),
+            ("session remote", |f| {
+                f.flag_value("sd_session_is_remote", true)
+            }),
+            ("remoteness unknown", |f| {
+                f.flags.remove("sd_session_is_remote");
+            }),
+            ("another seat", |f| {
+                f.property_value("sd_session_get_seat", "seat1")
+            }),
+            ("no seat", |f| {
+                f.properties.remove("sd_session_get_seat");
+            }),
+            ("DISPLAY differs from the terminal's", |f| {
+                f.own_env.insert("DISPLAY".into(), ":1".into());
+            }),
+            ("DISPLAY unset here", |f| {
+                f.own_env.remove("DISPLAY");
+            }),
+            ("forwarded DISPLAY", |f| {
+                f.terminal_env = Some(vec![("DISPLAY".into(), "localhost:10.0".into())]);
+                f.own_env.insert("DISPLAY".into(), "localhost:10.0".into());
+            }),
+            ("another screen", |f| {
+                f.terminal_env = Some(vec![("DISPLAY".into(), ":0.1".into())]);
+                f.own_env.insert("DISPLAY".into(), ":0.1".into());
+            }),
+            ("XAUTHORITY set only here", |f| {
+                f.own_env.insert("XAUTHORITY".into(), "/tmp/x".into());
+            }),
+            ("relative XAUTHORITY", |f| f.both_env("XAUTHORITY", "x")),
+            ("no X socket peer", |f| f.peers.clear()),
+            ("declared display differs", |f| {
+                f.property_value("sd_session_get_display", ":1")
+            }),
+            ("no declared display", |f| {
+                f.properties.remove("sd_session_get_display");
+            }),
+            ("X server of another user", |f| {
+                f.peers.insert("/tmp/.X11-unix/X0".into(), (700, 1001));
+            }),
+            ("not Xorg", |f| {
+                f.executables.insert(700, "/usr/bin/Xvfb".into());
+            }),
+            ("X server executable unreadable", |f| f.executables.clear()),
+            ("a tty session", |f| {
+                f.property_value("sd_session_get_type", "tty")
+            }),
+            ("no session type", |f| {
+                f.properties.remove("sd_session_get_type");
+            }),
+        ];
+        for (name, broken) in x11 {
+            let mut facts = Fake::x11();
+            broken(&mut facts);
+            assert_eq!(facts.decide(), None, "x11: {name}");
+        }
+        let wayland: &[(&str, Break)] = &[
+            ("X socket served by root", |f| {
+                f.peers.insert("/tmp/.X11-unix/X0".into(), (800, 0));
+            }),
+            ("runtime directory of another path", |f| {
+                f.both_env("XDG_RUNTIME_DIR", "/tmp/run")
+            }),
+            ("XDG_RUNTIME_DIR differs here", |f| {
+                f.own_env
+                    .insert("XDG_RUNTIME_DIR".into(), "/run/user/1001".into());
+            }),
+            ("no WAYLAND_DISPLAY", |f| {
+                f.terminal_env
+                    .as_mut()
+                    .unwrap()
+                    .retain(|(key, _)| key != "WAYLAND_DISPLAY");
+            }),
+            ("WAYLAND_DISPLAY without a number", |f| {
+                f.both_env("WAYLAND_DISPLAY", "wayland-")
+            }),
+            ("WAYLAND_DISPLAY not numbered", |f| {
+                f.both_env("WAYLAND_DISPLAY", "wayland-x")
+            }),
+            ("WAYLAND_DISPLAY another name", |f| {
+                f.both_env("WAYLAND_DISPLAY", "weston-0")
+            }),
+            ("runtime directory open to its group", |f| {
+                f.directories
+                    .insert("/run/user/1000".into(), (ME, true, 0o40750));
+            }),
+            ("runtime directory open to others", |f| {
+                f.directories
+                    .insert("/run/user/1000".into(), (ME, true, 0o40701));
+            }),
+            ("runtime directory of another user", |f| {
+                f.directories
+                    .insert("/run/user/1000".into(), (1001, true, 0o40700));
+            }),
+            ("runtime path not a directory", |f| {
+                f.directories
+                    .insert("/run/user/1000".into(), (ME, false, 0o120777));
+            }),
+            ("runtime directory missing", |f| f.directories.clear()),
+            ("no compositor socket peer", |f| {
+                f.peers
+                    .remove(std::ffi::OsStr::new("/run/user/1000/wayland-0"));
+            }),
+            ("compositor of another user", |f| {
+                f.peers
+                    .insert("/run/user/1000/wayland-0".into(), (900, 1001));
+            }),
+            ("Xwayland not started by the compositor", |f| {
+                f.parents.insert(800, 1);
+            }),
+            ("X server neither Xwayland nor the compositor", |f| {
+                f.executables.insert(800, "/usr/bin/Xorg".into());
+            }),
+            ("compositor not GNOME Shell", |f| {
+                f.executables.insert(900, "/usr/bin/weston".into());
+            }),
+            ("compositor in another logind session", |f| {
+                f.sessions.insert(900, "c2".into());
+            }),
+            ("a nested GNOME Shell", |f| {
+                f.cgroups
+                    .insert(900, "0::/user.slice/user-1000.slice/session-2.scope".into());
+            }),
+        ];
+        for (name, broken) in wayland {
+            let mut facts = Fake::wayland();
+            broken(&mut facts);
+            assert_eq!(facts.decide(), None, "wayland: {name}");
+        }
+    }
+
+    /// Only a local display on screen 0 is accepted.
+    #[test]
+    fn display_names_are_local_and_numbered() {
+        let parse = |name: &str| x_display(name.as_ref()).map(|(_, number)| number.to_owned());
+        assert_eq!(parse(":0").as_deref(), Some("0"));
+        assert_eq!(parse(":12").as_deref(), Some("12"));
+        assert_eq!(parse(":12.0").as_deref(), Some("12"));
+        for refused in [
+            "",
+            ":",
+            ":.0",
+            ":0.1",
+            ":0.",
+            "localhost:0",
+            "unix:0",
+            "0",
+            ":a",
+            ":0x",
+            " :0",
+        ] {
+            assert_eq!(parse(refused), None, "{refused:?}");
+        }
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(x_display(std::ffi::OsStr::from_bytes(b":\xff")), None);
+    }
+
+    /// `/proc` readers see this process: its parent, its environment entries
+    /// split at the first `=`, and nothing for a missing process.
+    #[test]
+    fn proc_readers_see_this_process() {
+        let me = std::process::id();
+        let (parent, _) = stat(me).expect("own stat");
+        assert_eq!(parent, std::os::unix::process::parent_id());
+        let environment = process_environment(me).expect("own environment");
+        let path = std::env::var_os("PATH").expect("PATH is set for tests");
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "PATH" && *value == path)
+        );
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exec cat"])
+            .env_clear()
+            .env("EDE_PROBE", "a=b=c")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = scopeguard(child);
+        let deadline = crate::test_support::deadline();
+        let environment = loop {
+            let environment = process_environment(child.id()).unwrap();
+            if environment.iter().any(|(key, _)| key == "EDE_PROBE") {
+                break environment;
+            }
+            assert!(std::time::Instant::now() < deadline, "the probe never ran");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(environment.contains(&("EDE_PROBE".into(), "a=b=c".into())));
+        assert_eq!(stat(child.id()).unwrap().0, me);
+        drop(child.stdin.take());
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(stat(gone), None);
+        assert_eq!(process_environment(gone), None);
+    }
+
+    /// Kills and reaps the child when the test ends, however it ends.
+    struct Reaped(std::process::Child);
+
+    impl std::ops::Deref for Reaped {
+        type Target = std::process::Child;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Reaped {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn scopeguard(child: std::process::Child) -> Reaped {
+        Reaped(child)
+    }
+
+    /// A socket's peer credentials name the listening process; a missing
+    /// path, a path too long for a socket address and one with NUL give
+    /// nothing.
+    #[test]
+    fn socket_peers_are_read_from_the_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            peer(path.as_os_str()),
+            Some((std::process::id() as i32, Uid::current().as_raw()))
+        );
+        assert_eq!(peer(root.path().join("missing").as_os_str()), None);
+        let long = format!("/{}", "x".repeat(200));
+        assert_eq!(peer(long.as_ref()), None);
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(peer(std::ffi::OsStr::from_bytes(b"/tmp/a\0b")), None);
+        let file = root.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert_eq!(peer(file.as_os_str()), None, "not a socket");
+    }
+
+    /// The process holding a PTY's master owns that terminal; another PTY's
+    /// index, or a process without the master, does not.
+    #[test]
+    fn the_master_holder_owns_its_terminal() {
+        use std::os::unix::fs::MetadataExt as _;
+        let first = nix::pty::openpty(None, None).unwrap();
+        let second = nix::pty::openpty(None, None).unwrap();
+        let rdev = |fd: &OwnedFd| {
+            fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+                .unwrap()
+                .rdev()
+        };
+        let tty = rdev(&first.slave) as i32;
+        let other = rdev(&second.slave) as i32;
+        assert_ne!(tty, other);
+        let me = std::process::id();
+        assert!(owns_master(me, tty));
+        assert!(owns_master(me, other));
+        drop(second);
+        assert!(!owns_master(me, other), "the master is closed");
+        assert!(owns_master(me, tty));
+        let parent = std::os::unix::process::parent_id();
+        assert!(!owns_master(parent, tty) || parent == me);
+        assert!(!owns_master(u32::MAX, tty), "no such process");
     }
 }

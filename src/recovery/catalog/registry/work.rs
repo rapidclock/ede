@@ -38,6 +38,14 @@ pub(super) struct Claim {
     destination: Option<PathBuf>,
 }
 
+impl Claim {
+    /// The path this claim reserved, if any: a Save As destination, or the
+    /// tab's own path while an in-place save is advertised.
+    pub(super) fn destination(&self) -> Option<&Path> {
+        self.destination.as_deref()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) active: Option<Id>,
@@ -221,6 +229,76 @@ impl Registry {
         Ok(())
     }
 
+    /// Advertise an in-place save of `path` for the tab at `at`, until
+    /// [`Registry::release_save_in_place`]. Peers read it as a reserved
+    /// path, so a rename or delete of `path` or of a folder above it waits
+    /// for the save, as it does for a Save As. It takes no exclusive
+    /// authority: peers may keep editing and saving the same tab.
+    pub(crate) fn claim_save_in_place(
+        &mut self,
+        at: TabAuthority,
+        path: PathBuf,
+    ) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let catalog = self.path();
+        self.verify(&catalog)?;
+        let tab = tabs::require_tab(&catalog, at)?;
+        // A peer may have renamed the file since this window last polled;
+        // its save must not publish under the old name.
+        if !matches!(&tab.kind, TabKind::Named { path: current, .. } if current == &path) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "The file was renamed in another window; save again",
+            ));
+        }
+        if !path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(invalid("Save path exceeds the profile reservation limit"));
+        }
+        let mut state = self.state.clone();
+        if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
+            return Err(io::Error::other("Too many protected tabs in this window"));
+        }
+        let claim = state.claims.entry(at.id).or_insert(Claim {
+            at,
+            dirty: false,
+            transition: None,
+            destination: None,
+        });
+        if claim.at != at {
+            return Err(invalid(
+                "Existing work belongs to an earlier membership revision",
+            ));
+        }
+        if claim.transition.is_some() {
+            return Err(io::Error::other("A tab transition is already in progress"));
+        }
+        claim.destination = Some(path);
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// End the in-place save advertised by [`Registry::claim_save_in_place`],
+    /// keeping any dirty claim on the tab.
+    pub(crate) fn release_save_in_place(&mut self, at: TabAuthority) -> io::Result<()> {
+        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let mut state = self.state.clone();
+        let Some(claim) = state
+            .claims
+            .get_mut(&at.id)
+            .filter(|claim| claim.at == at && claim.transition.is_none())
+        else {
+            return Ok(());
+        };
+        claim.destination = None;
+        if !claim.dirty {
+            state.claims.remove(&at.id);
+        }
+        self.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
     /// Release precisely the completed kind of work while retaining other claims.
     pub(crate) fn release(&mut self, at: TabAuthority, work: Work) -> io::Result<()> {
         let _guard = lock_file(&self.lock, &Cancellation::default())?;
@@ -236,7 +314,8 @@ impl Registry {
             }
             Work::Transition(_) => return Ok(()),
         }
-        if !claim.dirty && claim.transition.is_none() {
+        // An in-place save's reserved path keeps the claim until it ends.
+        if !claim.dirty && claim.transition.is_none() && claim.destination.is_none() {
             state.claims.remove(&at.id);
         }
         self.write_state(&state)?;
@@ -258,12 +337,57 @@ impl Registry {
         })
     }
 
-    pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
+    /// Refuse a rename while another window is saving one of the `tabs`
+    /// being retargeted, or has reserved a Save As or in-place save path at
+    /// or under `from`.
+    pub(super) fn check_peer_retarget(&self, tabs: &[Id], from: &[PathBuf]) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
+            let reserved = claim
+                .destination
+                .as_ref()
+                .is_some_and(|path| from.iter().any(|from| path.starts_with(from)));
+            if saving || reserved {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window is saving a file being renamed",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Refuse a rename while another window has reserved a Save As or
+    /// in-place save path inside the renamed entry under any spelling: a
+    /// path through a link to it that no tab or session record uses.
+    pub(super) fn check_peer_destinations(&self, renamed: &super::Renamed) -> io::Result<()> {
         self.check_peer_claims(|claim| {
             if claim
                 .destination
                 .as_ref()
-                .is_some_and(|path| path.as_os_str() == destination.as_os_str())
+                .is_some_and(|path| renamed.reaches(path))
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Another window is saving a file being renamed",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Refuse a new tab or a Save As at `destination` while a peer's Save
+    /// As reserved it. A peer's save in place does not reserve its own path
+    /// against opening the file elsewhere.
+    pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
+        self.check_peer_claims(|claim| {
+            if claim.transition.is_some()
+                && claim
+                    .destination
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str() == destination.as_os_str())
             {
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -428,5 +552,161 @@ impl Registry {
         self.write_state(&state)?;
         self.state = state;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::{
+        Options,
+        catalog::registry::{NewTab, TabChange},
+        profile::transact_tab,
+    };
+
+    /// A registry on a fresh profile and one named row in its default session.
+    fn fixture(directory: &Path) -> (Registry, TabAuthority) {
+        let mut registry = Registry::open(Options {
+            root: directory.join("state"),
+            reserve_bytes: 0,
+            ..Options::default()
+        })
+        .unwrap();
+        let session = registry.page(None).unwrap()[0].id;
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Named(directory.join("a.txt")),
+            },
+        )
+        .unwrap();
+        (registry, TabAuthority::from(&row))
+    }
+
+    /// The claims this registry has published for its window.
+    fn published(registry: &Registry) -> usize {
+        registry.state.claims.len()
+    }
+
+    /// F12: a Save As reservation needs an absolute destination within the
+    /// path limit, and a refused one records nothing.
+    #[test]
+    fn save_as_reservations_need_a_bounded_absolute_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        let long = directory.path().join("x".repeat(MAX_PATH_BYTES));
+        for destination in [PathBuf::from("relative.txt"), long] {
+            let error = registry
+                .reserve_save_as(at, None, Id::fresh().unwrap(), destination)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Save As path exceeds the profile reservation limit"
+            );
+            assert_eq!(published(&registry), 0);
+        }
+        let mut limit = directory.path().as_os_str().to_owned();
+        limit.push("/");
+        let room = MAX_PATH_BYTES - limit.len();
+        limit.push("y".repeat(room));
+        registry
+            .reserve_save_as(at, None, Id::fresh().unwrap(), PathBuf::from(limit))
+            .unwrap();
+        assert_eq!(published(&registry), 1);
+    }
+
+    /// F12: a window can protect at most `MAX_CLAIMS` tabs; a tab it
+    /// already protects can still take more work at the limit.
+    #[test]
+    fn a_window_protects_a_bounded_number_of_tabs() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        registry.claim(at, None, Work::Dirty).unwrap();
+        // Fill the rest of the table in memory; only the limit is under test.
+        while registry.state.claims.len() < MAX_CLAIMS {
+            let id = Id::fresh().unwrap();
+            registry.state.claims.insert(
+                id,
+                Claim {
+                    at: TabAuthority { id, ..at },
+                    dirty: true,
+                    transition: None,
+                    destination: None,
+                },
+            );
+        }
+        let session = at.session;
+        let other = transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Named(directory.path().join("b.txt")),
+            },
+        )
+        .unwrap();
+        let error = registry
+            .claim(TabAuthority::from(&other), None, Work::Dirty)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Too many protected tabs in this window");
+        assert_eq!(published(&registry), MAX_CLAIMS);
+        registry
+            .claim(at, None, Work::Transition(Id::fresh().unwrap()))
+            .unwrap();
+    }
+
+    /// F12 (M18): work held for an earlier membership of a tab is not
+    /// silently carried over to the tab's new membership.
+    #[test]
+    fn work_from_an_earlier_membership_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        registry.claim(at, None, Work::Dirty).unwrap();
+        let row = transact_tab(
+            &mut registry,
+            TabChange::Convert {
+                at,
+                kind: NewTab::Named(directory.path().join("converted.txt")),
+            },
+        )
+        .unwrap();
+        let now = TabAuthority::from(&row);
+        assert_ne!(now.membership, at.membership);
+        let error = registry.claim(now, None, Work::Dirty).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Existing work belongs to an earlier membership revision"
+        );
+        assert_eq!(registry.state.claims[&at.id].at, at);
+    }
+
+    /// F12: one transition at a time per tab; repeating the running one is
+    /// accepted.
+    #[test]
+    fn a_second_transition_waits_for_the_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        let first = Id::fresh().unwrap();
+        let destination = directory.path().join("first.txt");
+        registry
+            .reserve_save_as(at, None, first, destination.clone())
+            .unwrap();
+        let error = registry
+            .reserve_save_as(
+                at,
+                None,
+                Id::fresh().unwrap(),
+                directory.path().join("second.txt"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "A tab transition is already in progress");
+        let claim = &registry.state.claims[&at.id];
+        assert_eq!(claim.transition, Some(first));
+        assert_eq!(claim.destination(), Some(destination.as_path()));
+        registry
+            .reserve_save_as(at, None, first, destination)
+            .unwrap();
     }
 }

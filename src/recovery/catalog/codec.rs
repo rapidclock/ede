@@ -1,8 +1,8 @@
 //! Bounded framing for the session catalog. All fields use little-endian encoding.
 
 use super::{
-    Binding, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails, RemoteRow, SavedView,
-    Session, StreamSource, Tab, TabKind,
+    Binding, Folder, FolderPanel, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails,
+    RemoteRow, SavedView, Session, StreamSource, Tab, TabKind,
 };
 use crate::document::{Format, Newline};
 use crate::recovery::{Id, View, invalid, private_open};
@@ -10,12 +10,30 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"EDECAT02";
 const HEADER_BYTES: u64 = 24;
 const MAX_RECORD_BYTES: usize = 64 << 10;
+/// Layout of a folder session record (kind 4); bump when fields are added.
+///
+/// Layout 1 (`0.3.0-stage1`) holds the root only. Layout 2 adds the side
+/// panel state after it. Both are read; layout 2 is written.
+const FOLDER_LAYOUT: u8 = 2;
+
+/// The error for a catalog that ends before its header or a record does, or
+/// whose record length runs past its end (damage to the length looks the same).
+///
+/// Only a whole, synchronized catalog is ever renamed into place, so a short
+/// one is damage, not a write in progress. It is refused and left as it is.
+pub(super) fn truncated(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        invalid("Recovery catalog is damaged or truncated; existing data retained")
+    } else {
+        error
+    }
+}
 
 /// A reader retains the open catalog inode and allocates at most one record payload.
 pub(super) struct Reader {
@@ -31,7 +49,7 @@ impl Reader {
         let length = file.metadata()?.len();
         let mut input = BufReader::with_capacity(64 << 10, file);
         let mut header = [0; HEADER_BYTES as usize];
-        input.read_exact(&mut header)?;
+        input.read_exact(&mut header).map_err(truncated)?;
         if &header[..8] != MAGIC {
             return Err(invalid("Unsupported session catalog"));
         }
@@ -50,14 +68,23 @@ impl Reader {
     }
 
     fn record(&mut self) -> io::Result<Record> {
-        let length = read_u32(&mut self.input)? as usize;
-        if !(1..=MAX_RECORD_BYTES).contains(&length) || length as u64 + 4 > self.bytes_remaining {
+        let length = read_u32(&mut self.input).map_err(truncated)? as usize;
+        if !(1..=MAX_RECORD_BYTES).contains(&length) {
             return Err(invalid("Invalid session record length"));
+        }
+        if length as u64 + 4 > self.bytes_remaining {
+            return Err(truncated(io::ErrorKind::UnexpectedEof.into()));
         }
         self.bytes_remaining -= length as u64 + 4;
         let mut buffer = vec![0; length];
-        self.input.read_exact(&mut buffer)?;
-        decode(&buffer)
+        self.input.read_exact(&mut buffer).map_err(truncated)?;
+        decode(&buffer).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                invalid("Invalid session record")
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -89,13 +116,32 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
     let mut bytes = Encoder(Vec::new());
     match record {
         Record::Session(session) => {
-            bytes.byte(1);
+            // Ordinary sessions keep kind 1 so 0.2.x can still read a profile
+            // without folder sessions. Kind 4 (introduced in 0.3.0) adds a
+            // layout version and the folder fields after the common ones.
+            bytes.byte(if session.folder.is_some() { 4 } else { 1 });
+            if session.folder.is_some() {
+                bytes.byte(FOLDER_LAYOUT);
+            }
             bytes.id(session.id);
             bytes.word(session.ordinal);
             bytes.word(session.created);
             bytes.optional(session.name, |bytes, name| bytes.string(name))?;
             bytes.word(session.membership);
             bytes.id(session.focus.unwrap_or_default());
+            if let Some(folder) = session.folder {
+                bytes.bytes(folder.root.as_os_str().as_bytes())?;
+                let mut panel = folder.panel;
+                panel.bound();
+                bytes.word(u64::from(panel.width));
+                bytes.flag(panel.collapsed);
+                bytes.flag(panel.show_hidden);
+                bytes.flag(panel.show_buttons);
+                bytes.word(panel.expanded.len() as u64);
+                for path in panel.expanded {
+                    bytes.bytes(path.as_os_str().as_bytes())?;
+                }
+            }
         }
         Record::Tab(tab) => {
             bytes.byte(2);
@@ -187,14 +233,34 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
 
 fn decode(mut data: &[u8]) -> io::Result<Record> {
     let record = match data.byte()? {
-        1 => Record::Session(Session {
-            id: data.id()?,
-            ordinal: data.word()?,
-            created: data.word()?,
-            name: data.optional(Decoder::string)?,
-            membership: data.word()?,
-            focus: data.optional_id()?,
-        }),
+        kind @ (1 | 4) => {
+            let layout = if kind == 4 { data.byte()? } else { 0 };
+            if kind == 4 && !(1..=FOLDER_LAYOUT).contains(&layout) {
+                return Err(invalid("Unknown folder session layout"));
+            }
+            let mut session = Session {
+                id: data.id()?,
+                ordinal: data.word()?,
+                created: data.word()?,
+                name: data.optional(Decoder::string)?,
+                membership: data.word()?,
+                focus: data.optional_id()?,
+                folder: None,
+            };
+            if kind == 4 {
+                let root = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
+                if !root.is_absolute() || session.ordinal == 0 {
+                    return Err(invalid("Invalid folder session"));
+                }
+                let panel = if layout >= 2 {
+                    decode_panel(&mut data)?
+                } else {
+                    FolderPanel::default()
+                };
+                session.folder = Some(Folder { root, panel });
+            }
+            Record::Session(session)
+        }
         2 => {
             let id = data.id()?;
             let session = data.id()?;
@@ -362,6 +428,35 @@ impl Encoder {
             Ok(())
         })
     }
+}
+
+/// Read the side panel fields of a layout 2 folder session record.
+fn decode_panel(data: &mut &[u8]) -> io::Result<FolderPanel> {
+    let width = u16::try_from(data.word()?).map_err(|_| invalid("Invalid folder panel width"))?;
+    let collapsed = data.flag()?;
+    let show_hidden = data.flag()?;
+    let show_buttons = data.flag()?;
+    let count = data.word()?;
+    // Each path costs at least its 4-byte length, so a count beyond the
+    // record's remaining bytes is corrupt; this also bounds the allocation.
+    if count > data.len() as u64 / 4 {
+        return Err(invalid("Invalid folder panel"));
+    }
+    let mut expanded = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let path = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
+        if path.as_os_str().is_empty() || path.is_absolute() {
+            return Err(invalid("Invalid folder panel"));
+        }
+        expanded.push(path);
+    }
+    Ok(FolderPanel {
+        width,
+        collapsed,
+        show_hidden,
+        show_buttons,
+        expanded,
+    })
 }
 
 /// A decoder consumes a single bounded record and never reads into the next record.
@@ -538,5 +633,152 @@ mod tests {
         let (bytes, decoded) = round_trip(legacy.clone());
         assert_eq!(bytes[4 + 1 + 16 + 16 + 8 + 8], 3, "0.2.4 layout");
         assert_eq!(decoded, legacy);
+    }
+    fn session(folder: Option<Folder>) -> Session {
+        Session {
+            id: Id(1),
+            ordinal: 2,
+            created: 3,
+            name: Some("src (2)".into()),
+            membership: 4,
+            focus: Some(Id(5)),
+            folder,
+        }
+    }
+
+    fn encode(session: Session) -> Vec<u8> {
+        let mut output = Vec::new();
+        write_record(&mut output, Record::Session(session)).unwrap();
+        output
+    }
+
+    /// Ordinary sessions keep the 0.2.x layout. Folder sessions use record
+    /// kind 4 with a layout byte and keep a non-UTF-8 root byte for byte.
+    #[test]
+    fn folder_sessions_round_trip_and_ordinary_sessions_keep_kind_1() {
+        let plain = session(None);
+        let bytes = encode(plain.clone());
+        assert_eq!(bytes[4], 1);
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(plain));
+
+        let root = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/caf\xe9".to_vec()));
+        let folder = session(Some(Folder {
+            root,
+            panel: FolderPanel::default(),
+        }));
+        let bytes = encode(folder.clone());
+        assert_eq!(bytes[4..6], [4, FOLDER_LAYOUT]);
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(folder));
+    }
+
+    /// Layout 2 keeps the panel state, including non-UTF-8 expanded paths.
+    /// A stage 1 record (layout 1, root only) still reads, with a default
+    /// panel.
+    #[test]
+    fn folder_panels_round_trip_and_layout_1_records_still_decode() {
+        let panel = FolderPanel {
+            width: 41,
+            collapsed: true,
+            show_hidden: false,
+            show_buttons: false,
+            expanded: vec![
+                "a".into(),
+                "a/b".into(),
+                PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9".to_vec())),
+            ],
+        };
+        let folder = session(Some(Folder {
+            root: "/tmp/src".into(),
+            panel,
+        }));
+        let bytes = encode(folder.clone());
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(folder));
+
+        // A stage 1 record: kind 4, layout 1, common fields, root.
+        let ordinary = encode(session(None));
+        let mut stage1 = vec![4, 1];
+        stage1.extend_from_slice(&ordinary[5..]);
+        stage1.extend_from_slice(&8u32.to_le_bytes());
+        stage1.extend_from_slice(b"/tmp/src");
+        let Record::Session(decoded) = decode(&stage1).unwrap() else {
+            panic!("a session record");
+        };
+        assert_eq!(
+            decoded.folder,
+            Some(Folder {
+                root: "/tmp/src".into(),
+                panel: FolderPanel::default(),
+            })
+        );
+    }
+
+    /// The expanded list never pushes a record over the limit: the deepest
+    /// entries are dropped first, and invalid entries are never written.
+    #[test]
+    fn expanded_folders_are_bounded_deepest_first() {
+        let mut expanded = vec![PathBuf::from("../escape"), PathBuf::from("/abs")];
+        let mut path = PathBuf::new();
+        for depth in 0..2000 {
+            path.push(format!("folder-with-a-long-name-{depth:04}"));
+            expanded.push(path.clone());
+        }
+        let folder = session(Some(Folder {
+            root: "/tmp/src".into(),
+            panel: FolderPanel {
+                expanded,
+                ..FolderPanel::default()
+            },
+        }));
+        let bytes = encode(folder);
+        assert!(bytes.len() <= MAX_RECORD_BYTES + 4);
+        let Record::Session(decoded) = decode(&bytes[4..]).unwrap() else {
+            panic!("a session record");
+        };
+        let kept = decoded.folder.unwrap().panel.expanded;
+        assert!(!kept.is_empty() && kept.len() < 2000);
+        // The kept entries are exactly the shallowest ones.
+        let deepest = kept.iter().map(|p| p.components().count()).max().unwrap();
+        assert_eq!(kept.len(), deepest);
+        assert!(kept.iter().all(|p| p.is_relative() && !p.starts_with("..")));
+    }
+
+    #[test]
+    fn invalid_folder_sessions_are_rejected() {
+        let relative = encode(session(Some(Folder {
+            root: "relative".into(),
+            ..Folder::default()
+        })));
+        assert!(decode(&relative[4..]).is_err());
+        let mut default = session(Some(Folder {
+            root: "/tmp".into(),
+            ..Folder::default()
+        }));
+        default.ordinal = 0;
+        assert!(decode(&encode(default)[4..]).is_err());
+        let mut future = encode(session(Some(Folder {
+            root: "/tmp".into(),
+            ..Folder::default()
+        })));
+        future[5] = FOLDER_LAYOUT + 1;
+        assert!(decode(&future[4..]).is_err());
+        // An expanded count beyond the remaining bytes is corrupt.
+        let mut huge = encode(session(Some(Folder {
+            root: "/tmp".into(),
+            ..Folder::default()
+        })));
+        let count = huge.len() - 8;
+        huge[count..].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode(&huge[4..]).is_err());
+        // An absolute expanded path is corrupt.
+        let mut absolute = encode(session(Some(Folder {
+            root: "/tmp".into(),
+            panel: FolderPanel {
+                expanded: vec!["x".into()],
+                ..FolderPanel::default()
+            },
+        })));
+        let last = absolute.len() - 1;
+        absolute[last] = b'/';
+        assert!(decode(&absolute[4..]).is_err());
     }
 }

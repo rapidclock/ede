@@ -325,6 +325,37 @@ pub(super) fn read_error(input: &mut impl Read) -> io::Result<(&'static str, Str
 mod tests {
     use super::*;
 
+    /// Fence aliases (including plain-text ones) and every query, the inline query
+    /// included, reach the worker unchanged.
+    #[test]
+    fn rules_round_trip_over_the_wire() {
+        let mut rules = Rules::default();
+        rules
+            .fences
+            .insert("rs-example".into(), Some(&LANGUAGES[LANGUAGES.len() - 1]));
+        rules.fences.insert("quiet".into(), None);
+        rules
+            .queries
+            .insert(LANGUAGES[0].id, "(comment) @comment".into());
+        rules
+            .queries
+            .insert(engine::INLINE, "(emphasis) @emphasis".into());
+        let mut bytes = Vec::new();
+        send_rules(&mut bytes, &rules).unwrap();
+        let mut input = bytes.as_slice();
+        assert_eq!(*read_rules(&mut input).unwrap(), rules);
+        assert!(
+            input.is_empty(),
+            "the reader consumed exactly what was sent"
+        );
+        for cut in 0..bytes.len() {
+            assert!(
+                read_rules(&mut &bytes[..cut]).is_err(),
+                "a rules message cut at {cut} bytes was accepted"
+            );
+        }
+    }
+
     #[test]
     fn worker_enforces_supplied_deadline_during_dispatch() {
         let mut start = Vec::new();

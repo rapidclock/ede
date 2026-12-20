@@ -41,6 +41,20 @@ fn ranges(text: &str, query: &str, case: bool, word: bool) -> Vec<(u64, u64)> {
             |_| {},
         )
         .unwrap();
+    // The folder search's in-memory matcher must agree with the paged scan
+    // on every input these tests use.
+    let mut in_memory = Vec::new();
+    let count = matcher
+        .find_in(text, &cancel, |range| {
+            in_memory.push((range.start as u64, range.end as u64));
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        in_memory, actual,
+        "in-memory matches for {query:?} in {text:?}"
+    );
+    assert_eq!(count, actual.len() as u64);
     actual
 }
 
@@ -243,4 +257,58 @@ fn maximum_folded_query_keeps_original_offsets_across_overlap() {
         ranges(&text, &"k".repeat(4096), false, false),
         [(65533, 65533 + 12288)]
     );
+}
+
+/// A query longer than 64 scalars is found by its start and then verified.
+/// A candidate whose start matches but whose rest does not must move on to
+/// the next candidate, in both the paged scan and the in-memory matcher.
+#[test]
+fn long_queries_move_past_candidates_that_share_only_their_start() {
+    let long = "a".repeat(65);
+    let text = format!("x{} y {long}", "a".repeat(64));
+    assert_eq!(ranges(&text, &long, true, false), [(68, 133)]);
+    // Case folded: the start candidates are upper case.
+    let upper = format!("x{} y {}", "A".repeat(64), "A".repeat(65));
+    assert_eq!(ranges(&upper, &long, false, false), [(68, 133)]);
+    // A multi-byte first character.
+    let wide = format!("{} {}", "界".repeat(64), "界".repeat(65));
+    assert_eq!(ranges(&wide, &"界".repeat(65), true, false), [(193, 388)]);
+    // Whole word: the first full-length candidate is inside a longer word.
+    let word = format!("{long}a {long}");
+    assert_eq!(ranges(&word, &long, true, true), [(67, 132)]);
+}
+
+/// Long queries (65 to 70 scalars) agree with the scalar reference on random
+/// text, where most candidates share only a prefix with the query.
+#[test]
+fn randomized_long_queries_match_scalar_reference() {
+    let alphabet = ['a', 'a', 'a', 'b', ' ', '界', '\n'];
+    let mut seed = 0x51ed_270b_u64;
+    for _ in 0..40 {
+        let mut text = String::new();
+        for _ in 0..400 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            text.push(alphabet[(seed >> 32) as usize % alphabet.len()]);
+        }
+        let chars: Vec<_> = text.chars().collect();
+        let length = 65 + seed as usize % 6;
+        let index = (seed >> 16) as usize % (chars.len() - length);
+        let query: String = chars[index..index + length].iter().collect();
+        for word in [false, true] {
+            assert_eq!(
+                ranges(&text, &query, true, word),
+                reference(&text, &query, word),
+                "text={text:?}, query={query:?}, word={word}"
+            );
+        }
+        // A query that differs only in its last scalar never matches where
+        // only its start does.
+        let mut near: Vec<char> = query.chars().collect();
+        *near.last_mut().unwrap() = 'z';
+        let near: String = near.into_iter().collect();
+        assert_eq!(
+            ranges(&text, &near, true, false),
+            reference(&text, &near, false)
+        );
+    }
 }

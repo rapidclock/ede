@@ -458,12 +458,16 @@ impl Coordinator {
             origin: Some(final_url.origin()),
         };
         let saved = crate::clock::date_minute(UNIX_EPOCH + Duration::from_secs(details.saved));
+        // Mark the window as streamed before the capture thread exists, as
+        // for every other source, so an exit that reads the flag meanwhile
+        // still runs the bounded stream cleanup.
+        self.view_cancel.streamed.store(true, Ordering::Release);
         let reader = stream::Reader::spawn(
             Source::Cached(path),
             self.service.captures(),
             &self.reader_slots,
+            &self.capture_threads,
         )?;
-        self.view_cancel.streamed.store(true, Ordering::Release);
         self.label_tab(id, Arc::from(requested.label()));
         let config = self.syntax.config();
         let state = self.state_mut(id).ok_or(Error::Closed)?;
@@ -511,6 +515,7 @@ impl Coordinator {
             .map(|remote| remote.requested.clone());
         let captures = self.service.captures();
         let slots = self.reader_slots.clone();
+        let threads = self.capture_threads.clone();
         let Some(poll) = self.remote_poll_mut(id) else {
             return false;
         };
@@ -530,7 +535,7 @@ impl Coordinator {
             validators: poll.validators.clone(),
         };
         let was_waiting = poll.waiting;
-        match stream::Reader::spawn(Source::Check(Box::new(request)), captures, &slots) {
+        match stream::Reader::spawn(Source::Check(Box::new(request)), captures, &slots, &threads) {
             Ok(reader) => {
                 poll.check = Some(Check {
                     reader,
@@ -1109,9 +1114,14 @@ mod tests {
     fn closing_a_tab_during_a_check_frees_its_slot() {
         let (server, _) = versioned();
         let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(5));
-        owner.refresh_remote(tab);
-        owner.poll_remote().unwrap();
-        assert_eq!(poll_status(&owner, tab).activity, Activity::Checking);
+        // A 5 ms check of the poll's own may already have finished, and the
+        // poll that receives it shows Idle: poll until a check is running.
+        let end = crate::test_support::deadline();
+        while poll_status(&owner, tab).activity != Activity::Checking {
+            assert!(Instant::now() < end, "no check started");
+            owner.refresh_remote(tab);
+            owner.poll_remote().unwrap();
+        }
         owner.retire_shared_tab(tab).unwrap();
         owner.remove_tab(tab).unwrap();
         let end = crate::test_support::deadline();
@@ -1315,7 +1325,7 @@ mod tests {
     fn shared_window(options: &crate::recovery::Options) -> Coordinator {
         let mut local = super::super::tests::coordinator(OpenOptions::default());
         local.shared = Some(super::super::shared::Shared::new(options.clone()).unwrap());
-        local.attach_startup(false).unwrap();
+        local.attach_startup(false, None).unwrap();
         local.apply_remote_settings(RemoteSettings {
             policy: policy(),
             poll: true,
@@ -1603,5 +1613,209 @@ mod tests {
             "the remote row was reaped"
         );
         assert!(objects(&options).is_empty());
+    }
+
+    /// A web page's tab is read-only, so Replace All skips it: its matches
+    /// are not counted for the confirmation, and a check that replaces its
+    /// text while the folder is still being scanned leaves the count
+    /// complete. A polled page must not block Replace All in its session.
+    #[test]
+    fn an_updated_page_does_not_make_the_replace_all_count_incomplete() {
+        use crate::editor::search::{Counts, Operation, SearchRequest, folder};
+        let (server, version) = versioned();
+        let (mut owner, tab) = open(&server, "/feed.txt", true, Duration::from_millis(20));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one two\n").unwrap();
+        let (step, steps) = std::sync::mpsc::channel::<()>();
+        owner.search.limits = Some(folder::Limits {
+            step: Some(Arc::new(Mutex::new(steps))),
+            ..folder::Limits::default()
+        });
+        owner
+            .action(Action::Search(SearchRequest {
+                replacement_scope: None,
+                navigation: None,
+                query: crate::search::Query {
+                    literal: "one".into(),
+                    ..Default::default()
+                },
+                replacement: "1".into(),
+                all: true,
+                operation: Operation::List,
+                browse: true,
+                expected: None,
+                folder: Some(folder::Scope {
+                    root: dir.path().to_path_buf(),
+                    show_hidden: false,
+                }),
+                count: Some(3),
+            }))
+            .unwrap();
+        // The page's tab is searched ("line one"); the folder walk is held.
+        let end = crate::test_support::deadline();
+        while !owner
+            .search
+            .status
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.tab == tab && outcome.count == 1)
+        {
+            assert!(Instant::now() < end, "the page was not searched");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        version.store(22, Ordering::Release);
+        while text(&owner, tab) != "line one\nversion 22\n" {
+            assert!(Instant::now() < end, "the page was not updated");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        assert!(owner.search.scanning(), "the walk is still held");
+        drop(step);
+        while owner.search.status.counted.is_none() {
+            assert!(Instant::now() < end, "the count did not finish");
+            owner.poll_background();
+            thread::yield_now();
+        }
+        assert_eq!(
+            owner.search.status.counted,
+            Some((
+                3,
+                Counts {
+                    tabs: 0,
+                    tab_matches: 0,
+                    files: 1,
+                    file_matches: 1,
+                    complete: true,
+                    limited: false,
+                }
+            )),
+            "{:?}",
+            owner.search.status.outcomes
+        );
+    }
+
+    /// Holds the next remote-cache write before it syncs, once armed.
+    #[derive(Debug, Default)]
+    struct CacheGate {
+        armed: AtomicBool,
+        /// (a write is held, the test released it)
+        state: std::sync::Mutex<(bool, bool)>,
+        wake: std::sync::Condvar,
+    }
+
+    impl CacheGate {
+        fn arm(&self) {
+            *self.state.lock().unwrap() = (false, false);
+            self.armed.store(true, Ordering::Release);
+        }
+
+        fn wait_until_held(&self) {
+            let (state, wait) = self
+                .wake
+                .wait_timeout_while(
+                    self.state.lock().unwrap(),
+                    crate::test_support::timeout(),
+                    |state| !state.0,
+                )
+                .unwrap();
+            assert!(!wait.timed_out() && state.0, "no cache write was held");
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.wake.notify_all();
+        }
+    }
+
+    impl document::FaultInjector for CacheGate {
+        fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+            if point != document::IoPoint::Sync
+                || thread::current().name() != Some("ede-remote-cache")
+                || !self.armed.swap(false, Ordering::AcqRel)
+            {
+                return Ok(());
+            }
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            self.wake.notify_all();
+            let (_state, wait) = self
+                .wake
+                .wait_timeout_while(state, crate::test_support::timeout(), |state| !state.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "the test never released the cache write");
+            Ok(())
+        }
+    }
+
+    /// F14: text that arrives while the cache is being written is written
+    /// again once that write ends, both when the window polls it and when
+    /// Quit flushes the writes, so the cache never keeps the older text.
+    #[test]
+    fn text_arriving_during_a_cache_write_is_saved_again() {
+        let (server, version) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(CacheGate::default());
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            faults: Some(gate.clone()),
+            ..Default::default()
+        };
+        let mut owner = shared_window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let poll = |owner: &Coordinator| {
+            owner
+                .state(tab)
+                .and_then(|state| state.live.as_ref())
+                .and_then(|live| live.poll.as_deref())
+                .map(|poll| (poll.save.is_some(), poll.save_again))
+                .unwrap()
+        };
+        let cached = |options: &crate::recovery::Options| {
+            let objects = objects(options);
+            (objects.len() == 1).then(|| std::fs::read_to_string(&objects[0]).unwrap())
+        };
+        let body = |version: u64| format!("line one\nversion {version}\n");
+        wait(&mut owner, "the first cache write", |owner| {
+            poll(owner) == (false, false) && cached(&options).as_deref() == Some(&body(1))
+        });
+        // Fetch `version` and wait until the tab shows it.
+        let update = |owner: &mut Coordinator, to: u64| {
+            version.store(to, Ordering::Release);
+            owner.refresh_remote(tab);
+            wait(owner, "the update", |owner| text(owner, tab) == body(to));
+        };
+
+        // Polled: the write of version 2 is held while version 3 arrives.
+        gate.arm();
+        update(&mut owner, 2);
+        gate.wait_until_held();
+        update(&mut owner, 3);
+        assert_eq!(poll(&owner), (true, true), "the newer text waits its turn");
+        gate.release();
+        wait(&mut owner, "the newer text to be cached", |owner| {
+            poll(owner) == (false, false) && cached(&options).as_deref() == Some(&body(3))
+        });
+
+        // Quit: the same, finished by the flush alone.
+        gate.arm();
+        update(&mut owner, 4);
+        gate.wait_until_held();
+        update(&mut owner, 5);
+        assert_eq!(poll(&owner), (true, true));
+        gate.release();
+        owner.guard(After::Quit).unwrap();
+        assert_eq!(poll(&owner), (false, false));
+        assert_eq!(cached(&options).as_deref(), Some(body(5).as_str()));
+        assert!(owner.remote_cache_saved(tab));
     }
 }

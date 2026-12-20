@@ -948,6 +948,33 @@ mod tests {
         assert_eq!(text.line_bounds(1).unwrap(), (5, 9));
         assert_eq!(text.line_bounds(2).unwrap(), (11, 15));
     }
+    /// Bookmarks beyond 256 evict the oldest first, and lookups stay exact for the rest.
+    #[test]
+    fn checkpoints_evict_the_oldest_bookmarks_beyond_their_bound() {
+        let mut cache = Checkpoints::default();
+        for line in 0..300 {
+            cache.insert(line, line * 1000 + 10, 7);
+            cache.insert(line, line * 1000 + 20, 14);
+        }
+        assert_eq!(cache.entries.len(), 256);
+        for line in 0..172 {
+            assert_eq!(
+                cache.best(line, None, None),
+                None,
+                "line {line} was evicted"
+            );
+        }
+        for line in 172..300 {
+            let base = line * 1000;
+            assert_eq!(cache.best(line, None, None), Some((base + 20, 14)));
+            assert_eq!(
+                cache.best(line, Some(base + 19), None),
+                Some((base + 10, 7))
+            );
+            assert_eq!(cache.best(line, None, Some(13)), Some((base + 10, 7)));
+            assert_eq!(cache.best(line, Some(base + 9), None), None);
+        }
+    }
     /// A direct lookup and a later edit cannot reuse a cancelled layout's older revision.
     #[test]
     fn stale_checkpoints_cannot_survive_revision_changes() {

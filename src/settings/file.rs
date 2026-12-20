@@ -1055,6 +1055,57 @@ mod tests {
         parse("[recovery]\ncheckpoint_interval_seconds = 11\n").unwrap()
     }
 
+    /// A value of the wrong type is refused with the path of the field, so
+    /// the person can find it; a TOML syntax error names its line and column.
+    #[test]
+    fn type_errors_name_the_field() {
+        let cases = [
+            ("keybindings = 1", "keybindings: expected table"),
+            (
+                "[keybindings]\neditor = 1",
+                "keybindings.editor: expected table",
+            ),
+            (
+                "[keybindings]\nnowhere = {}",
+                "keybindings.nowhere: unknown context",
+            ),
+            (
+                "[keybindings.editor]\nselect_all = 'F5'",
+                "keybindings.editor.select_all: expected shortcut array",
+            ),
+            (
+                "[keybindings.editor]\nselect_all = [1]",
+                "keybindings.editor.select_all: expected shortcut string",
+            ),
+            ("clipboard = 1", "clipboard: expected table"),
+            (
+                "[clipboard]\ncopy_to_system = 'yes'",
+                "clipboard.copy_to_system: expected boolean",
+            ),
+            (
+                "[clipboard]\ntmux_copy_all = 1",
+                "clipboard.tmux_copy_all: expected boolean",
+            ),
+            (
+                "[clipboard]\nunknown = 1",
+                "clipboard.unknown: unknown setting",
+            ),
+            ("editor = 1", "editor: expected table"),
+            ("[editor]\nunknown = 1", "editor.unknown: unknown setting"),
+            ("recovery = 1", "recovery: expected table"),
+            (
+                "[recovery]\nunknown = 1",
+                "recovery.unknown: unknown setting",
+            ),
+            ("unknown = 1", "unknown: unknown setting"),
+            ("\n\n[editor\n", "line 3, column 8:"),
+        ];
+        for (text, expected) in cases {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{text:?}: {error}");
+        }
+    }
+
     /// Explicit workspace bindings only suppress the inherited Settings shortcut.
     #[test]
     fn inherited_settings_shortcut_yields_to_workspace_overrides() {
@@ -1435,6 +1486,121 @@ mod tests {
         }
     }
 
+    /// Each clipboard choice is written under its stable name, a legacy
+    /// `copy_to_system` is migrated, and Restore Defaults removes every
+    /// clipboard override while keeping its comments.
+    #[test]
+    fn clipboard_choices_serialize_migrate_and_restore_defaults() {
+        for (mode, id) in [
+            (ClipboardMode::Automatic, "both"),
+            (ClipboardMode::Internal, "internal"),
+        ] {
+            let mut draft = Revision::default();
+            draft.values.clipboard_override = Some(mode);
+            let bytes = serialize(&Base::Missing, &draft).unwrap();
+            assert!(bytes.contains(&format!("mode = \"{id}\"")), "{bytes}");
+            assert_eq!(parse(&bytes).unwrap().values.clipboard_mode(), mode);
+        }
+        let mut draft = Revision::default();
+        draft.values.remote_copy_unit = Some(ClipboardUnit::Kb);
+        draft.values.tmux_timeout_unit = Some(ClipboardUnit::Millisecond);
+        draft.values.tmux_copy_all = Some(false);
+        let bytes = serialize(&Base::Missing, &draft).unwrap();
+        for entry in [
+            "remote_copy_unit = \"KB\"",
+            "tmux_timeout_unit = \"ms\"",
+            "tmux_copy_all = false",
+        ] {
+            assert!(bytes.contains(entry), "missing {entry} in {bytes}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join(NAME),
+            "[clipboard]\ncopy_to_system = false # legacy\n",
+        )
+        .unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.clipboard_override = Some(ClipboardMode::Automatic);
+        let migrated = serialize(&base, &draft).unwrap();
+        assert!(!migrated.contains("copy_to_system"), "{migrated}");
+        assert!(migrated.contains("mode = \"both\"") && migrated.contains("# legacy"));
+
+        fs::write(
+            root.path().join(NAME),
+            concat!(
+                "[clipboard]\nmode = 'internal' # mode\n",
+                "remote_copy_limit = 12 # limit\nremote_copy_unit = 'KB' # remote unit\n",
+                "tmux_timeout = 3 # timeout\ntmux_timeout_unit = 's' # tmux unit\n",
+                "tmux_copy_all = true # all\n",
+            ),
+        )
+        .unwrap();
+        let (_, base) = load(root.path()).unwrap();
+        let restored = serialize(&base, &Revision::default()).unwrap();
+        for key in [
+            "mode =",
+            "remote_copy_limit",
+            "remote_copy_unit",
+            "tmux_timeout",
+            "tmux_copy_all",
+        ] {
+            assert!(!restored.contains(key), "{key} survived in {restored}");
+        }
+        for comment in ["# mode", "# remote unit", "# tmux unit", "# all"] {
+            assert!(restored.contains(comment), "lost {comment} in {restored}");
+        }
+        assert_eq!(parse(&restored).unwrap(), Revision::default());
+    }
+
+    /// A changed chord is replaced in place: its neighbours keep their
+    /// spelling and every comment stays.
+    #[test]
+    fn changed_chords_are_replaced_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join(NAME),
+            "[keybindings.global]\nsave = [\n 'Ctrl+S', # primary\n 'f9', # alternate\n] # choices\n",
+        )
+        .unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft
+            .map
+            .set_override(
+                Context::Global,
+                "save",
+                vec!["Ctrl+Alt+F2".parse().unwrap(), "F9".parse().unwrap()],
+            )
+            .unwrap();
+        draft.map.revalidate().unwrap();
+        let output = serialize(&base, &draft).unwrap();
+        assert!(!output.contains("Ctrl+S"), "{output}");
+        let replaced = output.find("Ctrl+Alt+F2").expect("replacement chord");
+        let kept = output
+            .find("'f9'")
+            .expect("unchanged chord keeps its spelling");
+        assert!(replaced < kept, "{output}");
+        for comment in ["# primary", "# alternate", "# choices"] {
+            assert!(output.contains(comment), "lost {comment} in {output}");
+        }
+        assert_eq!(parse(&output).unwrap(), draft);
+    }
+
+    /// A save may produce exactly 64 KiB, never more.
+    #[test]
+    fn serialized_settings_are_bounded_to_64_kib() {
+        let root = tempfile::tempdir().unwrap();
+        let head = "[recovery]\ncheckpoint_interval_seconds = 11\n";
+        let padding = "x".repeat(LIMIT as usize - head.len() - 2);
+        fs::write(root.path().join(NAME), format!("{head}#{padding}\n")).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set(Scalar::Checkpoint, Some(12));
+        assert_eq!(serialize(&base, &draft).unwrap().len() as u64, LIMIT);
+        draft.values.set(Scalar::Checkpoint, Some(123));
+        let error = serialize(&base, &draft).unwrap_err();
+        assert!(error.to_string().contains("exceeds 64 KiB"), "{error}");
+    }
+
     #[test]
     fn full_schema_rejects_invalid_values_and_resolves_complete_effective_bindings() {
         for scalar in Scalar::ALL
@@ -1549,6 +1715,82 @@ mod tests {
         assert!(load(&root).unwrap_err().message.contains("64 KiB"));
         fs::write(&path, b"\xff").unwrap();
         assert!(load(&root).unwrap_err().message.contains("UTF-8"));
+    }
+
+    /// A configuration directory that is a regular file (itself or as a
+    /// parent) is an error, never an absent file, and a save leaves it.
+    #[test]
+    fn a_config_directory_that_is_a_file_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ede");
+        fs::write(&file, "not a directory").unwrap();
+        for root in [file.clone(), file.join("nested")] {
+            let failure = load(&root).unwrap_err();
+            assert!(!failure.uncertain);
+            assert!(
+                failure.message.contains("ot a directory"),
+                "{}",
+                failure.message
+            );
+            let failure = save(&root, &Base::Missing, editing(), || {
+                panic!("a save into a file reached the grant")
+            })
+            .unwrap_err();
+            assert!(!failure.uncertain, "{}", failure.message);
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "not a directory");
+    }
+
+    /// Restores a path's permission bits when dropped, even after a failed
+    /// assertion, so the temporary directory can be removed.
+    struct RestoreMode(std::path::PathBuf, u32);
+
+    impl RestoreMode {
+        fn set(path: &Path, mode: u32) -> Self {
+            let previous = fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_owned(), previous)
+        }
+    }
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    /// An unreadable settings file or directory is reported, not taken as
+    /// absent, and a save publishes nothing. Root ignores permissions, so
+    /// this check needs an ordinary user (as on CI).
+    #[test]
+    fn unreadable_settings_are_reported_not_ignored() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("ede");
+        fs::create_dir(&root).unwrap();
+        let original = "[recovery]\ncheckpoint_interval_seconds = 11\n";
+        fs::write(root.join(NAME), original).unwrap();
+        let (_, base) = load(&root).unwrap();
+        for locked in [root.join(NAME), root.clone()] {
+            let _restore = RestoreMode::set(&locked, 0o000);
+            let failure = load(&root).unwrap_err();
+            assert!(
+                failure.message.contains("ermission denied"),
+                "{}",
+                failure.message
+            );
+            let mut draft = editing();
+            draft.values.set(Scalar::Checkpoint, Some(12));
+            let failure = save(&root, &base, draft, || {
+                panic!("an unreadable base reached the grant")
+            })
+            .unwrap_err();
+            assert!(!failure.uncertain, "{}", failure.message);
+        }
+        assert_eq!(fs::read_to_string(root.join(NAME)).unwrap(), original);
+        assert_eq!(load(&root).unwrap().1, base);
     }
 
     #[test]

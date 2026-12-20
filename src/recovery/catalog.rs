@@ -7,7 +7,7 @@ use super::{
 #[cfg(test)]
 use crate::document::Cancellation;
 use crate::document::{Format, IoPoint};
-use codec::{MAGIC, Reader};
+use codec::{MAGIC, Reader, truncated};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
@@ -17,6 +17,7 @@ use unicase::UniCase;
 
 mod audit;
 mod codec;
+pub(crate) mod folder;
 pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
@@ -28,6 +29,89 @@ pub(crate) struct Session {
     pub(crate) name: Option<String>,
     pub(crate) membership: u64,
     pub(crate) focus: Option<Id>,
+    /// The folder this session was opened for, or `None` for an ordinary session.
+    pub(crate) folder: Option<Folder>,
+}
+
+/// The directory a folder session is bound to.
+///
+/// The root is stored as the user chose it: absolute, with `.` and `..`
+/// resolved lexically, but with symlinks left in place. It is native bytes and
+/// need not be UTF-8. `panel` is the side panel's saved state: the initial
+/// value for a window that attaches to the session, written back as the panel
+/// changes (the last write wins).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Folder {
+    pub(crate) root: PathBuf,
+    pub(crate) panel: FolderPanel,
+}
+
+/// Saved side panel state of a folder session.
+///
+/// `width` is the panel width the user chose, in columns, or 0 for the
+/// default; the layout clamps it to the terminal. `expanded` lists expanded
+/// folders as root-relative native paths; it is bounded by
+/// [`FolderPanel::bound`] so the session record stays within the catalog's
+/// record limit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FolderPanel {
+    pub(crate) width: u16,
+    pub(crate) collapsed: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) show_buttons: bool,
+    pub(crate) expanded: Vec<PathBuf>,
+}
+
+impl Default for FolderPanel {
+    /// A fresh panel: default width, open, hidden files and buttons shown.
+    fn default() -> Self {
+        Self {
+            width: 0,
+            collapsed: false,
+            show_hidden: true,
+            show_buttons: true,
+            expanded: Vec::new(),
+        }
+    }
+}
+
+impl FolderPanel {
+    /// Bytes of expanded paths (each with its 4-byte length) a record may hold.
+    ///
+    /// With a root of at most a few KiB and a short name, this keeps a folder
+    /// session record well inside the 64 KiB record limit.
+    pub(crate) const EXPANDED_BUDGET: usize = 48 << 10;
+
+    /// Drop invalid and duplicate expanded paths, then the deepest ones until
+    /// the rest fit [`Self::EXPANDED_BUDGET`].
+    ///
+    /// Valid paths are relative, non-empty and contain only normal
+    /// components. Among equally deep paths the longer ones go first, and the
+    /// result is sorted so that equal states encode identically.
+    pub(crate) fn bound(&mut self) {
+        let valid = |path: &PathBuf| {
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        self.expanded.retain(valid);
+        self.expanded.sort();
+        self.expanded.dedup();
+        let cost = |path: &PathBuf| path.as_os_str().len() + 4;
+        let mut total: usize = self.expanded.iter().map(cost).sum();
+        if total > Self::EXPANDED_BUDGET {
+            let mut order = std::mem::take(&mut self.expanded);
+            // Shallowest first; the tail is dropped.
+            order.sort_by_key(|path| (path.components().count(), path.as_os_str().len()));
+            while total > Self::EXPANDED_BUDGET {
+                let dropped = order.pop().expect("a non-empty list exceeds the budget");
+                total -= cost(&dropped);
+            }
+            order.sort();
+            self.expanded = order;
+        }
+    }
 }
 
 /// A stable tab identity with membership authority independent of document content.
@@ -169,7 +253,7 @@ fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
         Err(error) => return Err(error),
     };
     let mut magic = [0; 8];
-    file.read_exact(&mut magic)?;
+    file.read_exact(&mut magic).map_err(truncated)?;
     Ok(Some(magic))
 }
 
@@ -247,6 +331,7 @@ fn default_session(id: Id, focus: Option<Id>, generation: u64) -> Session {
         name: None,
         membership: generation,
         focus,
+        folder: None,
     }
 }
 

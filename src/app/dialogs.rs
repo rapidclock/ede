@@ -6,7 +6,28 @@ use crate::picker::Browse;
 impl AppState {
     /// Open a details dialog without changing the active document or its viewport.
     pub(super) fn open_tab_details(&mut self, tab: Option<TabId>, from_tabs: bool) {
-        self.modal = Some(Modal::TabDetails { tab, from_tabs });
+        // A file opened through a link keeps the link's path; show where it
+        // leads too, for the active tab or a parked one.
+        let path = if tab == self.screen.tab {
+            self.screen.path.as_ref()
+        } else {
+            self.screen
+                .tabs
+                .iter()
+                .find(|summary| Some(summary.id) == tab)
+                .and_then(|summary| summary.path.as_ref())
+        };
+        let resolved = path.and_then(|path| {
+            std::fs::canonicalize(path)
+                .ok()
+                .filter(|real| real != path)
+                .map(|real| crate::text::safe(&real.to_string_lossy()))
+        });
+        self.modal = Some(Modal::TabDetails {
+            tab,
+            from_tabs,
+            resolved,
+        });
         self.focus_details();
     }
 
@@ -38,6 +59,7 @@ impl AppState {
             Some(Modal::TabDetails {
                 tab,
                 from_tabs: true,
+                ..
             }) => (Some(Modal::Tabs(*tab)), Some(Control::TabListDetails)),
             Some(
                 Modal::About {
@@ -55,11 +77,29 @@ impl AppState {
         true
     }
 
+    /// The tab an alert or Tab Details offers to close, while it is open
+    /// and marked `!`: the tab an alert names (an alert that names none,
+    /// such as a recovery or session error, offers nothing), or the tab
+    /// Tab Details describes.
+    pub(crate) fn details_close_tab_target(&self) -> Option<TabId> {
+        let tab = match self.modal {
+            Some(Modal::Details(_, tab)) => tab?,
+            Some(Modal::TabDetails { tab, .. }) => tab?,
+            _ => return None,
+        };
+        self.screen
+            .tabs
+            .iter()
+            .any(|entry| entry.id == tab && entry.attention)
+            .then_some(tab)
+    }
+
     /// Details can refresh only the named, non-streaming tab they describe.
     pub(crate) fn details_refresh_target(&self) -> Option<TabId> {
         let tab = match self.modal {
             Some(Modal::TabDetails { tab, .. }) => tab?,
-            Some(Modal::Details(_)) => self.screen.tab?,
+            // An alert's own tab, else (as before) the active tab.
+            Some(Modal::Details(_, tab)) => tab.or(self.screen.tab)?,
             _ => return None,
         };
         if self.screen.tab == Some(tab) {
@@ -186,7 +226,7 @@ impl AppState {
         if self.field_open()
             && (matches!(
                 self.focus,
-                Some(Control::PathField | Control::SettingsField)
+                Some(Control::PathField | Control::SettingsField | Control::FolderName)
             ) || self.search_field_focused())
         {
             PasteTarget::Field(self.field_generation)
@@ -228,7 +268,12 @@ impl AppState {
         if self.modal.is_none() && self.guard_request.is_none() {
             self.opener = self.focus;
         }
-        let directory = if mode.destination() {
+        let directory = if matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote)
+            && let Some(root) = self.folder_save_root()
+        {
+            // A folder session saves into its folder; the picker can browse anywhere.
+            root
+        } else if mode.destination() {
             self.launch_directory.clone()
         } else {
             self.screen
@@ -363,6 +408,16 @@ impl AppState {
                 return None;
             }
             Ok(picker::Outcome::File(path)) => path,
+            Ok(picker::Outcome::Folder(path)) => {
+                self.modal = None;
+                self.field_paste = None;
+                self.field_submit = None;
+                // Opening a folder switches sessions: Find and the paste
+                // target belong to the session being left.
+                self.close_search();
+                self.revoke_clipboard_target();
+                return self.tab_change(Action::OpenFolder(path));
+            }
             Err(error) => {
                 self.field_message(&error);
                 return None;
@@ -583,6 +638,11 @@ impl AppState {
                         }
                         return self.inspect_picker(picker::Inspect::Submit);
                     }
+                    Control::PickerOpenFolder => {
+                        let operation = picker::Operation::Folder(dialog.folder_target());
+                        self.revoke_picker_paste();
+                        return self.request_picker(operation);
+                    }
                     Control::PickerUp => {
                         let operation = picker::Operation::Parent(dialog.directory.clone());
                         self.revoke_picker_paste();
@@ -647,6 +707,25 @@ impl AppState {
         self.capture = None;
         self.dirty = true;
         Some(Intent::Editor(Action::Guard(After::Close(first))))
+    }
+
+    /// Close `tab` as a one-tab Tabs batch: the Tabs pane comes back after
+    /// the close, or after a cancelled unsaved-changes prompt.
+    pub(super) fn close_tab_from_tabs(&mut self, tab: TabId) -> Option<Intent> {
+        if self.switching.is_some() || !self.screen.tabs.iter().any(|entry| entry.id == tab) {
+            return None;
+        }
+        self.modal = None;
+        self.tab_close = Some(super::TabCloseBatch {
+            remaining: Default::default(),
+            position: 1,
+            total: 1,
+            removing: None,
+        });
+        self.guard_return = Some(Modal::Tabs(Some(tab)));
+        self.capture = None;
+        self.dirty = true;
+        Some(Intent::Editor(Action::Guard(After::Close(tab))))
     }
 
     pub(super) fn tab_label_click(
@@ -812,6 +891,195 @@ impl AppState {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    /// An open failure's alert can arrive before the screen that marks its
+    /// tab `!`. The mark arriving changes the layout's signature, so the
+    /// frame is laid out again and **Close Tab** appears; otherwise the
+    /// alert kept the buttons it was first drawn with. The same holds for
+    /// Tab Details.
+    #[test]
+    fn close_tab_appears_when_the_mark_follows_the_alert() {
+        let mut app = AppState::new();
+        let marked = |attention| {
+            [crate::editor::TabSummary {
+                attention,
+                ..crate::editor::TabSummary::sample(TabId(1), "t1.bin")
+            }]
+            .into_iter()
+            .collect()
+        };
+        app.screen.tabs = marked(false);
+        app.screen.tab = Some(TabId(1));
+        app.screen.path = Some("/tmp/t1.bin".into());
+        for modal in [
+            Modal::Details(
+                "Open t1.bin: Cannot open binary file".into(),
+                Some(TabId(1)),
+            ),
+            Modal::TabDetails {
+                tab: Some(TabId(1)),
+                from_tabs: false,
+                resolved: None,
+            },
+        ] {
+            app.screen.tabs = marked(false);
+            app.modal = Some(modal);
+            let before = LayoutSnapshot::signature(&app);
+            app.screen.tabs = marked(true);
+            assert!(
+                LayoutSnapshot::signature(&app) != before,
+                "the mark did not ask for a new layout: {:?}",
+                app.modal
+            );
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+            assert!(layout.contains(Control::DetailsCloseTab));
+        }
+    }
+
+    /// An alert, or Tab Details, about a tab marked `!` offers **Close Tab**
+    /// between Dismiss (or Close) and Retry refresh. It dismisses the dialog
+    /// and closes that tab through the normal guard. Without the mark, or on
+    /// About, there is no Close Tab.
+    #[test]
+    fn dialogs_about_a_failed_tab_offer_close_tab() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = AppState::new();
+        let marked = |flags: [bool; 2]| {
+            (1..=2)
+                .map(|id| crate::editor::TabSummary {
+                    attention: flags[id as usize - 1],
+                    ..crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.txt"))
+                })
+                .collect()
+        };
+        app.screen.tabs = marked([false, false]);
+        app.screen.tab = Some(TabId(1));
+        app.screen.path = Some("/tmp/t1.txt".into());
+        app.modal = Some(Modal::Details(
+            "Open t1.txt: Cannot open binary file".into(),
+            Some(TabId(1)),
+        ));
+        app.focus = Some(Control::DetailsClose);
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+
+        // An alert not about a tab never offers it, even over a `!` tab.
+        app.screen.tabs = marked([true, false]);
+        app.modal = Some(Modal::Details("Recovery: storage is full".into(), None));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+        app.modal = Some(Modal::Details(
+            "Open t1.txt: Cannot open binary file".into(),
+            Some(TabId(1)),
+        ));
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        let xs: Vec<u16> = [
+            Control::DetailsClose,
+            Control::DetailsCloseTab,
+            Control::RetryRefresh,
+        ]
+        .map(|control| layout.target_area(control).expect("button").x)
+        .to_vec();
+        assert!(xs.windows(2).all(|pair| pair[0] < pair[1]), "{xs:?}");
+        // Tab visits it after Dismiss.
+        app.command(Command::FocusNext, &layout);
+        assert_eq!(app.focus, Some(Control::DetailsCloseTab));
+        let intent = app.command(Command::Activate, &layout);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert!(matches!(
+            intent,
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(1)))))
+        ));
+
+        // Tab Details about a parked `!` tab closes that tab.
+        app.screen.tabs = marked([true, true]);
+        app.modal = Some(Modal::TabDetails {
+            tab: Some(TabId(2)),
+            from_tabs: false,
+            resolved: None,
+        });
+        app.focus = Some(Control::DetailsCloseTab);
+        let layout = LayoutSnapshot::for_app(area, &app, 3);
+        app.sync_layout(&layout);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+
+        app.modal = Some(Modal::About {
+            settings_focus: None,
+        });
+        let layout = LayoutSnapshot::for_app(area, &app, 4);
+        assert!(!layout.contains(Control::DetailsCloseTab));
+    }
+
+    /// Queued open failures each name their own tab: Close Tab on the alert
+    /// about t1 closes t1, though t2 is active.
+    #[test]
+    fn close_tab_on_a_queued_alert_closes_the_tab_it_names() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = AppState::new();
+        app.screen.tabs = (1..=2)
+            .map(|id| crate::editor::TabSummary {
+                attention: true,
+                ..crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.bin"))
+            })
+            .collect();
+        app.screen.tab = Some(TabId(2));
+        app.screen.path = Some("/tmp/t2.bin".into());
+        app.event(Event::TabOpenFailed(
+            TabId(1),
+            "t1.bin: Cannot open binary file".into(),
+        ));
+        app.event(Event::TabOpenFailed(
+            TabId(2),
+            "t2.bin: Cannot open binary file".into(),
+        ));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Details(text, Some(TabId(1)))) if text.starts_with("t1.bin")
+        ));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::DetailsCloseTab);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(1)))))
+        ));
+    }
+
+    /// Close Tab from Tabs → Details returns to Tabs if the unsaved-changes
+    /// prompt is cancelled, as Tabs' own Close does.
+    #[test]
+    fn close_tab_from_tab_details_returns_to_tabs() {
+        let (mut app, _) = tabs_app();
+        app.screen.tabs = app
+            .screen
+            .tabs
+            .iter()
+            .map(|tab| crate::editor::TabSummary {
+                attention: tab.id == TabId(2),
+                modified: tab.id == TabId(2),
+                ..tab.clone()
+            })
+            .collect();
+        app.open_tab_details(Some(TabId(2)), true);
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        app.sync_layout(&layout);
+        app.focus = Some(Control::DetailsCloseTab);
+        assert!(matches!(
+            app.command(Command::Activate, &layout),
+            Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
+        ));
+        app.expect_guard_for(50, After::Close(TabId(2)));
+        app.event(Event::Guard(50, After::Close(TabId(2)), true));
+        let layout = LayoutSnapshot::for_app(area, &app, 3);
+        app.sync_layout(&layout);
+        app.command(Command::Cancel, &layout);
+        assert!(matches!(app.modal, Some(Modal::Tabs(_))), "{:?}", app.modal);
+    }
 
     /// Three clean tabs with the first one highlighted in Tabs.
     fn tabs_app() -> (AppState, LayoutSnapshot) {
@@ -1014,6 +1282,31 @@ mod tests {
         (app, layout)
     }
 
+    /// Keys scroll a dialog's text, Home returns to its top, and the next
+    /// dialog starts at its top: a scrolled save error once hid the first
+    /// line of the Replace All confirmation.
+    #[test]
+    fn dialog_text_scroll_resets_for_the_next_dialog() {
+        use crate::command::Movement;
+        let (mut app, layout) = failed_batch_save();
+        app.command(Command::Move(Movement::End, false), &layout);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        assert_eq!(app.help_scroll, 2);
+        app.command(Command::Move(Movement::Home, false), &layout);
+        assert_eq!(app.help_scroll, 0);
+        app.command(Command::Move(Movement::Down, false), &layout);
+        assert_eq!(app.help_scroll, 1);
+        // The same dialog keeps its position across frames.
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 3);
+        app.sync_layout(&layout);
+        assert_eq!(app.help_scroll, 1);
+
+        app.modal = Some(Modal::Details("next".into(), None));
+        let layout = LayoutSnapshot::for_app(layout.area, &app, 4);
+        app.sync_layout(&layout);
+        assert_eq!(app.help_scroll, 0);
+    }
+
     /// U5. Dismissing a save error that stopped a batch, by Escape or its
     /// Cancel button, returns to Tabs with the stopped tab highlighted.
     #[test]
@@ -1076,7 +1369,7 @@ mod tests {
         assert!(app.modal.is_none());
         // A later, unrelated error does not reopen Tabs.
         app.event(Event::OpenFailed("missing.txt was removed".into()));
-        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        assert!(matches!(app.modal, Some(Modal::Details(..))));
         app.command(Command::Cancel, &layout);
         assert!(app.modal.is_none(), "{:?}", app.modal);
     }
@@ -1094,7 +1387,7 @@ mod tests {
         app.event(Event::Failure(
             "Busy: input rejected; retry when ready".into(),
         ));
-        assert!(matches!(app.modal, Some(Modal::Details(_))));
+        assert!(matches!(app.modal, Some(Modal::Details(..))));
         app.command(Command::Cancel, &layout);
         assert_back_in_tabs(&app, TabId(2), &[TabId(1), TabId(2)]);
 
@@ -1265,6 +1558,170 @@ mod tests {
         assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
+    /// F1. Open Folder targets a typed path, else the highlighted folder, else
+    /// the browsed folder, and a checked reply opens a folder session.
+    #[test]
+    fn open_folder_targets_and_reply() {
+        let mut app = AppState::new();
+        app.open_picker(picker::Mode::Open, None, None);
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        let mut page = picker::Page::files("/tmp/project".into(), &["a.txt"]);
+        page.entries.insert(0, picker::Entry::folder("src"));
+        dialog.accept(page, true);
+        assert_eq!(dialog.folder_target(), PathBuf::from("/tmp/project/src"));
+        dialog.highlight = 1;
+        dialog.mirror_row();
+        assert_eq!(dialog.folder_target(), PathBuf::from("/tmp/project"));
+        app.picker_edit(picker::FieldEdit::Text("/var/data".into()));
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert_eq!(dialog.folder_target(), PathBuf::from("/var/data"));
+
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.focus = Some(Control::PickerOpenFolder);
+        let Some(Intent::Picker(request)) = app.command(Command::Activate, &layout) else {
+            panic!("Open Folder asks the picker to check the folder");
+        };
+        assert!(
+            matches!(&request.operation, picker::Operation::Folder(path) if path == std::path::Path::new("/var/data"))
+        );
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::Folder("/var/data".into())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::OpenFolder(path))) if path == std::path::Path::new("/var/data")
+        ));
+        assert!(app.modal.is_none());
+    }
+
+    /// Open Folder switches the window to another session, as Sessions >
+    /// Switch and New session do, so it closes Find and revokes the paste
+    /// target first: neither belongs to the session being opened.
+    #[test]
+    fn open_folder_closes_find_like_other_session_switches() {
+        let mut app = AppState::new();
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.command(Command::Find, &layout);
+        assert!(app.search.open, "Find opened");
+        app.open_picker(picker::Mode::Open, None, None);
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        dialog.accept(picker::Page::files("/tmp/project".into(), &[]), true);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 2);
+        app.focus = Some(Control::PickerOpenFolder);
+        let Some(Intent::Picker(request)) = app.command(Command::Activate, &layout) else {
+            panic!("Open Folder asks the picker to check the folder");
+        };
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::Folder("/tmp/project".into())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::OpenFolder(_)))
+        ));
+        assert!(!app.search.open, "Find stayed open over the new session");
+    }
+
+    /// Run a picker request on the real file system and deliver its reply.
+    fn run_picker(app: &mut AppState, intent: Option<Intent>) {
+        if let Some(Intent::Picker(request)) = intent {
+            let result = picker::read(&request, &crate::document::Cancellation::default())
+                .map_err(|error| error.to_string());
+            app.picker_reply(picker::Reply {
+                generation: request.generation,
+                result,
+            });
+        }
+    }
+
+    /// F07, F12 / T11. Open Folder after the asynchronous preview of a typed
+    /// path opens the typed folder: a relative path is not resolved a second
+    /// time from the previewed folder, and a path whose `link/..` means
+    /// different folders lexically and on disk is checked as the session
+    /// would store it, so an absent lexical folder keeps the picker open.
+    #[test]
+    fn open_folder_opens_the_typed_folder_after_its_preview() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        std::fs::create_dir_all(base.join("docs/docs")).unwrap();
+        std::fs::write(base.join("docs/intended.txt"), "").unwrap();
+        std::fs::write(base.join("docs/docs/wrong.txt"), "").unwrap();
+        let mut app = AppState::new();
+        app.set_launch_directory(base.to_path_buf());
+        let intent = app.open_picker(picker::Mode::Open, None, None);
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.finish_picker(&layout);
+        app.picker_edit(picker::FieldEdit::SelectAll);
+        let intent = app.picker_edit(picker::FieldEdit::Text("docs".into()));
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert!(app.finish_picker(&layout).is_none());
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert_eq!(
+            dialog.directory,
+            base.join("docs"),
+            "the preview shows docs/"
+        );
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.focus = Some(Control::PickerOpenFolder);
+        let intent = app.command(Command::Activate, &layout);
+        run_picker(&mut app, intent);
+        let opened = app.finish_picker(&layout);
+        assert!(
+            matches!(
+                &opened,
+                Some(Intent::Editor(Action::OpenFolder(path))) if *path == base.join("docs")
+            ),
+            "{opened:?} {:?}",
+            app.field_error
+        );
+
+        // `link/../picked`: on disk it is physical/picked, lexically base/picked.
+        std::fs::create_dir_all(base.join("physical/target")).unwrap();
+        std::fs::create_dir_all(base.join("physical/picked")).unwrap();
+        std::fs::write(base.join("physical/picked/listed.txt"), "").unwrap();
+        std::os::unix::fs::symlink("physical/target", base.join("link")).unwrap();
+        let typed = format!("{}/link/../picked", base.display());
+        let intent = app.open_picker(picker::Mode::Open, None, None);
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        app.finish_picker(&layout);
+        app.picker_edit(picker::FieldEdit::SelectAll);
+        let intent = app.picker_edit(picker::FieldEdit::Text(typed));
+        run_picker(&mut app, intent);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert!(app.finish_picker(&layout).is_none());
+        let Some(Modal::Open(dialog)) = &app.modal else {
+            panic!("picker");
+        };
+        assert!(
+            dialog
+                .page
+                .as_ref()
+                .is_some_and(|page| page.entries.iter().any(|entry| entry.name == "listed.txt")),
+            "the preview follows the link on disk"
+        );
+        app.focus = Some(Control::PickerOpenFolder);
+        let intent = app.command(Command::Activate, &layout);
+        run_picker(&mut app, intent);
+        assert!(app.finish_picker(&layout).is_none());
+        assert!(
+            matches!(app.modal, Some(Modal::Open(_))),
+            "the picker stays open"
+        );
+        assert_eq!(app.field_error.as_deref(), Some("picked is not a folder"));
+    }
+
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]
     fn picker_edits_selection_and_reopening_revoke_deferred_work() {
@@ -1429,5 +1886,132 @@ mod tests {
         ));
         app.command(Command::Cancel, &layout);
         assert_back_in_tabs(&app, TabId(1), &[TabId(1), TabId(2)]);
+    }
+    /// A Save As that reserves the chosen path while its check was in
+    /// flight still refuses it: the picker stays open and says why.
+    #[test]
+    fn reservation_made_while_the_check_ran_refuses_the_reply() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        let path = PathBuf::from("/tmp/pending-save");
+        let mut dialog = picker::Dialog::new(PathBuf::from("/tmp"), picker::Mode::Open);
+        dialog.field.text = "pending-save".into();
+        app.modal = Some(Modal::Open(Box::new(dialog)));
+        app.focus = Some(Control::PathField);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        let Some(Intent::Picker(request)) = app.request_picker(picker::Operation::Activate(
+            path.clone(),
+            picker::Mode::Open,
+        )) else {
+            panic!("the path is checked first");
+        };
+        app.screen.reserved_paths = vec![Arc::from(path.as_path())].into();
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::File(path.clone())),
+        });
+        assert!(app.finish_picker(&layout).is_none());
+        assert!(
+            matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.field.text == "pending-save")
+        );
+        assert!(
+            app.field_error
+                .as_deref()
+                .is_some_and(|error| error.contains("busy with Save As")),
+            "{:?}",
+            app.field_error
+        );
+
+        app.screen.reserved_paths = Arc::default();
+        let Some(Intent::Picker(request)) = app.request_picker(picker::Operation::Activate(
+            path.clone(),
+            picker::Mode::Open,
+        )) else {
+            panic!("the path is checked again");
+        };
+        app.picker_reply(picker::Reply {
+            generation: request.generation,
+            result: Ok(picker::Outcome::File(path.clone())),
+        });
+        assert!(matches!(
+            app.finish_picker(&layout),
+            Some(Intent::Editor(Action::Open(opened))) if opened == path
+        ));
+    }
+    /// The picker list moves its highlight by a row, a page or three rows
+    /// per wheel step, stops at its ends, and asks for the next listing page
+    /// only when paging past the last row.
+    #[test]
+    fn picker_list_moves_by_rows_pages_and_wheel() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.open_picker(picker::Mode::Open, None, None);
+        let names: Vec<String> = (0..30).map(|i| format!("{i:02}.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(Modal::Open(dialog)) = &mut app.modal else {
+            panic!("picker");
+        };
+        let mut page = picker::Page::files("/tmp/project".into(), &names);
+        page.next = true;
+        dialog.accept(page, true);
+        app.focus = Some(Control::PickerList);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        let rows = layout.list_rows() as usize;
+        assert!(rows > 3, "several rows are visible");
+        let highlight = |app: &AppState| match &app.modal {
+            Some(Modal::Open(dialog)) => dialog.highlight,
+            _ => panic!("picker closed"),
+        };
+        let step = |app: &mut AppState, movement| {
+            app.command(Command::Move(movement, false), &layout);
+            highlight(app)
+        };
+        assert_eq!(step(&mut app, Movement::Down), 1);
+        assert_eq!(step(&mut app, Movement::PageDown), 1 + rows);
+        assert_eq!(step(&mut app, Movement::Up), rows);
+        assert_eq!(step(&mut app, Movement::PageUp), 0);
+        assert_eq!(step(&mut app, Movement::Up), 0, "stops at the top");
+        assert_eq!(step(&mut app, Movement::PageUp), 0);
+        let wheel = |app: &mut AppState, kind| {
+            let area = layout.target_area(Control::PickerList).unwrap();
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column: area.x + 1,
+                    row: area.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &layout,
+            );
+            highlight(app)
+        };
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollDown), 3);
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollUp), 0);
+        // Down stops at the last row; PageDown there asks for the next page.
+        let browses = |intent: Option<Intent>| {
+            matches!(
+                intent,
+                Some(Intent::Picker(picker::Request {
+                    operation: picker::Operation::Browse { .. },
+                    ..
+                }))
+            )
+        };
+        if let Some(Modal::Open(dialog)) = &mut app.modal {
+            dialog.highlight = 28;
+        }
+        let intent = app.command(Command::Move(Movement::PageDown, false), &layout);
+        assert!(!browses(intent), "the last row is reached first");
+        assert_eq!(highlight(&app), 29);
+        let intent = app.command(Command::Move(Movement::Down, false), &layout);
+        assert!(!browses(intent), "Down never pages");
+        assert_eq!(highlight(&app), 29);
+        assert!(matches!(
+            app.command(Command::Move(Movement::PageDown, false), &layout),
+            Some(Intent::Picker(picker::Request {
+                operation: picker::Operation::Browse { .. },
+                ..
+            }))
+        ));
     }
 }

@@ -184,3 +184,38 @@ impl Follower {
         Ok(Read::Bytes(read, self.warning.clone()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    fn next(follower: &mut Follower) -> (Vec<u8>, Option<&'static str>) {
+        let mut buffer = [0; 64];
+        match follower.read(&mut buffer).unwrap() {
+            Read::Bytes(count, _) => (buffer[..count].to_vec(), None),
+            Read::Idle(_) => (Vec::new(), None),
+            Read::Seam(reason) => (Vec::new(), Some(reason)),
+        }
+    }
+
+    /// copytruncate and an in-place rewrite of equal length both restart at a seam.
+    #[test]
+    fn truncation_and_same_length_rewrite_restart_with_a_seam() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        fs::write(&path, b"first line\n").unwrap();
+        let mut follower = Follower::open(path.clone()).unwrap();
+        assert_eq!(next(&mut follower).0, b"first line\n");
+        fs::write(&path, b"new\n").unwrap();
+        assert_eq!(next(&mut follower).1, Some("File truncated or rewritten"));
+        assert_eq!(next(&mut follower).0, b"new\n");
+        let file = File::options().write(true).open(&path).unwrap();
+        file.write_all_at(b"NEW\n", 0).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(next(&mut follower).1, Some("File truncated or rewritten"));
+        assert_eq!(next(&mut follower).0, b"NEW\n");
+        assert_eq!(next(&mut follower), (Vec::new(), None));
+    }
+}
