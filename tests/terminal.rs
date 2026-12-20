@@ -9499,10 +9499,19 @@ fn folder_search_details_list_files_and_skips_and_a_result_opens() {
 /// "Searching" shows arrives while the walk is still running. `zz.txt`
 /// sorts last and has no match.
 fn slow_search_folder(folder: &std::path::Path) {
+    grow_search_folder(folder, 400);
+}
+
+/// Make `folder` hold `files` files full of matches under `many/` (more
+/// than it already holds), and `zz.txt` last in tree order.
+fn grow_search_folder(folder: &std::path::Path, files: usize) {
     std::fs::create_dir_all(folder.join("many")).unwrap();
     let text = "needle ".repeat(15_000);
-    for index in 0..400 {
-        std::fs::write(folder.join(format!("many/{index:03}.txt")), &text).unwrap();
+    for index in 0..files {
+        let path = folder.join(format!("many/{index:05}.txt"));
+        if !path.exists() {
+            std::fs::write(path, &text).unwrap();
+        }
     }
     std::fs::write(folder.join("zz.txt"), "zzz\n").unwrap();
 }
@@ -9514,15 +9523,41 @@ fn escape_cancels_a_running_folder_search() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let folder = root.path().join("project");
-    slow_search_folder(&folder);
-    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
-    process.expect("- zz.txt");
-    open_last_row(&mut process, "zzz");
-    find_in_session(&mut process, "needle");
-    process.expect("Searching ");
-    process.send(b"\x1b");
+    // No fixed corpus is slow enough on every host. When the scan finishes
+    // before Escape reaches it (Escape then closes the finished window),
+    // the folder grows fourfold and the search runs again.
+    let mut files = 400;
+    let mut process = loop {
+        grow_search_folder(&folder, files);
+        let mut process =
+            PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+        process.expect("- zz.txt");
+        open_last_row(&mut process, "zzz");
+        find_in_session(&mut process, "needle");
+        process.expect("Searching ");
+        process.send(b"\x1b");
+        let deadline = support::deadline();
+        let cancelled = loop {
+            process.drain();
+            let screen = process.parser.screen().contents();
+            if screen.contains("Folder search cancelled; ") {
+                break true;
+            }
+            if !screen.contains("Find & Replace") {
+                break false;
+            }
+            assert!(Instant::now() < deadline, "Escape did nothing: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        if cancelled {
+            break process;
+        }
+        assert!(files < 400 * 64, "the scan always finished before Escape");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+        files *= 4;
+    };
     // The window stays open; its border shows the start of the message.
-    process.expect("Folder search cancelled; ");
     process.expect("Find & Replace");
     process.click_label("[Summary]", 1);
     process.expect("Search Details");
