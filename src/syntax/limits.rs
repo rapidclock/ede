@@ -55,9 +55,9 @@ pub(super) fn transfer(
     cancel: &Cancellation,
     limits: SyntaxLimits,
     writer: &mut impl Write,
-) -> Result<(), Fallback> {
+) -> Result<(), Stop> {
     if snapshot.len() > limits.document {
-        return Err(Fallback::Size);
+        return Err(Fallback::Size.into());
     }
     let mut check = Lines::default();
     let mut at = ByteOffset(0);
@@ -71,13 +71,13 @@ pub(super) fn transfer(
             })?;
         let bytes = window.text().as_bytes();
         if !check.push(bytes, limits.line) {
-            return Err(Fallback::Line);
+            return Err(Fallback::Line.into());
         }
         writer.write_all(bytes).map_err(|error| {
             if error.kind() == io::ErrorKind::Interrupted || cancel.is_cancelled() {
-                Fallback::Cancelled
+                Stop::Fallback(Fallback::Cancelled)
             } else {
-                Fallback::Worker
+                Stop::Write(error)
             }
         })?;
         let Some(next) = window.continuation() else {
@@ -88,7 +88,23 @@ pub(super) fn transfer(
     check
         .finish(limits.line)
         .then_some(())
-        .ok_or(Fallback::Line)
+        .ok_or(Fallback::Line.into())
+}
+
+/// Why [`transfer`] stopped before sending the whole document.
+#[derive(Debug)]
+pub(super) enum Stop {
+    /// The document or the request cannot be highlighted.
+    Fallback(Fallback),
+    /// The worker's input refused the bytes. The error says whether its
+    /// pipe closed, which decides whether the worker's exit is awaited.
+    Write(io::Error),
+}
+
+impl From<Fallback> for Stop {
+    fn from(fallback: Fallback) -> Self {
+        Self::Fallback(fallback)
+    }
 }
 
 #[cfg(test)]
