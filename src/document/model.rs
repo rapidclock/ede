@@ -362,6 +362,8 @@ impl Document {
             reserve: store.source.limits.disk_reserve_bytes,
             resources: store.source.resources.clone(),
             _permit: store.source.resources.buffers.acquire(1024)?,
+            #[cfg(test)]
+            faults: store.source.faults.clone(),
         })
     }
     /// Convenience transaction for borrowed replacements. Large batches spool to disk.
