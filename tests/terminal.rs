@@ -2788,6 +2788,14 @@ impl PtyChild {
         let deadline = support::deadline();
         loop {
             self.drain();
+            // Bytes written to the master reach the slave's input queue
+            // asynchronously on Linux, so FIONREAD can read 0 before they
+            // arrive. Polling the slave first waits for that hand-off.
+            let mut fds = [nix::poll::PollFd::new(
+                std::os::fd::AsFd::as_fd(&self.slave),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).unwrap();
             let mut queued: libc::c_int = 0;
             // SAFETY: slave is an open terminal descriptor and queued is a
             // valid c_int for FIONREAD to store the input queue length in.
@@ -10213,9 +10221,10 @@ fn piped_input_to_a_background_launch_is_refused() {
 ///
 /// Nothing is drawn at these sizes, so the end of input cannot be observed
 /// there; several observed resizes at each size give the editor time to see
-/// it first. If it sees it later the test passes without testing the case,
-/// and `editor::streams::tests::a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`
-/// covers it deterministically.
+/// it first. If it sees it later the test passes without testing the case;
+/// `editor::streams::tests::a_capture_ending_at_zero_rows_shows_its_text_after_the_resize`
+/// and `runtime::tests::editor_geometry_has_no_rows_while_the_window_is_too_small`
+/// cover it deterministically.
 #[test]
 fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
     for (width, height) in [(30, 5), (0, 0), (1, 1), (80, 0)] {
@@ -10238,4 +10247,38 @@ fn piped_input_ending_at_a_tiny_size_is_drawn_after_the_resize() {
         assert!(process.wait().success(), "{width}x{height}");
         process.assert_restored();
     }
+}
+
+/// app-ui gap 2: a Tab read while the window is too small for the unsaved
+/// changes dialog leaves its focus on Cancel, so Enter at full size cancels
+/// the quit and saves nothing. The barrier proves the Tab was handled at
+/// 20x4 before the resize back.
+#[test]
+fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("original.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&file));
+    process.expect_status("Ready");
+    process.send(b"edited ");
+    process.expect_body("edited original", support::timeout());
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.resize_observed(20, 4);
+    process.send(b"\t");
+    process.barrier();
+    process.resize_observed(80, 24);
+    process.expect("Unsaved changes");
+    process.expect(">Cancel<");
+    process.send(b"\r");
+    process.expect_absent("Unsaved changes");
+    process.expect_body("edited original", support::timeout());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    process.send(b"\x11");
+    process.expect("Unsaved changes");
+    process.send(b"\t\t\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
 }
