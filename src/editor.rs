@@ -1515,13 +1515,21 @@ impl Coordinator {
             self.tab.top = snapshot.line_count().saturating_sub(u64::from(self.height));
             self.tab.left = 0;
         }
+        // A reveal with no rows or columns would put the caret at the top-left
+        // corner: defer it to the next layout that has room.
+        let drawable = self.width > 0 && self.height > 0;
+        let deferred = drawable && std::mem::take(&mut self.tab.reveal_pending);
+        if !drawable {
+            self.tab.reveal_pending |= reveal;
+        }
+        let reveal = drawable && (reveal || following || deferred);
         let request = ViewRequest {
             position: self.tab.screen.position,
             top: self.tab.top,
             left: self.tab.left,
             width: self.width,
             height: self.height,
-            reveal: reveal || following,
+            reveal,
             generation: self.generation,
         };
         let mut text = Text::new(&snapshot, &cancel);
@@ -1537,9 +1545,14 @@ impl Coordinator {
         let view = match result {
             Ok(view) => view,
             Err(Error::Cancelled) if !self.cancel.is_cancelled() => {
+                // A superseded layout leaves a deferred reveal to the next one.
+                self.tab.reveal_pending |= deferred;
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.tab.reveal_pending |= deferred;
+                return Err(error);
+            }
         };
         self.tab.top = view.top;
         self.tab.left = view.left;
@@ -3842,6 +3855,57 @@ mod tests {
         worker.action(Action::Insert("a\nb\nc".into())).unwrap();
         worker.action(Action::Scroll(-3, 0)).unwrap();
         assert_eq!(worker.tab.top, 0);
+    }
+    /// Typing while the window is too small to draw the document (the editor
+    /// is told of no rows or columns) keeps the view in place, and the caret
+    /// is revealed with the normal margins once there is room again: the
+    /// caret's line is not pinned to the top row, and text left of the caret
+    /// on a line that fits stays visible.
+    #[test]
+    fn edits_without_rows_reveal_the_caret_once_the_window_is_drawable() {
+        let mut worker = coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, width: u16, height: u16, generation: u64| {
+            worker
+                .action(Action::Size {
+                    width,
+                    height,
+                    generation,
+                    search_cover: 0,
+                })
+                .unwrap();
+        };
+        size(&mut worker, 80, 10, 1);
+        worker
+            .action(Action::Insert("1\n2\n3\n4\nfifth line".into()))
+            .unwrap();
+        assert_eq!((worker.tab.top, worker.tab.left), (0, 0));
+        size(&mut worker, 0, 0, 2);
+        worker.action(Action::Insert("!".into())).unwrap();
+        assert_eq!(contents(&mut worker), "1\n2\n3\n4\nfifth line!");
+        assert_eq!(
+            (worker.tab.top, worker.tab.left),
+            (0, 0),
+            "an edit with no rows moved the view"
+        );
+        size(&mut worker, 80, 10, 3);
+        assert_eq!((worker.tab.top, worker.tab.left), (0, 0));
+
+        // A caret off screen while there are no rows is revealed on return.
+        size(&mut worker, 80, 2, 4);
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        assert_eq!(worker.tab.top, 0);
+        size(&mut worker, 0, 0, 5);
+        worker
+            .action(Action::Command(Command::Move(Movement::Finish, false)))
+            .unwrap();
+        size(&mut worker, 80, 2, 6);
+        assert_eq!(
+            (worker.tab.top, worker.tab.left),
+            (3, 0),
+            "the caret was not revealed once there were rows"
+        );
     }
     /// A read failure after commit blocks later edits until caret/history reconciliation succeeds.
     #[test]
