@@ -1268,7 +1268,7 @@ test faults that this container cannot show:
   checkpoint of only the keys read first; it now waits for a published
   checkpoint that holds the whole text. A helper killed while writing its
   coverage profile left a torn file that stopped the merge; the job drops
-  unreadable profiles and reports how many (one per run so far).
+  unreadable profiles and reports how many (one or none per run so far).
 
 At `c8550f2` every job passes: the check job on ubuntu-latest and
 macos-latest (non-root; macOS ran 909 unit and 180 terminal tests, the
