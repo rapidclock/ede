@@ -1264,14 +1264,28 @@ test faults that this container cannot show:
   handled, and in `follow_survives_copytruncate` the next Escape and
   Ctrl+Q then arrived together and were read as Alt+Ctrl+Q. They now wait
   for Tab Details to close.
+- *ede, macOS (likely cause).* One run drew no frame after a resize at a
+  tiny size: the editor kept drawing at the old size, so its terminal
+  reader never saw the new one. That reader blocks in `read` when `poll`
+  reports input, and a macOS tty can report readiness with an empty
+  queue (the reason the `/dev/tty` path is non-blocking); size checks
+  then wait for the next key. It now reads only when `FIONREAD` shows
+  bytes or the terminal hung up, and otherwise polls again after 5 ms
+  (`ingress::tests::the_reader_reads_only_queued_bytes_or_a_hangup`). This
+  could not be reproduced here or confirmed on macOS; the failure has not
+  recurred since.
+- *Tests, Ubuntu.* A session search started while the opened tab was
+  still preparing skipped it as loading and reported itself incomplete;
+  `open_last_row` now waits for Ready.
 - *Tests, Linux coverage.* The abnormal-exit test killed ede after a
   checkpoint of only the keys read first; it now waits for a published
   checkpoint that holds the whole text. A helper killed while writing its
   coverage profile left a torn file that stopped the merge; the job drops
   unreadable profiles and reports how many (one or none per run so far).
 
-At `c8550f2` every job passes: the check job on ubuntu-latest and
+At `7a5641d` every job passes: the check job on ubuntu-latest and
 macos-latest (non-root; macOS ran 909 unit and 180 terminal tests, the
 pasteboard test and the permission tests that skip as root), the tmux job
 on macOS (8 tests), and the coverage job, which measured 94.6% of lines
-with the ignored tmux and X11 suites included.
+with the ignored tmux and X11 suites included. Locally, three parallel
+copies of the terminal suite under four busy loops passed 24 runs.
