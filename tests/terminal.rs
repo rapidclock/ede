@@ -2144,6 +2144,7 @@ impl PtyChild {
     /// Create the scratch needed by a fixture through the regular New command.
     fn new_scratch(&mut self) {
         self.expect_body("New Scratch", support::timeout());
+        self.expect_ready();
         self.send(b"\x0e");
         self.expect_status("Ready");
     }
@@ -2358,6 +2359,28 @@ impl PtyChild {
             assert!(
                 Instant::now() < deadline,
                 "missing status {text:?}: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until the editor takes keys: its status row is drawn and no
+    /// longer offers "Use defaults for this session". While settings are
+    /// still loading, every key but Escape is dropped, so text on screen
+    /// (a file's body, a button) is not enough before the first key.
+    #[track_caller]
+    fn expect_ready(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
+            if !row.trim().is_empty() && !row.contains("Use defaults") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the editor never became ready: {}",
                 self.parser.screen().contents()
             );
             thread::sleep(Duration::from_millis(5));
@@ -9168,6 +9191,7 @@ fn damaged_catalog_is_refused_and_retained() {
     std::fs::write(&catalog, &original).unwrap();
     let mut restored = recovery_editor(&profile);
     restored.expect_body("retained", support::timeout());
+    restored.expect_ready();
     restored.send(b"\x11");
     assert!(restored.wait().success());
 }
@@ -9205,6 +9229,7 @@ fn abnormal_exit_after_a_checkpoint_restores_the_scratch() {
         }
         let mut second = recovery_editor(&profile);
         second.expect_body("checkpointed before exit", support::timeout());
+        second.expect_ready();
         second.send(b"\x11");
         assert!(second.wait().success(), "{signal}");
         second.assert_restored();
@@ -9295,6 +9320,7 @@ fn picker_up_button_opens_the_parent() {
     let mut process =
         PtyChild::editor_with_path(Some("xterm-256color"), Some(&child.join("inner.txt")));
     process.expect_body("inner", support::timeout());
+    process.expect_ready();
     process.send(b"\x0f");
     process.expect("Open file");
     process.expect("> inner.txt");
@@ -9728,6 +9754,7 @@ fn shared_scratch_conflict_discard_keeps_only_the_winner() {
     reopened.expect_body("base-winner", support::timeout());
     reopened.expect_absent("base-private");
     reopened.expect_absent("Untitled 2");
+    reopened.expect_ready();
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
 }
@@ -9835,6 +9862,7 @@ fn library_entry_points_run_a_session() {
     let mut process = library_child("path", &[&first]);
     process.expect_body("first text", support::timeout());
     process.expect_active_tab("first.txt");
+    process.expect_ready();
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -9843,6 +9871,7 @@ fn library_entry_points_run_a_session() {
     process.expect_body("first text", support::timeout());
     process.expect_active_tab("first.txt");
     process.expect("second.txt");
+    process.expect_ready();
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -10110,6 +10139,7 @@ fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
             writer.write_all(b"sized text").unwrap();
             drop(writer);
             process.expect("Editable scratch");
+            process.expect_ready();
             process.send(b"\x1b[F");
             process
         } else {
@@ -10170,6 +10200,7 @@ fn an_editor_started_with_no_terminal_cells_draws_once_sized() {
         } else {
             process.expect("New Scratch");
         }
+        process.expect_ready();
         process.send(b"\x11");
         assert!(process.wait().success(), "piped: {piped}");
         process.assert_restored();
@@ -10226,6 +10257,7 @@ fn a_background_launch_waits_for_fg_and_then_runs() {
     );
     shell.send(b"fg\n");
     shell.expect("New Scratch");
+    shell.expect_ready();
     shell.reset_output();
     shell.send(b"\x11");
     shell.expect_raw("EDE_TEST_PROMPT> ");
