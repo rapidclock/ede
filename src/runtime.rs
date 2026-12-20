@@ -839,6 +839,9 @@ fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{command::Command, status};
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use std::{cell::Cell, collections::VecDeque};
 
     /// N2: the editor is told of no document rows while only the resize
     /// hint is drawn, and of the content area at a drawable size.
@@ -854,9 +857,6 @@ mod tests {
             (content.width, content.height, 3, 0)
         );
     }
-    use crate::{command::Command, status};
-    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
-    use std::{cell::Cell, collections::VecDeque};
 
     /// A sequence stops at the first rejected or quitting step, so a batch
     /// close never guards the next tab after the previous removal was refused.
