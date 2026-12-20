@@ -462,6 +462,7 @@ impl Coordinator {
             Source::Cached(path),
             self.service.captures(),
             &self.reader_slots,
+            &self.capture_threads,
         )?;
         self.view_cancel.streamed.store(true, Ordering::Release);
         self.label_tab(id, Arc::from(requested.label()));
@@ -511,6 +512,7 @@ impl Coordinator {
             .map(|remote| remote.requested.clone());
         let captures = self.service.captures();
         let slots = self.reader_slots.clone();
+        let threads = self.capture_threads.clone();
         let Some(poll) = self.remote_poll_mut(id) else {
             return false;
         };
@@ -530,7 +532,7 @@ impl Coordinator {
             validators: poll.validators.clone(),
         };
         let was_waiting = poll.waiting;
-        match stream::Reader::spawn(Source::Check(Box::new(request)), captures, &slots) {
+        match stream::Reader::spawn(Source::Check(Box::new(request)), captures, &slots, &threads) {
             Ok(reader) => {
                 poll.check = Some(Check {
                     reader,

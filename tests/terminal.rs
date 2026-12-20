@@ -2037,13 +2037,18 @@ fn literal_replace_all_confirmation_and_undo() {
     terminal.assert_restored();
 }
 
+/// Text that ede draws only while its initial settings load, when it drops
+/// every key but Escape: the bypass button and, below 40×8, the start of the
+/// "Escape uses defaults" notice.
+const SETTINGS_STARTING: [&str; 2] = ["Use defaults for this session", "Escape use"];
+
 /// Test terminal, retained slave attributes, process, and a bounded diagnostic transcript.
 struct PtyChild {
     _state_root: Option<tempfile::TempDir>,
     /// The child's `TMPDIR`, unless the test set one: document working
-    /// directories an editor that is killed (or exits while a follower is
-    /// still running) cannot remove are removed with it.
-    _temporary: Option<tempfile::TempDir>,
+    /// directories an editor that is killed cannot remove are removed with
+    /// it, and a test can check what a normal exit left there.
+    temporary: Option<tempfile::TempDir>,
     child: Child,
     master: File,
     slave: File,
@@ -2122,7 +2127,7 @@ impl PtyChild {
         fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         Self {
             _state_root: state_root,
-            _temporary: temporary,
+            temporary,
             child,
             master: File::from(pty.master),
             slave,
@@ -2353,7 +2358,7 @@ impl PtyChild {
             // While settings are still starting, the row also holds the
             // "Use defaults" button and keys other than Escape are dropped:
             // the editor is not ready for the caller's next input yet.
-            if row.contains(text) && !row.contains("Use defaults") {
+            if row.contains(text) && !self.settings_starting() {
                 return;
             }
             assert!(
@@ -2365,22 +2370,85 @@ impl PtyChild {
         }
     }
 
-    /// Wait until the editor takes keys: its status row is drawn and no
-    /// longer offers "Use defaults for this session". While settings are
-    /// still loading, every key but Escape is dropped, so text on screen
-    /// (a file's body, a button) is not enough before the first key.
+    /// Wait until the editor takes keys: it has drawn its status row (or,
+    /// below 40×8, its "Resize to 40x8" notice) and no longer shows a
+    /// settings-starting marker. While settings are still loading, every key
+    /// but Escape is dropped, so text on screen (a file's body, a button) is
+    /// not enough before the first key.
     #[track_caller]
     fn expect_ready(&mut self) {
         let deadline = support::deadline();
         loop {
             self.drain();
-            let row = self.parser.screen().rows(0, ALL_COLUMNS).last().unwrap();
-            if !row.trim().is_empty() && !row.contains("Use defaults") {
+            let screen = self.parser.screen();
+            let (height, width) = screen.size();
+            let drawn = if width.get() < 40 || height.get() < 8 {
+                screen.contents().contains("Resize to 40x8")
+            } else {
+                !screen
+                    .rows(0, ALL_COLUMNS)
+                    .last()
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+            };
+            if drawn && !self.settings_starting() {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "the editor never became ready: {}",
+                self.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the PTY currently has at least one row and one column, so the
+    /// editor can draw a frame.
+    fn has_cells(&self) -> bool {
+        let mut size = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: master is a valid PTY fd and size points to a writable winsize value.
+        let result =
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ as _, &mut size) };
+        assert_eq!(result, 0, "TIOCGWINSZ: {}", io::Error::last_os_error());
+        size.ws_row > 0 && size.ws_col > 0
+    }
+
+    /// Whether the last drawn frame shows that the initial settings load is
+    /// still running: the "Use defaults for this session" button at 40×8 and
+    /// up, or the "Escape uses defaults" notice below it (cut to its first
+    /// ten cells, which a 10-column screen still shows). Nothing else ede
+    /// draws contains either text.
+    fn settings_starting(&self) -> bool {
+        let contents = self.parser.screen().contents();
+        SETTINGS_STARTING
+            .iter()
+            .any(|marker| contents.contains(marker))
+    }
+
+    /// Hold input while the visible frame shows the settings load still
+    /// running, when ede drops every key but Escape and would silently lose
+    /// the caller's bytes (or, for a lone Escape, skip the settings the test
+    /// set up). A screen that shows no ede frame yet, such as a shell prompt
+    /// before launch, is not held. Neither is a PTY with no rows or columns:
+    /// ede draws nothing there, so the frame on screen is stale.
+    #[track_caller]
+    fn await_settings(&mut self) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            if !self.settings_starting() || !self.has_cells() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "settings never finished loading: {}",
                 self.parser.screen().contents()
             );
             thread::sleep(Duration::from_millis(5));
@@ -2590,8 +2658,21 @@ impl PtyChild {
         }
     }
 
-    /// Send actual bytes a conventional terminal would transmit.
+    /// Send actual bytes a conventional terminal would transmit, once the
+    /// visible frame no longer shows the initial settings load running (see
+    /// [`Self::await_settings`]).
+    #[track_caller]
     fn send(&mut self, bytes: &[u8]) {
+        self.await_settings();
+        self.reply(bytes);
+    }
+
+    /// Answer a terminal query at once, as the terminal itself does. ede
+    /// reads such replies whatever its settings state, and acts on some only
+    /// within a deadline (a keyboard capability reply within 500 ms of
+    /// start), so they must not wait for the settings load as keys do.
+    #[track_caller]
+    fn reply(&mut self, bytes: &[u8]) {
         let deadline = support::deadline();
         let mut remaining = bytes;
         while !remaining.is_empty() {
@@ -4273,27 +4354,38 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
 }
 
 impl Drop for PtyChild {
-    /// Terminate the owned child and give it a bounded chance to reap.
+    /// Terminate the owned child and its jobs, then give it a bounded chance to reap.
+    ///
+    /// The wrapper leads its own session and process group. The terminal's
+    /// foreground group is the job it runs (an editor a shell started in its
+    /// own group, or the wrapper's own group), and a background job of a
+    /// shell without job control stays in the wrapper's group, so both groups
+    /// are signalled to end an editor a failed test left running, even after
+    /// the wrapper itself has exited.
     fn drop(&mut self) {
-        // Signal only a child not yet reaped: once reaped, its process id,
-        // and so its group id, may already belong to an unrelated process.
-        // While it is unreaped, neither id can be reused. The wrapper leads
-        // its own session and process group; the terminal's foreground group
-        // is the job it runs (an editor a shell started in its own group, or
-        // the wrapper's own group), so both are signalled to end an editor a
-        // failed test left running.
+        // Read the foreground group first, while the session most likely
+        // still owns the terminal. Darwin reports 0 for a terminal with no
+        // foreground group, and killpg(0) would signal this test process's
+        // own group.
+        let foreground = nix::unistd::tcgetpgrp(&self.master)
+            .ok()
+            .filter(|group| group.as_raw() > 1 && *group != nix::unistd::getpgrp());
+        // The wrapper's group is signalled before anything here reaps the
+        // wrapper. While the wrapper is unreaped (running or a zombie), its
+        // id names only its own group. Once reaped (by the test's `wait`),
+        // the id stays reserved as long as any member of the group lives, so
+        // the signal still reaches only that group; with no member left it
+        // fails with ESRCH, unless in that gap an unrelated process both
+        // took the id and made itself a group leader with it.
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        if let Some(foreground) = foreground {
+            let _ = nix::sys::signal::killpg(foreground, Signal::SIGKILL);
+        }
+        // Signal the wrapper's own id only while it is unreaped: a reaped
+        // process id may already belong to an unrelated process.
         if matches!(self.child.try_wait(), Ok(None)) {
-            // Darwin reports 0 for a terminal with no foreground group, and
-            // killpg(0) would signal this test process's own group.
-            if let Ok(foreground) = nix::unistd::tcgetpgrp(&self.master)
-                && foreground.as_raw() > 1
-                && foreground != nix::unistd::getpgrp()
-            {
-                let _ = nix::sys::signal::killpg(foreground, Signal::SIGKILL);
-            }
-            if let Ok(pid) = i32::try_from(self.child.id()) {
-                let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
-            }
             let _ = self.child.kill();
         }
         // A killed Darwin session leader can remain in tty revocation until
@@ -4338,6 +4430,89 @@ fn dropping_a_pty_child_ends_its_foreground_job() {
         assert!(Instant::now() < deadline, "the foreground job survived");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The harness: dropping a `PtyChild` whose wrapper has already exited, and
+/// been reaped by the test or left a zombie, still ends a job that the
+/// wrapper started in its own process group and that ignores the hangup.
+#[test]
+fn dropping_a_pty_child_ends_its_group_after_the_wrapper_exits() {
+    for reap in [true, false] {
+        let mut command = Command::new("/bin/sh");
+        // The ignored hangup is inherited by the job, which stays in the
+        // wrapper's group; the wrapper exits once the test has the job's pid.
+        command.args([
+            "-c",
+            "trap '' HUP; sleep 300 & echo \"job $! ready\"; read -r _",
+        ]);
+        let mut process = PtyChild::spawn(command);
+        process.expect(" ready");
+        let screen = process.parser.screen().contents();
+        let pid: i32 = screen
+            .split_whitespace()
+            .skip_while(|word| *word != "job")
+            .nth(1)
+            .and_then(|word| word.parse().ok())
+            .unwrap_or_else(|| panic!("no job pid in {screen:?}"));
+        let job = Pid::from_raw(pid);
+        process.send(b"\n");
+        let wrapper = Pid::from_raw(i32::try_from(process.child.id()).unwrap());
+        assert_eq!(
+            nix::unistd::getpgid(Some(job)).unwrap(),
+            wrapper,
+            "the job should run in the wrapper's process group"
+        );
+        // Wait for the wrapper to exit: reaped, as a test's `wait` does, or
+        // left a zombie for the drop to find.
+        let deadline = support::deadline();
+        if reap {
+            while process.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "the wrapper did not exit");
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            while !exited_unreaped(wrapper) {
+                assert!(Instant::now() < deadline, "the wrapper did not exit");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            nix::sys::signal::kill(job, None).is_ok(),
+            "the job should outlive its wrapper"
+        );
+        drop(process);
+        // The job is not this process's child, so it vanishes once killed
+        // and reaped by init; until then signal 0 still reaches it.
+        let deadline = support::deadline();
+        while nix::sys::signal::kill(job, None).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the job survived (wrapper reaped: {reap})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Whether `pid`, a child of this process, has exited, leaving it unreaped
+/// (`WNOWAIT`), so its process and group ids stay reserved.
+fn exited_unreaped(pid: Pid) -> bool {
+    // SAFETY: siginfo_t is plain old data for which all-zero bytes are valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a valid, writable siginfo_t; waitid only fills it.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            libc::id_t::try_from(pid.as_raw()).unwrap(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(result, 0, "waitid: {}", io::Error::last_os_error());
+    // With WNOHANG and no state change, waitid leaves si_pid zero.
+    // SAFETY: waitid filled info for a child state change, or left it zeroed.
+    let reported = unsafe { info.si_pid() };
+    reported == pid.as_raw()
 }
 
 /// Ctrl+S cannot freeze output, Ctrl+C is copy, and pasted control bytes never become commands.
@@ -6425,11 +6600,13 @@ fn dirty_quit_at_tiny_size_requires_visible_confirmation() {
 /// Synthetic protocol delivery exercises Cmd/Super and exact Shift, then restores the pushed mode.
 #[test]
 fn enhanced_cmd_delivery_and_restoration() {
-    let mut process = PtyChild::editor();
+    // Answer the capability query before anything waits for settings: ede
+    // acquires the enhanced mode only for a reply within 500 ms of start.
+    let mut process = PtyChild::editor_with_term(Some("xterm-256color"));
     process.expect_raw("\x1b[?u");
-    process.send(b"\x1b[?1u");
+    process.reply(b"\x1b[?1u");
     process.expect_raw("\x1b[>1u");
-    process.expect("Ready");
+    process.new_scratch();
     process.send(b"\x1b[115;10u");
     process.expect("Save As (new path)");
     process.send(b"\x1b");
@@ -7919,7 +8096,7 @@ fn enhanced_shift_tab_moves_dialog_focus() {
     std::fs::write(&path, b"original").unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect_raw("\x1b[?u");
-    process.send(b"\x1b[?1u");
+    process.reply(b"\x1b[?1u");
     process.expect_raw("\x1b[>1u");
     process.expect("Ready");
     process.send(b"\x1b[14~");
@@ -10512,4 +10689,56 @@ fn keyboard_switches_and_closes_a_tab_from_the_strip() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+// ---- Coverage review: startup races and exit cleanup ----
+
+/// Names left in `directory` that look like an ede document working
+/// directory (`ede-` followed by random characters).
+fn working_directories(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ede-"))
+        .collect()
+}
+
+/// Quitting with a followed file open, normally or by SIGTERM, removes every
+/// working directory ede made in `TMPDIR`, including the one the capture
+/// thread still owns when the editor shuts down. Several runs each, since
+/// the capture thread used to lose the race against process exit about
+/// half of the time.
+#[test]
+fn quitting_while_following_leaves_no_working_directory() {
+    for (run, terminate) in (0..8).map(|run| (run, run % 2 == 1)) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"followed line\n").unwrap();
+        let mut process = PtyChild::editor_with_args(
+            Some("xterm-256color"),
+            [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+        );
+        let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+        process.expect_body("followed line", support::timeout());
+        process.expect_status("Waiting for more");
+        assert!(
+            !working_directories(&temporary).is_empty(),
+            "the follow capture should work in TMPDIR"
+        );
+        if terminate {
+            nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+            assert_eq!(process.wait().code(), Some(143));
+        } else {
+            process.send(b"\x11");
+            process.expect("discard retained stream history");
+            process.send(b"\x1b[Z\r");
+            assert!(process.wait().success());
+        }
+        process.assert_restored();
+        assert_eq!(
+            working_directories(&temporary),
+            Vec::<String>::new(),
+            "run {run} (SIGTERM: {terminate}) left working directories"
+        );
+    }
 }
