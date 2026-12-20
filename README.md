@@ -36,8 +36,8 @@ cargo run --locked -- path/to/project
 Run in a terminal with a usable `TERM`, at least 40 columns by 8 rows. Smaller
 windows preserve work and show a resize prompt; return to a supported size to
 answer unsaved-change prompts. A terminal that reports no cells, as some do
-before their first resize, gets the same prompt, and ede draws once it reports
-a size. `--help` and `--version` work without a terminal.
+before their first resize, is treated as too small, and ede draws once it
+reports a size. `--help` and `--version` work without a terminal.
 
 A plain launch opens the `default` session. File arguments, stdin, and
 `--follow` each start a new session. The header button left of **Tabs** shows
