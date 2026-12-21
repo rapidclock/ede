@@ -27,6 +27,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod carets;
 mod clipboard;
 pub(crate) mod polling;
 mod recovery;
@@ -113,10 +114,6 @@ impl ClipboardTransfer {
 const CAPTURE_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
-/// Status shown when an action would exceed [`MAX_SELECTIONS`].
-fn caret_limit_message() -> String {
-    "Caret limit reached (1,000)".into()
-}
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
     /// Bind a queued replacement to the current tab and the capabilities visible at dispatch.
@@ -1195,6 +1192,9 @@ struct Coordinator {
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
+    /// `[editor] occurrence_hints`: underline other occurrences of a
+    /// selected word.
+    occurrence_hints: bool,
     clipboard_settings: crate::settings::Values,
     /// Remote settings in force for checks of remote tabs.
     remote: polling::RemoteSettings,
@@ -1288,6 +1288,7 @@ impl Coordinator {
             quit_ready: false,
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
+            occurrence_hints: true,
             clipboard_settings: crate::settings::Values::default(),
             remote: polling::RemoteSettings::default(),
             export: None,
@@ -1684,6 +1685,7 @@ impl Coordinator {
         self.tab.caret_visible = view.cursor.is_some();
         self.tab.screen.view = Some(Arc::new(view));
         self.tab.view_retry = None;
+        self.refresh_hints();
         Ok(())
     }
     /// Move the active tab's caret to `column` cells into zero-based `line`.
@@ -1816,102 +1818,13 @@ impl Coordinator {
         true
     }
 
-    /// Add a bare caret at `offset` and make it primary, or remove the
-    /// selection that contains `offset` (edges included). The last selection
-    /// is never removed, and the set never exceeds [`MAX_SELECTIONS`].
-    fn toggle_caret(&mut self, offset: u64) {
-        let set = self.tab.selections();
-        let (mut all, primary) = set.ordered();
-        let primary = match set.containing(offset) {
-            Some(_) if all.len() == 1 => return,
-            Some(index) => {
-                all.remove(index);
-                // The selection before a removed primary takes over, or the
-                // one after it when it was first.
-                match index.cmp(&primary) {
-                    std::cmp::Ordering::Less => primary - 1,
-                    std::cmp::Ordering::Equal => index.saturating_sub(1),
-                    std::cmp::Ordering::Greater => primary,
-                }
-            }
-            None if all.len() >= MAX_SELECTIONS => {
-                self.tab.screen.message = caret_limit_message();
-                return;
-            }
-            None => {
-                all.push(Position {
-                    caret: offset,
-                    anchor: offset,
-                });
-                all.len() - 1
-            }
-        };
-        let (set, _) = Selections::normalized(&all, primary);
-        self.tab.set_selections(set);
-    }
-
-    /// Paste `spool` at every selection in one edit.
-    ///
-    /// With more than one selection and exactly as many pasted lines as
-    /// selections, each selection receives one line, in document order,
-    /// without its line ending. Otherwise every selection receives the whole
-    /// text with its line endings converted to the document's.
-    fn paste(
-        &mut self,
-        spool: &Spool,
-        authority: Option<(clipboard::Target, Cancellation)>,
-    ) -> Result<(), Error> {
-        let (ranges, primary) = self.selection_ranges();
-        let replacement = match self.pasted_lines(spool, ranges.len())? {
-            Some(lengths) => Replacement::Lines(spool, lengths),
-            None => Replacement::Paste(spool),
-        };
-        self.edit_authorized(replacement, ranges, primary, authority)
-    }
-
-    /// The byte length of each pasted line when `spool` holds exactly
-    /// `count` lines and `count` is at least two; `None` otherwise.
-    ///
-    /// Lines end at LF, CRLF or a bare CR, as terminal paste delivers them,
-    /// and one final line ending is ignored. The spool is streamed, and the
-    /// scan stops as soon as it holds too many lines.
-    fn pasted_lines(&self, spool: &Spool, count: usize) -> Result<Option<Vec<u64>>, Error> {
-        use std::io::Read;
-        if count < 2 {
-            return Ok(None);
-        }
-        let mut reader = spool.paste_reader(document::Newline::Lf);
-        let mut buffer = vec![0; 64 << 10];
-        let mut lengths = vec![0u64];
-        let mut ended = false;
-        loop {
-            self.cancel.check()?;
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            let mut rest = &buffer[..read];
-            while let Some(at) = memchr::memchr(b'\n', rest) {
-                *lengths.last_mut().expect("line") += at as u64;
-                lengths.push(0);
-                if lengths.len() > count + 1 {
-                    return Ok(None);
-                }
-                rest = &rest[at + 1..];
-            }
-            *lengths.last_mut().expect("line") += rest.len() as u64;
-            ended = rest.is_empty();
-        }
-        if ended && lengths.len() > 1 && lengths.last() == Some(&0) {
-            lengths.pop();
-        }
-        Ok((lengths.len() == count).then_some(lengths))
-    }
-
     /// The range of every selection in document order, and the primary's index.
     fn selection_ranges(&self) -> (Vec<std::ops::Range<u64>>, usize) {
         let (all, primary) = self.tab.selections().ordered();
-        (all.iter().map(|position| position.selection()).collect(), primary)
+        (
+            all.iter().map(|position| position.selection()).collect(),
+            primary,
+        )
     }
 
     /// Replace every selection with the same content in one atomic edit.
@@ -1999,9 +1912,7 @@ impl Coordinator {
                     .unwrap_or(self.default_line_ending);
                 // One forward pass over the pasted lines serves every selection.
                 let mut lines = match &replacement {
-                    Replacement::Lines(spool, _) => {
-                        Some(spool.paste_reader(document::Newline::Lf))
-                    }
+                    Replacement::Lines(spool, _) => Some(spool.paste_reader(document::Newline::Lf)),
                     _ => None,
                 };
                 let mut inserted = Vec::with_capacity(ranges.len());
@@ -2764,6 +2675,9 @@ impl Coordinator {
                     self.tab.preferred = None;
                     self.layout(true)?;
                 }
+                Command::SelectNextOccurrence => self.occurrence(carets::Occurrence::Next)?,
+                Command::SkipOccurrence => self.occurrence(carets::Occurrence::Skip)?,
+                Command::SelectAllOccurrences => self.occurrence(carets::Occurrence::All)?,
                 Command::Copy => self.copy(false, None)?,
                 Command::Cut => self.copy(true, None)?,
                 Command::Paste => {

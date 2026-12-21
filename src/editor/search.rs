@@ -448,6 +448,9 @@ pub(super) fn clears_anchor(action: &Action) -> bool {
             | Action::Command(
                 Command::Move(..)
                     | Command::SelectAll
+                    | Command::SelectNextOccurrence
+                    | Command::SkipOccurrence
+                    | Command::SelectAllOccurrences
                     | Command::Undo
                     | Command::Redo
                     | Command::Cut

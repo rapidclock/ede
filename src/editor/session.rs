@@ -120,6 +120,8 @@ pub(super) struct TabState {
     /// The selection set was built by an occurrence command expanding a bare
     /// caret, so occurrence searches match whole words (see [`Selections`]).
     pub(super) whole_word: bool,
+    /// The selected word behind the tab's occurrence hints, cached.
+    pub(super) hint: super::carets::HintState,
     pub(super) attention: bool,
     pub(super) scratch: Option<RetainedScratch>,
     pub(super) watch: Watch,

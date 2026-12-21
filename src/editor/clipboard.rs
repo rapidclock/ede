@@ -30,7 +30,10 @@ impl Coordinator {
     /// The non-empty selections in document order: what Copy and Cut act on.
     fn copy_ranges(&self) -> Vec<std::ops::Range<u64>> {
         let (ranges, _) = self.selection_ranges();
-        ranges.into_iter().filter(|range| !range.is_empty()).collect()
+        ranges
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .collect()
     }
 
     /// Copy `ranges` into a new spool, top to bottom.

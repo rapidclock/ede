@@ -562,6 +562,31 @@ impl<'a> Text<'a> {
             .ok_or(Error::CorruptStorage)
     }
 
+    /// The word that contains `offset` or touches it, within `line`.
+    ///
+    /// A word is a run of graphemes that begin with a Unicode word character
+    /// (letters, digits, underscores and their combining marks), the rule
+    /// Find's Whole word option uses. The result is the word that contains
+    /// or starts at `offset`, or else the one that ends there; it is empty
+    /// when no word character lies on either side.
+    pub fn word_touching(&mut self, offset: u64, line: Range<u64>) -> Result<Range<u64>, Error> {
+        let mut start = offset;
+        while start > line.start {
+            let previous = self.previous(start)?;
+            if previous < line.start
+                || !regex_syntax::is_word_character(self.leading_scalar(previous)?)
+            {
+                break;
+            }
+            start = previous;
+        }
+        let mut end = offset;
+        while end < line.end && regex_syntax::is_word_character(self.leading_scalar(end)?) {
+            end = self.next(end)?;
+        }
+        Ok(start..end)
+    }
+
     /// Select whole alphanumeric graphemes and any underscore or hyphen between them.
     pub fn word_at(&mut self, offset: u64, line: Range<u64>) -> Result<Range<u64>, Error> {
         if offset == line.end {
