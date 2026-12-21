@@ -1,8 +1,10 @@
 # Improvement Spec — Line numbers and a compact Go To
 
-**Status** — Draft. All decisions below were approved in chat on 2026-12-20
-and 2026-12-21, including fixes from an independent review of this spec.
-Implementation waits for the user's go-ahead. No tests or code yet.
+**Status** — Implemented on `enhance/line_numbers` (`0.3.1-dev.1`) and
+independently reviewed; review fixes are in. All decisions below were approved
+in chat on 2026-12-20 and 2026-12-21, including fixes from an independent
+review of this spec. Next: open the PR, wait for CI, then finalize `0.3.1`
+(see [Validation record](#validation-record)).
 **Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
 user). Development builds use `0.3.1-dev.N`. The user approved setting the
 final `0.3.1` once CI passes on the PR.
@@ -256,6 +258,14 @@ owns input. It only turns numbers on and off. It never changes **Numbering**.
    state at that moment, so the latest toggle wins. A second toggle while the
    toggle's own save runs is queued the same way. If a queued save would
    leave the file unchanged, nothing is written.
+   - A waiting save also holds while the Settings pane is open, so it never
+     replaces unsaved Settings edits, and runs once Settings closes. A toggle
+     cannot be pressed while Settings is open, so this only applies when a
+     save was already waiting. If ede quits with Settings still open, that
+     save does not run and the change stays in the window.
+   - A toggle save that finishes while Settings is open rebases the draft:
+     the draft takes the new base and keeps the user's edits, and an
+     untouched Show line numbers row follows the saved value.
 4. On success, the status row shows `Line numbers on (saved)` or
    `Line numbers off (saved)`.
 5. On a permanent failure, the window keeps its state and stops trying:
@@ -648,34 +658,62 @@ None. Implementation waits for the user's go-ahead.
 
 ## Validation record
 
-Pending: no checks have run, because the spec is still a draft. Each check is
-written first and must fail for the expected reason before its code changes.
-Planned checks by criterion:
+Environment: Linux x86_64 container, Rust 1.100.0, tmux 3.4, Xvfb. macOS is
+covered only by the CI job; live macOS terminals were not available, so the
+dim rendering and the look on macOS are unverified.
 
-| Criterion | Planned checks |
+**Failing first.**
+- **A10 (Go To reveal):** reproduced on `37f5bfc` in tmux at 80×16. Go To
+  `150` showed `Ln 150` with lines 1–12 still on screen.
+  - The unit test `a_superseded_go_to_still_reveals_its_line` failed on the
+    0.3.0 layout code ("top is line 1"). The PTY test
+    `go_to_reveals_an_off_screen_line` failed the same way.
+  - Both pass after the fix. That confirms the suspected cause: the reveal of
+    a superseded layout was dropped.
+  - Reverting the fix (`.max(owed)` to `.max(deferred)`) fails both reveal
+    tests, as the reviewer confirmed.
+- **A8 (error dialog):** the `Invalid text range` dialog was observed on
+  `37f5bfc` in tmux (Go To `99` in a 4-line file). The old
+  `Action::GoTo { line, column }` path was replaced, so the replacement editor
+  test `go_to_out_of_range_clamps_with_a_message` was written against the new
+  API.
+
+**Checks by criterion.** These all pass at the final revision.
+
+| Criterion | Checks |
 | --- | --- |
-| A1 | Unit: gutter width, numbers, styles and empty rows from a prepared view (`text`, `ui`); preview numbering (`ui`). PTY: default gutter on a file, a scratch and a stdin tab; none on the empty-session prompt. |
-| A2 | Unit: visibility threshold and the growth at 1,000 lines (`text`); caret kept visible when the gutter width changes (`editor`). PTY: narrow hiding and return after a resize. |
-| A3 | Unit: reveal, cursor and hits use the text columns, with and without a folder panel and with Find open (`text`, `app`, `ui`). |
-| A4 | PTY: a Follow tab while following, across a truncation seam, in both numbering styles; a stdin tab. |
-| A5 | Unit: parsing and diagnostics, minimal-footprint saves that preserve comments, rows, headings, and Restore Defaults (`settings::file`, `settings_ui`). PTY: a config file with both keys. |
-| A6 | Unit: every toggle outcome and message, `(this window: …)`, and replacement by Settings (`app`); an ordering test that holds a settings operation open across two toggles (`app`). PTY: the toggle with a writable config and in `--safe-config`. |
-| A7 | Unit: gutter hits and line gestures (`app`, `editor`). PTY: click, drag both ways with autoscroll, Shift-click, a text drag into the gutter, and capture off. |
-| A8 | Unit: parsing, check order, messages and their clearing (`app`). A failing-first editor test for the `Invalid text range` dialog, then the late-change clamp (`editor`). PTY: the range title and past-the-end messages. |
-| A9 | Unit: box geometry, title widening and shortening, focus and button hits (`ui`, `app`). PTY: the prompt at 80×24 and 40×8, with a folder panel and with Find open. |
-| A10 | A failing-first PTY test for the off-screen Go To. Unit: B3 placement and clamps; a reveal carried past a superseding Size; a wheel scroll that wins; a Find result opened in a new tab (`editor`). |
-| A11 | Review of the README against this spec. The unit test that checks the README keymap table (`settings::keys`). |
-| A12 | Unit: Relative numbers, alignment and bolding, including an off-screen caret and a selection (`ui`). PTY: moving the caret and a wheel scroll. |
-| A13 | Unit: every B1 example, the kept column, cell clamps and wide characters (`editor`, `app`); an ordering test with Down, Down, Ctrl+G and `+5` sent before the editor catches up (`app` with the editor bridge). PTY: signed lines and cells. |
-| A14 | The full CI workflow on the PR, and locally: formatting, Clippy, the locked suite, and the tmux and X11 tests on Linux. |
+| A1 | Unit `gutter_numbers_absolute_and_relative` and `loading_preview_numbers_its_rows`. PTY `line_numbers_show_by_default_and_widen_at_line_1000` and `stdin_tabs_number_retained_lines`. The full suite runs with the gutter on by default; existing PTY tests were adjusted for the 4-cell gutter. |
+| A2 | Unit `gutter_width_follows_digits_and_room` and `a_widening_gutter_keeps_a_visible_caret_in_view` (fails with the Columns reveal disabled). PTY growth at line 1,000. Live tmux: hidden at 40 columns with the folder panel at its widest; shown at its default width and after resizing. |
+| A3 | Unit `views_lay_text_out_beside_the_gutter`. PTY coordinate checks in the adjusted mouse, syntax-color and cursor tests. |
+| A4 | PTY `follow_tabs_number_retained_lines_across_a_seam` (Relative) and `stdin_tabs_number_retained_lines`. |
+| A5 | Unit `line_number_settings_parse_and_save_minimally` and `line_number_rows_toggle_with_minimal_overrides`; the documented-order test now lists the Editor rows and headings. |
+| A6 | Unit `toggle_flips_and_saves_minimally`, `permanent_failures_keep_the_window_state`, `toggles_wait_for_a_busy_writer_and_the_latest_wins` (ordering: held operation, three toggles, one write; an even count leaves the file's inode and mtime unchanged), `reloads_replace_the_window_state_only_on_a_new_value`, `a_waiting_toggle_survives_an_open_settings_pane_and_a_reload` (fails when the `!waiting` guard is removed) and `a_toggle_write_rebases_an_open_settings_draft`. PTY `toggle_line_numbers_saves_or_stays_in_the_window`. |
+| A7 | Unit `gutter_hits_start_line_gestures` and `gutter_gestures_select_whole_lines`. PTY `gutter_clicks_and_drags_select_whole_lines`. |
+| A8 | Unit `go_to::tests::*` and `go_to_submits_targets_and_refuses_lines_out_of_range`. PTY `go_to_prompt_checks_ranges_and_moves_relatively` and `go_to_line_and_cell_moves_caret`. |
+| A9 | Unit `go_to_box_geometry_and_titles` and `go_to_waiting_resets_and_submits_the_field`. PTY `go_to_with_find_open_reveals_above_the_find_window`. Live tmux at 80×24 and 40×8 matched the B2 mock-ups. |
+| A10 | The tests above, plus `go_to_places_targets_with_context`, `a_scroll_drops_a_superseded_reveal` (fails when the Scroll clear is removed), `a_superseded_find_result_reveal_carries_to_the_next_layout` and `go_to_keeps_the_find_cover_in_the_editor_geometry`. |
+| A11 | README reviewed against this spec. `documented_default_catalog_matches_dispatch` passes with the new row. |
+| A12 | Unit `gutter_numbers_absolute_and_relative`, including an off-screen caret. PTY follow test in Relative mode. Live tmux: Relative while moving the caret. |
+| A13 | Unit `go_to_keeps_columns_and_clamps_cells`, `queued_input_before_a_relative_go_to_resolves_in_order` (Down, Down and `+5` queued before the editor runs any of them) and `go_to_waits_for_pending_input_before_checking`. PTY signed lines and cells. |
+| A14 | Run locally at each revision: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (953 lib, 189 terminal), the desktop-clipboard and tmux ignored tests, `cargo test --release --test highlighting`, and the release benchmarks at 32 MiB (interactive, search and replace for all three corpora, recovery and refresh, highlighting and search overlap). CI results are recorded below once the PR runs. |
 
-Existing PTY tests that assume text starts at column 0 are adjusted where
-needed.
+**Latency.** `main` CI at `37f5bfc` (Ubuntu, 1 GiB) recorded p50 and p95
+input latency for the interactive benchmark: ordinary 12.7/14.9 ms, dense
+12.4/14.5 ms, long 12.6/14.7 ms. The PR's CI numbers are recorded below.
 
-**Live check:** tmux 3.4 on Linux in this environment at 80×24 and 40×8. Live
-macOS terminals are not available here, so on macOS the dim rendering and the
-look are not checked. The CI job covers macOS behavior only.
+**Review.** An independent review at `5ac1487` found four issues, all fixed in
+`dd70a7f`. A re-review of `dd70a7f` found nothing further and confirmed that
+each new test fails with its fix disabled:
+- With Find expanded, Go To placed the target under the Find window, because
+  opening the modal dropped the Find cover from the geometry.
+- A toggle save could reset an open, dirty Settings draft.
+- A waiting Go To was not reset when the prompt closed or reopened.
+- The Go To box did not widen as the line count grew while it was open.
 
-**Latency:** the CI interactive benchmarks report input latency and now run
-with the gutter on by default. This record will compare their p50 and p95
-with the same CI runs on `main` at `37f5bfc`.
+Two guard mutations had survived the tests; both are now caught.
+
+**Limitations.**
+- macOS has not been checked live.
+- The dim attribute depends on the terminal.
+- The narrow-hiding case was checked live and in unit tests, but not in a PTY
+  test.
