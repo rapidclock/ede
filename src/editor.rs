@@ -2653,8 +2653,9 @@ impl Coordinator {
                     if !extend && gesture != PointerGesture::Toggle {
                         self.tab.single();
                     }
+                    let mut handed_over = false;
                     if gesture == PointerGesture::Toggle {
-                        self.toggle_caret(caret);
+                        handed_over = self.toggle_caret(caret);
                     } else if let PointerGesture::Lines { .. } = gesture {
                         self.select_lines(caret, extend)?;
                     } else if let PointerGesture::Select(_, unit) = gesture {
@@ -2689,9 +2690,9 @@ impl Coordinator {
                     self.tab.preferred = None;
                     self.tab.preferred_all.clear();
                     // Removing the primary hands over to a selection that
-                    // may be off screen: reveal it. Other clicks land where
-                    // the pointer is and never scroll.
-                    self.layout(gesture == PointerGesture::Toggle)?;
+                    // may be off screen: reveal it. Every other click lands
+                    // where the pointer is and never scrolls.
+                    self.layout(handed_over)?;
                 } else {
                     self.tab.screen.message = "Selection ignored: view changed; retry".into();
                 }

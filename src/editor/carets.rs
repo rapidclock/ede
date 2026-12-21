@@ -51,13 +51,18 @@ impl Coordinator {
     /// Add a bare caret at `offset` and make it primary, or remove the
     /// selection that contains `offset` (edges included). The last selection
     /// is never removed, and the set never exceeds [`MAX_SELECTIONS`].
-    pub(super) fn toggle_caret(&mut self, offset: u64) {
+    ///
+    /// Returns whether the primary was removed, so another selection, which
+    /// may be off screen, took over and should be revealed.
+    pub(super) fn toggle_caret(&mut self, offset: u64) -> bool {
         let set = self.tab.selections();
         let (mut all, primary) = set.ordered();
+        let mut handed_over = false;
         let primary = match set.containing(offset) {
-            Some(_) if all.len() == 1 => return,
+            Some(_) if all.len() == 1 => return false,
             Some(index) => {
                 all.remove(index);
+                handed_over = index == primary;
                 // The selection before a removed primary takes over, or the
                 // one after it when it was first.
                 match index.cmp(&primary) {
@@ -68,7 +73,7 @@ impl Coordinator {
             }
             None if all.len() >= MAX_SELECTIONS => {
                 self.tab.screen.message = CARET_LIMIT.into();
-                return;
+                return false;
             }
             None => {
                 all.push(Position {
@@ -80,6 +85,7 @@ impl Coordinator {
         };
         let (set, _) = Selections::normalized(&all, primary);
         self.tab.set_selections(set);
+        handed_over
     }
 
     /// Paste `spool` at every selection in one edit.
@@ -702,6 +708,37 @@ mod tests {
         assert_eq!(selections(&worker), (vec![at(2, 2)], 0));
         assert_eq!(worker.tab.top, 0, "the caret that took over is revealed");
         assert!(worker.tab.screen.view.as_ref().unwrap().cursor.is_some());
+
+        // Adding a caret never scrolls, even where it lands outside the
+        // columns: a click on a short line in a view scrolled sideways.
+        let mut worker = worker_with(&format!("{}\nab\nab", "x".repeat(300)));
+        worker.action(Action::Scroll(0, 40)).unwrap();
+        assert_eq!(worker.tab.left, 40);
+        click(&mut worker, 303, false, PointerGesture::Toggle);
+        assert_eq!(selections(&worker), (vec![at(0, 0), at(303, 303)], 1));
+        assert_eq!(worker.tab.left, 40, "an added caret does not scroll");
+        // Removing a caret that is not the primary does not scroll either.
+        click(&mut worker, 0, false, PointerGesture::Toggle);
+        assert_eq!(selections(&worker), (vec![at(303, 303)], 0));
+        assert_eq!(worker.tab.left, 40);
+        // Nor does a click refused at the limit, with the primary off screen.
+        let text = "ab\n".repeat(MAX_SELECTIONS + 5);
+        let mut worker = worker_with(&text);
+        let all: Vec<_> = (0..MAX_SELECTIONS as u64)
+            .map(|n| at(n * 3, n * 3))
+            .collect();
+        select(&mut worker, &all, 0);
+        worker.action(Action::Scroll(100, 0)).unwrap();
+        let top = worker.tab.top;
+        assert_eq!(top, 100);
+        click(
+            &mut worker,
+            MAX_SELECTIONS as u64 * 3 + 1,
+            false,
+            PointerGesture::Toggle,
+        );
+        assert_eq!(worker.tab.screen.message, CARET_LIMIT);
+        assert_eq!(worker.tab.top, top, "a refused click does not scroll");
     }
 
     /// P3: the set never grows past the limit, and says so.

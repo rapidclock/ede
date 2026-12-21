@@ -865,6 +865,16 @@ above. Its findings and what was done:
 | The model test covered only bare carets; the failed-movement test failed on the first read | `random_multi_caret_edits_match_a_model` now includes selections in both directions; `a_failed_movement_moves_no_caret` fails each read in turn and checks the carets are all unmoved or all moved |
 | The latency record understated run-to-run variation at 1,000 carets | CI and reviewer figures recorded above |
 
+The reviewer then inspected the fixes at `e6c2519`. It repeated the guard
+checks, with each disabled guard failing exactly the test named above, and
+agreed with the two amendments and with leaving the two defensive drops
+untested. It found one new issue: the reveal added for a removed primary ran
+for every add-caret click, so a click that added a caret outside the columns,
+or was refused at the limit, scrolled the view. The reveal now runs only when
+the primary was removed, and `removing_the_primary_reveals_the_new_one` checks
+that adding a caret, removing another caret and a refused click do not
+scroll.
+
 **Suite.** `cargo fmt --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings` and `cargo test --workspace --locked` with
 `ulimit -Sn 256` pass: 999 unit tests, 192 terminal tests, and the cli,
