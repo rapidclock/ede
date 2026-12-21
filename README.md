@@ -576,6 +576,11 @@ uses one of them for another command keeps its own binding, and the new command
 is left without a key. Focus Folder Panel moved from Ctrl+E to Ctrl+T in 0.3.2;
 a configuration that sets it to Ctrl+E explicitly keeps it there.
 
+ede writes `add_caret_click` and `occurrence_hints` only when they differ from
+their defaults, and removes them when they return to it. ede 0.3.1 and older
+reject a `config.toml` that sets either key or binds one of the three new
+commands, and fall back to their defaults with a warning.
+
 Copy retains the full selection in the window, including text outside the
 viewport. Each window keeps its own copied text across session switches. Copy and Cut use the desktop clipboard in an identified local GUI
 session. Cut waits for the desktop handoff before deleting the selection.

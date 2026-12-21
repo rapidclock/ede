@@ -6507,10 +6507,11 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
     // Settings opens on Editor with Show line numbers focused; Default
-    // line ending is two rows down.
+    // line ending is four rows down, after Numbering and the two
+    // Multiple carets rows.
     process.expect("[Editor]");
     process.expect(">Show line numbers · On");
-    process.send(b"\x1b[B\x1b[B");
+    process.send(b"\x1b[B\x1b[B\x1b[B\x1b[B");
     process.expect(">Default line ending · LF");
     process.send(b"\r");
     process.expect("Default line ending · CRLF");
