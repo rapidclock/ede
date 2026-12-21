@@ -1,10 +1,11 @@
 # Improvement Spec — Multiple carets and Select Next Occurrence
 
-**Status** — Draft for review, written 2026-12-21. No implementation, tests or
-version change yet. Sections are marked *approved*, *accepted*, *proposed* or
-*open*; open items are not requirements. Next: the user answers the
-[open questions](#open-questions), then approves the spec; implementation needs
-a separate go-ahead.
+**Status** — Draft, written 2026-12-21. No implementation, tests or version
+change yet. Every behavior decision is settled: the user reviewed the full
+list of additions beyond the three requested features on 2026-12-21 and
+accepted them. The one remaining [open question](#open-questions) is settled
+by measurement during implementation. Next: the user approves the spec;
+implementation needs a separate go-ahead.
 **Release** — Target `0.3.2`, a patch from `0.3.1` on `main` (stated by the
 user). Development builds will use `0.3.2-dev.N`.
 **Branch** — `enhance/multi_select`, created from `main` at `37f5bfc`
@@ -88,8 +89,7 @@ form that fits a terminal.
 
 ### Accepted defaults
 
-Chosen by the author. The user accepted them in general on 2026-12-21 ("ok
-with most things") and P9 explicitly. Any of them may still be changed.
+Chosen by the author and accepted by the user on 2026-12-21.
 
 | # | Topic | Proposal |
 | --- | --- | --- |
@@ -714,7 +714,6 @@ Each step is test-first and leaves the suite passing.
 
 - **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
   estimates. They are confirmed or changed after the first CI measurement.
-- **O5. Accepted defaults P1–P12.** Each stands unless the user changes it.
 
 ## Out of scope
 
