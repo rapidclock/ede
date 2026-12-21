@@ -1442,6 +1442,7 @@ mod tests {
                     height,
                     generation,
                     search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
         };

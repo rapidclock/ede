@@ -142,6 +142,12 @@ impl Service {
         Ok(())
     }
 
+    /// Whether a read or write is running, queued, or waiting to be applied:
+    /// [`Self::save`] would refuse with "Busy" (or "still loading") now.
+    pub fn busy(&self) -> bool {
+        self.starting || self.task.is_some() || self.queued_reload || self.ready.is_some()
+    }
+
     /// Show pending writes, including an irreversible publication in progress.
     pub fn save_state(&self) -> Option<SaveState> {
         if self

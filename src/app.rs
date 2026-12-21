@@ -26,6 +26,7 @@ use std::{
 pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
+mod line_numbers;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
@@ -357,6 +358,15 @@ pub(crate) struct AppState {
     clipboard_feedback: Option<ClipboardFeedback>,
     pub(crate) settings_save_state: Option<settings::SaveState>,
     pub(crate) settings_saved: bool,
+    /// Enter was pressed in Go To while the editor still had earlier input
+    /// to process; [`AppState::tick`] submits once it has caught up.
+    pub(crate) go_to_waiting: bool,
+    /// The pointer press that started a whole-line gutter gesture.
+    line_drag: Option<u64>,
+    /// This window's line-number state and the toggle's pending save.
+    pub(crate) line_numbers: line_numbers::LineNumbers,
+    /// Columns of the document area in the latest layout, gutter included.
+    pub(crate) document_columns: u16,
     pub mouse_capture: bool,
     pub enhanced_keyboard: bool,
     pub pending: bool,
@@ -449,6 +459,10 @@ impl AppState {
             clipboard_feedback: None,
             settings_save_state: None,
             settings_saved: false,
+            go_to_waiting: false,
+            line_drag: None,
+            line_numbers: line_numbers::LineNumbers::default(),
+            document_columns: 0,
             mouse_capture: true,
             enhanced_keyboard: false,
             pending: false,
@@ -765,6 +779,7 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        self.document_columns = layout.document_size().0;
         let view = layout.signature.scroll_view();
         if view != self.scroll_view {
             self.scroll_view = view;
@@ -1686,6 +1701,7 @@ impl AppState {
             self.opener = self.focus;
         }
         self.reset_path_field();
+        self.go_to_waiting = false;
         self.modal = Some(Modal::GoTo(String::new()));
         self.focus = Some(Control::PathField);
     }
@@ -1746,6 +1762,14 @@ impl AppState {
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         let focused = self.editor_focused();
+        // A toggle's notice stays until the next deliberate input.
+        if matches!(
+            input,
+            Input::Key(_) | Input::Text(_) | Input::Command(_) | Input::Paste(_)
+        ) || matches!(&input, Input::Pointer(mouse) if !matches!(mouse.kind, MouseEventKind::Moved))
+        {
+            self.clear_line_numbers_notice();
+        }
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
             self.folder_end_drag();
@@ -2030,8 +2054,14 @@ impl AppState {
     pub(crate) fn poll_settings(&mut self, mut editor: Option<&mut crate::editor::Editor>) {
         let clipboard_mode = self.clipboard_mode();
         let old_clipboard = self.settings.applied.values;
+        let toggle_write = self.line_numbers_saving();
         if let Some(update) = self.settings.poll(&self.config_location) {
-            self.settings_updated(update);
+            if toggle_write && update == crate::settings::Update::WriteApplied {
+                self.settings_written_by_toggle();
+            } else {
+                self.settings_updated(update);
+            }
+            self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
         let generation = self.settings_generation.wrapping_add(1);
@@ -2044,9 +2074,15 @@ impl AppState {
             self.settings_generation = generation;
             self.capture = None;
             self.screen.syntax_projection = None;
-            self.settings_updated(update);
+            if toggle_write && update == crate::settings::Update::WriteApplied {
+                self.settings_written_by_toggle();
+            } else {
+                self.settings_updated(update);
+            }
+            self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
+        self.save_line_numbers();
         let save_state = self.settings.save_state();
         if self.settings_save_state != save_state {
             self.settings_save_state = save_state;
@@ -2421,29 +2457,34 @@ impl AppState {
                         pending.submit = true;
                         return None;
                     }
-                    if field.is_empty() {
-                        self.field_message("Enter a line number");
+                    let target = match crate::go_to::parse(field) {
+                        Ok(target) => target,
+                        Err(message) => {
+                            self.go_to_waiting = false;
+                            self.field_message(message);
+                            return None;
+                        }
+                    };
+                    // Keys typed before Enter may still be on their way to
+                    // the editor: check against the position they produce.
+                    if self.pending {
+                        self.go_to_waiting = true;
+                        self.field_error = None;
+                        self.dirty = true;
                         return None;
                     }
-                    let mut values = field.split(':');
-                    let line = values
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .filter(|n| *n > 0);
-                    let column = values
-                        .next()
-                        .map_or(Some(1), |n| n.parse::<u64>().ok())
-                        .filter(|n| *n > 0);
-                    if let (Some(line), Some(column), None) = (line, column, values.next()) {
-                        self.modal = None;
-                        self.focus = Some(Control::Content);
-                        self.dirty = true;
-                        return Some(Intent::Editor(Action::GoTo {
-                            line: line - 1,
-                            column: column - 1,
-                        }));
+                    self.go_to_waiting = false;
+                    let caret = self.screen.cursor_coordinates().map(|(line, _)| line);
+                    if let Err(message) =
+                        crate::go_to::check(target, caret, self.active_line_count())
+                    {
+                        self.field_message(&message);
+                        return None;
                     }
-                    self.field_message("Use LINE[:CELL], starting at 1");
+                    self.modal = None;
+                    self.focus = Some(Control::Content);
+                    self.dirty = true;
+                    return Some(Intent::Editor(Action::GoTo(target)));
                 }
                 Command::Tab | Command::FocusNext | Command::FocusPrevious => {
                     self.focus = layout.next(self.focus, command == Command::FocusPrevious);
@@ -2934,6 +2975,10 @@ impl AppState {
             }
             Command::Save | Command::GoTo | Command::SaveAs | Command::OpenUrl => None,
             Command::Suspend => Some(Intent::Suspend),
+            Command::ToggleLineNumbers => {
+                self.toggle_line_numbers();
+                None
+            }
             Command::MouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
                 self.capture = None;
@@ -3148,9 +3193,10 @@ impl AppState {
             }
             return None;
         }
-        if layout
-            .search_bounds()
-            .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
+        if self.modal.is_none()
+            && layout
+                .search_bounds()
+                .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
             && matches!(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -3614,14 +3660,35 @@ impl AppState {
         let y = y
             .saturating_sub(content.y)
             .min(content.height.saturating_sub(1));
-        let column = view.left + u64::from(x);
-        let caret = match view.rows.get(usize::from(y)) {
-            Some(row) if matches!(gesture, PointerGesture::Select(..)) => row.grapheme_at(column),
-            Some(row) => row.hit(column),
-            None if matches!(gesture, PointerGesture::Select(..)) => return None,
-            None => view.rows.last().map_or(0, |row| row.end),
+        let row = view.rows.get(usize::from(y));
+        // A press on a numbered gutter row starts a whole-line gesture, and
+        // its drags continue it wherever the pointer goes.
+        let lines = match gesture {
+            PointerGesture::Press(press) if x < view.gutter && row.is_some() => Some((press, true)),
+            PointerGesture::Drag(press) if self.line_drag == Some(press) => Some((press, false)),
+            _ => None,
         };
-        Some(Intent::Editor(Action::Hit {
+        // Text columns start after the gutter; the gutter itself hits the
+        // first visible column.
+        let column = view.left + u64::from(x.saturating_sub(view.gutter));
+        let (caret, gesture) = if let Some((press, start)) = lines {
+            let row = row.or(view.rows.last());
+            (
+                row.map_or(0, |row| row.end),
+                PointerGesture::Lines { press, start },
+            )
+        } else {
+            let caret = match row {
+                Some(row) if matches!(gesture, PointerGesture::Select(..)) => {
+                    row.grapheme_at(column)
+                }
+                Some(row) => row.hit(column),
+                None if matches!(gesture, PointerGesture::Select(..)) => return None,
+                None => view.rows.last().map_or(0, |row| row.end),
+            };
+            (caret, gesture)
+        };
+        let action = Action::Hit {
             caret,
             extend,
             generation: layout.document_generation,
@@ -3630,11 +3697,32 @@ impl AppState {
             top: view.top,
             left: view.left,
             gesture,
-        }))
+        };
+        match gesture {
+            PointerGesture::Lines { press, start: true } => {
+                // Gutter clicks never count toward double or triple clicks.
+                self.line_drag = Some(press);
+                if let Some(capture) = &mut self.capture {
+                    capture.click = false;
+                }
+                self.reset_editor_clicks();
+            }
+            PointerGesture::Press(_) => self.line_drag = None,
+            _ => {}
+        }
+        Some(Intent::Editor(action))
     }
     /// Timer-driven drag autoscroll does not depend on another motion event.
     pub fn tick(&mut self, now: Duration, layout: &LayoutSnapshot) -> Option<Intent> {
         self.show_open_error();
+        if self.go_to_waiting && !self.pending {
+            if matches!(self.modal, Some(Modal::GoTo(_))) {
+                // Submit the field, whichever control has focus now.
+                self.focus = Some(Control::PathField);
+                return self.command(Command::Activate, layout);
+            }
+            self.go_to_waiting = false;
+        }
         if self.field_submit == Some(self.field_generation)
             && self.field_open()
             && layout.area.width >= 40
@@ -3680,7 +3768,16 @@ impl AppState {
         } else {
             0
         };
-        let horizontal = if capture.x < content.x {
+        let (gutter, left) = self
+            .screen
+            .view
+            .as_ref()
+            .map_or((0, 0), |view| (view.gutter, view.left));
+        // A whole-line drag never scrolls sideways. A text drag into the
+        // gutter scrolls left while there is text to the left.
+        let horizontal = if self.line_drag == Some(capture.press) {
+            0
+        } else if capture.x < content.x || (capture.x < content.x + gutter && left > 0) {
             -4
         } else if capture.x >= content.right() {
             4
@@ -3732,7 +3829,7 @@ impl AppState {
     /// the clipboard outcome reported for the tab's message, or the message
     /// itself, through [`Self::input_status`]. Every path that redraws the
     /// row from the published screen uses this, so they show the same text.
-    fn screen_status(&self, screen: &Screen) -> StatusMessage {
+    pub(crate) fn screen_status(&self, screen: &Screen) -> StatusMessage {
         if let Some(warning) = self
             .folder
             .as_ref()
@@ -3740,6 +3837,9 @@ impl AppState {
             .and_then(|edit| edit.warning.clone())
         {
             return warning;
+        }
+        if let Some(notice) = self.line_numbers_notice() {
+            return StatusMessage::new(Severity::Info, notice);
         }
         let message = self
             .clipboard_feedback
@@ -3901,8 +4001,19 @@ impl AppState {
             self.search.set_field_cursor(target, caret);
         }
         self.field_error = None;
+        self.go_to_waiting = false;
         self.dirty = true;
         true
+    }
+
+    /// The active tab's line count, once its document information arrived.
+    pub(crate) fn active_line_count(&self) -> Option<u64> {
+        self.screen
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.screen.tab)
+            .and_then(|tab| tab.counts)
+            .map(|counts| counts.lines)
     }
 }
 
@@ -4801,6 +4912,13 @@ mod coverage_tests {
         app
     }
 
+    /// Give the active (first) tab a known line count.
+    fn set_lines(app: &mut AppState, lines: u64) {
+        let mut tabs = app.screen.tabs.to_vec();
+        tabs[0].counts = Some(crate::editor::DocumentCounts { lines, bytes: 0 });
+        app.screen.tabs = tabs.into();
+    }
+
     fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
         let layout = LayoutSnapshot::for_app(area, app, 1);
         app.sync_layout(&layout);
@@ -5044,51 +5162,117 @@ mod coverage_tests {
         );
     }
 
-    /// Go To takes LINE[:CELL] counted from 1; everything else is refused
-    /// with a message, and the dialog stays open.
+    /// A13/A8: Go To submits `[LINE][:CELL]` with plain or signed parts as
+    /// a target the editor resolves. Malformed input and lines outside the
+    /// document keep the prompt open with their message.
     #[test]
-    fn go_to_parses_line_and_cell_from_one() {
-        for (text, expected) in [
-            ("3", Some((2, 0))),
-            ("3:5", Some((2, 4))),
-            ("1", Some((0, 0))),
-            ("+3", Some((2, 0))),
-            ("18446744073709551615", Some((u64::MAX - 1, 0))),
-            ("0", None),
-            ("3:0", None),
-            ("3:", None),
-            (":3", None),
-            ("1:2:3", None),
-            ("-1", None),
-            (" 3", None),
-            ("x", None),
-            ("18446744073709551616", None),
-        ] {
+    fn go_to_submits_targets_and_refuses_lines_out_of_range() {
+        use crate::go_to::{Cell, Line, MALFORMED, Target};
+        let submit = |text: &str, counts: Option<u64>| {
             let mut app = two_tabs();
+            if let Some(lines) = counts {
+                set_lines(&mut app, lines);
+            }
             app.open_go_to();
             let wide = layout(&mut app, WIDE);
             app.input(Input::Text(text.into()), &wide);
             let intent = app.input(Input::Command(Command::Activate), &wide);
-            let got = match intent {
-                Some(Intent::Editor(Action::GoTo { line, column })) => Some((line, column)),
-                other => {
-                    assert!(other.is_none(), "{text:?}: {other:?}");
-                    None
+            (app, intent)
+        };
+        for (text, line, cell) in [
+            ("3", Line::At(2), Cell::Start),
+            ("3:5", Line::At(2), Cell::At(4)),
+            ("+3", Line::Down(3), Cell::Keep),
+            ("-1:+2", Line::Up(1), Cell::Right(2)),
+            (":3", Line::Caret, Cell::At(2)),
+            (" 3", Line::At(2), Cell::Start),
+        ] {
+            let (app, intent) = submit(text, Some(10));
+            match intent {
+                Some(Intent::Editor(Action::GoTo(target))) => {
+                    assert_eq!(target, Target { line, cell }, "{text:?}");
                 }
-            };
-            assert_eq!(got, expected, "{text:?}");
-            if expected.is_some() {
-                assert!(app.modal.is_none());
-                assert_eq!(app.focus, Some(Control::Content));
-            } else {
-                assert_eq!(
-                    app.field_error.as_deref(),
-                    Some("Use LINE[:CELL], starting at 1"),
-                    "{text:?}"
-                );
-                assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+                other => panic!("{text:?}: {other:?}"),
             }
+            assert!(app.modal.is_none());
+            assert_eq!(app.focus, Some(Control::Content));
         }
+        for text in ["0", "3:0", "3:", "1:2:3", "x", "+", "999:abc"] {
+            let (app, intent) = submit(text, Some(10));
+            assert!(intent.is_none(), "{text:?}");
+            assert_eq!(app.field_error.as_deref(), Some(MALFORMED), "{text:?}");
+            assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        }
+        let (app, intent) = submit("11", Some(10));
+        assert!(intent.is_none());
+        assert_eq!(app.field_error.as_deref(), Some("Last line is 10"));
+        // An unknown line count submits unchecked; the editor clamps.
+        let (_, intent) = submit("11", None);
+        assert!(matches!(intent, Some(Intent::Editor(Action::GoTo(_)))));
+        // Editing the field clears a message.
+        let (mut app, _) = submit("11", Some(10));
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Command(Command::Backspace), &wide);
+        assert_eq!(app.field_error, None);
+    }
+
+    /// A13: Enter while the editor still has earlier input waits for it,
+    /// showing `Working…`, and then checks and submits.
+    #[test]
+    fn go_to_waits_for_pending_input_before_checking() {
+        let mut app = two_tabs();
+        set_lines(&mut app, 10);
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Text("+5".into()), &wide);
+        app.pending = true;
+        assert!(
+            app.input(Input::Command(Command::Activate), &wide)
+                .is_none()
+        );
+        assert!(app.go_to_waiting);
+        assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        assert!(app.tick(Duration::ZERO, &wide).is_none(), "still pending");
+        app.pending = false;
+        let intent = app.tick(Duration::ZERO, &wide);
+        assert!(matches!(intent, Some(Intent::Editor(Action::GoTo(_)))));
+        assert!(!app.go_to_waiting);
+        assert!(app.modal.is_none());
+    }
+
+    /// Review finding: closing a waiting prompt and opening Go To again
+    /// starts fresh, and a wait that ends submits the field even if focus
+    /// moved to `[×]`.
+    #[test]
+    fn go_to_waiting_resets_and_submits_the_field() {
+        let mut app = two_tabs();
+        set_lines(&mut app, 10);
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Text("3".into()), &wide);
+        app.pending = true;
+        app.input(Input::Command(Command::Activate), &wide);
+        assert!(app.go_to_waiting);
+        app.input(Input::Command(Command::Cancel), &wide);
+        assert!(app.modal.is_none());
+        app.open_go_to();
+        assert!(!app.go_to_waiting, "a new prompt is not waiting");
+        let wide = layout(&mut app, WIDE);
+        app.pending = false;
+        assert!(app.tick(Duration::ZERO, &wide).is_none());
+        assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        assert_eq!(app.field_error, None);
+        // Waiting, then focus moves to the close button.
+        app.input(Input::Text("4".into()), &wide);
+        app.pending = true;
+        app.input(Input::Command(Command::Activate), &wide);
+        app.focus = Some(Control::PathCancel);
+        app.pending = false;
+        let intent = app.tick(Duration::ZERO, &wide);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::GoTo(_)))),
+            "{intent:?}"
+        );
     }
 
     /// An empty Go To field asks for a line number (it takes no path).

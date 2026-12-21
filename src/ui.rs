@@ -1,4 +1,5 @@
 //! Rendering, focus order, and pointer targets derive from the same immutable geometry.
+use crate::settings::LineNumberStyle;
 use crate::text::Span;
 use crate::{
     app::{AppState, Modal, menu, settings_ui},
@@ -449,6 +450,8 @@ pub(crate) struct Signature {
     /// tree revision and first row: everything that moves its targets or
     /// the document.
     folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
+    /// Whether this window shows line numbers; the editor lays out the gutter.
+    pub(crate) line_numbers: bool,
 }
 
 impl Signature {
@@ -667,7 +670,8 @@ impl LayoutSnapshot {
             Some(Modal::Menu(menu)) => (1, menu.layout_key()),
             Some(Modal::Language { row, .. }) => (12, *row as u64),
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
-            Some(Modal::GoTo(_)) => (2, 0),
+            // The box widens with the line count in its title.
+            Some(Modal::GoTo(_)) => (2, app.active_line_count().unwrap_or(0)),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             // The buttons depend on the named tab's state, which can
@@ -787,6 +791,7 @@ impl LayoutSnapshot {
                     panel.top,
                 )
             }),
+            line_numbers: app.line_numbers_shown(),
         }
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
@@ -871,6 +876,16 @@ impl LayoutSnapshot {
             }
             return result;
         }
+        // Go To leaves Find where it is: the editor keeps laying the
+        // document out above the Find window, so the target it reveals is
+        // not hidden once the prompt closes. Only the targets go.
+        if matches!(app.modal, Some(Modal::GoTo(_))) && !app.help {
+            if app.search.open {
+                result.add_search_window(app);
+            } else if app.search.minimized {
+                result.add_search_bar(app);
+            }
+        }
         result.targets.clear();
         let overlay = if matches!(app.modal, Some(Modal::Settings)) {
             let width = area.width.min(100);
@@ -889,6 +904,8 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
+        } else if matches!(app.modal, Some(Modal::GoTo(_))) {
+            result.go_to_rect(app.active_line_count())
         } else if matches!(app.modal, Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
         } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
@@ -1123,12 +1140,28 @@ impl LayoutSnapshot {
                 result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
             }
             Some(Modal::GoTo(_)) => {
+                // Field, then `[Go]` at the right of the field row; `[×]` on
+                // the top border's right end, where Find keeps its own.
+                let right = overlay.right() - 1;
                 result.add(
                     Control::PathField,
-                    Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, 1),
+                    Rect::new(
+                        overlay.x + 1,
+                        overlay.y + 1,
+                        overlay
+                            .width
+                            .saturating_sub(2 + GO_TO_SUBMIT.width() as u16 + 1),
+                        1,
+                    ),
                 );
-                result.add(Control::PathSubmit, Rect::new(overlay.x + 2, y, 6, 1));
-                result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
+                result.add(
+                    Control::PathSubmit,
+                    Rect::new(right - GO_TO_SUBMIT.width() as u16, overlay.y + 1, 4, 1),
+                );
+                result.add(
+                    Control::PathCancel,
+                    Rect::new(right - GO_TO_CANCEL.width() as u16, overlay.y, 3, 1),
+                );
             }
             Some(Modal::SessionName { .. }) => {
                 result.add(
@@ -1960,6 +1993,25 @@ impl LayoutSnapshot {
         self.list_rows
     }
 
+    /// The Go To box: three rows at the bottom right of the document area,
+    /// bottom border just above the status rule. Find's width rule with a
+    /// 42-cell cap, widened up to the window to fit the title.
+    fn go_to_rect(&self, lines: Option<u64>) -> Rect {
+        let content = self.content();
+        let mut width = content.width.max(40).min(self.area.width).min(42);
+        let needed = go_to_title(lines, u16::MAX).width() as u16 + GO_TO_CANCEL.width() as u16 + 2;
+        if needed > width {
+            width = needed.min(self.area.width);
+        }
+        let bottom = self.lower_rule().y;
+        Rect::new(
+            self.area.right() - width,
+            bottom.saturating_sub(3).max(self.upper_rule().bottom()),
+            width,
+            3.min(bottom.saturating_sub(self.upper_rule().bottom())),
+        )
+    }
+
     /// Center an overlay entirely within a supported terminal geometry.
     fn overlay_rect(&self, max_width: u16, max_height: u16) -> Rect {
         let width = self.area.width.min(max_width).saturating_sub(4);
@@ -2560,6 +2612,46 @@ fn strip_window(width: u16, natural: &[u16], start: usize, arrows: Arrows) -> St
     }
 }
 
+/// One numbered row of the line-number gutter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GutterRow {
+    /// A zero-based line, shown as its one-based number.
+    Line(u64),
+    /// The caret's zero-based line; left-aligned when numbering is relative.
+    Caret(u64, bool),
+    /// A distance from the caret's line, in Relative numbering.
+    Distance(u64),
+}
+
+/// Dim numbers in the theme's own text color, so the gutter reads fainter
+/// than the text on any theme and under `NO_COLOR`.
+const GUTTER_STYLE: Style = Style::new().add_modifier(Modifier::DIM);
+/// The caret's line number: bold and not dim.
+const GUTTER_CARET_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
+
+/// Draw the line-number gutter, `gutter` cells wide at the left of `area`:
+/// one row per entry of `rows`, then blank rows. Each number fills all but
+/// the last cell, which stays blank before the text.
+fn render_gutter(frame: &mut Frame<'_>, area: Rect, gutter: u16, rows: &[GutterRow]) {
+    let digits = usize::from(gutter.saturating_sub(1));
+    for y in 0..area.height {
+        let (text, style) = match rows.get(usize::from(y)) {
+            Some(GutterRow::Line(line)) => (format!("{:>digits$} ", line + 1), GUTTER_STYLE),
+            Some(GutterRow::Caret(line, false)) => {
+                (format!("{:>digits$} ", line + 1), GUTTER_CARET_STYLE)
+            }
+            Some(GutterRow::Caret(line, true)) => {
+                (format!("{:<digits$} ", line + 1), GUTTER_CARET_STYLE)
+            }
+            Some(GutterRow::Distance(distance)) => (format!("{distance:>digits$} "), GUTTER_STYLE),
+            None => (" ".repeat(usize::from(gutter)), Style::new()),
+        };
+        frame
+            .buffer_mut()
+            .set_stringn(area.x, area.y + y, &text, usize::from(gutter), style);
+    }
+}
+
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
 pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     render_workspace(frame, app, layout);
@@ -2627,21 +2719,64 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Rect::new(content.x, content.y, content.width, 1),
         );
     } else if let Some(preview) = &app.screen.preview {
-        let visible = preview
-            .lines()
-            .take(usize::from(content.height))
+        let lines = preview.lines().take(usize::from(content.height));
+        // The preview starts at the file's first line: number its rows too,
+        // so the text does not jump when loading finishes.
+        let gutter = crate::text::gutter_width(
+            lines.clone().count() as u64,
+            content.width,
+            app.line_numbers_shown(),
+        );
+        let text_area = Rect::new(
+            content.x + gutter,
+            content.y,
+            content.width - gutter,
+            content.height,
+        );
+        let visible = lines
             .map(|line| {
                 safe(
                     &line
                         .chars()
-                        .take(usize::from(content.width))
+                        .take(usize::from(text_area.width))
                         .collect::<String>(),
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        frame.render_widget(Paragraph::new(visible), content);
+            .collect::<Vec<_>>();
+        if gutter > 0 {
+            let numbers = (0..visible.len() as u64)
+                .map(GutterRow::Line)
+                .collect::<Vec<_>>();
+            render_gutter(frame, content, gutter, &numbers);
+        }
+        frame.render_widget(Paragraph::new(visible.join("\n")), text_area);
     } else if let Some(view) = &app.screen.view {
+        let gutter = view.gutter.min(content.width);
+        if gutter > 0 {
+            let caret_line = view.line;
+            let relative =
+                app.settings.applied.values.line_number_style() == LineNumberStyle::Relative;
+            let numbers = (view.top..view.top + view.rows.len() as u64)
+                .take(usize::from(content.height))
+                .map(|line| {
+                    if line == caret_line {
+                        GutterRow::Caret(line, relative)
+                    } else if relative {
+                        GutterRow::Distance(line.abs_diff(caret_line))
+                    } else {
+                        GutterRow::Line(line)
+                    }
+                })
+                .collect::<Vec<_>>();
+            render_gutter(frame, content, gutter, &numbers);
+        }
+        // Text, decorations and the caret use the columns right of the gutter.
+        let content = Rect::new(
+            content.x + gutter,
+            content.y,
+            content.width - gutter,
+            content.height,
+        );
         let selection = app.screen.position.selection();
         let syntax = app
             .screen
@@ -2776,6 +2911,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             return;
         }
         frame.render_widget(Clear, overlay);
+        if let Some(Modal::GoTo(field)) = &app.modal {
+            render_go_to(frame, app, layout, overlay, field);
+            return;
+        }
         let activate = app
             .settings
             .applied
@@ -2820,7 +2959,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::SessionName { session: None, .. }) => " New session ",
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
-            Some(Modal::GoTo(_)) => " Go to line[:cell] (from 1) ",
+            Some(Modal::GoTo(_)) => unreachable!("Go To draws its own box"),
             Some(Modal::OpenUrl(_)) => " Open Remote File ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
@@ -3077,23 +3216,6 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
         } else if let Some(Modal::OpenUrl(field)) = &app.modal {
             render_open_url(frame, app, field, inner);
-        } else if let Some(Modal::GoTo(field)) = &app.modal {
-            frame.render_widget(
-                Paragraph::new("Line[:cell], starting at 1:"),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-            render_field(
-                frame,
-                app,
-                field,
-                Rect::new(inner.x, inner.y + 1, inner.width, 1),
-            );
-            if let Some(error) = &app.field_error {
-                frame.render_widget(
-                    Paragraph::new(safe(error)).style(Style::default().fg(Color::Red)),
-                    Rect::new(inner.x, inner.y + 2, inner.width, 1),
-                );
-            }
         } else {
             let paragraph = if let Some(Modal::SearchDetails(report)) = &app.modal {
                 search::details(report, inner.width)
@@ -3968,9 +4090,20 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                             format!(">{} ", operation.label())
                         }
                         _ => format!(
-                            "{}{}",
+                            "{}{}{}",
                             if focus { '>' } else { ' ' },
-                            draft.row_label(index)
+                            draft.row_label(index),
+                            // A window-only state the saved value does not show.
+                            match app.window_line_numbers() {
+                                Some(shown) if index == settings_ui::LINE_NUMBERS => {
+                                    if shown {
+                                        " (this window: On)"
+                                    } else {
+                                        " (this window: Off)"
+                                    }
+                                }
+                                _ => "",
+                            }
                         ),
                     }
                 };
@@ -4123,6 +4256,72 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
 
 /// Label in front of the Open Remote File field.
 const OPEN_URL_LABEL: &str = "URL: ";
+
+/// Go To's submit button, at the right of its field row.
+const GO_TO_SUBMIT: &str = "[Go]";
+/// Go To's close button, at the right end of its top border.
+const GO_TO_CANCEL: &str = "[×]";
+
+/// The Go To title that fits a box `width` cells wide, with `[×]` beside
+/// it: the syntax and the range, then the range alone, then just `Go to`.
+/// The range is left out while the line count is unknown.
+pub(crate) fn go_to_title(lines: Option<u64>, width: u16) -> String {
+    let range = lines
+        .map(|lines| format!(" · 1–{lines}"))
+        .unwrap_or_default();
+    let room = usize::from(width.saturating_sub(GO_TO_CANCEL.width() as u16 + 2));
+    [
+        format!(" Go to [±]line[:[±]cell]{range} "),
+        format!(" Go to{range} "),
+        " Go to ".to_owned(),
+    ]
+    .into_iter()
+    .find(|title| title.width() <= room)
+    .unwrap_or_else(|| " Go to ".to_owned())
+}
+
+/// Draw the compact Go To box: the title and `[×]` on the top border, the
+/// field and `[Go]` on its one row, and an error or `Working…` in red on
+/// the bottom border.
+fn render_go_to(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    overlay: Rect,
+    field: &str,
+) {
+    let mut block = Block::default()
+        .title(go_to_title(app.active_line_count(), overlay.width))
+        .borders(Borders::ALL);
+    let note = if app.go_to_waiting {
+        Some("Working…".to_owned())
+    } else {
+        app.field_error.as_deref().map(safe)
+    };
+    if let Some(note) = note {
+        block = block.title_bottom(Line::styled(
+            format!(" {note} "),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    frame.render_widget(block, overlay);
+    for (control, label, color) in [
+        (Control::PathSubmit, GO_TO_SUBMIT, None),
+        (Control::PathCancel, GO_TO_CANCEL, Some(Color::Red)),
+    ] {
+        if let Some(area) = layout.target_area(control) {
+            let style = if app.focus == Some(control) {
+                FOCUS_STYLE
+            } else {
+                color.map_or_else(Style::default, |color| Style::default().fg(color))
+            };
+            frame.render_widget(Paragraph::new(label).style(style), area);
+        }
+    }
+    if let Some(area) = layout.target_area(Control::PathField) {
+        render_field(frame, app, field, area);
+    }
+}
 
 /// Draw Open Remote File: the `URL:` row, then two notes, or the validation
 /// error in red where the notes would be.
@@ -5516,7 +5715,8 @@ mod tests {
                     left: 0,
                     width: 80,
                     height: 20,
-                    reveal: false,
+                    reveal: crate::text::Reveal::None,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
@@ -5542,6 +5742,164 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Lay out `text` with a 4-cell gutter, caret at `caret`, from `top`.
+    fn gutter_view(text: &str, caret: u64, top: u64) -> crate::text::View {
+        use crate::{
+            document::{Cancellation, Document, Edit, OpenOptions, TextRange},
+            text::{Checkpoints, Position, Text, ViewRequest},
+        };
+        let mut document = Document::new(OpenOptions::default()).unwrap();
+        document
+            .apply(
+                document.revision(),
+                [Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let snapshot = document.snapshot().unwrap();
+        Text::new(&snapshot, &Cancellation::default())
+            .view(
+                ViewRequest {
+                    position: Position {
+                        caret,
+                        anchor: caret,
+                    },
+                    top,
+                    left: 0,
+                    width: 80,
+                    height: 20,
+                    reveal: crate::text::Reveal::None,
+                    gutter: 4,
+                    generation: 1,
+                },
+                &mut Checkpoints::default(),
+                &crate::text::LayoutBudget::shared(),
+            )
+            .unwrap()
+    }
+
+    /// Render `app` at 80×24 and return the buffer.
+    fn draw_80x24(app: &AppState) -> ratatui::buffer::Buffer {
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, app, &layout)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Text of buffer row `y` from column `x`, `width` cells.
+    fn cells(buffer: &ratatui::buffer::Buffer, x: u16, y: u16, width: u16) -> String {
+        (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
+    }
+
+    /// A1/A12: Absolute numbers are right-aligned and dim with the caret's
+    /// number bold; Relative shows the caret's own number left-aligned and
+    /// bold and distances elsewhere; rows past the end stay blank; the text
+    /// and the caret start after the gutter; the gutter takes no selection.
+    #[test]
+    fn gutter_numbers_absolute_and_relative() {
+        use std::sync::Arc;
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        set_lines(&mut app, 3);
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.focus = Some(Control::Content);
+        // Caret on line 2 ("bb" starts at byte 3), selection over line 1.
+        app.screen.position = crate::text::Position {
+            caret: 4,
+            anchor: 0,
+        };
+        app.screen.view = Some(Arc::new(gutter_view("aa\nbb\ncc", 4, 0)));
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  1 aa");
+        assert_eq!(cells(&buffer, 0, 3, 6), "  2 bb");
+        assert_eq!(cells(&buffer, 0, 4, 6), "  3 cc");
+        assert_eq!(cells(&buffer, 0, 5, 6), "      ");
+        assert!(buffer[(2, 2)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(2, 3)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(2, 3)].modifier.contains(Modifier::DIM));
+        assert_eq!(
+            buffer[(2, 2)].bg,
+            Color::Reset,
+            "no selection in the gutter"
+        );
+        assert_eq!(buffer[(4, 2)].bg, Color::Blue, "the text is selected");
+
+        app.settings.applied.values.line_number_style = Some(LineNumberStyle::Relative);
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  1 aa");
+        assert_eq!(cells(&buffer, 0, 3, 6), "2   bb");
+        assert_eq!(cells(&buffer, 0, 4, 6), "  1 cc");
+        assert!(buffer[(0, 3)].modifier.contains(Modifier::BOLD));
+
+        // The caret's line scrolled off: every row shows its distance.
+        app.screen.position = crate::text::Position::default();
+        app.screen.view = Some(Arc::new(gutter_view("aa\nbb\ncc\ndd", 0, 2)));
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  2 cc");
+        assert_eq!(cells(&buffer, 0, 3, 6), "  3 dd");
+        assert!(!buffer[(2, 2)].modifier.contains(Modifier::BOLD));
+    }
+
+    /// A1: the loading preview numbers its rows from line 1, and the
+    /// window's toggle hides the numbers.
+    #[test]
+    fn loading_preview_numbers_its_rows() {
+        let mut app = AppState::new();
+        app.screen.preview = Some("first\nsecond".into());
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 9), "  1 first");
+        assert_eq!(cells(&buffer, 0, 3, 10), "  2 second");
+        app.settings.applied.values.line_numbers = Some(false);
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 5), "first");
+    }
+
+    /// A9: the Go To box sits at the bottom right above the status rule,
+    /// 42 cells wide at 80 columns and 40 at 40 columns; long titles widen
+    /// it up to the window, then shorten.
+    #[test]
+    fn go_to_box_geometry_and_titles() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.modal = Some(Modal::GoTo(String::new()));
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert_eq!(layout.overlay, Some(Rect::new(38, 19, 42, 3)));
+        assert_eq!(
+            layout.target_area(Control::PathSubmit),
+            Some(Rect::new(75, 20, 4, 1))
+        );
+        assert_eq!(
+            layout.target_area(Control::PathCancel),
+            Some(Rect::new(76, 19, 3, 1))
+        );
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
+        assert_eq!(layout.overlay, Some(Rect::new(0, 3, 40, 3)));
+
+        assert_eq!(
+            go_to_title(Some(201), 42),
+            " Go to [±]line[:[±]cell] · 1–201 "
+        );
+        assert_eq!(go_to_title(None, 42), " Go to [±]line[:[±]cell] ");
+        assert_eq!(go_to_title(Some(99_999), 40).width(), 33 + 2);
+        assert_eq!(go_to_title(Some(100_000), 40), " Go to · 1–100000 ");
+        assert_eq!(go_to_title(Some(10_000_000), 42), " Go to · 1–10000000 ");
+        assert_eq!(go_to_title(Some(u64::MAX), 20), " Go to ");
+        set_lines(&mut app, 10_000_000);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert_eq!(layout.overlay.unwrap().width, 43, "widened to fit");
+    }
+
+    /// Give a single active tab a known line count.
+    fn set_lines(app: &mut AppState, lines: u64) {
+        let mut tab = crate::editor::TabSummary::sample(TabId(1), "one.txt");
+        tab.counts = Some(crate::editor::DocumentCounts { lines, bytes: 0 });
+        app.screen.tabs = vec![tab].into();
+        app.screen.tab = Some(TabId(1));
     }
 
     /// Modal targets and all rendered cells remain safe at zero/minimum/large dimensions.

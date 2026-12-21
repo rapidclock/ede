@@ -106,9 +106,13 @@ pub(crate) struct View {
     pub top: u64,
     pub left: u64,
     pub rows: Vec<Row>,
+    /// Caret cell within the text columns (right of the gutter).
     pub cursor: Option<(u16, u16)>,
     pub line: u64,
     pub column: u64,
+    /// Cells of the line-number gutter at the left of `width`; text starts
+    /// after it. Zero when no gutter is shown.
+    pub gutter: u16,
 }
 
 /// Admission limit for one window's live layouts.
@@ -627,14 +631,37 @@ impl<'a> Text<'a> {
             position,
             mut top,
             mut left,
-            width,
+            width: full_width,
             height,
             reveal,
             generation,
+            gutter,
         } = request;
+        let gutter = gutter.min(full_width);
+        // Text uses the columns right of the gutter.
+        let width = full_width - gutter;
         cache.reset(self.snapshot.revision());
         let (line, column) = self.coordinates(position.caret, cache)?;
-        if reveal {
+        if let Reveal::Context { cover } = reveal {
+            let visible = height.saturating_sub(cover).max(1);
+            let rows = u64::from(visible);
+            let margin = (rows - 1 + 2) / 5;
+            if line < top {
+                top = line.saturating_sub(margin);
+            } else if line >= top.saturating_add(rows) {
+                top = line.saturating_sub(rows - 1 - margin);
+                // Never scroll past what shows the last line.
+                top = top.min(self.snapshot.line_count().saturating_sub(rows));
+            }
+        }
+        if matches!(reveal, Reveal::Context { .. } | Reveal::Columns) {
+            if column < left {
+                left = column;
+            } else if column >= left.saturating_add(width as u64) {
+                left = column.saturating_sub(width.saturating_sub(1) as u64);
+            }
+        }
+        if reveal == Reveal::Caret {
             let (visible, last) = if let Some((covered, last_byte)) = search {
                 let visible = height.saturating_sub(covered).max(1);
                 let last_byte = self.snapshot.floor_scalar(ByteOffset(last_byte))?;
@@ -780,7 +807,7 @@ impl<'a> Text<'a> {
             _lease: lease,
             revision: self.snapshot.revision(),
             generation,
-            width,
+            width: full_width,
             height,
             top,
             left,
@@ -788,6 +815,7 @@ impl<'a> Text<'a> {
             cursor,
             line,
             column,
+            gutter,
         })
     }
 }
@@ -796,10 +824,73 @@ pub(crate) struct ViewRequest {
     pub position: Position,
     pub top: u64,
     pub left: u64,
+    /// Cells of the whole document area, gutter included.
     pub width: u16,
     pub height: u16,
-    pub reveal: bool,
+    pub reveal: Reveal,
     pub generation: u64,
+    /// Cells taken by the line-number gutter at the left of `width`, from
+    /// [`gutter_width`]; zero when no gutter is shown.
+    pub gutter: u16,
+}
+
+/// How a layout scrolls to show the caret.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Reveal {
+    /// Keep `top` and `left` (clamped to the document).
+    #[default]
+    None,
+    /// Scroll as little as needed to show the caret, as caret movement does.
+    Caret,
+    /// Go To: a caret above the view lands about 20% down and one below it
+    /// about 80% down, leaving context rows; a visible caret does not move
+    /// the view vertically. `cover` rows at the bottom are hidden by an
+    /// expanded Find window. Horizontally this is the same as [`Self::Caret`].
+    Context { cover: u16 },
+    /// Keep a caret that was visible in view horizontally, without scrolling
+    /// vertically. Used when the gutter changes width.
+    Columns,
+}
+
+impl Reveal {
+    /// The stronger of two requests, so a deferred reveal is never weakened
+    /// by a later, plainer one. Context beats Caret, which beats Columns.
+    pub(crate) fn max(self, other: Self) -> Self {
+        let rank = |reveal: Self| match reveal {
+            Self::None => 0,
+            Self::Columns => 1,
+            Self::Caret => 2,
+            Self::Context { .. } => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Fewest text columns the document keeps beside a line-number gutter; with
+/// less room the gutter is hidden. The folder panel leaves the document the
+/// same minimum.
+pub(crate) const MIN_TEXT_COLUMNS: u16 = 20;
+
+/// Digits a gutter reserves for a document of `lines` lines: at least 3, so
+/// typing up to line 999 never shifts the text.
+pub(crate) fn gutter_digits(lines: u64) -> u16 {
+    (lines.max(1).ilog10() as u16 + 1).max(3)
+}
+
+/// Cells of the line-number gutter for a document of `lines` lines shown
+/// `width` cells wide: the digits and one blank column, or zero when numbers
+/// are off or fewer than [`MIN_TEXT_COLUMNS`] would remain for text.
+pub(crate) fn gutter_width(lines: u64, width: u16, enabled: bool) -> u16 {
+    let gutter = gutter_digits(lines) + 1;
+    if enabled && width >= gutter.saturating_add(MIN_TEXT_COLUMNS) {
+        gutter
+    } else {
+        0
+    }
 }
 /// A bounded LRU of logical line/cell bookmarks, invalidated by content changes.
 #[derive(Default)]
@@ -926,7 +1017,8 @@ mod tests {
                     left: 3,
                     width: 8,
                     height: 3,
-                    reveal: false,
+                    reveal: Reveal::None,
+                    gutter: 0,
                     generation: 7,
                 },
                 &mut cache,
@@ -937,6 +1029,91 @@ mod tests {
         assert_eq!(view.rows[0].hit(5), 2);
         assert!(view.rows[0].spans.iter().all(|g| !g.text.contains('\x1b')));
     }
+    /// A2: the gutter reserves at least three digits and one blank cell,
+    /// grows with the line count, and hides when fewer than 20 text columns
+    /// would remain or numbers are off.
+    #[test]
+    fn gutter_width_follows_digits_and_room() {
+        assert_eq!(gutter_width(1, 80, true), 4);
+        assert_eq!(gutter_width(999, 80, true), 4);
+        assert_eq!(gutter_width(1_000, 80, true), 5);
+        assert_eq!(gutter_width(10_000_000, 80, true), 9);
+        assert_eq!(gutter_width(5, 80, false), 0);
+        assert_eq!(
+            gutter_width(5, 24, true),
+            4,
+            "exactly 20 text columns remain"
+        );
+        assert_eq!(gutter_width(5, 23, true), 0, "19 would remain");
+        assert_eq!(gutter_width(1_000, 24, true), 0);
+        assert_eq!(gutter_width(0, 80, true), 4);
+    }
+
+    /// A3: a view with a gutter lays text out in the columns right of it:
+    /// the caret, horizontal reveal and row spans use the text width.
+    #[test]
+    fn views_lay_text_out_beside_the_gutter() {
+        let doc = document("abcdefghijklmnopqrstuvwxyz");
+        let snapshot = doc.snapshot().unwrap();
+        let cancel = Cancellation::default();
+        let mut text = Text::new(&snapshot, &cancel);
+        let mut cache = Checkpoints::default();
+        let request = |caret: u64, reveal: Reveal| ViewRequest {
+            position: Position {
+                caret,
+                anchor: caret,
+            },
+            top: 0,
+            left: 0,
+            width: 14,
+            height: 2,
+            reveal,
+            generation: 1,
+            gutter: 4,
+        };
+        let view = text
+            .view(
+                request(3, Reveal::None),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
+            .unwrap();
+        assert_eq!((view.width, view.gutter), (14, 4));
+        assert_eq!(view.cursor, Some((3, 0)), "relative to the text columns");
+        let shown: u64 = view.rows[0].spans.iter().map(|span| span.width).sum();
+        assert_eq!(shown, 10, "only the 10 text columns are prepared");
+        // Revealing column 12 scrolls so it is the last of 10 text columns.
+        let view = text
+            .view(
+                request(12, Reveal::Caret),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
+            .unwrap();
+        assert_eq!(view.left, 3);
+        assert_eq!(view.cursor, Some((9, 0)));
+        // Columns keeps a caret in view horizontally without other changes.
+        let view = text
+            .view(
+                request(12, Reveal::Columns),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
+            .unwrap();
+        assert_eq!((view.left, view.top), (3, 0));
+    }
+
+    /// Deferred reveals only ever strengthen: Context beats Caret beats Columns.
+    #[test]
+    fn reveal_max_keeps_the_stronger_request() {
+        let context = Reveal::Context { cover: 2 };
+        assert_eq!(Reveal::None.max(Reveal::Columns), Reveal::Columns);
+        assert_eq!(Reveal::Columns.max(Reveal::Caret), Reveal::Caret);
+        assert_eq!(Reveal::Caret.max(context), context);
+        assert_eq!(context.max(Reveal::Caret), context);
+        assert_eq!(Reveal::Caret.max(Reveal::None), Reveal::Caret);
+    }
+
     /// A four-byte scalar immediately before LF needs five bytes of aligned tail context.
     #[test]
     fn supplementary_scalar_before_newline() {
@@ -1040,7 +1217,8 @@ mod tests {
                         left,
                         width: 8,
                         height: 2,
-                        reveal: false,
+                        reveal: Reveal::None,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
@@ -1069,7 +1247,8 @@ mod tests {
                     left: 0,
                     width: 40,
                     height: 3,
-                    reveal: false,
+                    reveal: Reveal::None,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut cache,
@@ -1111,7 +1290,8 @@ mod tests {
                     left: 0,
                     width: 240,
                     height: 80,
-                    reveal: false,
+                    reveal: Reveal::None,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
@@ -1144,7 +1324,8 @@ mod tests {
                         left: 1,
                         width: 300,
                         height: 100,
-                        reveal: false,
+                        reveal: Reveal::None,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut cache,
@@ -1172,7 +1353,8 @@ mod tests {
                     left: 0,
                     width: 40,
                     height: 1,
-                    reveal: false,
+                    reveal: Reveal::None,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
@@ -1200,7 +1382,8 @@ mod tests {
             left: 0,
             width: 10,
             height: 2,
-            reveal: false,
+            reveal: Reveal::None,
+            gutter: 0,
             generation: 1,
         };
         let view = |layouts: &Arc<LayoutBudget>| {
@@ -1251,7 +1434,8 @@ mod tests {
                         left: 0,
                         width,
                         height,
-                        reveal: false,
+                        reveal: Reveal::None,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
@@ -1296,7 +1480,8 @@ mod tests {
                     left: 0,
                     width: 40,
                     height: 4,
-                    reveal: false,
+                    reveal: Reveal::None,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut cache,

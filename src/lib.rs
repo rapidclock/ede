@@ -16,6 +16,7 @@ pub use syntax::serve as syntax_worker;
 mod command;
 pub mod document;
 mod editor;
+mod go_to;
 mod ingress;
 mod input;
 mod picker;
