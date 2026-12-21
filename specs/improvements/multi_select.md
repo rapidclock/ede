@@ -118,7 +118,7 @@ keyboard protocol.
 | Ctrl+click | xterm keeps plain Ctrl+click for its own menus. iTerm2 opens its context menu unless **Ctrl-click reported to apps** is enabled. | Same xterm notes, [iTerm2 pointer settings](https://iterm2.com/documentation-preferences-pointer.html) |
 | Ctrl+Alt+click in macOS Terminal | Arrives with button code 24 (Ctrl+Alt+left). One click produced two press reports and one release at the same cell. | User's raw-protocol test, 2026-12-21 |
 | Ctrl+Alt+click in the user's Ubuntu terminal | Arrives with button code 24, one press and one release. | User's raw-protocol test, 2026-12-21 |
-| Ctrl+Alt+click in iTerm2 | Does not arrive with iTerm2's default settings. | User's test, 2026-12-21 |
+| Ctrl+Alt+click in iTerm2 | Does not arrive. It opens iTerm2's context menu, also with **Ctrl-click reported to apps** enabled, because Option bypasses mouse reporting. | User's test, 2026-12-21 |
 | Alt+click and Ctrl+click in those terminals; all three in Windows Terminal, kitty, xterm and tmux | Not verified live. | Live checks in [A9](#acceptance-criteria) |
 | Ctrl+D, Ctrl+E, Ctrl+L, Ctrl+T | Portable. Each is one control byte and passes `Chord::portable` in [`src/settings/keys.rs`](../../src/settings/keys.rs). | Code |
 | Ctrl+Shift+D (considered for Skip, rejected) | Sends the same byte as Ctrl+D without an enhanced keyboard protocol, and is Windows Terminal's default for Duplicate Tab. | [Windows Terminal actions](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions) |
