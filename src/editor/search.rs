@@ -448,6 +448,9 @@ pub(super) fn clears_anchor(action: &Action) -> bool {
             | Action::Command(
                 Command::Move(..)
                     | Command::SelectAll
+                    | Command::SelectNextOccurrence
+                    | Command::SkipOccurrence
+                    | Command::SelectAllOccurrences
                     | Command::Undo
                     | Command::Redo
                     | Command::Cut
@@ -1401,6 +1404,7 @@ impl Coordinator {
             Ok(view) if !authority.is_cancelled() => {
                 self.activate(found.tab);
                 self.tab.pause_follow();
+                self.tab.single();
                 self.tab.screen.position = position;
                 self.tab.preferred = None;
                 self.tab.top = view.top;
@@ -1859,16 +1863,19 @@ impl State {
                         }
                     };
                     if let Some(target) = owner.state_mut(tab) {
-                        let before = target.screen.position;
+                        let before = target.selections();
                         target.apply_info(report.info.clone());
                         if report.changed {
+                            target.single();
                             target.screen.position = mapping.position;
                             target.parked_cursor = mapping.cursor;
                             target.top = mapping.top;
                             target.left = mapping.left;
                             target.preferred = mapping.before.preferred;
                             target.redo_views.clear();
-                            target.undo_views.push_back((before, mapping.position));
+                            target
+                                .undo_views
+                                .push_back((before, mapping.position.into()));
                             for _ in 0..report.history_pruned.min(target.undo_views.len() as u64) {
                                 target.undo_views.pop_front();
                             }

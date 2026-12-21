@@ -311,6 +311,67 @@ impl LineNumberStyle {
     }
 }
 
+/// Which modified left click on document text adds a caret.
+///
+/// Terminals differ in which modifiers they pass to an application, so the
+/// click is a choice: plain Ctrl+click is kept by xterm for its own menus,
+/// and iTerm2 uses Option (Alt) to bypass mouse reporting. A click that is
+/// not chosen keeps its ordinary meaning, except that Alt+click stops
+/// extending the selection while [`Self::Alt`] is chosen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AddCaretClick {
+    /// Ctrl+click.
+    #[default]
+    Ctrl,
+    /// Ctrl+Alt+click.
+    CtrlAlt,
+    /// Alt+click.
+    Alt,
+    /// No click adds a caret.
+    Off,
+}
+
+impl AddCaretClick {
+    /// Every choice, in Settings order.
+    pub const ALL: [Self; 4] = [Self::Ctrl, Self::CtrlAlt, Self::Alt, Self::Off];
+
+    /// Stable `config.toml` value.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::CtrlAlt => "ctrl+alt",
+            Self::Alt => "alt",
+            Self::Off => "off",
+        }
+    }
+
+    /// Settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Ctrl",
+            Self::CtrlAlt => "Ctrl+Alt",
+            Self::Alt => "Alt",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Read a configuration value, ignoring ASCII case.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|click| value.eq_ignore_ascii_case(click.id()))
+    }
+
+    /// The next choice in Settings order, wrapping to the first.
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|click| *click == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
 /// Explicit overrides are separate from their effective defaults.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Values {
@@ -325,6 +386,10 @@ pub(crate) struct Values {
     pub(crate) line_numbers: Option<bool>,
     /// `[editor] line_number_style`; unset means Absolute.
     pub(crate) line_number_style: Option<LineNumberStyle>,
+    /// `[editor] add_caret_click`; unset means Ctrl.
+    pub(crate) add_caret_click: Option<AddCaretClick>,
+    /// `[editor] occurrence_hints`; unset means on.
+    pub(crate) occurrence_hints: Option<bool>,
     flags: [Option<bool>; Flag::ALL.len()],
 }
 
@@ -412,6 +477,17 @@ impl Values {
     /// Effective numbering style of the gutter.
     pub fn line_number_style(self) -> LineNumberStyle {
         self.line_number_style.unwrap_or_default()
+    }
+
+    /// The modified click that adds a caret.
+    pub fn add_caret_click(self) -> AddCaretClick {
+        self.add_caret_click.unwrap_or_default()
+    }
+
+    /// Whether other occurrences of a selected word are underlined (on
+    /// unless turned off).
+    pub fn occurrence_hints(self) -> bool {
+        self.occurrence_hints.unwrap_or(true)
     }
 
     /// Effective line ending for documents with no detected style.

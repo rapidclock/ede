@@ -581,6 +581,11 @@ impl Coordinator {
         };
         let state = self.state_mut(tab).ok_or(Error::Closed)?;
         state.apply_info(report.info);
+        let before = state.selections();
+        if report.changed {
+            // The text changed under the carets: only the primary is mapped.
+            state.single();
+        }
         state.screen.position = view.position;
         state.parked_cursor = view.cursor;
         state.top = view.top;
@@ -601,7 +606,14 @@ impl Coordinator {
             if report.undo_reset {
                 state.undo_views.clear();
             } else {
-                state.undo_views.push_back((view.before, view.position));
+                // Undo returns to the selections held before the refresh
+                // when its mapped caret was still the live primary.
+                let before = if before.primary == view.before {
+                    before
+                } else {
+                    view.before.into()
+                };
+                state.undo_views.push_back((before, view.position.into()));
                 for _ in 0..report.history_pruned.min(state.undo_views.len() as u64) {
                     state.undo_views.pop_front();
                 }
@@ -853,6 +865,40 @@ mod tests {
         assert_eq!(worker.tab.info.as_ref().unwrap().revision, authoritative);
         worker.action(Action::Command(Command::Undo)).unwrap();
         assert_eq!(worker.tab.screen.position.caret, 3);
+        shutdown(worker);
+    }
+
+    /// A10: a refresh from disk changes the text under the carets, so only
+    /// the primary is mapped and the others are dropped; Undo of the refresh
+    /// brings the whole set back. A refresh that changes nothing keeps them.
+    #[test]
+    fn refresh_drops_the_other_carets_and_undo_restores_them() {
+        use crate::text::Selections;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "one two\nthree\n").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let document = worker.document().unwrap();
+        let at = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        let (set, _) = Selections::normalized(&[at(1), at(5), at(9)], 1);
+        worker.tab.set_selections(set.clone());
+        // The file is rewritten with the same bytes: nothing to drop.
+        std::fs::write(&path, "one two\nthree\n").unwrap();
+        let same = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, same).unwrap();
+        assert_eq!(worker.tab.selections(), set);
+        // Different text: the primary is mapped and the others go.
+        std::fs::write(&path, "ONE TWO!\nthree\n").unwrap();
+        let changed = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, changed).unwrap();
+        assert_eq!(worker.tab.selections(), Selections::from(at(5)));
+        worker.action(Action::Command(Command::Undo)).unwrap();
+        assert_eq!(worker.tab.selections(), set);
         shutdown(worker);
     }
 

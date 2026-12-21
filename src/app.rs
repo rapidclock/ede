@@ -89,6 +89,9 @@ fn format_buffer_size(bytes: u64) -> String {
 /// Shared display values for the current or inspected tab.
 pub(crate) struct DocumentFields {
     pub cursor: String,
+    /// `N carets` while the active tab holds more than one selection. The
+    /// status row appends it to `cursor` when both fit.
+    pub carets: Option<String>,
     pub lines: Option<String>,
     pub size: Option<String>,
     pub line_ending: LineEndingStatus,
@@ -363,6 +366,11 @@ pub(crate) struct AppState {
     pub(crate) go_to_waiting: bool,
     /// The pointer press that started a whole-line gutter gesture.
     line_drag: Option<u64>,
+    /// The cell of an add-caret click that is down. Some terminals report
+    /// one press twice before its release; the repeat, at the same cell,
+    /// must not toggle the caret back off. A press at another cell is a new
+    /// click even if the release was never reported.
+    caret_press: Option<(u16, u16)>,
     /// This window's line-number state and the toggle's pending save.
     pub(crate) line_numbers: line_numbers::LineNumbers,
     /// Columns of the document area in the latest layout, gutter included.
@@ -461,6 +469,7 @@ impl AppState {
             settings_saved: false,
             go_to_waiting: false,
             line_drag: None,
+            caret_press: None,
             line_numbers: line_numbers::LineNumbers::default(),
             document_columns: 0,
             mouse_capture: true,
@@ -594,8 +603,10 @@ impl AppState {
         } else {
             counts.is_some()
         };
+        let carets = self.screen.extra.len() + 1;
         DocumentFields {
             cursor: format_cursor_position(coordinates),
+            carets: (active && carets > 1).then(|| format!("{carets} carets")),
             lines: counts.map(|counts| {
                 let unit = if counts.lines == 1 { "line" } else { "lines" };
                 format!("{} {unit}", counts.lines)
@@ -3088,6 +3099,19 @@ impl AppState {
         Some(Intent::Editor(Action::Guard(After::Close(tab))))
     }
 
+    /// Whether a left click with exactly `modifiers` is the configured
+    /// add-caret click (Settings → Editor → Add-caret click).
+    fn adds_caret(&self, modifiers: KeyModifiers) -> bool {
+        use crate::settings::AddCaretClick;
+        let wanted = match self.settings.applied.values.add_caret_click() {
+            AddCaretClick::Ctrl => KeyModifiers::CONTROL,
+            AddCaretClick::CtrlAlt => KeyModifiers::CONTROL.union(KeyModifiers::ALT),
+            AddCaretClick::Alt => KeyModifiers::ALT,
+            AddCaretClick::Off => return false,
+        };
+        modifiers == wanted
+    }
+
     /// Invalidate completed clicks and any held click without interrupting a drag.
     fn reset_editor_clicks(&mut self) {
         self.editor_clicks.0 = None;
@@ -3100,6 +3124,11 @@ impl AppState {
     fn pointer(&mut self, mouse: MouseEvent, layout: &LayoutSnapshot) -> Option<Intent> {
         if !self.mouse_capture {
             return None;
+        }
+        // Any release ends an add-caret click, wherever it lands, so a
+        // release that takes an early return below cannot leave it held.
+        if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+            self.caret_press = None;
         }
         let hit = if matches!(
             mouse.kind,
@@ -3327,6 +3356,22 @@ impl AppState {
                     self.dirty = true;
                 }
                 if hit == Some(Control::Content) {
+                    if self.adds_caret(mouse.modifiers) {
+                        // The click acts once and starts no drag.
+                        self.capture = None;
+                        let cell = Some((mouse.column, mouse.row));
+                        if std::mem::replace(&mut self.caret_press, cell) == cell {
+                            return None;
+                        }
+                        return self.hit(
+                            mouse.column,
+                            mouse.row,
+                            false,
+                            layout,
+                            PointerGesture::Toggle,
+                        );
+                    }
+                    self.caret_press = None;
                     // Ptyxis and Windows Terminal reserve Shift-click for terminal selection.
                     let extend = mouse.modifiers.contains(KeyModifiers::SHIFT)
                         || mouse.modifiers == KeyModifiers::ALT;
@@ -3661,6 +3706,10 @@ impl AppState {
             .saturating_sub(content.y)
             .min(content.height.saturating_sub(1));
         let row = view.rows.get(usize::from(y));
+        if gesture == PointerGesture::Toggle && x < view.gutter {
+            // An add-caret click on a line number does nothing.
+            return None;
+        }
         // A press on a numbered gutter row starts a whole-line gesture, and
         // its drags continue it wherever the pointer goes.
         let lines = match gesture {
@@ -4020,6 +4069,191 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 80×24 window over `text` with a four-cell line-number gutter, and
+    /// its layout. Text starts at column 4 of row 2.
+    fn window_over(text: &str) -> (AppState, LayoutSnapshot) {
+        use crate::{
+            document::{Cancellation, Document, Edit, OpenOptions, TextRange},
+            text::{Checkpoints, LayoutBudget, Position, Reveal, Text, ViewRequest},
+        };
+        let mut document = Document::new(OpenOptions::default()).unwrap();
+        document
+            .apply(
+                document.revision(),
+                [Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let snapshot = document.snapshot().unwrap();
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.screen.tab = Some(crate::editor::TabId(1));
+        app.screen.tabs = vec![crate::editor::TabSummary::sample(
+            crate::editor::TabId(1),
+            "a.txt",
+        )]
+        .into();
+        app.focus = Some(Control::Content);
+        let content = LayoutSnapshot::for_app(area, &app, 1).content();
+        let view = Text::new(&snapshot, &Cancellation::default())
+            .view(
+                ViewRequest {
+                    position: Position::default(),
+                    top: 0,
+                    left: 0,
+                    width: content.width,
+                    height: content.height,
+                    reveal: Reveal::None,
+                    generation: 1,
+                    gutter: 4,
+                },
+                &mut Checkpoints::default(),
+                &LayoutBudget::shared(),
+            )
+            .unwrap();
+        app.screen.view = Some(Arc::new(view));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        (app, layout)
+    }
+
+    /// A1/A2: the configured modified click is the add-caret click; every
+    /// other modified click keeps its 0.3.1 meaning, except that Alt-click
+    /// stops extending while Alt is chosen. The click acts once: a repeated
+    /// press before the release, a drag and the release do nothing, and it
+    /// never counts toward a double-click. On a line number it does nothing.
+    #[test]
+    fn the_configured_click_adds_a_caret() {
+        use crate::settings::AddCaretClick;
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+        let both = CTRL.union(ALT);
+        let (mut app, layout) = window_over("aa bb\ncc");
+        let send = |app: &mut AppState, kind, column, modifiers| {
+            app.input(
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column,
+                    row: 2,
+                    modifiers,
+                }),
+                &layout,
+            )
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        // What one click at text column 2 (the space after "aa") becomes.
+        #[derive(Debug, PartialEq)]
+        enum Click {
+            Adds,
+            Extends,
+            Plain,
+            Nothing,
+        }
+        let click = |app: &mut AppState, column, modifiers| {
+            let intent = send(app, down, column, modifiers);
+            assert!(send(app, up, column, modifiers).is_none());
+            match intent {
+                Some(Intent::Editor(Action::Hit {
+                    caret,
+                    extend,
+                    gesture,
+                    ..
+                })) => {
+                    if column >= 4 {
+                        assert_eq!(caret, u64::from(column - 4));
+                    }
+                    match (gesture, extend) {
+                        (PointerGesture::Toggle, false) => Click::Adds,
+                        (PointerGesture::Press(_) | PointerGesture::Lines { .. }, true) => {
+                            Click::Extends
+                        }
+                        (PointerGesture::Press(_) | PointerGesture::Lines { .. }, false) => {
+                            Click::Plain
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                None => Click::Nothing,
+                other => panic!("{other:?}"),
+            }
+        };
+        use Click::{Adds, Extends, Nothing, Plain};
+        // (setting, Ctrl+Alt, Alt, Ctrl) on text, then the chosen click on a
+        // line number.
+        for (setting, expected) in [
+            (None, [Plain, Extends, Adds]),
+            (Some(AddCaretClick::Ctrl), [Plain, Extends, Adds]),
+            (Some(AddCaretClick::CtrlAlt), [Adds, Extends, Plain]),
+            (Some(AddCaretClick::Alt), [Plain, Adds, Plain]),
+            (Some(AddCaretClick::Off), [Plain, Extends, Plain]),
+        ] {
+            app.settings.applied.values.add_caret_click = setting;
+            let got = [both, ALT, CTRL].map(|modifiers| click(&mut app, 6, modifiers));
+            assert_eq!(got, expected, "{setting:?}");
+            assert_eq!(click(&mut app, 6, SHIFT), Extends, "{setting:?}");
+            assert_eq!(click(&mut app, 6, KeyModifiers::NONE), Plain, "{setting:?}");
+            for (modifiers, on_text) in [both, ALT, CTRL].into_iter().zip(&expected) {
+                let on_number = click(&mut app, 1, modifiers);
+                match on_text {
+                    Adds => assert_eq!(on_number, Nothing, "{setting:?} {modifiers:?}"),
+                    other => assert_eq!(&on_number, other, "{setting:?} {modifiers:?}"),
+                }
+            }
+        }
+        app.settings.applied.values.add_caret_click = None;
+        // macOS Terminal reports the press twice before the release: one caret.
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        assert!(
+            send(&mut app, down, 6, CTRL).is_none(),
+            "the repeated press"
+        );
+        assert!(send(&mut app, up, 6, CTRL).is_none());
+        // The next click acts again, and a drag after it does nothing.
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        assert!(
+            send(&mut app, MouseEventKind::Drag(MouseButton::Left), 8, CTRL).is_none(),
+            "no drag follows an add-caret press"
+        );
+        assert!(send(&mut app, up, 8, CTRL).is_none());
+        // Two add-caret clicks on one cell are not a double-click, and one
+        // between two plain clicks breaks their sequence.
+        assert_eq!(click(&mut app, 6, CTRL), Adds);
+        assert_eq!(click(&mut app, 6, CTRL), Adds);
+        assert_eq!(click(&mut app, 6, KeyModifiers::NONE), Plain);
+        assert_eq!(click(&mut app, 6, CTRL), Adds);
+        assert!(send(&mut app, down, 6, KeyModifiers::NONE).is_some());
+        let release = send(&mut app, up, 6, KeyModifiers::NONE);
+        assert!(release.is_none(), "not a double-click: {release:?}");
+        // A release that never reaches the text still ends the press.
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        app.input(
+            Input::Pointer(MouseEvent {
+                kind: up,
+                column: 6,
+                row: 0,
+                modifiers: CTRL,
+            }),
+            &layout,
+        );
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        assert!(send(&mut app, up, 6, CTRL).is_none());
+        // A press whose release is never reported holds back only a repeat
+        // at the same cell: a click elsewhere still acts.
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        assert!(send(&mut app, down, 7, CTRL).is_some(), "another cell");
+        assert!(send(&mut app, down, 7, CTRL).is_none(), "its repeat");
+        assert!(send(&mut app, up, 7, CTRL).is_none());
+        // With mouse capture off the click reaches nothing.
+        app.mouse_capture = false;
+        assert!(send(&mut app, down, 6, CTRL).is_none());
+    }
     use ratatui::layout::Rect;
 
     /// Job control waits for the revoked helper, and refuses new clipboard admission.

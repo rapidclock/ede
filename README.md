@@ -66,7 +66,7 @@ double-click it to expand or collapse it, and double-click a file to open it
 (or switch to its tab). The wheel scrolls the tree. Drag the divider to resize
 the panel, or press Alt+Left / Alt+Right in the panel. The orange **‹** tab
 on the middle of the divider (Ctrl+B) collapses the panel to a narrow strip
-with an orange **›** tab; click the strip to reopen it. Ctrl+E moves focus to the panel and
+with an orange **›** tab; click the strip to reopen it. Ctrl+T moves focus to the panel and
 back; there, the arrow keys, Home, End, PageUp and PageDown move the selection,
 Right and Left expand, collapse or move to a child or parent, Enter opens, and
 Escape returns to the document. **⚙** opens Folder Options: **Show hidden
@@ -264,6 +264,8 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Save / Save As | Ctrl+S / F4 | Cmd+S / Cmd+Shift+S |
 | Quit | Ctrl+Q | Cmd+Q |
 | Select all | Ctrl+A | Cmd+A |
+| Add a caret | Ctrl+click | Same |
+| Select next occurrence / skip it / select all occurrences | Ctrl+D / Ctrl+E / Ctrl+L | Same |
 | Cut / Copy / internal paste | Ctrl+X / Ctrl+C / Ctrl+V | Cmd+X / Cmd+C / Cmd+V |
 | Undo / Redo | Ctrl+Z / Ctrl+Y | Cmd+Z / Cmd+Shift+Z |
 | Move / extend selection | Arrows, Home, End, Page Up/Down; Shift extends | Same |
@@ -515,6 +517,69 @@ the Find and Find & Replace windows. The click leaves the editor caret and
 underlying controls alone. Confirmations and guarded Save As require an explicit choice. Click a tab
 name in the header to switch or its × to close that tab. Each close uses the same
 save and discard checks as keyboard Close Tab.
+
+### Multiple carets
+
+Ctrl+click in the text adds a caret, and Ctrl+click on a caret or inside a
+selection removes it again. Every caret then moves and edits together:
+
+- Arrow keys, Home, End, Page Up and Page Down move each caret, and Shift
+  extends each selection. A caret crosses to the next or previous line at a
+  line edge and stops at the start or end of the document. Carets that meet
+  become one.
+- Typing, Enter, Tab, Backspace and Delete act at every caret. One keystroke
+  is one undo step, and Undo brings every caret back.
+- Copy and Cut join the selections top to bottom, one per line. Paste gives
+  each caret one clipboard line when there are as many lines as carets;
+  otherwise every caret receives the whole clipboard.
+
+The most recent caret keeps the terminal cursor and the others are drawn in
+reverse video. The status row counts them, as in `Ln 12, Col 8 · 3 carets`.
+Escape returns to one caret, and a second Escape clears its selection. A
+plain click, Select All, Go To, Find and Replace also return to one caret. Each
+tab keeps its carets while the window is open; only the main caret is restored
+after a restart. A tab can hold 1,000 carets.
+
+Terminals differ in which modified clicks they pass on, so **Settings → Editor
+→ Add-caret click** offers **Ctrl**, **Ctrl+Alt**, **Alt** and **Off**, saved
+as `add_caret_click` under `[editor]` (`"ctrl"`, `"ctrl+alt"`, `"alt"` or
+`"off"`). Shift-click and Alt-click keep extending the selection unless **Alt**
+is chosen. In iTerm2, enable **Settings → Pointer → Ctrl-click reported to
+apps**; iTerm2 uses Option to bypass mouse reporting, so the Alt choices do not
+reach ede there. xterm keeps plain Ctrl+click for its own menus, so choose
+**Ctrl+Alt** in xterm.
+
+### Occurrences
+
+Ctrl+D selects the word under the caret. Press it again to add the next
+occurrence of that word, and keep pressing to add more; the search continues
+from the top after the last one, and `No more occurrences` shows when every
+one is selected. Started from a bare caret, Ctrl+D matches whole words only.
+Started from text you selected yourself, including a single space, it matches
+that text anywhere. Matching is always case-sensitive. A word is a run of
+letters, digits and underscores.
+
+Ctrl+E skips: it drops the occurrence just added and takes the next one.
+Ctrl+L selects every occurrence in the document at once, up to 1,000. The
+selected occurrences are ordinary carets: Left or Right puts a caret at the
+start or end of each, and typing replaces them all.
+
+When exactly one word is selected, its other occurrences on screen are
+underlined, and the one Ctrl+D would take next is also bold when it is in
+view below the selection. Only whole-word occurrences are underlined.
+**Settings → Editor → Highlight occurrences** turns the underlines off, saved
+as `occurrence_hints = false` under `[editor]`.
+
+Ctrl+D, Ctrl+E and Ctrl+L can be changed under **Settings → Keyboard
+Shortcuts**, and are listed in **Menu → Edit**. A configuration that already
+uses one of them for another command keeps its own binding, and the new command
+is left without a key. Focus Folder Panel moved from Ctrl+E to Ctrl+T in 0.3.2;
+a configuration that sets it to Ctrl+E explicitly keeps it there.
+
+ede writes `add_caret_click` and `occurrence_hints` only when they differ from
+their defaults, and removes them when they return to it. ede 0.3.1 and older
+reject a `config.toml` that sets either key or binds one of the three new
+commands, and fall back to their defaults with a warning.
 
 Copy retains the full selection in the window, including text outside the
 viewport. Each window keeps its own copied text across session switches. Copy and Cut use the desktop clipboard in an identified local GUI
@@ -785,7 +850,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
 | `global` | `find_previous` | — |
-| `global` | `focus_folder_panel` | Ctrl+E |
+| `global` | `focus_folder_panel` | Ctrl+T |
 | `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
 | `global` | `go_to` | Ctrl+G |
@@ -846,16 +911,19 @@ that a command starts unbound and is available when its surface permits it.
 | `editor` | `move_up` | Up |
 | `editor` | `redo` | Ctrl+Y / Shift+Cmd+Z |
 | `editor` | `select_all` | Ctrl+A / Cmd+A |
+| `editor` | `select_all_occurrences` | Ctrl+L |
 | `editor` | `select_document_end` | Ctrl+Shift+End |
 | `editor` | `select_document_start` | Ctrl+Shift+Home |
 | `editor` | `select_down` | Shift+Down |
 | `editor` | `select_end` | Shift+End |
 | `editor` | `select_home` | Shift+Home |
 | `editor` | `select_left` | Shift+Left |
+| `editor` | `select_next_occurrence` | Ctrl+D |
 | `editor` | `select_page_down` | Shift+PageDown |
 | `editor` | `select_page_up` | Shift+PageUp |
 | `editor` | `select_right` | Shift+Right |
 | `editor` | `select_up` | Shift+Up |
+| `editor` | `skip_occurrence` | Ctrl+E |
 | `editor` | `undo` | Ctrl+Z / Cmd+Z |
 | `controls` | `activate` | Enter |
 | `controls` | `cancel` | Escape |

@@ -1104,8 +1104,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let (_a, _ia, _atab, mut b, ib, btab, conflict) = conflicted(&options);
+        // Several carets in the text that is about to be replaced.
+        let other = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        b.tab.screen.extra = Arc::from([other(1), other(3)]);
         b.action(Action::DiscardScratchEdits(conflict)).unwrap();
         pump(&mut b, |b| contents(b) == "base-a");
+        assert!(
+            b.tab.screen.extra.is_empty(),
+            "the winner's text: one caret"
+        );
         assert!(!attached(&b, btab).conflicted);
         assert!(!attached(&b, btab).claim);
         assert!(!b.tab.screen.modified);

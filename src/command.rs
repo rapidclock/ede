@@ -63,6 +63,13 @@ pub(crate) enum Command {
     Undo,
     Redo,
     SelectAll,
+    /// Add the next occurrence of the selected text to the selections; from
+    /// a bare caret, select the word first.
+    SelectNextOccurrence,
+    /// Replace the newest selected occurrence with the next one.
+    SkipOccurrence,
+    /// Select every occurrence of the selected text in the document.
+    SelectAllOccurrences,
     GoTo,
     Newline,
     Tab,
@@ -251,6 +258,9 @@ impl Command {
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::SelectAll => "select_all",
+            Self::SelectNextOccurrence => "select_next_occurrence",
+            Self::SkipOccurrence => "skip_occurrence",
+            Self::SelectAllOccurrences => "select_all_occurrences",
             Self::GoTo => "go_to",
             Self::Newline => "insert_newline",
             Self::Tab => "insert_tab",
@@ -381,6 +391,9 @@ impl Command {
             Self::Cut => "Cut",
             Self::Paste => "Internal paste",
             Self::SelectAll => "Select all",
+            Self::SelectNextOccurrence => "Select next occurrence",
+            Self::SkipOccurrence => "Skip occurrence",
+            Self::SelectAllOccurrences => "Select all occurrences",
             Self::GoTo => "Go to line:cell",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
@@ -456,6 +469,8 @@ impl Command {
                 | Self::Delete
                 | Self::Newline
                 | Self::Tab
+                | Self::SelectNextOccurrence
+                | Self::SkipOccurrence
                 | Self::FocusNext
                 | Self::FocusPrevious
                 | Self::FocusSearch

@@ -274,6 +274,51 @@ impl Tree {
             };
         }
     }
+    /// Visit, in logical order, the pieces that hold the text from `offset`
+    /// onward, until `visit` returns `false`.
+    ///
+    /// `visit` receives each piece and how far into it the wanted text
+    /// starts: non-zero only for the first piece, when `offset` falls inside
+    /// it. Returns whether the walk reached the end of the text without
+    /// being stopped.
+    ///
+    /// A read that spans many pieces decodes each tree page on the way once,
+    /// where a [`Self::piece_at`] lookup per piece would descend from the
+    /// root, and decode a page per level, for every piece.
+    pub fn walk(
+        &self,
+        root: Root,
+        offset: u64,
+        visit: &mut dyn FnMut(Entry, u64) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let node = self.read(root)?;
+        let mut origin: u64 = 0;
+        for entry in node.entries {
+            let end = origin
+                .checked_add(entry.bytes)
+                .ok_or(Error::CorruptStorage)?;
+            if offset < end {
+                let within = offset.saturating_sub(origin);
+                let proceed = if root.height == 0 {
+                    visit(entry, within)?
+                } else {
+                    self.walk(
+                        Root {
+                            entry,
+                            height: root.height - 1,
+                        },
+                        within,
+                        visit,
+                    )?
+                };
+                if !proceed {
+                    return Ok(false);
+                }
+            }
+            origin = end;
+        }
+        Ok(true)
+    }
     /// Validate a retained descriptor before publishing it as current content.
     pub fn check_root(&self, root: Root) -> Result<(), Error> {
         self.read(root).map(|_| ())
@@ -695,7 +740,15 @@ fn totals(entries: &[Entry]) -> Result<Entry, Error> {
     })
 }
 /// Preserve physical source coordinates while cutting a leaf piece.
+///
+/// A slice that covers the whole piece is the piece itself: its line count
+/// is already known, so it is not counted again. A leaf splice passes every
+/// piece of the leaf through here, and only the one or two pieces an edit
+/// actually cuts need their lines counted from the source.
 fn slice(entry: Entry, start: u64, len: u64, source: &Source) -> Result<Entry, Error> {
+    if start == 0 && len == entry.bytes {
+        return Ok(entry);
+    }
     let id = entry.id.checked_add(start).ok_or(Error::CorruptStorage)?;
     Ok(Entry {
         id,

@@ -106,12 +106,22 @@ pub(super) struct TabState {
     pub info: Option<DocumentInfo>,
     line_ending: Option<(DocumentId, document::Revision, LineEndingStatus)>,
     pub uncertain: Option<JobId>,
-    pub undo_views: VecDeque<(Position, Position)>,
-    pub redo_views: Vec<(Position, Position)>,
+    /// The selection sets before and after each undoable edit, oldest first.
+    pub undo_views: VecDeque<(Selections, Selections)>,
+    pub redo_views: Vec<(Selections, Selections)>,
     pub pending_edit: Option<CommittedEdit>,
     pub top: u64,
     pub left: u64,
     pub preferred: Option<u64>,
+    /// Preferred columns of every selection in document order during a run
+    /// of vertical moves with several carets. Valid only while `preferred`
+    /// is set and its length equals the number of selections.
+    pub(super) preferred_all: Vec<u64>,
+    /// The selection set was built by an occurrence command expanding a bare
+    /// caret, so occurrence searches match whole words (see [`Selections`]).
+    pub(super) whole_word: bool,
+    /// The selected word behind the tab's occurrence hints, cached.
+    pub(super) hint: super::carets::HintState,
     pub(super) attention: bool,
     pub(super) scratch: Option<RetainedScratch>,
     pub(super) watch: Watch,
@@ -134,6 +144,36 @@ pub(super) struct TabState {
     /// "Ready": the report of what replaced the tab, such as a remote
     /// tab's saved local copy, which can arrive before its load ends.
     pub(super) loaded_message: Option<String>,
+}
+
+impl TabState {
+    /// The tab's whole selection set.
+    pub(super) fn selections(&self) -> Selections {
+        Selections {
+            primary: self.screen.position,
+            extra: self.screen.extra.clone(),
+            whole_word: self.whole_word,
+        }
+    }
+
+    /// Replace the tab's selection set, including its whole-word mode.
+    pub(super) fn set_selections(&mut self, set: Selections) {
+        self.screen.position = set.primary;
+        self.screen.extra = set.extra;
+        self.whole_word = set.whole_word;
+    }
+
+    /// Keep only the primary selection and leave whole-word mode.
+    ///
+    /// Every action that places one caret or selection calls this, as does
+    /// any change to the text that did not come from the tab's own carets.
+    pub(super) fn single(&mut self) {
+        if !self.screen.extra.is_empty() {
+            self.screen.extra = Arc::default();
+        }
+        self.whole_word = false;
+        self.preferred_all.clear();
+    }
 }
 
 /// Creation order stays stable; the active entry's state lives in the coordinator.

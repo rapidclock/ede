@@ -12,7 +12,9 @@ use crate::{
     },
     spool::Spool,
     syntax,
-    text::{self, Checkpoints, Position, Reveal, Text, View, ViewRequest},
+    text::{
+        self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -25,6 +27,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod carets;
 mod clipboard;
 pub(crate) mod polling;
 mod recovery;
@@ -374,6 +377,9 @@ pub(crate) enum PointerGesture {
         press: u64,
         start: bool,
     },
+    /// An add-caret click: add a bare caret at `caret`, or remove the
+    /// selection that contains it. It starts no drag.
+    Toggle,
 }
 
 /// The logical unit selected by a completed editor multi-click.
@@ -608,6 +614,15 @@ pub(crate) struct Screen {
     pub view: Option<Arc<View>>,
     pub preview: Option<String>,
     pub position: Position,
+    /// The tab's other selections in document order; empty with one caret.
+    /// Together with `position`, the primary, they form its
+    /// [`Selections`].
+    pub extra: Arc<[Position]>,
+    /// Visible occurrences of the selected word that are not selected,
+    /// underlined by the UI (see [`Coordinator::refresh_hints`]).
+    pub hints: Arc<[std::ops::Range<u64>]>,
+    /// The hinted occurrence the next Select Next Occurrence would take.
+    pub hint_next: Option<std::ops::Range<u64>>,
     pub path: Option<PathBuf>,
     pub modified: bool,
     pub loading: bool,
@@ -657,6 +672,9 @@ impl Default for Screen {
             view: None,
             preview: None,
             position: Position::default(),
+            extra: Arc::default(),
+            hints: Arc::default(),
+            hint_next: None,
             path: None,
             modified: false,
             loading: true,
@@ -678,8 +696,13 @@ struct QueueBudget {
 }
 /// A committed transaction whose caret lookup must survive transient read failure/cancellation.
 struct CommittedEdit {
-    before: Position,
-    endpoint: u64,
+    /// The selection set the edit started from, for Undo.
+    before: Selections,
+    /// Where each selection's caret belongs in the new revision, in document
+    /// order, before rounding up to a grapheme boundary.
+    endpoints: Vec<u64>,
+    /// Index into `endpoints` of the primary.
+    primary: usize,
     history_pruned: u64,
 }
 /// Charged message; dropping after handling releases the aggregate queue byte reservation.
@@ -1169,6 +1192,9 @@ struct Coordinator {
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
+    /// `[editor] occurrence_hints`: underline other occurrences of a
+    /// selected word.
+    occurrence_hints: bool,
     clipboard_settings: crate::settings::Values,
     /// Remote settings in force for checks of remote tabs.
     remote: polling::RemoteSettings,
@@ -1183,6 +1209,9 @@ enum Replacement<'a> {
     Text(String),
     Newline,
     Paste(&'a Spool),
+    /// One pasted line per selection: the byte length of each line of the
+    /// spool once its line endings are normalized to LF, in order.
+    Lines(&'a Spool, Vec<u64>),
 }
 
 impl Coordinator {
@@ -1259,6 +1288,7 @@ impl Coordinator {
             quit_ready: false,
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
+            occurrence_hints: true,
             clipboard_settings: crate::settings::Values::default(),
             remote: polling::RemoteSettings::default(),
             export: None,
@@ -1655,6 +1685,7 @@ impl Coordinator {
         self.tab.caret_visible = view.cursor.is_some();
         self.tab.screen.view = Some(Arc::new(view));
         self.tab.view_retry = None;
+        self.refresh_hints();
         Ok(())
     }
     /// Move the active tab's caret to `column` cells into zero-based `line`.
@@ -1673,6 +1704,7 @@ impl Coordinator {
         if caret != self.tab.screen.position.caret {
             self.tab.pause_follow();
         }
+        self.tab.single();
         self.tab.screen.position.move_to(caret, false);
         self.tab.preferred = None;
         self.layout(true)
@@ -1702,6 +1734,7 @@ impl Coordinator {
         if caret != self.tab.screen.position.caret {
             self.tab.pause_follow();
         }
+        self.tab.single();
         self.tab.screen.position.move_to(caret, false);
         // A kept column stays remembered, as with Up and Down; a named cell
         // clears it.
@@ -1785,19 +1818,53 @@ impl Coordinator {
         true
     }
 
-    /// Apply one atomic replacement, publishing view history only after successful commit.
-    fn replace(
-        &mut self,
-        replacement: Replacement<'_>,
-        range: std::ops::Range<u64>,
-    ) -> Result<(), Error> {
-        self.replace_authorized(replacement, range, None)
+    /// Find, Replace and opening a Find result work from one selection:
+    /// drop the others before the search starts, whether or not it then
+    /// finds anything, and redraw if that changed what is shown.
+    fn keep_primary_for_search(&mut self) -> Result<(), Error> {
+        if self.tab.screen.extra.is_empty() {
+            return Ok(());
+        }
+        self.tab.single();
+        if self.tab.screen.view.is_some() {
+            self.layout(false)?;
+        }
+        Ok(())
     }
 
-    fn replace_authorized(
+    /// The range of every selection in document order, and the primary's index.
+    fn selection_ranges(&self) -> (Vec<std::ops::Range<u64>>, usize) {
+        let (all, primary) = self.tab.selections().ordered();
+        (
+            all.iter().map(|position| position.selection()).collect(),
+            primary,
+        )
+    }
+
+    /// Replace every selection with the same content in one atomic edit.
+    fn replace_selections(&mut self, replacement: Replacement<'_>) -> Result<(), Error> {
+        let (ranges, primary) = self.selection_ranges();
+        self.edit_authorized(replacement, ranges, primary, None)
+    }
+
+    /// Replace `ranges` in one atomic edit: one revision and one undo step.
+    ///
+    /// `ranges` holds one range per selection in document order; they must
+    /// ascend and may touch but not overlap. `primary` indexes the primary
+    /// selection's range. A range that is empty and receives no text is left
+    /// alone, so a bare caret with nothing to delete only keeps its place.
+    /// Afterwards every selection is a bare caret behind its own inserted
+    /// text, and carets that meet are merged.
+    ///
+    /// Nothing changes unless the storage commit succeeds: a failure or
+    /// cancellation while staging leaves the text and the selections as they
+    /// were. With `authority`, the edit also requires the clipboard target it
+    /// was authorized for to be unchanged.
+    fn edit_authorized(
         &mut self,
         replacement: Replacement<'_>,
-        range: std::ops::Range<u64>,
+        ranges: Vec<std::ops::Range<u64>>,
+        primary: usize,
         authority: Option<(clipboard::Target, Cancellation)>,
     ) -> Result<(), Error> {
         if self.tab.capability == crate::search::Capability::ReadOnly {
@@ -1819,7 +1886,7 @@ impl Coordinator {
         }
         let info = self.tab.info.as_ref().ok_or(Error::Busy)?;
         let expected = info.revision;
-        let before = self.tab.screen.position;
+        let before = self.tab.selections();
         let document = self.document()?;
         let authority = if let Some((target, authority)) = authority {
             if self.clipboard_target() != Some(target) {
@@ -1830,21 +1897,21 @@ impl Coordinator {
         } else {
             None
         };
-        let edit_range = TextRange::new(range.start, range.end)?;
+        let first = ranges.first().ok_or(Error::InvalidRange)?.start;
         let (request, inserted) = match replacement {
-            Replacement::Text(text) => {
+            Replacement::Text(text) if ranges.len() == 1 => {
                 let inserted = text.len() as u64;
                 (
                     Request::Replace {
                         document,
                         expected,
-                        range: edit_range,
+                        range: TextRange::new(ranges[0].start, ranges[0].end)?,
                         text,
                     },
-                    inserted,
+                    vec![inserted],
                 )
             }
-            Replacement::Newline | Replacement::Paste(_) => {
+            replacement => {
                 let mut transaction = match self.call_authorized(
                     Request::BeginTransaction { document, expected },
                     authority.clone(),
@@ -1857,19 +1924,49 @@ impl Coordinator {
                 let newline = transaction
                     .first_line_ending
                     .unwrap_or(self.default_line_ending);
-                let inserted = match replacement {
-                    Replacement::Paste(spool) => transaction.replace_counted(
-                        edit_range,
-                        spool.paste_reader(newline),
-                        cancel,
-                    )?,
-                    Replacement::Newline => transaction.replace_counted(
-                        edit_range,
-                        newline.as_str().as_bytes(),
-                        cancel,
-                    )?,
-                    Replacement::Text(_) => unreachable!(),
+                // One forward pass over the pasted lines serves every selection.
+                let mut lines = match &replacement {
+                    Replacement::Lines(spool, _) => Some(spool.paste_reader(document::Newline::Lf)),
+                    _ => None,
                 };
+                let mut inserted = Vec::with_capacity(ranges.len());
+                for (index, range) in ranges.iter().enumerate() {
+                    let edit_range = TextRange::new(range.start, range.end)?;
+                    let count = match &replacement {
+                        Replacement::Text(text) if text.is_empty() && range.is_empty() => 0,
+                        Replacement::Text(text) => {
+                            transaction.replace_counted(edit_range, text.as_bytes(), cancel)?
+                        }
+                        Replacement::Newline => transaction.replace_counted(
+                            edit_range,
+                            newline.as_str().as_bytes(),
+                            cancel,
+                        )?,
+                        Replacement::Paste(spool) => transaction.replace_counted(
+                            edit_range,
+                            spool.paste_reader(newline),
+                            cancel,
+                        )?,
+                        Replacement::Lines(_, lengths) => {
+                            use std::io::Read;
+                            let reader = lines.as_mut().expect("line reader");
+                            let length = *lengths.get(index).ok_or(Error::InvalidRange)?;
+                            let count = transaction.replace_counted(
+                                edit_range,
+                                reader.by_ref().take(length),
+                                cancel,
+                            )?;
+                            if count != length {
+                                return Err(Error::Cancelled);
+                            }
+                            // Step over the line ending that separated this line.
+                            let mut ending = [0];
+                            let _ = reader.read(&mut ending)?;
+                            count
+                        }
+                    };
+                    inserted.push(count);
+                }
                 (
                     Request::Apply {
                         document,
@@ -1890,10 +1987,23 @@ impl Coordinator {
                 self.clipboard = Some(clipboard);
             }
             if revision != expected {
-                self.cache.edited(expected, revision, range.start);
+                self.cache.edited(expected, revision, first);
+                // Each caret follows its own inserted text, shifted by the
+                // net growth of the ranges before it.
+                let mut shift: i128 = 0;
+                let endpoints = ranges
+                    .iter()
+                    .zip(&inserted)
+                    .map(|(range, &inserted)| {
+                        let endpoint = i128::from(range.start) + shift + i128::from(inserted);
+                        shift += i128::from(inserted) - i128::from(range.end - range.start);
+                        u64::try_from(endpoint).map_err(|_| Error::CorruptStorage)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 self.tab.pending_edit = Some(CommittedEdit {
                     before,
-                    endpoint: range.start + inserted,
+                    endpoints,
+                    primary,
                     history_pruned,
                 });
                 // An old cell map/selection must not describe the committed revision.
@@ -1902,10 +2012,19 @@ impl Coordinator {
                 self.reconcile_edit()?;
             } else {
                 self.refresh()?;
-                if inserted != 0 {
-                    // Storage kept the same bytes and history. The selection still
-                    // ends at its original, valid grapheme boundary after replacement.
-                    self.tab.screen.position.move_to(range.end, false);
+                // Storage kept the same bytes and history. A selection that
+                // received text still ends at its original, valid grapheme
+                // boundary after replacement; the others keep their place.
+                let (mut all, _) = before.ordered();
+                if all.len() == ranges.len() {
+                    for ((position, range), &inserted) in all.iter_mut().zip(&ranges).zip(&inserted)
+                    {
+                        if inserted != 0 {
+                            position.move_to(range.end, false);
+                        }
+                    }
+                    let (set, _) = Selections::normalized(&all, primary);
+                    self.tab.set_selections(set);
                 }
             }
             self.tab.screen.message = if history_pruned > 0 {
@@ -1914,36 +2033,50 @@ impl Coordinator {
                 "Ready".into()
             };
             self.tab.preferred = None;
+            self.tab.preferred_all.clear();
             self.layout(true)?;
         }
         Ok(())
     }
-    /// Resolve committed caret/history exactly once before another position-dependent action.
+    /// Resolve committed carets/history exactly once before another position-dependent action.
     /// The pending record survives a read failure; retrying never repeats the transaction.
     fn reconcile_edit(&mut self) -> Result<(), Error> {
-        let Some(edit) = &self.tab.pending_edit else {
+        if self.tab.pending_edit.is_none() {
             return Ok(());
-        };
-        let endpoint = edit.endpoint;
+        }
         self.refresh()?;
         let snapshot = self.snapshot()?;
         if let Ok(mut active) = self.view_cancel.lock() {
             *active = self.cancel.clone();
         }
-        let caret = Text::new(&snapshot, &self.cancel).ceil(endpoint)?;
+        let edit = self.tab.pending_edit.as_ref().expect("committed edit");
+        let mut text = Text::new(&snapshot, &self.cancel);
+        let mut carets = Vec::with_capacity(edit.endpoints.len());
+        for &endpoint in &edit.endpoints {
+            let caret = text.ceil(endpoint)?;
+            carets.push(Position {
+                caret,
+                anchor: caret,
+            });
+        }
         let edit = self.tab.pending_edit.take().expect("committed edit");
-        self.tab.screen.position.move_to(caret, false);
+        let (after, _) = Selections::normalized(&carets, edit.primary);
+        self.tab.set_selections(after.clone());
         self.tab.redo_views.clear();
-        self.tab
-            .undo_views
-            .push_back((edit.before, self.tab.screen.position));
+        self.tab.undo_views.push_back((edit.before, after));
         for _ in 0..edit.history_pruned.min(self.tab.undo_views.len() as u64) {
             self.tab.undo_views.pop_front();
         }
         self.tab.preferred = None;
+        self.tab.preferred_all.clear();
         Ok(())
     }
     /// Navigate using the same chunked cell mapping as rendering and pointer hits.
+    ///
+    /// Every selection moves by the single-caret rule, independently, and
+    /// the results are merged. Each caret keeps its own preferred column
+    /// over a run of vertical moves. The move is all or nothing: a failed or
+    /// cancelled read leaves every caret where it was.
     fn movement(&mut self, movement: Movement, extend: bool) -> Result<(), Error> {
         let cancel = self
             .cancel
@@ -1954,48 +2087,72 @@ impl Coordinator {
         let snapshot = self.snapshot()?;
         let mut text = Text::new(&snapshot, &cancel);
         self.cache.reset(snapshot.revision());
-        let position = self.tab.screen.position;
-        let range = position.selection();
-        let line = snapshot.line_of_offset(ByteOffset(position.caret))?;
+        let before = self.tab.selections();
+        let (all, primary) = before.ordered();
         let vertical = matches!(
             movement,
             Movement::Up | Movement::Down | Movement::PageUp | Movement::PageDown
         );
-        let preferred = if vertical {
-            match self.tab.preferred {
-                Some(column) => column,
-                None => text.coordinates(position.caret, &mut self.cache)?.1,
-            }
-        } else {
-            0
-        };
+        let remembered = self.tab.preferred.is_some() && self.tab.preferred_all.len() == all.len();
         let page = self.height.saturating_sub(1).max(1) as u64;
-        let caret = match movement {
-            Movement::Left if !extend && !range.is_empty() => range.start,
-            Movement::Right if !extend && !range.is_empty() => range.end,
-            Movement::Left => text.previous(position.caret)?,
-            Movement::Right => text.next(position.caret)?,
-            Movement::Home => text.line_bounds(line)?.0,
-            Movement::End => text.line_bounds(line)?.1,
-            Movement::Start => 0,
-            Movement::Finish => snapshot.len(),
-            Movement::Up | Movement::PageUp => text.at_column(
-                line.saturating_sub(if movement == Movement::Up { 1 } else { page }),
-                preferred,
-                &mut self.cache,
-            )?,
-            Movement::Down | Movement::PageDown => text.at_column(
-                line.saturating_add(if movement == Movement::Down { 1 } else { page })
-                    .min(snapshot.line_count() - 1),
-                preferred,
-                &mut self.cache,
-            )?,
-        };
-        self.tab.screen.position.move_to(caret, extend);
-        if self.tab.screen.position != position || movement == Movement::Finish {
+        let mut moved = Vec::with_capacity(all.len());
+        let mut columns = Vec::with_capacity(all.len());
+        for (index, position) in all.iter().enumerate() {
+            let range = position.selection();
+            let line = snapshot.line_of_offset(ByteOffset(position.caret))?;
+            let preferred = if !vertical {
+                0
+            } else if all.len() == 1 && self.tab.preferred.is_some() {
+                self.tab.preferred.unwrap_or_default()
+            } else if all.len() > 1 && remembered {
+                self.tab.preferred_all[index]
+            } else {
+                text.coordinates(position.caret, &mut self.cache)?.1
+            };
+            let caret = match movement {
+                Movement::Left if !extend && !range.is_empty() => range.start,
+                Movement::Right if !extend && !range.is_empty() => range.end,
+                Movement::Left => text.previous(position.caret)?,
+                Movement::Right => text.next(position.caret)?,
+                Movement::Home => text.line_bounds(line)?.0,
+                Movement::End => text.line_bounds(line)?.1,
+                Movement::Start => 0,
+                Movement::Finish => snapshot.len(),
+                Movement::Up | Movement::PageUp => text.at_column(
+                    line.saturating_sub(if movement == Movement::Up { 1 } else { page }),
+                    preferred,
+                    &mut self.cache,
+                )?,
+                Movement::Down | Movement::PageDown => text.at_column(
+                    line.saturating_add(if movement == Movement::Down { 1 } else { page })
+                        .min(snapshot.line_count() - 1),
+                    preferred,
+                    &mut self.cache,
+                )?,
+            };
+            let mut position = *position;
+            position.move_to(caret, extend);
+            moved.push(position);
+            columns.push(preferred);
+        }
+        let (after, sources) = Selections::normalized(&moved, primary);
+        let changed = after.primary != before.primary || after.extra != before.extra;
+        if vertical {
+            let (_, index) = after.ordered();
+            self.tab.preferred = Some(columns[sources[index]]);
+            self.tab.preferred_all = if sources.len() > 1 {
+                sources.iter().map(|&source| columns[source]).collect()
+            } else {
+                Vec::new()
+            };
+        } else {
+            self.tab.preferred = None;
+            self.tab.preferred_all.clear();
+        }
+        self.tab.set_selections(after);
+        if changed || movement == Movement::Finish {
             self.tab.pause_follow();
         }
-        self.tab.preferred = vertical.then_some(preferred);
         if movement == Movement::PageUp {
             self.tab.top = self.tab.top.saturating_sub(page);
         }
@@ -2046,6 +2203,13 @@ impl Coordinator {
                 delay: values.poll_delay(),
             });
             self.default_line_ending = values.default_line_ending();
+            if self.occurrence_hints != values.occurrence_hints() {
+                self.occurrence_hints = values.occurrence_hints();
+                // Show or clear the underlines without waiting for input.
+                if self.tab.screen.view.is_some() {
+                    self.refresh_hints();
+                }
+            }
             self.clipboard_settings = values;
             if let Some(retention) = &mut self.retention {
                 retention.set_interval(Instant::now(), values.checkpoint());
@@ -2149,8 +2313,21 @@ impl Coordinator {
             self.reconcile_edit()?;
         }
         match action {
-            Action::Search(request) => self.start_search(request)?,
-            Action::SearchPage(request) => self.search.page(request),
+            Action::Search(request) => {
+                if !matches!(
+                    request.operation,
+                    search::Operation::Decorate | search::Operation::List
+                ) {
+                    self.keep_primary_for_search()?;
+                }
+                self.start_search(request)?
+            }
+            Action::SearchPage(request) => {
+                if request.jump.is_some() {
+                    self.keep_primary_for_search()?;
+                }
+                self.search.page(request)
+            }
             Action::CancelSearch | Action::InvalidateSearch => {
                 self.search
                     .cancel(matches!(action, Action::InvalidateSearch));
@@ -2342,14 +2519,8 @@ impl Coordinator {
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,
-            Action::Insert(text) => self.replace(
-                Replacement::Text(text),
-                self.tab.screen.position.selection(),
-            )?,
-            Action::Paste(spool) => self.replace(
-                Replacement::Paste(&spool),
-                self.tab.screen.position.selection(),
-            )?,
+            Action::Insert(text) => self.replace_selections(Replacement::Text(text))?,
+            Action::Paste(spool) => self.paste(&spool, None)?,
             Action::Size {
                 width,
                 height,
@@ -2427,7 +2598,12 @@ impl Coordinator {
             Action::GoTo(target) => self.go_to_target(target)?,
             Action::ClearSelection => {
                 if self.tab.screen.document.is_some() {
-                    self.tab.screen.position.anchor = self.tab.screen.position.caret;
+                    // With several selections the first Escape keeps only
+                    // the primary, selection included; the next clears it.
+                    if self.tab.screen.extra.is_empty() {
+                        self.tab.screen.position.anchor = self.tab.screen.position.caret;
+                    }
+                    self.tab.single();
                     self.layout(false)?;
                 }
             }
@@ -2450,6 +2626,10 @@ impl Coordinator {
                 ) {
                     return Ok(());
                 }
+                if gesture == PointerGesture::Toggle {
+                    // An add-caret click starts no gesture a drag could continue.
+                    self.tab.screen.pointer_press = None;
+                }
                 if self.tab.screen.document == Some(document)
                     && generation == self.generation
                     && top == self.tab.top
@@ -2468,7 +2648,15 @@ impl Coordinator {
                     {
                         self.tab.screen.pointer_press = Some(id);
                     }
-                    if let PointerGesture::Lines { .. } = gesture {
+                    // Only an extending click or drag keeps the other
+                    // selections; every other gesture places one.
+                    if !extend && gesture != PointerGesture::Toggle {
+                        self.tab.single();
+                    }
+                    let mut handed_over = false;
+                    if gesture == PointerGesture::Toggle {
+                        handed_over = self.toggle_caret(caret);
+                    } else if let PointerGesture::Lines { .. } = gesture {
                         self.select_lines(caret, extend)?;
                     } else if let PointerGesture::Select(_, unit) = gesture {
                         let snapshot = self.snapshot()?;
@@ -2491,9 +2679,20 @@ impl Coordinator {
                     } else {
                         self.tab.screen.position.move_to(caret, extend);
                     }
+                    if gesture != PointerGesture::Toggle && !self.tab.screen.extra.is_empty() {
+                        // The primary may have grown over other selections.
+                        let (all, primary) = self.tab.selections().ordered();
+                        let (set, _) = Selections::normalized(&all, primary);
+                        self.tab.set_selections(set);
+                    }
+                    self.tab.whole_word = false;
                     self.tab.pause_follow();
                     self.tab.preferred = None;
-                    self.layout(false)?;
+                    self.tab.preferred_all.clear();
+                    // Removing the primary hands over to a selection that
+                    // may be off screen: reveal it. Every other click lands
+                    // where the pointer is and never scrolls.
+                    self.layout(handed_over)?;
                 } else {
                     self.tab.screen.message = "Selection ignored: view changed; retry".into();
                 }
@@ -2506,6 +2705,7 @@ impl Coordinator {
                 Command::SelectAll => {
                     let snapshot = self.snapshot()?;
                     self.tab.pause_follow();
+                    self.tab.single();
                     self.tab.screen.position = Position {
                         anchor: 0,
                         caret: snapshot.len(),
@@ -2513,14 +2713,14 @@ impl Coordinator {
                     self.tab.preferred = None;
                     self.layout(true)?;
                 }
+                Command::SelectNextOccurrence => self.occurrence(carets::Occurrence::Next)?,
+                Command::SkipOccurrence => self.occurrence(carets::Occurrence::Skip)?,
+                Command::SelectAllOccurrences => self.occurrence(carets::Occurrence::All)?,
                 Command::Copy => self.copy(false, None)?,
                 Command::Cut => self.copy(true, None)?,
                 Command::Paste => {
                     if let Some(paste) = self.clipboard.clone() {
-                        self.replace(
-                            Replacement::Paste(&paste),
-                            self.tab.screen.position.selection(),
-                        )?;
+                        self.paste(&paste, None)?;
                     } else {
                         self.tab.screen.message = "Nothing copied in ede".into();
                     }
@@ -2531,20 +2731,38 @@ impl Coordinator {
                     } else {
                         Replacement::Newline
                     };
-                    self.replace(replacement, self.tab.screen.position.selection())?;
+                    self.replace_selections(replacement)?;
                 }
                 Command::Backspace | Command::Delete => {
-                    let mut range = self.tab.screen.position.selection();
-                    if range.is_empty() {
+                    let (mut ranges, primary) = self.selection_ranges();
+                    if ranges.iter().any(|range| range.is_empty()) {
                         let snapshot = self.snapshot()?;
                         let mut text = Text::new(&snapshot, &self.cancel);
-                        if command == Command::Backspace {
-                            range.start = text.previous(range.start)?;
-                        } else {
-                            range.end = text.next(range.end)?;
+                        for range in ranges.iter_mut().filter(|range| range.is_empty()) {
+                            if command == Command::Backspace {
+                                range.start = text.previous(range.start)?;
+                            } else {
+                                range.end = text.next(range.end)?;
+                            }
                         }
                     }
-                    self.replace(Replacement::Text(String::new()), range)?;
+                    // A grapheme deletion never reaches into a neighbor, but
+                    // staged ranges must ascend without overlap regardless.
+                    for index in 1..ranges.len() {
+                        let floor = ranges[index - 1].end;
+                        ranges[index].start = ranges[index].start.max(floor);
+                        ranges[index].end = ranges[index].end.max(floor);
+                    }
+                    // With several carets and nothing to delete at any of
+                    // them, no edit is made.
+                    if ranges.len() == 1 || ranges.iter().any(|range| !range.is_empty()) {
+                        self.edit_authorized(
+                            Replacement::Text(String::new()),
+                            ranges,
+                            primary,
+                            None,
+                        )?;
+                    }
                 }
                 Command::Undo | Command::Redo => {
                     if let Some(tab) = self.tab.screen.tab {
@@ -2560,18 +2778,23 @@ impl Coordinator {
                     if matches!(response, Response::Changed {revision, ..} if revision != expected)
                     {
                         self.tab.screen.view = None;
+                        // Without a recorded view the carets cannot describe
+                        // the restored text: keep the primary alone.
+                        self.tab.single();
                         if command == Command::Undo {
                             if let Some(entry) = self.tab.undo_views.pop_back() {
-                                self.tab.screen.position = entry.0;
+                                self.tab.set_selections(entry.0.clone());
                                 self.tab.redo_views.push(entry);
                             }
                         } else if let Some(entry) = self.tab.redo_views.pop() {
-                            self.tab.screen.position = entry.1;
+                            self.tab.set_selections(entry.1.clone());
                             self.tab.undo_views.push_back(entry);
                         }
+                        self.tab.whole_word = false;
                     }
                     self.refresh()?;
                     self.tab.preferred = None;
+                    self.tab.preferred_all.clear();
                     self.layout(true)?;
                 }
                 _ => {}
@@ -4458,8 +4681,9 @@ mod tests {
         assert!(matches!(response, Response::Changed { .. }));
         worker.tab.screen.view = None;
         worker.tab.pending_edit = Some(CommittedEdit {
-            before,
-            endpoint: 1,
+            before: before.into(),
+            endpoints: vec![1],
+            primary: 0,
             history_pruned: 0,
         });
         fault.0.store(true, Ordering::Release);
@@ -6221,6 +6445,55 @@ mod search_tests {
         assert_eq!(
             worker.search.status.replacement_ack.as_ref().unwrap().tab,
             c
+        );
+    }
+
+    /// A10: a Find result opened in another tab, and Replace All over
+    /// several tabs, leave one selection in a tab that held several. For a
+    /// background tab this is the only thing that keeps carets off text
+    /// that has just changed.
+    #[test]
+    fn search_into_another_tab_drops_its_other_carets() {
+        use crate::text::Selections;
+        let at = |anchor, caret| Position { anchor, caret };
+        let setup = || {
+            let mut worker = super::tests::coordinator(OpenOptions::default());
+            worker.action(Action::Insert("first A".into())).unwrap();
+            let a = worker.tab.screen.tab.unwrap();
+            worker.add_new().unwrap();
+            worker
+                .action(Action::Insert("x one B one y".into()))
+                .unwrap();
+            let b = worker.tab.screen.tab.unwrap();
+            let (set, _) = Selections::normalized(&[at(0, 1), at(6, 7), at(12, 13)], 1);
+            worker.tab.set_selections(set);
+            worker.switch_tab(a).unwrap();
+            assert_eq!(worker.state(b).unwrap().selections().len(), 3);
+            (worker, a, b)
+        };
+        // Find Next from the first tab lands on the match in the second.
+        let (mut worker, _, b) = setup();
+        let mut search = request(search::Operation::Next);
+        search.all = true;
+        worker.action(Action::Search(search.clone())).unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.tab.screen.tab, Some(b));
+        // Find marks its match and leaves a bare caret at its start, as
+        // it always has.
+        assert_eq!(worker.search.status.current.as_ref().unwrap().range, 2..5);
+        assert_eq!(worker.tab.selections(), Selections::from(at(2, 2)));
+        // Replace All rewrites the background tab.
+        let (mut worker, a, b) = setup();
+        search.operation = search::Operation::ReplaceAll;
+        worker.action(Action::Search(search)).unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.tab.screen.tab, Some(a), "the active tab stays");
+        let state = worker.state(b).unwrap();
+        assert_eq!(state.selections().len(), 1);
+        worker.switch_tab(b).unwrap();
+        assert_eq!(
+            super::tests::contents(&mut worker),
+            "x 123456789 B 123456789 y"
         );
     }
 

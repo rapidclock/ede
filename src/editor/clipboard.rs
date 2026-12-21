@@ -2,13 +2,18 @@
 use super::*;
 use crate::clipboard::Access;
 
-/// Document identity and exact selection authorized for a delayed edit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Document identity and exact selection set authorized for a delayed edit.
+///
+/// A queued Cut or desktop paste runs only while this still equals the
+/// tab's current target, so it can never act on selections other than the
+/// ones it was issued for: every selection counts, not only the primary.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Target {
     tab: TabId,
     document: DocumentId,
     revision: document::Revision,
     position: Position,
+    extra: Arc<[Position]>,
 }
 
 impl Coordinator {
@@ -18,36 +23,64 @@ impl Coordinator {
             document: self.tab.screen.document?,
             revision: self.tab.info.as_ref()?.revision,
             position: self.tab.screen.position,
+            extra: self.tab.screen.extra.clone(),
         })
     }
 
+    /// The non-empty selections in document order: what Copy and Cut act on.
+    fn copy_ranges(&self) -> Vec<std::ops::Range<u64>> {
+        let (ranges, _) = self.selection_ranges();
+        ranges
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .collect()
+    }
+
+    /// Copy `ranges` into a new spool, top to bottom.
+    ///
+    /// Several ranges are joined with the line ending Enter would insert:
+    /// the document's first line ending, or the configured default. No line
+    /// ending follows the last one.
     fn stage_selection(
         &mut self,
-        range: &std::ops::Range<u64>,
+        ranges: &[std::ops::Range<u64>],
         cancel: &Cancellation,
     ) -> Result<Arc<Spool>, Error> {
         let original = self.clipboard_target();
         let snapshot = self.snapshot()?;
-        if range.end > snapshot.len()
+        if ranges.iter().any(|range| range.end > snapshot.len())
             || self.clipboard_target() != original
             || original.is_some_and(|target| target.revision != snapshot.revision())
         {
             return Err(Error::StaleRevision);
         }
+        let separator = if ranges.len() > 1 {
+            snapshot
+                .first_line_ending(cancel)?
+                .unwrap_or(self.default_line_ending)
+                .as_str()
+        } else {
+            ""
+        };
         let mut spool = Spool::new()?;
-        let mut offset = range.start;
-        while offset < range.end {
-            let window = snapshot.read_window_with_cancel(
-                ByteOffset(offset),
-                (range.end - offset).clamp(4, 64 << 10) as usize,
-                cancel,
-            )?;
-            let count = (range.end - offset).min(window.text().len() as u64) as usize;
-            if count == 0 {
-                return Err(Error::CorruptStorage);
+        for (index, range) in ranges.iter().enumerate() {
+            if index != 0 {
+                spool.append(separator.as_bytes())?;
             }
-            spool.append(&window.text().as_bytes()[..count])?;
-            offset += count as u64;
+            let mut offset = range.start;
+            while offset < range.end {
+                let window = snapshot.read_window_with_cancel(
+                    ByteOffset(offset),
+                    (range.end - offset).clamp(4, 64 << 10) as usize,
+                    cancel,
+                )?;
+                let count = (range.end - offset).min(window.text().len() as u64) as usize;
+                if count == 0 {
+                    return Err(Error::CorruptStorage);
+                }
+                spool.append(&window.text().as_bytes()[..count])?;
+                offset += count as u64;
+            }
         }
         cancel.check()?;
         Ok(Arc::new(spool))
@@ -58,28 +91,32 @@ impl Coordinator {
         self.tab.screen.clipboard_sequence = Some(self.active_sequence);
     }
 
+    /// Delete every non-empty selection in one edit, keeping `spool` as the
+    /// internal clipboard only once the deletion has committed. Bare carets
+    /// stay where they are.
     fn cut_selection(
         &mut self,
         spool: Arc<Spool>,
-        range: std::ops::Range<u64>,
         authority: Option<(Target, Cancellation)>,
     ) -> Result<(), Error> {
         self.cut_clipboard = Some(spool);
-        let result = self.replace_authorized(Replacement::Text(String::new()), range, authority);
+        let (ranges, primary) = self.selection_ranges();
+        let result =
+            self.edit_authorized(Replacement::Text(String::new()), ranges, primary, authority);
         self.cut_clipboard = None;
         result
     }
 
     /// Retain a complete private copy and prepare at most one bounded OSC 52 write.
     pub(super) fn copy(&mut self, cut: bool, epoch: Option<u64>) -> Result<(), Error> {
-        let range = self.tab.screen.position.selection();
-        if range.is_empty() {
+        let ranges = self.copy_ranges();
+        if ranges.is_empty() {
             self.clipboard_status("No selection");
             return Ok(());
         }
-        let spool = self.stage_selection(&range, &self.cancel.clone())?;
+        let spool = self.stage_selection(&ranges, &self.cancel.clone())?;
         let result = if cut {
-            self.cut_selection(spool.clone(), range, None)
+            self.cut_selection(spool.clone(), None)
         } else {
             self.clipboard = Some(spool.clone());
             Ok(())
@@ -141,14 +178,14 @@ impl Coordinator {
     /// Obtain a native write result before authorizing a destructive Cut.
     pub(super) fn native_copy(&mut self, cut: bool, access: Access) {
         self.last_native_write = Some((self.active_sequence, false));
-        let range = self.tab.screen.position.selection();
-        if range.is_empty() {
+        let ranges = self.copy_ranges();
+        if ranges.is_empty() {
             self.clipboard_status("No selection");
             return;
         }
         let target = self.clipboard_target();
         let cancel = access.cancel.clone().with_authority(self.cancel.clone());
-        let spool = match self.stage_selection(&range, &cancel) {
+        let spool = match self.stage_selection(&ranges, &cancel) {
             Ok(spool) => spool,
             Err(error) => {
                 self.clipboard_status(format!("Desktop copy staging failed | {error}"));
@@ -166,12 +203,12 @@ impl Coordinator {
                 return;
             }
             let Some(target) = target.filter(|target| {
-                !cancel.is_cancelled() && self.clipboard_target() == Some(*target)
+                !cancel.is_cancelled() && self.clipboard_target().as_ref() == Some(target)
             }) else {
                 self.clipboard_status("Desktop copied | selection kept");
                 return;
             };
-            let result = self.cut_selection(spool.clone(), range, Some((target, cancel)));
+            let result = self.cut_selection(spool.clone(), Some((target, cancel)));
             if self
                 .clipboard
                 .as_ref()
@@ -225,7 +262,7 @@ impl Coordinator {
                 return;
             }
         };
-        if cancel.is_cancelled() || self.clipboard_target() != Some(target) {
+        if cancel.is_cancelled() || self.clipboard_target().as_ref() != Some(&target) {
             self.clipboard_status("Desktop paste cancelled");
             return;
         }
@@ -233,11 +270,7 @@ impl Coordinator {
             self.clipboard_status("Desktop clipboard is empty");
             return;
         }
-        let result = self.replace_authorized(
-            Replacement::Paste(&spool),
-            target.position.selection(),
-            Some((target, cancel)),
-        );
+        let result = self.paste(&spool, Some((target, cancel)));
         match result {
             Ok(()) => self.clipboard_status("Pasted from desktop"),
             Err(Error::Cancelled) => self.clipboard_status("Desktop paste cancelled"),
@@ -599,7 +632,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(desktop.reads.load(Ordering::Relaxed), 0);
-        assert_eq!(owner.clipboard_target(), Some(target));
+        assert_eq!(owner.clipboard_target(), Some(target.clone()));
 
         for bytes in [&[0xff][..], b"with\0nul", b""] {
             *desktop.bytes.lock().unwrap() = bytes.to_vec();
@@ -609,7 +642,7 @@ mod tests {
                     observed: 1,
                 })
                 .unwrap();
-            assert_eq!(owner.clipboard_target(), Some(target));
+            assert_eq!(owner.clipboard_target(), Some(target.clone()));
             assert_eq!(contents(&mut owner), "selected 界\r\nsecond");
             assert!(owner.tab.screen.message.starts_with("Desktop "));
         }

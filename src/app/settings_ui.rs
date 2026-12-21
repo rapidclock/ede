@@ -3,7 +3,8 @@
 use super::*;
 use crate::document::Newline;
 use crate::settings::{
-    Base, Chord, ClipboardUnit, Flag, LineNumberStyle, Revision, SaveState, Scalar, Update,
+    AddCaretClick, Base, Chord, ClipboardUnit, Flag, LineNumberStyle, Revision, SaveState, Scalar,
+    Update,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -24,6 +25,8 @@ use shortcuts::{Category, command_label};
 enum General {
     LineNumbers,
     LineNumberStyle,
+    AddCaretClick,
+    OccurrenceHints,
     DefaultLineEnding,
     FindMatchRows,
     DocumentLimit,
@@ -49,9 +52,11 @@ enum General {
 
 impl General {
     /// Every general row in display order; index `i` holds the variant with discriminant `i`.
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 25] = [
         Self::LineNumbers,
         Self::LineNumberStyle,
+        Self::AddCaretClick,
+        Self::OccurrenceHints,
         Self::DefaultLineEnding,
         Self::FindMatchRows,
         Self::DocumentLimit,
@@ -90,6 +95,8 @@ impl General {
         match self {
             Self::LineNumbers
             | Self::LineNumberStyle
+            | Self::AddCaretClick
+            | Self::OccurrenceHints
             | Self::DefaultLineEnding
             | Self::FindMatchRows => Section::Editor,
             Self::DocumentLimit | Self::LineLimit | Self::ParseTimeout => Section::Highlighting,
@@ -132,6 +139,7 @@ impl General {
     const fn heading(self) -> Option<&'static str> {
         match self {
             Self::LineNumbers => Some("Line numbers"),
+            Self::AddCaretClick => Some("Multiple carets"),
             Self::DefaultLineEnding => Some("General"),
             Self::RemoteHttp => Some("HTTP"),
             Self::RemoteEnabled => Some("General"),
@@ -181,6 +189,8 @@ impl General {
             Self::PollDelay => Some(Scalar::PollDelay),
             Self::LineNumbers
             | Self::LineNumberStyle
+            | Self::AddCaretClick
+            | Self::OccurrenceHints
             | Self::DefaultLineEnding
             | Self::TmuxCopyAll
             | Self::RemoteEnabled
@@ -646,6 +656,22 @@ impl Draft {
                     self.revision.values.line_number_style().label()
                 );
             }
+            General::AddCaretClick => {
+                return format!(
+                    "Add-caret click · {}",
+                    self.revision.values.add_caret_click().label()
+                );
+            }
+            General::OccurrenceHints => {
+                return format!(
+                    "Highlight occurrences · {}",
+                    if self.revision.values.occurrence_hints() {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+            }
             General::DefaultLineEnding => {
                 return format!(
                     "Default line ending · {}",
@@ -813,6 +839,29 @@ impl Draft {
             } else {
                 (style != LineNumberStyle::Absolute).then_some(style)
             };
+    }
+
+    /// Step Add-caret click to its next choice, storing the default, Ctrl,
+    /// as unset unless the applied value was written that way.
+    fn step_add_caret_click(&mut self) {
+        let click = self.revision.values.add_caret_click().next();
+        self.revision.values.add_caret_click = if click == self.original.values.add_caret_click() {
+            self.original.values.add_caret_click
+        } else {
+            (click != AddCaretClick::Ctrl).then_some(click)
+        };
+    }
+
+    /// Flip Highlight occurrences, storing On as unset unless the applied
+    /// value was written that way.
+    fn toggle_occurrence_hints(&mut self) {
+        let shown = !self.revision.values.occurrence_hints();
+        self.revision.values.occurrence_hints = if shown == self.original.values.occurrence_hints()
+        {
+            self.original.values.occurrence_hints
+        } else {
+            (!shown).then_some(false)
+        };
     }
 
     /// Returning to the applied value restores its original override state.
@@ -2363,6 +2412,16 @@ impl AppState {
                         draft.toggle_line_number_style();
                     }
                     self.switch_settings(Page::List);
+                } else if general == Some(General::AddCaretClick) {
+                    if writable {
+                        draft.step_add_caret_click();
+                    }
+                    self.switch_settings(Page::List);
+                } else if general == Some(General::OccurrenceHints) {
+                    if writable {
+                        draft.toggle_occurrence_hints();
+                    }
+                    self.switch_settings(Page::List);
                 } else if general == Some(General::TmuxCopyAll) {
                     if writable {
                         draft.toggle_tmux_sharing();
@@ -2599,6 +2658,8 @@ mod tests {
         let expected = [
             (Section::Editor, "Show line numbers · On"),
             (Section::Editor, "Numbering · Absolute"),
+            (Section::Editor, "Add-caret click · Ctrl"),
+            (Section::Editor, "Highlight occurrences · On"),
             (Section::Editor, "Default line ending"),
             (Section::Editor, "Find match rows"),
             (Section::Highlighting, "Document limit"),
@@ -2634,6 +2695,78 @@ mod tests {
         }
         draft.selected = GENERAL_ROWS;
         assert_eq!(draft.section(), Section::Keyboard);
+    }
+
+    /// A2/C3: the Editor section lists Add-caret click and Highlight
+    /// occurrences under "Multiple carets". The click steps through its four
+    /// choices; both rows store only non-default values and restore the
+    /// applied state on return.
+    #[test]
+    fn multiple_caret_rows_step_with_minimal_overrides() {
+        let click = General::AddCaretClick.index();
+        let hints = General::OccurrenceHints.index();
+        let mut draft = Draft::new(&settings::Service::default());
+        draft.selected = click;
+        let entries = draft.entries(20);
+        let heading = |name| {
+            entries
+                .iter()
+                .position(|entry| *entry == ListEntry::Heading(name))
+                .unwrap_or_else(|| panic!("{name}: {entries:?}"))
+        };
+        assert!(heading("Line numbers") < heading("Multiple carets"));
+        assert!(heading("Multiple carets") < heading("General"));
+        assert_eq!(draft.row_label(click), "Add-caret click · Ctrl");
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            draft.step_add_caret_click();
+            seen.push((
+                draft.row_label(click),
+                draft.revision.values.add_caret_click,
+            ));
+        }
+        assert_eq!(
+            seen,
+            [
+                (
+                    "Add-caret click · Ctrl+Alt".to_owned(),
+                    Some(AddCaretClick::CtrlAlt)
+                ),
+                ("Add-caret click · Alt".to_owned(), Some(AddCaretClick::Alt)),
+                ("Add-caret click · Off".to_owned(), Some(AddCaretClick::Off)),
+                ("Add-caret click · Ctrl".to_owned(), None),
+            ]
+        );
+        assert_eq!(draft.row_label(hints), "Highlight occurrences · On");
+        draft.toggle_occurrence_hints();
+        assert_eq!(draft.revision.values.occurrence_hints, Some(false));
+        assert_eq!(draft.row_label(hints), "Highlight occurrences · Off");
+        draft.toggle_occurrence_hints();
+        assert_eq!(draft.revision.values.occurrence_hints, None);
+
+        // Applied non-default values: returning to them restores the
+        // override, and the defaults are stored as unset.
+        let mut service = settings::Service::default();
+        service.applied.values.add_caret_click = Some(AddCaretClick::Alt);
+        service.applied.values.occurrence_hints = Some(false);
+        let mut draft = Draft::new(&service);
+        draft.step_add_caret_click();
+        assert_eq!(
+            draft.revision.values.add_caret_click,
+            Some(AddCaretClick::Off)
+        );
+        draft.step_add_caret_click();
+        assert_eq!(draft.revision.values.add_caret_click, None, "Ctrl");
+        draft.step_add_caret_click();
+        draft.step_add_caret_click();
+        assert_eq!(
+            draft.revision.values.add_caret_click,
+            Some(AddCaretClick::Alt)
+        );
+        draft.toggle_occurrence_hints();
+        assert_eq!(draft.revision.values.occurrence_hints, None);
+        draft.toggle_occurrence_hints();
+        assert_eq!(draft.revision.values.occurrence_hints, Some(false));
     }
 
     /// A5: the Editor section groups Show line numbers and Numbering under

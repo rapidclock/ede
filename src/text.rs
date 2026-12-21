@@ -42,6 +42,161 @@ impl Position {
     }
 }
 
+/// Most selections one tab may hold at once.
+///
+/// The limit bounds the memory of the set and the size of one multi-caret
+/// edit, which stages one record per selection.
+pub(crate) const MAX_SELECTIONS: usize = 1000;
+
+/// Every selection of one tab: the primary and the others.
+///
+/// A tab with one caret has an empty `extra`. The primary owns the terminal
+/// cursor, the status row's line and column, view reveal, and where Find and
+/// Go To start. `extra` holds the other selections in document order. The set
+/// is kept *normalized* (see [`Selections::normalized`]): no two selections
+/// overlap, and a bare caret never touches another selection.
+///
+/// `whole_word` records that an occurrence command built the set by
+/// expanding a bare caret to a word, so later occurrence searches match whole
+/// words only. Any other change to the set clears it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Selections {
+    pub primary: Position,
+    pub extra: Arc<[Position]>,
+    pub whole_word: bool,
+}
+
+impl From<Position> for Selections {
+    fn from(primary: Position) -> Self {
+        Self {
+            primary,
+            extra: Arc::default(),
+            whole_word: false,
+        }
+    }
+}
+
+impl Selections {
+    /// Number of selections, the primary included.
+    pub fn len(&self) -> usize {
+        self.extra.len() + 1
+    }
+
+    /// Every selection in document order, and the index of the primary.
+    pub fn ordered(&self) -> (Vec<Position>, usize) {
+        let mut all = Vec::with_capacity(self.len());
+        let start = self.primary.selection().start;
+        let index = self
+            .extra
+            .partition_point(|other| other.selection().start < start);
+        all.extend_from_slice(&self.extra[..index]);
+        all.push(self.primary);
+        all.extend_from_slice(&self.extra[index..]);
+        (all, index)
+    }
+
+    /// Build a normalized set from selections in any order.
+    ///
+    /// `primary` indexes `all`. Selections are sorted into document order
+    /// and merged when they share a byte, when both are bare carets at one
+    /// offset, or when one is a bare caret inside or at an edge of the other.
+    /// Two non-empty selections that only touch stay separate. A merged
+    /// selection covers both; it is primary if either was, and its caret is
+    /// on the side the primary's caret was on, or the first selection's when
+    /// neither was primary (a bare caret has no side and defers to the other).
+    ///
+    /// Returns the set and, for each resulting selection in document order,
+    /// the index in `all` of the selection it took its direction from, so a
+    /// caller can carry per-selection data (a preferred column) across.
+    pub fn normalized(all: &[Position], primary: usize) -> (Self, Vec<usize>) {
+        debug_assert!(primary < all.len());
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|&index| {
+            let range = all[index].selection();
+            (range.start, range.end, index)
+        });
+        // (range, caret at end, source index, is primary)
+        let mut merged: Vec<(Range<u64>, bool, usize, bool)> = Vec::with_capacity(all.len());
+        for index in order {
+            let position = all[index];
+            let range = position.selection();
+            let forward = position.caret >= position.anchor;
+            let is_primary = index == primary;
+            if let Some(last) = merged.last_mut() {
+                let touching = range.start <= last.0.end;
+                let overlapping = range.start < last.0.end;
+                if overlapping || (touching && (range.is_empty() || last.0.is_empty())) {
+                    // Direction: the primary's when it has one, otherwise the
+                    // first selection that has one.
+                    let take = if last.0.is_empty() {
+                        !(last.3 && range.is_empty())
+                    } else {
+                        is_primary && !range.is_empty()
+                    };
+                    if take {
+                        last.1 = forward;
+                        last.2 = index;
+                    }
+                    last.0.end = last.0.end.max(range.end);
+                    last.3 |= is_primary;
+                    continue;
+                }
+            }
+            merged.push((range, forward, index, is_primary));
+        }
+        let mut sources = Vec::with_capacity(merged.len());
+        let mut extra = Vec::with_capacity(merged.len().saturating_sub(1));
+        let mut chosen = Position::default();
+        for (range, forward, source, is_primary) in merged {
+            let position = if forward {
+                Position {
+                    anchor: range.start,
+                    caret: range.end,
+                }
+            } else {
+                Position {
+                    anchor: range.end,
+                    caret: range.start,
+                }
+            };
+            sources.push(source);
+            if is_primary {
+                chosen = position;
+            } else {
+                extra.push(position);
+            }
+        }
+        (
+            Self {
+                primary: chosen,
+                extra: extra.into(),
+                whole_word: false,
+            },
+            sources,
+        )
+    }
+
+    /// The selection that contains `offset`, edges included, as an index
+    /// into [`Self::ordered`].
+    pub fn containing(&self, offset: u64) -> Option<usize> {
+        let (all, _) = self.ordered();
+        all.iter().position(|position| {
+            let range = position.selection();
+            range.start <= offset && offset <= range.end
+        })
+    }
+
+    /// Whether `range` shares a byte with any selection.
+    pub fn overlaps(&self, range: &Range<u64>) -> bool {
+        std::iter::once(&self.primary)
+            .chain(self.extra.iter())
+            .any(|position| {
+                let own = position.selection();
+                own.start < range.end && range.start < own.end
+            })
+    }
+}
+
 /// One atomic token or run of equal-byte/equal-cell graphemes, shared by drawing and hits.
 #[derive(Debug)]
 pub(crate) struct Span {
@@ -405,6 +560,31 @@ impl<'a> Text<'a> {
             .chars()
             .next()
             .ok_or(Error::CorruptStorage)
+    }
+
+    /// The word that contains `offset` or touches it, within `line`.
+    ///
+    /// A word is a run of graphemes that begin with a Unicode word character
+    /// (letters, digits, underscores and their combining marks), the rule
+    /// Find's Whole word option uses. The result is the word that contains
+    /// or starts at `offset`, or else the one that ends there; it is empty
+    /// when no word character lies on either side.
+    pub fn word_touching(&mut self, offset: u64, line: Range<u64>) -> Result<Range<u64>, Error> {
+        let mut start = offset;
+        while start > line.start {
+            let previous = self.previous(start)?;
+            if previous < line.start
+                || !regex_syntax::is_word_character(self.leading_scalar(previous)?)
+            {
+                break;
+            }
+            start = previous;
+        }
+        let mut end = offset;
+        while end < line.end && regex_syntax::is_word_character(self.leading_scalar(end)?) {
+            end = self.next(end)?;
+        }
+        Ok(start..end)
     }
 
     /// Select whole alphanumeric graphemes and any underscore or hyphen between them.
@@ -953,6 +1133,57 @@ pub(crate) fn is_bidi_format(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(anchor: u64, caret: u64) -> Position {
+        Position { anchor, caret }
+    }
+
+    /// A4: the three merge rules, touching selections staying apart, and the
+    /// merged selection's extent, caret side and primary flag.
+    #[test]
+    fn selections_merge_only_when_they_meet() {
+        // Two bare carets at one offset.
+        let (set, sources) = Selections::normalized(&[at(3, 3), at(3, 3)], 1);
+        assert_eq!((set.primary, set.len()), (at(3, 3), 1));
+        assert_eq!(sources.len(), 1);
+        // Sharing a byte: the union, with the primary's caret side.
+        let (set, _) = Selections::normalized(&[at(0, 4), at(6, 2)], 1);
+        assert_eq!((set.primary, set.len()), (at(6, 0), 1));
+        let (set, _) = Selections::normalized(&[at(4, 0), at(2, 6)], 0);
+        assert_eq!((set.primary, set.len()), (at(6, 0), 1));
+        // Neither primary: the first selection's side.
+        let (set, _) = Selections::normalized(&[at(4, 0), at(2, 6), at(9, 9)], 2);
+        assert_eq!(set.extra.as_ref(), [at(6, 0)]);
+        assert_eq!(set.primary, at(9, 9));
+        // A bare caret inside or at either edge joins and takes the other's side.
+        for caret in [2, 4, 6] {
+            let (set, sources) = Selections::normalized(&[at(6, 2), at(caret, caret)], 1);
+            assert_eq!((set.primary, set.len()), (at(6, 2), 1), "caret {caret}");
+            assert_eq!(sources, [0]);
+        }
+        // Touching non-empty selections stay separate, in document order.
+        let (set, sources) = Selections::normalized(&[at(2, 4), at(0, 2)], 0);
+        assert_eq!(set.primary, at(2, 4));
+        assert_eq!(set.extra.as_ref(), [at(0, 2)]);
+        assert_eq!(sources, [1, 0]);
+        assert_eq!(set.ordered(), (vec![at(0, 2), at(2, 4)], 1));
+        // A chain collapses into one and stays primary.
+        let (set, _) = Selections::normalized(&[at(0, 3), at(2, 5), at(4, 8), at(8, 8)], 3);
+        assert_eq!((set.primary, set.len()), (at(0, 8), 1));
+    }
+
+    /// Lookup helpers used by the add-caret click and occurrence search.
+    #[test]
+    fn selections_report_containment_and_overlap() {
+        let (set, _) = Selections::normalized(&[at(2, 4), at(8, 8)], 1);
+        assert_eq!(set.containing(2), Some(0));
+        assert_eq!(set.containing(4), Some(0));
+        assert_eq!(set.containing(5), None);
+        assert_eq!(set.containing(8), Some(1));
+        assert!(set.overlaps(&(3..5)));
+        assert!(!set.overlaps(&(4..8)));
+        assert!(!set.overlaps(&(8..9)), "a bare caret holds no byte");
+    }
     use crate::document::{Document, Edit, OpenOptions, TextRange};
     use unicode_segmentation::UnicodeSegmentation;
     /// Build a real disk-backed snapshot without normalizing any bytes.

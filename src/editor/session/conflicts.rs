@@ -181,6 +181,7 @@ impl Coordinator {
         };
         state.input.value.fetch_add(2, Ordering::AcqRel);
         state.screen.document = Some(document);
+        state.single();
         state.screen.position = Position::default();
         state.screen.pointer_press = None;
         state.screen.view = None;
@@ -382,6 +383,12 @@ mod tests {
         let comparison = local.tab.screen.tab.unwrap();
         assert_ne!(comparison, source);
         assert_eq!(contents(&mut local), "first disk");
+        // Several carets in the comparison: its text is about to be replaced.
+        let other = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        local.tab.screen.extra = Arc::from([other(2), other(6)]);
         fs::write(&path, b"second disk").unwrap();
         local.action(Action::OpenSavedVersion(conflict)).unwrap();
         settle(&mut local, |local| {
@@ -392,6 +399,10 @@ mod tests {
         });
         assert_eq!(local.tab.screen.tab, Some(comparison));
         assert_eq!(contents(&mut local), "second disk");
+        assert!(
+            local.tab.screen.extra.is_empty(),
+            "replaced text: one caret"
+        );
         assert_eq!(local.tab.screen.message, "Saved version (read-only)");
         let comparisons = local
             .tabs

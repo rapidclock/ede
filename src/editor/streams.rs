@@ -551,6 +551,14 @@ impl Coordinator {
         let status = state.screen.stream.as_mut().expect("stream status");
         let len = snapshot.len();
         status.retained = len + u64::from(snapshot.format().bom) * 3;
+        if old.is_some_and(|(_, previous_len)| len < previous_len) {
+            // Shorter text can leave the other carets past its end: keep
+            // only the primary (the body of `TabState::single`, spelled out
+            // because `live` and `status` still borrow `state`).
+            state.screen.extra = Arc::default();
+            state.whole_word = false;
+            state.preferred_all.clear();
+        }
         let position = &mut state.screen.position;
         let previous_caret = position.caret;
         if status.following {
@@ -1045,6 +1053,47 @@ mod tests {
         assert_eq!(owner.tab.screen.tab, Some(companion));
         owner.switch_tab(stream).unwrap();
         assert_eq!(owner.tab.screen.cursor_coordinates(), Some((2, 4)));
+    }
+
+    /// A10: text appended to a live tab leaves every caret where it was,
+    /// and the tab stays read-only for edits at all of them.
+    #[test]
+    fn a_growing_live_tab_keeps_every_caret() {
+        use crate::text::{Position, Selections};
+        let mut owner = super::super::tests::coordinator(OpenOptions::default());
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = File::from(write);
+        owner
+            .add_stream(Source::Stdin(File::from(read)), true)
+            .unwrap();
+        let stream = owner.tab.screen.tab.unwrap();
+        let mut append = |owner: &mut Coordinator, bytes, len| {
+            writer.write_all(bytes).unwrap();
+            let end = crate::test_support::deadline();
+            while owner
+                .state(stream)
+                .unwrap()
+                .info
+                .as_ref()
+                .is_none_or(|info| info.len != len)
+            {
+                owner.poll_streams().unwrap();
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        append(&mut owner, b"first\nsecond".as_slice(), 12);
+        owner.action(Action::ToggleFollow(stream)).unwrap();
+        let at = |anchor, caret| Position { anchor, caret };
+        let (set, _) = Selections::normalized(&[at(0, 5), at(6, 6), at(8, 8)], 2);
+        owner.tab.set_selections(set.clone());
+        append(&mut owner, b"\nlast".as_slice(), 17);
+        assert_eq!(owner.tab.selections(), set);
+        assert!(matches!(
+            owner.action(Action::Insert("x".into())),
+            Err(Error::ReadOnly)
+        ));
+        assert_eq!(owner.tab.selections(), set);
     }
 
     #[test]

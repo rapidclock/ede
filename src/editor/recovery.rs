@@ -422,6 +422,7 @@ impl Coordinator {
         )?;
         let cursor = text.coordinates(caret, &mut Checkpoints::default()).ok();
         let state = self.state_mut(id).ok_or(Error::Closed)?;
+        state.single();
         state.screen.position = Position { caret, anchor };
         state.parked_cursor = cursor;
         state.top = entry.view.top.min(snapshot.line_count().saturating_sub(1));
@@ -1814,6 +1815,33 @@ pub(super) mod tests {
     }
 
     /// R01: view/order/history survive final flush, including a launch with named files active.
+    /// A10/P9: only the primary selection is saved. A relaunch restores it
+    /// alone, from the unchanged record format; the other carets are gone.
+    #[test]
+    fn a_relaunch_restores_only_the_primary_selection() {
+        use crate::text::Selections;
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, _events) = coordinator(root.path(), None);
+        first.action(Action::New).unwrap();
+        first
+            .action(Action::Insert("one two three four\n".into()))
+            .unwrap();
+        let at = |anchor, caret| Position { anchor, caret };
+        let (set, _) = Selections::normalized(&[at(0, 3), at(4, 7), at(14, 14)], 1);
+        first.tab.set_selections(set);
+        let id = first.tab.scratch.as_ref().unwrap().id;
+        first.begin_retained_quit(3);
+        poll_until(&mut first, |worker| {
+            worker.retention.as_ref().unwrap().quitting.is_none()
+        });
+        shutdown(first);
+        let (mut second, _events) = coordinator(root.path(), None);
+        finish_opens(&mut second);
+        assert_eq!(second.tab.scratch.as_ref().unwrap().id, id);
+        assert_eq!(second.tab.selections(), Selections::from(at(4, 7)));
+        shutdown(second);
+    }
+
     #[test]
     fn scratch_views_and_remembered_active_survive_named_launch() {
         let root = tempfile::tempdir().unwrap();

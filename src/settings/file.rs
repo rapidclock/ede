@@ -1,7 +1,7 @@
 //! Parse an entire settings revision and publish edits using a verified disk base.
 
 use super::{
-    ClipboardMode, ClipboardUnit, Context, Flag, LineNumberStyle, Revision, Scalar,
+    AddCaretClick, ClipboardMode, ClipboardUnit, Context, Flag, LineNumberStyle, Revision, Scalar,
     values::{HTTP, POLLING, REDIRECTS, REMOTE, SSL, Values},
 };
 use crate::document::Newline;
@@ -31,6 +31,10 @@ const DEFAULT_LINE_ENDING: &str = "default_line_ending";
 const LINE_NUMBERS: &str = "line_numbers";
 /// `[editor] line_number_style`: `absolute` or `relative`.
 const LINE_NUMBER_STYLE: &str = "line_number_style";
+/// `[editor] add_caret_click`: `ctrl`, `ctrl+alt`, `alt` or `off`.
+const ADD_CARET_CLICK: &str = "add_caret_click";
+/// `[editor] occurrence_hints`: underline other occurrences of a selected word.
+const OCCURRENCE_HINTS: &str = "occurrence_hints";
 const RETIRED_LITERAL_PASTE: &str = "literal_terminal_paste";
 const STAGED_NAME: &str = "revision";
 const LIMIT: u64 = 64 * 1024;
@@ -263,6 +267,25 @@ fn parse(text: &str) -> io::Result<Revision> {
                         .ok_or_else(|| {
                             invalid("editor.line_number_style: expected absolute or relative")
                         })?,
+                );
+                continue;
+            }
+            if key == ADD_CARET_CLICK {
+                settings.values.add_caret_click = Some(
+                    value
+                        .as_str()
+                        .and_then(AddCaretClick::parse)
+                        .ok_or_else(|| {
+                            invalid("editor.add_caret_click: expected ctrl, ctrl+alt, alt or off")
+                        })?,
+                );
+                continue;
+            }
+            if key == OCCURRENCE_HINTS {
+                settings.values.occurrence_hints = Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| invalid("editor.occurrence_hints: expected boolean"))?,
                 );
                 continue;
             }
@@ -770,6 +793,23 @@ fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
             style => change(editor, LINE_NUMBER_STYLE, toml_edit::value(style.id())),
         }
     }
+    // As above: written only when not the default, so older builds keep
+    // reading the file until one of these is changed.
+    if previous.values.add_caret_click != draft.values.add_caret_click {
+        let editor = table(doc.as_table_mut(), "editor")?;
+        match draft.values.add_caret_click() {
+            AddCaretClick::Ctrl => remove(editor, ADD_CARET_CLICK, &mut comments),
+            click => change(editor, ADD_CARET_CLICK, toml_edit::value(click.id())),
+        }
+    }
+    if previous.values.occurrence_hints != draft.values.occurrence_hints {
+        let editor = table(doc.as_table_mut(), "editor")?;
+        if draft.values.occurrence_hints() {
+            remove(editor, OCCURRENCE_HINTS, &mut comments);
+        } else {
+            change(editor, OCCURRENCE_HINTS, toml_edit::value(false));
+        }
+    }
     serialize_remote(&mut doc, &previous, draft, &mut comments)?;
     for (before, after) in previous.map.rows.iter().zip(&draft.map.rows) {
         if before.override_keys == after.override_keys {
@@ -1217,6 +1257,92 @@ mod tests {
         }
         assert!(parse("[editor]\ndefault_line_ending = 'cr'").is_err());
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
+    }
+
+    /// A2/C3: `add_caret_click` and `occurrence_hints` parse and validate.
+    /// Saves write only non-default values, remove a key returned to its
+    /// default, keep a hand-written default, and preserve comments.
+    #[test]
+    fn multi_caret_settings_parse_and_save_minimally() {
+        let defaults = parse("").unwrap();
+        assert_eq!(defaults.values.add_caret_click(), AddCaretClick::Ctrl);
+        assert!(defaults.values.occurrence_hints());
+        for (value, click) in [
+            ("ctrl", AddCaretClick::Ctrl),
+            ("Ctrl+Alt", AddCaretClick::CtrlAlt),
+            ("ALT", AddCaretClick::Alt),
+            ("off", AddCaretClick::Off),
+        ] {
+            let parsed = parse(&format!(
+                "[editor]\nadd_caret_click = '{value}'\noccurrence_hints = false"
+            ))
+            .unwrap();
+            assert_eq!(parsed.values.add_caret_click(), click, "{value}");
+            assert!(!parsed.values.occurrence_hints());
+        }
+        for (text, message) in [
+            (
+                "[editor]\nadd_caret_click = 'shift'",
+                "editor.add_caret_click: expected ctrl, ctrl+alt, alt or off",
+            ),
+            (
+                "[editor]\nadd_caret_click = 'alt+ctrl'",
+                "editor.add_caret_click: expected ctrl, ctrl+alt, alt or off",
+            ),
+            (
+                "[editor]\nadd_caret_click = false",
+                "editor.add_caret_click: expected ctrl, ctrl+alt, alt or off",
+            ),
+            (
+                "[editor]\noccurrence_hints = 'no'",
+                "editor.occurrence_hints: expected boolean",
+            ),
+            (
+                "[editor]\noccurrence_hints = 1",
+                "editor.occurrence_hints: expected boolean",
+            ),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(format!("{error:?}").contains(message), "{text}: {error:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "# mine\n[editor]\nfind_match_rows = 4 # rows\n").unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        // Non-default values are written.
+        draft.values.add_caret_click = Some(AddCaretClick::CtrlAlt);
+        draft.values.occurrence_hints = Some(false);
+        let written = serialize(&base, &draft).unwrap();
+        assert!(
+            written.contains("add_caret_click = \"ctrl+alt\""),
+            "{written}"
+        );
+        assert!(written.contains("occurrence_hints = false"), "{written}");
+        assert!(written.contains("# mine") && written.contains("# rows"));
+        // What was written reads back.
+        fs::write(&path, &written).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        assert_eq!(draft.values.add_caret_click(), AddCaretClick::CtrlAlt);
+        assert!(!draft.values.occurrence_hints());
+        // Back to the defaults removes both keys.
+        draft.values.add_caret_click = None;
+        draft.values.occurrence_hints = None;
+        let restored = serialize(&base, &draft).unwrap();
+        assert!(!restored.contains(ADD_CARET_CLICK), "{restored}");
+        assert!(!restored.contains(OCCURRENCE_HINTS), "{restored}");
+        assert!(restored.contains("find_match_rows = 4 # rows"));
+        // Hand-written defaults stay when nothing changes them.
+        fs::write(
+            &path,
+            "[editor]\nadd_caret_click = \"ctrl\"\noccurrence_hints = true\n",
+        )
+        .unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set(Scalar::Checkpoint, Some(9));
+        let kept = serialize(&base, &draft).unwrap();
+        assert!(kept.contains("add_caret_click = \"ctrl\""), "{kept}");
+        assert!(kept.contains("occurrence_hints = true"), "{kept}");
     }
 
     /// A5: `line_numbers` and `line_number_style` parse and validate. Saves

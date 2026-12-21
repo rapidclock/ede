@@ -3237,8 +3237,8 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> src");
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Right expands `src`.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; Right expands `src`.
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("v src");
     process.expect("  - main.rs");
@@ -3246,9 +3246,9 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect("panel readme body");
-    // Opening the first tab focused the document. Ctrl+E returns to the
+    // Opening the first tab focused the document. Ctrl+T returns to the
     // panel, where Alt+Right widens it by two columns: 20 -> 22.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[1;3C");
     let deadline = support::deadline();
     loop {
@@ -3297,9 +3297,9 @@ fn folder_panel_renames_and_creates_entries() {
     std::fs::write(folder.join("README.md"), "renamed body\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, End selects README.md, Ctrl+R opens the
+    // Ctrl+T focuses the panel, End selects README.md, Ctrl+R opens the
     // field with the stem selected, so typing replaces only `README`.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\x12");
     process.send(b"NOTES\r");
@@ -3348,9 +3348,9 @@ fn folder_panel_leaves_name_length_to_the_file_system() {
     };
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, Home selects README.md, Ctrl+R selects its
+    // Ctrl+T focuses the panel, Home selects README.md, Ctrl+R selects its
     // stem, which 300 typed letters replace.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x12");
     process.send("a".repeat(300).as_bytes());
@@ -3570,8 +3570,8 @@ fn folder_panel_deletes_after_confirmation() {
     std::fs::write(folder.join("README.md"), "body\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, Home selects `build`, Delete asks.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel, Home selects `build`, Delete asks.
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x1b[3~");
     process.expect("2 files and 1 subfolder");
@@ -3651,8 +3651,8 @@ fn folder_session_search_lists_and_replaces_in_unopened_files() {
     };
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- zeta.txt");
-    // Ctrl+E focuses the panel; End selects zeta.txt and Enter opens it.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; End selects zeta.txt and Enter opens it.
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect_body("zzz", support::timeout());
@@ -3749,7 +3749,7 @@ fn folder_root_loss_preserves_a_dirty_tab() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> src");
     // Expand `src`, open main.rs and type at its start.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("  - main.rs");
     process.send(b"\x1b[F");
@@ -6507,10 +6507,11 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
     // Settings opens on Editor with Show line numbers focused; Default
-    // line ending is two rows down.
+    // line ending is four rows down, after Numbering and the two
+    // Multiple carets rows.
     process.expect("[Editor]");
     process.expect(">Show line numbers · On");
-    process.send(b"\x1b[B\x1b[B");
+    process.send(b"\x1b[B\x1b[B\x1b[B\x1b[B");
     process.expect(">Default line ending · LF");
     process.send(b"\r");
     process.expect("Default line ending · CRLF");
@@ -7749,7 +7750,7 @@ fn tmux_clipboard_rechecks_policy_after_probe() {
     "$EDE_TEST_REAL_TMUX" "$1" "$2" set-option -s set-clipboard off
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     let mut client = server.attach("editor");
     client.expect_status("Ready");
     client.reset_output();
@@ -7798,6 +7799,60 @@ fn wrap_tmux(editor: &mut Command, directory: &std::path::Path, script: &str) {
         .env("EDE_TEST_REAL_TMUX", real_tmux);
 }
 
+/// Run a command whose program is a script written moments ago.
+///
+/// Tests run on several threads. While another thread is between `fork` and
+/// `exec`, its child still holds every descriptor this process has open,
+/// including one a thread was writing a script through a moment before. On
+/// Linux, executing a file that any process holds open for writing fails
+/// with `ETXTBSY` ("Text file busy"). The window closes as soon as that
+/// child reaches `exec`, so the spawn is retried, for that error only, within
+/// the shared test deadline.
+#[track_caller]
+fn status_of_fresh_script(command: &mut Command) -> ExitStatus {
+    let deadline = support::deadline();
+    loop {
+        match command.status() {
+            Ok(status) => return status,
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("could not run {command:?}: {error}"),
+        }
+    }
+}
+
+/// A script that another process still holds open for writing cannot be
+/// executed on Linux; [`status_of_fresh_script`] waits for the writer to go.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fresh_script_runs_once_its_writer_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("script");
+    std::fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Stand in for the forked child of another test thread: a descriptor
+    // open for writing, released a little later.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let busy = Command::new(&script).status().unwrap_err();
+    assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy, "{busy}");
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(writer);
+    });
+    let status = status_of_fresh_script(&mut Command::new(&script));
+    release.join().unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
 /// Change the target's active pane immediately before tmux evaluates the handoff.
 #[test]
 #[ignore = "requires tmux 3.4 or later"]
@@ -7824,7 +7879,7 @@ fn tmux_clipboard_skips_a_client_that_switches_sessions() {
     fi
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     server.run(&[
         "new-session",
         "-ds",
@@ -7876,7 +7931,7 @@ fn tmux_clipboard_uses_configured_timeout() {
     exec sleep 1
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     let mut client = server.attach("editor");
     client.expect_status("Ready");
     client.reset_output();
@@ -9748,10 +9803,10 @@ fn replace_all_current_session_across_two_tabs() {
 
 // ---- Coverage review: folders and search ----
 
-/// Open `name` from the folder panel (Ctrl+E, End selects the last row,
+/// Open `name` from the folder panel (Ctrl+T, End selects the last row,
 /// Enter opens it) and wait for its `body`.
 fn open_last_row(process: &mut PtyChild, body: &str) {
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect_body(body, support::timeout());
@@ -9879,7 +9934,15 @@ fn escape_cancels_a_running_folder_search() {
         let cancelled = loop {
             process.drain();
             let screen = process.parser.screen().contents();
-            if screen.contains("Folder search cancelled; ") {
+            // Escape usually lands in the folder scan, after the open tabs
+            // were searched: `…; Folder search cancelled; …`. On a slow
+            // host it can land while the tabs are still being searched; the
+            // message then starts `Cancelled; N processed; …` and the window
+            // border cuts off the folder part. Search Details, checked
+            // below, states the folder cancellation in both cases.
+            if screen.contains("Folder search cancelled; ")
+                || screen.contains(" Cancelled; ") && screen.contains(" processed; ")
+            {
                 break true;
             }
             if !screen.contains("Find & Replace") {
@@ -9940,8 +10003,8 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     std::fs::write(folder.join("README.md"), "readme\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Right expands `src`, Down selects main.rs.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; Right expands `src`, Down selects main.rs.
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("  - main.rs");
     process.send(b"\x1b[B\r");
@@ -9951,7 +10014,7 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     process.expect("* main.rs");
 
     // Back in the panel, Home selects `src` and Delete asks.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x1b[3~");
     process.expect("1 file");
@@ -9993,10 +10056,10 @@ fn folder_panel_new_folder_shows_name_errors_inline() {
     std::fs::write(folder.join("README.md"), "readme\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Alt+Right four times widens it by eight
+    // Ctrl+T focuses the panel; Alt+Right four times widens it by eight
     // columns, room for the messages under the field. Shift+F10 opens the
     // menu for the selection; Down and Enter pick New Folder.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(&b"\x1b[1;3C".repeat(4));
     process.expect("[Ren] [Del]  │");
     process.send(b"\x1b[21;2~");
@@ -10075,9 +10138,9 @@ fn folder_panel_explains_loops_and_broken_links() {
     // key. So each step waits for the selection it acts on, and repeats
     // only what has no other effect.
     //
-    // Ctrl+E (a toggle, so pressed once) focuses the panel on the first
+    // Ctrl+T (a toggle, so pressed once) focuses the panel on the first
     // row, the loop; Enter does not expand it and says why.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.expect_selected_row(4);
     process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
     process.expect("> loop → loop");
@@ -10799,8 +10862,8 @@ fn workspace_drag_autoscrolls_sideways_past_both_edges() {
     process.expect("- long.txt");
     // An empty match waits only until settings have loaded and keys are read.
     process.expect_status("");
-    // Ctrl+E focuses the panel and Enter opens its only file.
-    process.send(b"\x05\r");
+    // Ctrl+T focuses the panel and Enter opens its only file.
+    process.send(b"\x14\r");
     process.expect_body("<start>", support::timeout());
     // The text is drawn first as a read-only preview, which takes no input;
     // "Ready" says the file has finished opening, so one click lands.
@@ -11230,4 +11293,256 @@ fn stdin_tabs_number_retained_lines() {
     process.expect("Editable scratch");
     process.send(b"\x11");
     process.wait();
+}
+
+/// Save the edit just typed and wait for it to be acknowledged.
+///
+/// The tab strip marks a modified tab with `*`. Waiting for the mark before
+/// saving shows the edit was applied; after the save, the mark going away
+/// shows the editor acknowledged it, so a following Quit asks nothing.
+fn expect_saved(process: &mut PtyChild, path: &std::path::Path, expected: &str) {
+    let modified = |process: &mut PtyChild| {
+        process.drain();
+        let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
+        strip.contains('*')
+    };
+    let deadline = support::deadline();
+    while !modified(process) {
+        assert!(
+            Instant::now() < deadline,
+            "the edit never showed as modified\n{}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x13");
+    loop {
+        if !modified(process) && std::fs::read_to_string(path).is_ok_and(|text| text == expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "file holds {:?}, not {expected:?}\n{}",
+            std::fs::read_to_string(path),
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A1, A5, A7, A8: Ctrl+click adds carets that type, copy and undo
+/// together; the status row counts them; a press reported twice adds one
+/// caret; Ctrl+click on a caret removes it; Escape returns to one caret.
+#[test]
+fn ctrl_click_adds_carets_that_edit_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("multi.txt");
+    std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    // Button 16 is the left button with Ctrl held.
+    let (row, column) = process.label_position("two");
+    mouse_clicks(&mut process, column, row, 16, 1);
+    process.expect_status("Ln 2, Col 1 · 2 carets");
+    mouse_clicks(&mut process, column, row + 1, 16, 1);
+    process.expect_status("Ln 3, Col 1 · 3 carets");
+    // The other carets are drawn in reverse video; the last keeps the cursor.
+    process.drain();
+    let cell = |process: &PtyChild, row: usize, column: usize| {
+        process
+            .parser
+            .screen()
+            .cell(row as u16 - 1, column as u16 - 1)
+            .unwrap()
+            .clone()
+    };
+    assert!(cell(&process, row - 1, column).inverse(), "the first caret");
+    assert!(cell(&process, row, column).inverse(), "the second caret");
+    assert!(!cell(&process, row + 1, column).inverse(), "the primary");
+    process.send(b"X");
+    process.expect("Xthree");
+    process.expect("Xone");
+    process.expect("Xtwo");
+    process.expect_status("Ln 3, Col 2 · 3 carets");
+    // One Undo removes all three, and Redo brings them back.
+    process.send(b"\x1a");
+    process.expect_status("Ln 3, Col 1 · 3 carets");
+    process.expect_absent("Xone");
+    process.send(b"\x19");
+    process.expect("Xone");
+    // Shift+End selects to each line's end; Copy joins the selections.
+    process.send(b"\x1b[1;2F");
+    expect_mouse_copy(&mut process, "one\ntwo\nthree");
+    // macOS Terminal reports one press twice before its release.
+    let (row, column) = process.label_position("four");
+    let press = format!("\x1b[<16;{column};{row}M");
+    process.send(format!("{press}{press}\x1b[<16;{column};{row}m").as_bytes());
+    process.expect_status("Ln 4, Col 1 · 4 carets");
+    // Ctrl+click on that caret removes it again.
+    mouse_clicks(&mut process, column, row, 16, 1);
+    process.expect_status("· 3 carets");
+    // Typing replaces the three selections; Enter splits all three lines.
+    process.send(b"Y\r");
+    expect_saved(&mut process, &path, "XY\n\nXY\n\nXY\n\nfour\n");
+    process.expect_status("· 3 carets");
+    // Escape returns to one caret, where typing lands once.
+    process.send(b"\x1b");
+    process.expect_absent("3 carets");
+    process.send(b"!");
+    expect_saved(&mut process, &path, "XY\n\nXY\n\nXY\n!\nfour\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// B1–B5, B7: Ctrl+D selects the word and then each next occurrence,
+/// reporting the wrap and the end; Ctrl+E skips; Ctrl+L selects all; the
+/// selections are typed over together. Menu → Edit lists the commands.
+#[test]
+fn ctrl_d_selects_occurrences_that_are_replaced_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("words.txt");
+    std::fs::write(&path, "cat dog cat\ncatalog cat\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    // The word, then the next whole-word occurrences; `catalog` is passed.
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    process.send(b"\x04");
+    process.expect_status("Ln 2, Col 12 · 3 carets");
+    process.send(b"\x04");
+    process.expect_status("No more occurrences");
+    expect_mouse_copy(&mut process, "cat\ncat\ncat");
+    process.send(b"emu");
+    expect_saved(&mut process, &path, "emu dog emu\ncatalog emu\n");
+    // Undo restores the three selections; Escape leaves the last one.
+    process.send(b"\x1a\x1a\x1a");
+    process.expect("cat dog cat");
+    // The save's status message is long, so the row shows the plain
+    // position; the copy proves all three selections are back.
+    expect_mouse_copy(&mut process, "cat\ncat\ncat");
+    process.send(b"\x1b\x1b");
+    process.expect_absent("carets");
+    // From the last `cat`: Ctrl+D wraps to the first, and Ctrl+E skips it
+    // for the one after.
+    process.send(b"\x04");
+    process.expect_status("Ln 2, Col 12");
+    process.send(b"\x04");
+    process.expect_status("Wrapped to the top");
+    process.expect_status("Ln 1, Col 4 · 2 carets");
+    process.send(b"\x05");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    process.send(b"X");
+    expect_saved(&mut process, &path, "cat dog X\ncatalog X\n");
+    // Ctrl+L from a bare caret at the end of `X` selects every `X`.
+    process.send(b"\x1b");
+    process.expect_absent("carets");
+    process.send(b"\x1b[1;5H\x1b[F");
+    process.expect_status("Ln 1, Col 10");
+    process.send(b"\x0c");
+    process.expect_status("2 occurrences selected");
+    process.send(b"Z");
+    expect_saved(&mut process, &path, "cat dog Z\ncatalog Z\n");
+    // The commands are in Menu → Edit with their shortcuts.
+    process.send(b"\x1b");
+    process.expect_absent("carets");
+    process.send(b"\x1bOQ");
+    process.click_label("Edit", 1);
+    process.expect("Select next occurrence");
+    process.expect("Skip occurrence");
+    process.expect("Select all occurrences");
+    process.send(b"\x1b");
+    process.expect_absent("Skip occurrence");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C1–C3: with one word selected its other whole-word occurrences are
+/// underlined and the next one is bold; a space gets none; the setting
+/// turns them off.
+#[test]
+fn a_selected_word_underlines_its_other_occurrences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hints.txt");
+    std::fs::write(&path, "Tab AllTab Tab\nTab\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    let (row, column) = process.label_position("Tab AllTab");
+    // (underlined, bold) for the cells of the four `Tab`s, in order.
+    let marks = |process: &mut PtyChild| {
+        process.drain();
+        [
+            (row, column),
+            (row, column + 7),
+            (row, column + 11),
+            (row + 1, column),
+        ]
+        .map(|(row, column)| {
+            let cell = process
+                .parser
+                .screen()
+                .cell(row as u16 - 1, column as u16 - 1)
+                .unwrap();
+            (cell.underline(), cell.bold())
+        })
+    };
+    let wait_for = |process: &mut PtyChild, expected: [(bool, bool); 4]| {
+        let deadline = support::deadline();
+        loop {
+            let got = marks(process);
+            if got == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "marks {got:?}, not {expected:?}\n{}",
+                process.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (none, plain, next) = ((false, false), (true, false), (true, true));
+    wait_for(&mut process, [none; 4]);
+    // Ctrl+D selects the word: the whole-word occurrences are underlined,
+    // the next one in bold, and the `Tab` inside `AllTab` is left alone.
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    wait_for(&mut process, [none, none, next, plain]);
+    process.send(b"\x04");
+    process.expect_status("· 2 carets");
+    wait_for(&mut process, [none, none, none, next]);
+    // A selected space has no underlines, and Ctrl+D still takes the next.
+    process.send(b"\x1b\x1b\x1b[1;5H\x1b[C\x1b[C\x1b[C\x1b[1;2C");
+    process.expect_status("Ln 1, Col 5");
+    wait_for(&mut process, [none; 4]);
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    // Off in the configuration: no underlines.
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    std::fs::write(
+        directory.path().join("ede").join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n[editor]\noccurrence_hints = false\n",
+    )
+    .unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&path],
+        None,
+        Some(directory.path()),
+        None,
+    );
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    process.send(b"\x04");
+    process.expect_status("· 2 carets");
+    wait_for(&mut process, [none; 4]);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }

@@ -128,6 +128,18 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// What a scan does with one valid match (see [`Literal::scan_from`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Verdict {
+    /// Count the match and resume at its end.
+    Take,
+    /// Do not count it, and resume one scalar after its start, so a later
+    /// match that overlaps it can still be found.
+    Skip,
+    /// Count the match and end the scan.
+    Stop,
+}
+
 /// Compiled literal; original byte offsets survive Unicode folding.
 pub struct Literal {
     matcher: RegexMatcher,
@@ -245,6 +257,51 @@ impl Literal {
         cancel: &Cancellation,
         options: ScanOptions,
         mut matched: impl FnMut(TextRange) -> Result<bool, Error>,
+        progress: impl FnMut(Progress),
+    ) -> Result<Progress, Error> {
+        self.scan_from(
+            snapshot,
+            cancel,
+            options,
+            0,
+            |range| {
+                Ok(if matched(range)? {
+                    Verdict::Take
+                } else {
+                    Verdict::Stop
+                })
+            },
+            progress,
+        )
+    }
+
+    /// [`Self::scan_from`] under its own work reservation, for callers that
+    /// do not already hold a search reservation.
+    pub(crate) fn scan_range(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &Cancellation,
+        options: ScanOptions,
+        from: u64,
+        matched: impl FnMut(TextRange) -> Result<Verdict, Error>,
+    ) -> Result<Progress, Error> {
+        let _permit = snapshot.reserve_work(WORK_BYTES)?;
+        self.scan_from(snapshot, cancel, options, from, matched, |_| {})
+    }
+
+    /// Stream the valid matches that start at or after `from` (rounded down
+    /// to a scalar boundary) and before [`ScanOptions::stop_after`].
+    ///
+    /// Matching follows the rules of [`Self::scan`]. `matched` decides what
+    /// happens to each match: see [`Verdict`]. Text before `from` is still
+    /// read as context for the whole-word and CRLF checks.
+    pub(crate) fn scan_from(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &Cancellation,
+        options: ScanOptions,
+        from: u64,
+        mut matched: impl FnMut(TextRange) -> Result<Verdict, Error>,
         mut progress: impl FnMut(Progress),
     ) -> Result<Progress, Error> {
         let mut result = Progress {
@@ -269,7 +326,9 @@ impl Literal {
             ))?
             .0;
         let lookahead = self.scalars * 4 + 8;
-        let mut offset = 0;
+        let mut offset = snapshot
+            .floor_scalar(ByteOffset(from.min(snapshot.len())))?
+            .0;
         while offset < scan_end {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -338,23 +397,28 @@ impl Literal {
                             .chars()
                             .next()
                             .is_some_and(regex_syntax::is_word_character));
-                if !crlf(a) && !crlf(b) && words {
-                    result.matches = result
-                        .matches
-                        .checked_add(1)
-                        .ok_or(Error::ResourceLimit("search count overflow"))?;
-                    result.scanned = start + b as u64;
-                    if !matched(TextRange::new(start + a as u64, start + b as u64)?)? {
-                        progress(result);
-                        return Ok(result);
-                    }
-                    at = b;
+                let verdict = if !crlf(a) && !crlf(b) && words {
+                    matched(TextRange::new(start + a as u64, start + b as u64)?)?
                 } else {
+                    Verdict::Skip
+                };
+                if verdict == Verdict::Skip {
                     at = a + text[a..]
                         .chars()
                         .next()
                         .ok_or(Error::CorruptStorage)?
                         .len_utf8();
+                } else {
+                    result.matches = result
+                        .matches
+                        .checked_add(1)
+                        .ok_or(Error::ResourceLimit("search count overflow"))?;
+                    result.scanned = start + b as u64;
+                    if verdict == Verdict::Stop {
+                        progress(result);
+                        return Ok(result);
+                    }
+                    at = b;
                 }
                 if candidates.is_multiple_of(256) {
                     progress(result);

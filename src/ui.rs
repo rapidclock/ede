@@ -1,6 +1,6 @@
 //! Rendering, focus order, and pointer targets derive from the same immutable geometry.
 use crate::settings::LineNumberStyle;
-use crate::text::Span;
+use crate::text::{Span, View};
 use crate::{
     app::{AppState, Modal, menu, settings_ui},
     command::Command,
@@ -2833,6 +2833,30 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
             }
         }
+        // The other selections take the selection colors over text and
+        // syntax, exactly as the primary's cells were drawn.
+        for other in app.screen.extra.iter() {
+            let range = other.selection();
+            for (x, y) in range_cells(view, content, &range) {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                    cell.set_style(selection_style(true));
+                }
+            }
+        }
+        // Other occurrences of the selected word are underlined, and the
+        // one the next Select Next Occurrence would take is also bold.
+        // Colors are left alone, so the marks read on any theme.
+        for hint in app.screen.hints.iter() {
+            let next = app.screen.hint_next.as_ref() == Some(hint);
+            for (x, y) in range_cells(view, content, hint) {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                    cell.modifier.insert(Modifier::UNDERLINED);
+                    if next {
+                        cell.modifier.insert(Modifier::BOLD);
+                    }
+                }
+            }
+        }
         // Paint search decorations from exact logical ranges over the prepared
         // cell map. Grapheme-bisecting matches color the intersecting cells.
         let status = &app.screen.search;
@@ -2879,6 +2903,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         }
                     }
                 }
+            }
+        }
+        // The terminal has one cursor, which the primary caret keeps. Every
+        // other caret is its cell in reverse video, over any selection color.
+        for other in app.screen.extra.iter() {
+            if let Some((x, y)) = caret_cell(view, content, other.caret)
+                && let Some(cell) = frame.buffer_mut().cell_mut((x, y))
+            {
+                cell.set_style(OTHER_CARET_STYLE);
             }
         }
         if !app.help
@@ -3573,9 +3606,17 @@ fn footer_document_fields(fields: &crate::app::DocumentFields, mut available: us
         LineEndingStatus::Known(ending) => Some(ending.label()),
         _ => None,
     };
+    // With several carets the count joins the position while both fit;
+    // otherwise the plain position is tried, as with one caret.
+    let counted = fields
+        .carets
+        .as_ref()
+        .map(|carets| format!("{} · {carets}", fields.cursor))
+        .filter(|counted| footer_text_width("│ ") + footer_text_width(counted) <= available);
+    let cursor = counted.as_deref().unwrap_or(fields.cursor.as_str());
     let mut visible = [None; 5];
     for (index, divider, value) in [
-        (0, "│ ", Some(fields.cursor.as_str())),
+        (0, "│ ", Some(cursor)),
         (3, " │ ", ending),
         (4, " │ ", fields.file_type),
         (1, " │ ", fields.lines.as_deref()),
@@ -4443,6 +4484,91 @@ fn render_run(frame: &mut Frame<'_>, span: &Span, selection: &Range<u64>, start:
         }
     }
 }
+/// A caret other than the primary: reverse video in the terminal's own
+/// colors, so it shows on a selection as well as on plain text.
+const OTHER_CARET_STYLE: Style = Style::new()
+    .fg(Color::Reset)
+    .bg(Color::Reset)
+    .add_modifier(Modifier::REVERSED);
+
+/// The screen cells of `view` that show any byte of `range`, left to right
+/// and top to bottom. `content` is the text area right of the gutter. A
+/// grapheme that the range bisects contributes all of its cells.
+fn range_cells(view: &View, content: Rect, range: &Range<u64>) -> Vec<(u16, u16)> {
+    let mut cells = Vec::new();
+    if range.is_empty() {
+        return cells;
+    }
+    let right = view.left + u64::from(content.width);
+    for (y, row) in view
+        .rows
+        .iter()
+        .take(usize::from(content.height))
+        .enumerate()
+    {
+        for span in &row.spans {
+            if range.start >= span.bytes.end || range.end <= span.bytes.start {
+                continue;
+            }
+            let columns = columns_for_range(span, range);
+            for column in columns.start.max(view.left)..columns.end.min(right) {
+                cells.push((
+                    content.x + (column - view.left) as u16,
+                    content.y + y as u16,
+                ));
+            }
+        }
+    }
+    cells
+}
+
+/// The screen cell a caret at byte `offset` occupies: the cell of the
+/// grapheme that starts there, or the blank cell after the last character
+/// for a caret at the end of its line. `None` when the caret is outside the
+/// rows or scrolled out of the text columns.
+fn caret_cell(view: &View, content: Rect, offset: u64) -> Option<(u16, u16)> {
+    let right = view.left + u64::from(content.width);
+    for (y, row) in view
+        .rows
+        .iter()
+        .take(usize::from(content.height))
+        .enumerate()
+    {
+        let column = if let Some(span) = row
+            .spans
+            .iter()
+            .find(|span| span.bytes.start <= offset && offset < span.bytes.end)
+        {
+            match span.unit {
+                Some((bytes, cells)) => {
+                    span.column + (offset - span.bytes.start) / u64::from(bytes) * u64::from(cells)
+                }
+                None => span.column,
+            }
+        } else if offset == row.end {
+            match row.spans.last() {
+                // The line continues past the retained spans: off screen.
+                Some(last) if last.bytes.end != row.end => continue,
+                Some(last) => last.column + last.width,
+                // No retained span: an empty line, unless the view is
+                // scrolled right past the end of a shorter line.
+                None if view.left == 0 => 0,
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if column < view.left || column >= right {
+            return None;
+        }
+        return Some((
+            content.x + (column - view.left) as u16,
+            content.y + y as u16,
+        ));
+    }
+    None
+}
+
 /// Shared occupied-cell selection styling for full and clipped run fragments.
 /// Convert a byte intersection into the terminal cells used to paint it.
 fn columns_for_range(span: &Span, range: &Range<u64>) -> Range<u64> {
@@ -5514,6 +5640,7 @@ mod tests {
     fn document_fields_disappear_in_priority_order() {
         let mut fields = crate::app::DocumentFields {
             cursor: "Ln 12, Col 8".into(),
+            carets: None,
             lines: Some("248 lines".into()),
             size: Some("6.2 KiB".into()),
             line_ending: LineEndingStatus::Known(crate::document::Newline::Lf),
@@ -5843,6 +5970,140 @@ mod tests {
         assert_eq!(cells(&buffer, 0, 2, 6), "  2 cc");
         assert_eq!(cells(&buffer, 0, 3, 6), "  3 dd");
         assert!(!buffer[(2, 2)].modifier.contains(Modifier::BOLD));
+    }
+
+    /// A8: every selection takes the selection colors; each caret other
+    /// than the primary is its cell in reverse video, at a line end, on an
+    /// empty line and at the start of a backward selection; occurrences are
+    /// underlined and the next one bold; the gutter takes none of it; and
+    /// the status row counts the carets.
+    #[test]
+    fn other_selections_carets_and_hints_are_painted() {
+        use crate::text::Position;
+        use std::sync::Arc;
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        set_lines(&mut app, 4);
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.focus = Some(Control::Content);
+        // "abc def" / "xy" / "" / "abc"; text starts at column 4, row 2.
+        app.screen.view = Some(Arc::new(gutter_view("abc def\nxy\n\nabc", 3, 0)));
+        app.screen.position = Position {
+            anchor: 0,
+            caret: 3,
+        };
+        app.screen.extra = Arc::from([
+            // Backward over "def": the caret is its first cell.
+            Position {
+                anchor: 7,
+                caret: 4,
+            },
+            // Forward over "xy": the caret is the blank cell after it.
+            Position {
+                anchor: 8,
+                caret: 10,
+            },
+            // A bare caret on the empty line.
+            Position {
+                anchor: 11,
+                caret: 11,
+            },
+        ]);
+        let occurrence = 12..15;
+        app.screen.hints = Arc::from(vec![occurrence.clone()]);
+        let buffer = draw_80x24(&app);
+        let selected = |x: u16, y: u16| buffer[(x, y)].bg == Color::Blue;
+        let reversed = |x: u16, y: u16| buffer[(x, y)].modifier.contains(Modifier::REVERSED);
+        assert_eq!(cells(&buffer, 0, 2, 11), "  1 abc def");
+        // Primary selection, then the gap, then the backward selection.
+        assert!((4..7).all(|x| selected(x, 2)) && !selected(7, 2));
+        assert!(
+            reversed(8, 2) && !selected(8, 2),
+            "caret over its selection"
+        );
+        assert!(selected(9, 2) && selected(10, 2) && !selected(11, 2));
+        assert!(!reversed(7, 2), "the primary keeps the terminal cursor");
+        // "xy" selected, with its caret after the last character.
+        assert!(selected(4, 3) && selected(5, 3));
+        assert!(reversed(6, 3) && !selected(6, 3));
+        // The empty line's caret sits in the first text column.
+        assert!(reversed(4, 4));
+        assert_eq!(
+            (0..80u16)
+                .flat_map(|x| (2..6u16).map(move |y| (x, y)))
+                .filter(|&(x, y)| reversed(x, y))
+                .count(),
+            3,
+            "exactly the three other carets"
+        );
+        // Nothing reaches the gutter.
+        assert!((0..4u16).all(|x| (2..6u16).all(|y| !selected(x, y) && !reversed(x, y))));
+        // The other occurrence is underlined, and keeps its colors.
+        let underlined = |x: u16, y: u16| buffer[(x, y)].modifier.contains(Modifier::UNDERLINED);
+        assert!((4..7).all(|x| underlined(x, 5) && !selected(x, 5)));
+        assert!(!underlined(7, 5) && !underlined(4, 2));
+        assert!(!buffer[(4, 5)].modifier.contains(Modifier::BOLD));
+        let status: String = cells(&buffer, 0, 23, 80);
+        assert!(status.contains("Ln 1, Col 4 · 4 carets"), "{status}");
+
+        // The occurrence the next Select Next would take is also bold.
+        app.screen.hint_next = Some(occurrence);
+        let buffer = draw_80x24(&app);
+        assert!((4..7).all(|x| {
+            buffer[(x, 5)]
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        }));
+
+        // One caret again: no count and no reverse video.
+        app.screen.extra = Arc::default();
+        app.screen.hints = Arc::default();
+        let buffer = draw_80x24(&app);
+        let status: String = cells(&buffer, 0, 23, 80);
+        assert!(
+            status.contains("Ln 1, Col 4") && !status.contains("caret"),
+            "{status}"
+        );
+        assert!(!(0..80u16).any(|x| buffer[(x, 3)].modifier.contains(Modifier::REVERSED)));
+    }
+
+    /// A8: the caret count joins the position while both fit, and gives way
+    /// to the plain position before the field is dropped.
+    #[test]
+    fn the_caret_count_yields_to_the_plain_position() {
+        let fields = crate::app::DocumentFields {
+            cursor: "Ln 12, Col 8".into(),
+            carets: Some("3 carets".into()),
+            lines: None,
+            size: None,
+            line_ending: LineEndingStatus::Hidden,
+            file_type: None,
+        };
+        let counted = "│ Ln 12, Col 8 · 3 carets";
+        let plain = "│ Ln 12, Col 8";
+        let (counted_width, plain_width) = (footer_text_width(counted), footer_text_width(plain));
+        assert_eq!(footer_document_fields(&fields, counted_width), counted);
+        assert_eq!(footer_document_fields(&fields, counted_width - 1), plain);
+        assert_eq!(footer_document_fields(&fields, plain_width), plain);
+        assert_eq!(footer_document_fields(&fields, plain_width - 1), "");
+    }
+
+    /// A8: a caret scrolled out of the text columns is not drawn.
+    #[test]
+    fn a_caret_outside_the_columns_has_no_cell() {
+        let view = gutter_view("abc def\nxy", 0, 0);
+        let content = Rect::new(4, 2, 76, 20);
+        assert_eq!(caret_cell(&view, content, 0), Some((4, 2)));
+        assert_eq!(caret_cell(&view, content, 7), Some((11, 2)));
+        assert_eq!(caret_cell(&view, content, 10), Some((6, 3)));
+        let narrow = Rect::new(4, 2, 3, 20);
+        assert_eq!(caret_cell(&view, narrow, 2), Some((6, 2)));
+        assert_eq!(caret_cell(&view, narrow, 5), None, "right of the columns");
+        assert_eq!(
+            caret_cell(&view, Rect::new(4, 2, 76, 1), 9),
+            None,
+            "below the rows"
+        );
     }
 
     /// A1: the loading preview numbers its rows from line 1, and the
