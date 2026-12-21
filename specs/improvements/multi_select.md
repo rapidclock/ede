@@ -83,7 +83,7 @@ form that fits a terminal.
 | Select-all shortcut | Ctrl+L. |
 | Next-occurrence shortcut | Ctrl+D, as requested. |
 | Relaunch | Extra carets need not survive a restart. Only the primary is saved (P9). |
-| Occurrence hints | Wanted, in a form a terminal can draw. They show only when the selection is at least a word; Ctrl+D itself keeps working on any selection, including a single space. The exact condition is [O3](#open-questions). |
+| Occurrence hints | Wanted, in a form a terminal can draw. They show only when the selection is exactly one word, as in Sublime. Ctrl+D itself keeps working on any selection, including a single space. What counts as a word is [O3](#open-questions). |
 
 ### Accepted defaults
 
@@ -98,7 +98,7 @@ with most things") and P9 explicitly. Any of them may still be changed.
 | P4 | Escape | The first Escape drops every caret except the primary, which keeps its selection. A second Escape clears that selection, as today. |
 | P5 | Other carets on screen | Reverse video on the caret's cell. The terminal has one real cursor, and the primary keeps it. |
 | P6 | Status row | The cursor field reads `Ln 12, Col 8 · 3 carets` while there is more than one. |
-| P7 | Whole-word rule | The same rule as Find's **Whole word** (Unicode word characters), so `foo` also matches in `foo-bar`, as it does in Sublime. Expanding a caret to a word uses the double-click rule, which keeps inner hyphens and underscores. |
+| P7 | Word | One rule for this whole improvement, defined under [Words](#words): letters, digits and underscores. It is Find's **Whole word** rule and Sublime's default. Double-click keeps its own rule. Open as [O3](#open-questions). |
 | P8 | Extend clicks | With several selections, Shift-click and Alt-click extend the primary and keep the others. |
 | P9 | Persistence | Only the primary is saved for relaunch, recovery and moved tabs. The session catalog format does not change. |
 | P10 | Outside changes | When the text changes other than by this tab's own caret edits, Undo or Redo, the extra carets are dropped. Appended stream text keeps them. |
@@ -151,6 +151,37 @@ one past the limit changes nothing and reports `Caret limit reached (1,000)`.
 
 **Primary after removal.** When the primary is removed, the selection before
 it in document order becomes primary, or the one after it when it was first.
+
+### Words
+
+*Proposed (P7); open as [O3](#open-questions).*
+
+A *word* is a run of word characters: letters and digits of any script,
+underscores, and the marks that combine with them. Everything else ends a
+word: spaces, tabs, punctuation (hyphens included) and line endings. A word
+never spans lines. This is the rule Find's **Whole word** option already
+uses, and it matches Sublime's default separators.
+
+| Text | Words |
+| --- | --- |
+| `foo bar` | `foo`, `bar` |
+| `file_name`, `_private`, `x2` | one word each |
+| `foo.bar()` | `foo`, `bar` |
+| `my-file_name` | `my`, `file_name` |
+| `--flag=on` | `flag`, `on` |
+
+Three things use it:
+
+- expanding a bare caret ([Step 1](#b-select-next-occurrence));
+- whole-word matching: a match counts when the characters directly before and
+  after it are not word characters;
+- deciding when [hints](#c-occurrence-hints) show.
+
+Double-click selection keeps its `0.1.8` rule, which joins inner hyphens and
+underscores and drops them at the edges: it selects all of `my-file_name`, and
+`private` in `_private`. A double-clicked `my-file_name` is therefore not one
+word here. It is a selection the user made, so Ctrl+D matches it anywhere and
+it gets no hints.
 
 ### A. Pointer
 
@@ -302,10 +333,9 @@ change to the set: movement, pointer input, edits, Undo, Redo, Escape and the
 actions in the table above.
 
 **Step 1 — expand.** If any selection is a bare caret, the press expands each
-bare caret to the word at it and searches nothing. The word is the one a
-double-click on the character after the caret would select; when that is not a
-word, it is the word that ends at the caret. A caret with no word stays as it
-is. If at least one caret expanded, whole-word mode is set. If none did, the
+bare caret to the [word](#words) it is inside or touching and searches
+nothing: the word that contains or starts at the caret, or else the word that
+ends at it. A caret with no word character on either side stays as it is. If at least one caret expanded, whole-word mode is set. If none did, the
 set is unchanged and the status row shows `No word at caret`.
 
 **Step 2 — add.** Otherwise the *needle* is the primary's text.
@@ -371,10 +401,9 @@ Command `editor.select_all_occurrences`, **Select all occurrences**, Ctrl+L.
 
 ### C. Occurrence hints
 
-Requested by the user on 2026-12-21 and wanted in principle. The drawing and
-cost rules below are fixed by what a terminal and ede's storage allow. The
-*When* rule is the author's reading of "at least a word" and is open as
-[O3](#open-questions).
+Requested by the user on 2026-12-21. The drawing and cost rules below are
+fixed by what a terminal and ede's storage allow. The user chose Sublime's
+"exactly one word" condition on 2026-12-21.
 
 **Evaluation of the request.**
 
@@ -412,14 +441,13 @@ Sublime itself.
 
 - every selection is non-empty and all hold the same text;
 - the text is on one line and at most 200 bytes;
-- the text contains at least one word character;
-- the text cuts no word at either end: the selection itself passes Find's
-  Whole word test where it stands.
+- the text is exactly one [word](#words): only word characters, with no word
+  character directly before or after it where it stands.
 
-So `foo`, `foo bar` and `foo.bar()` get hints when selected whole. A space,
-punctuation alone, or `oo` inside `foo` gets none. This is wider than Sublime,
-which stops at one word. The occurrence commands do not depend on hints and
-work on any non-empty selection.
+So `foo`, `file_name` and `x2` get hints when selected whole. A space,
+punctuation, `foo bar`, `foo.bar`, `my-file` and `oo` inside `foo` get none.
+The occurrence commands do not depend on hints and work on any non-empty
+selection.
 
 **What.** Each occurrence in the visible rows that is not selected is
 underlined. Its colors do not change. The matching rule is the one the next
@@ -579,15 +607,17 @@ Each criterion is checked by a focused test written first, unless marked
   external refresh dropping the extras; a growing Follow tab keeping them; and
   each tab keeping its own set across a tab switch.
 - **B1. Expand.** From a bare caret inside, at the start of and at the end of
-  a word, the first Ctrl+D selects that word and nothing else. A caret between
-  two spaces reports `No word at caret`. With several bare carets each expands
-  to its own word.
+  a word, the first Ctrl+D selects that word and nothing else. In
+  `my-file_name` a caret in `file` selects `file_name`, and in `_private` it
+  selects `_private`. A caret between two spaces reports `No word at caret`.
+  With several bare carets each expands to its own word.
 - **B2. Add.** Repeated presses add occurrences in document order after the
   primary, wrap with `Wrapped to the top`, and end with
   `No more occurrences`, leaving the set unchanged. Each new occurrence is
   primary and visible. Cases covered:
-  - whole-word mode skips `foobar` when the word is `foo`, and a user-made
-    selection of `foo` does not;
+  - whole-word mode skips `foobar` and `foo_bar` when the word is `foo` and
+    takes the `foo` in `foo-bar`; a user-made selection of `foo` matches in
+    all three;
   - a different letter case never matches;
   - a needle spanning two lines matches, and a match never splits a CRLF;
   - adjacent occurrences (`aaaa`, needle `aa`) are both selected and stay
@@ -624,11 +654,11 @@ Each criterion is checked by a focused test written first, unless marked
   The one-caret figures must not regress against `0.3.1`. A budget for the
   1,000-caret figures is set from the first measurement
   ([O4](#open-questions)).
-- **C1. When.** Hints appear for a whole word, several whole words and a
-  Ctrl+D set, and for none of: a bare caret, a space, punctuation alone, part
-  of a word, a selection spanning lines, one over 200 bytes, or selections
-  with different text. Ctrl+D still adds the next occurrence in each of those
-  cases that has a selection.
+- **C1. When.** Hints appear for one selected word (`foo`, `file_name`) and
+  for a Ctrl+D set of the same word, and for none of: a bare caret, a space,
+  punctuation alone, part of a word, two words, `my-file`, a word over 200
+  bytes, or selections with different text. Ctrl+D still adds the next
+  occurrence in each of those cases that has a selection.
 - **C2. What.** The unselected visible occurrences are underlined and keep
   their colors, under whole-word matching in whole-word mode and plain
   matching otherwise. Only a visible next occurrence after the primary is
@@ -688,11 +718,12 @@ Each step is test-first and leaves the suite passing.
   terminal that delivers no modified click, apart from Ctrl+D. No free
   portable chord suits them, so they would ship unbound or on Ctrl+Alt+Up and
   Ctrl+Alt+Down, which some desktops reserve.
-- **O3. When hints show.** [C](#c-occurrence-hints) reads "at least a word"
-  as: contains a word and cuts none at either end, so several whole words
-  qualify. The alternative is Sublime's stricter rule of exactly one whole
-  word. Also to confirm: on by default, and built in `0.3.2` rather than
-  deferred.
+- **O3. What a word is.** [Words](#words) proposes letters, digits and
+  underscores, with hyphens as separators. The alternative is the double-click
+  rule for everything, so Ctrl+D on a caret selects what a double-click would
+  (`my-file_name` whole). Its cost: `x` would count as a whole word inside
+  `_x`, which is wrong for most code. Also to confirm for hints: on by
+  default, and built in `0.3.2` rather than deferred.
 - **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
   estimates. They are confirmed or changed after the first CI measurement.
 - **O5. Accepted defaults P1–P12.** Each stands unless the user changes it.
