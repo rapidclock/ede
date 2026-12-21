@@ -2163,6 +2163,12 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| local.tab.screen.document.is_some());
         assert_eq!(crate::editor::tests::contents(&mut local), "base");
         let tab = local.tab.screen.tab.unwrap();
+        // Several carets in the text the reload will replace.
+        let other = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        local.tab.screen.extra = Arc::from([other(1), other(3)]);
 
         // A peer saves the scratch as a file, so this window reloads the tab.
         gate.armed.store(true, Ordering::Release);
@@ -2190,11 +2196,17 @@ pub(in crate::editor) mod tests {
         });
         assert_eq!(crate::editor::tests::contents(&mut local), "base");
         assert_ne!(local.tab.screen.message, "Refreshed from session");
+        assert_eq!(
+            local.tab.screen.extra.len(),
+            2,
+            "the old text keeps its carets"
+        );
 
         input.pending.store(0, Ordering::Release);
         settle(&mut local, |local| {
             local.tab.screen.message == "Refreshed from session"
         });
         assert_eq!(crate::editor::tests::contents(&mut local), "peer");
+        assert!(local.tab.screen.extra.is_empty(), "new text: one caret");
     }
 }

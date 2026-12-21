@@ -214,10 +214,11 @@ configured modifiers (Ctrl by default) while mouse capture is on.
 - Add-caret clicks do not count toward double-click or triple-click
   sequences, and they end a sequence in progress.
 - Dragging after an add-caret press does nothing more.
-- One add-caret click acts once. A second press report that arrives before the
-  button's release is ignored, so a terminal that reports the press twice, as
-  macOS Terminal was seen to, adds one caret instead of adding and removing
-  it.
+- One add-caret click acts once. A second press report at the same cell that
+  arrives before the button's release is ignored, so a terminal that reports
+  the press twice, as macOS Terminal was seen to, adds one caret instead of
+  adding and removing it. A press at another cell is a new click, even if the
+  earlier release was never reported.
 - A plain click, drag, double-click, triple-click or line-number click leaves
   one selection, exactly as in `0.3.1`.
 - Shift-click and Alt-click extend the primary from its anchor and keep the
@@ -323,8 +324,10 @@ selection in one atomic edit.
 - **Line numbers.** The bold number, and the zero point of Relative numbering,
   follow the primary's line only.
 - **Reveal.** Every action that changes the set reveals the primary with the
-  existing reveal rules. Other carets may be off screen; the status count is
-  the reminder that they exist.
+  existing reveal rules. A click never scrolled before and adding a caret
+  still does not; removing the primary by a click reveals the selection that
+  takes over, which may be off screen. Other carets may be off screen; the
+  status count is the reminder that they exist.
 
 ### A. Returning to one caret
 
@@ -355,8 +358,14 @@ actions in the table above.
 bare caret to the [word](#words) it is inside or touching and searches
 nothing: the word that contains or starts at the caret, or else the word that
 ends at it. A caret with no word character on either side stays as it is. If
-at least one caret expanded, whole-word mode is set. If none did, the set is
-unchanged and the status row shows `No word at caret`.
+at least one caret expanded, whole-word mode is set.
+
+If no caret expanded, the bare carets left are ones with no word. They do not
+hold up the search: when the primary is a selection, the press continues with
+Step 2. When the primary is itself a bare caret with no word, the set is
+unchanged and the status row shows `No word at caret`. *(Amended after review:
+as first written, one caret with no word made every later press report
+`No word at caret`.)*
 
 **Step 2 — add.** Otherwise the *needle* is the primary's text.
 
@@ -408,8 +417,11 @@ Command `editor.select_all_occurrences`, **Select all occurrences**, Ctrl+L.
 - The needle and matching rules are those of Step 2. The scan runs from the
   start of the document and takes each match that overlaps neither the primary
   nor a match already taken.
-- The result replaces the set: the primary, which stays primary, plus every
-  match taken. The view does not move.
+- When other occurrences are found, the result replaces the set: the primary,
+  which stays primary, plus every match taken. When none is found, the other
+  selections are left as they are. The view does not move. *(Amended after
+  review: as first written, a press that found nothing still dropped the
+  other selections.)*
 - More than 1,000 selections in the result: nothing changes, and the status
   row shows `More than 1,000 occurrences; use Find & Replace`. The scan stops
   as soon as the limit is passed.
@@ -830,9 +842,32 @@ with the same primary and a different other selection.
 Before the two storage cost fixes the 1,000-caret figures were 1,562 / 2,124
 ms to type and 157 / 255 ms to move.
 
+CI on the first pushed revision (`9a65042`, Ubuntu runner) measured, in the
+same order, 4.70 / 4.88 and 2.58 / 2.65 at 1 caret, 16.02 / 19.78 and 10.69 /
+12.55 at 100, and 196.23 / 302.41 and 99.36 / 119.79 at 1,000. The p95 at
+1,000 carets is the worst of 20 samples and varies between runs; the
+independent reviewer's run gave 317.9 ms to type.
+
+**Independent review.** A separate reviewer read `REVIEW.md` and reviewed
+`9a65042` against this spec. It found no way to lose, duplicate or misplace
+text and no behavior contradicting the spec, and verified the guard check
+above. Its findings and what was done:
+
+| Finding | Action |
+| --- | --- |
+| Places that drop the other carets when text is replaced had no test that would notice their removal: the saved-version reopen, the shared-tab reload, Replace All and a Find result in another tab, a remote poll, the line jump, and Undo without recorded selections | Tests added or extended for each. In an isolated copy each guard was disabled in turn and its test then failed: `saved_version_refreshes_in_place`, `peer_refresh_waits_for_pending_input`, `checks_replace_changed_text_and_keep_unchanged_text`, `search_into_another_tab_drops_its_other_carets` (both guards), `line_jumps_and_unrecorded_undo_keep_one_selection` (both guards) |
+| The same drop when a restored view is installed and when a live capture shrinks | Left as defensive code without a test: a restored tab is new and has no other carets, and no path was found where a live capture shrinks |
+| One caret with no word stalled Ctrl+D for the whole set | Behavior amended in [Step 1](#b-select-next-occurrence); `a_caret_without_a_word_does_not_stall_the_search` |
+| Ctrl+L that found nothing dropped unrelated selections | Behavior amended in [Select all](#b-select-all-occurrences); `select_all_without_another_occurrence_keeps_the_selections` |
+| Removing the primary by a click did not reveal the selection that took over | Fixed; `removing_the_primary_reveals_the_new_one`, also checked by disabling the reveal |
+| A release that is never reported made the next add-caret click be ignored | The repeated-press guard is now keyed by cell; `the_configured_click_adds_a_caret` |
+| The hint scan took the full search reservation on every layout | It now takes none, as it reads at most 1 MiB of visible text |
+| The model test covered only bare carets; the failed-movement test failed on the first read | `random_multi_caret_edits_match_a_model` now includes selections in both directions; `a_failed_movement_moves_no_caret` fails each read in turn and checks the carets are all unmoved or all moved |
+| The latency record understated run-to-run variation at 1,000 carets | CI and reviewer figures recorded above |
+
 **Suite.** `cargo fmt --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings` and `cargo test --workspace --locked` with
-`ulimit -Sn 256` pass: 994 unit tests, 192 terminal tests, and the cli,
+`ulimit -Sn 256` pass: 999 unit tests, 192 terminal tests, and the cli,
 document, highlighting, prepared-edit and search suites. Baseline on `main`
 at `ec2f135` was 953 unit and 189 terminal tests.
 

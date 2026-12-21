@@ -862,42 +862,88 @@ mod tests {
         assert_eq!(selections(&worker), (vec![at(0, 0)], 0));
     }
 
-    /// A3: a movement whose text cannot be read moves no caret.
+    /// A3: a movement is all or nothing. Failing each of its reads in turn,
+    /// the carets are either all where they were or all moved, never a mix;
+    /// and a failure after the first caret's text was read moves none.
     #[test]
     fn a_failed_movement_moves_no_caret() {
+        /// Lets `allow` reads through once armed, then fails every read.
         #[derive(Debug, Default)]
-        struct Fault(AtomicBool);
+        struct Fault {
+            armed: AtomicBool,
+            allow: AtomicUsize,
+            failed: AtomicBool,
+        }
         impl document::FaultInjector for Fault {
             fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
-                if point == document::IoPoint::Read && self.0.load(Ordering::Acquire) {
-                    Err(std::io::Error::other("movement read failed"))
-                } else {
-                    Ok(())
+                if point != document::IoPoint::Read || !self.armed.load(Ordering::Acquire) {
+                    return Ok(());
                 }
+                let allowed = self
+                    .allow
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    });
+                if allowed.is_ok() {
+                    return Ok(());
+                }
+                self.failed.store(true, Ordering::Release);
+                Err(std::io::Error::other("movement read failed"))
             }
         }
-        let fault = Arc::new(Fault::default());
         let line = "x".repeat(40_000);
-        let mut worker = sized(
-            coordinator(OpenOptions {
-                faults: Some(fault.clone()),
-                limits: crate::document::StorageLimits {
-                    text_page_bytes: 4096,
-                    ..crate::document::StorageLimits::default()
-                },
-                ..OpenOptions::default()
-            }),
-            &format!("{line}\n{line}\n{line}"),
-        );
-        select(&mut worker, &[at(5, 5), at(40_010, 40_010)], 0);
-        let before = selections(&worker);
-        fault.0.store(true, Ordering::Release);
-        let result = worker.action(Action::Command(Command::Move(Movement::Down, false)));
-        fault.0.store(false, Ordering::Release);
-        assert!(result.is_err(), "the move had to read a second line");
-        assert_eq!(selections(&worker), before);
-        key(&mut worker, Command::Move(Movement::Down, false));
-        assert_eq!(carets(&worker), [40_006, 80_011]);
+        let text = format!("{line}\n{line}\n{line}\n{line}\n{line}");
+        // The carets are far apart, so each needs text the other did not read.
+        let starts = [at(5, 5), at(120_010, 120_010)];
+        let moved = [40_006, 160_011];
+        let attempt = |allow: usize| {
+            let fault = Arc::new(Fault::default());
+            let mut worker = sized(
+                coordinator(OpenOptions {
+                    faults: Some(fault.clone()),
+                    limits: crate::document::StorageLimits {
+                        text_page_bytes: 4096,
+                        text_cache_bytes: 8192,
+                        ..crate::document::StorageLimits::default()
+                    },
+                    ..OpenOptions::default()
+                }),
+                &text,
+            );
+            select(&mut worker, &starts, 0);
+            let before = selections(&worker);
+            fault.allow.store(allow, Ordering::Release);
+            fault.armed.store(true, Ordering::Release);
+            let result = worker.action(Action::Command(Command::Move(Movement::Down, false)));
+            fault.armed.store(false, Ordering::Release);
+            let unmoved = selections(&worker) == before;
+            if result.is_err() {
+                assert!(fault.failed.load(Ordering::Acquire));
+                // A failure while laying out the finished move leaves every
+                // caret moved; anything earlier leaves every caret in place.
+                assert!(
+                    unmoved || carets(&worker) == moved,
+                    "a partial move after {allow} reads: {:?}",
+                    selections(&worker)
+                );
+            }
+            (result.is_ok(), unmoved, worker)
+        };
+        let mut interrupted = 0;
+        let mut allow = 0;
+        let worker = loop {
+            let (done, unmoved, worker) = attempt(allow);
+            if done {
+                break worker;
+            }
+            // A failure after at least one read that left every caret in
+            // place: the move had started and was abandoned as a whole.
+            interrupted += usize::from(unmoved && allow >= 1);
+            allow += 1;
+            assert!(allow < 10_000, "the move never completed");
+        };
+        assert!(interrupted >= 1, "no failure landed inside the move");
+        assert_eq!(carets(&worker), moved);
     }
 
     /// A5: typed text, Tab and Enter appear at every caret, as one undo
@@ -983,57 +1029,84 @@ mod tests {
         assert_eq!(worker.tab.undo_views.len(), steps);
     }
 
-    /// A tiny text model with the same caret rules, for ASCII and LF.
+    /// A plain in-memory text with selections, for ASCII and LF: the edit
+    /// and movement rules written out directly, sharing only the merge rule
+    /// ([`Selections::normalized`], which has its own tests).
     struct Model {
         text: String,
-        carets: Vec<usize>,
+        /// Selections in document order.
+        all: Vec<Position>,
     }
 
     impl Model {
         fn merge(&mut self) {
-            self.carets.sort_unstable();
-            self.carets.dedup();
+            let (set, _) = Selections::normalized(&self.all, 0);
+            self.all = set.ordered().0;
+        }
+        /// Replace each selection, last first so earlier offsets stay valid.
+        fn replace(&mut self, ranges: Vec<Range<u64>>, inserted: &str) {
+            let mut carets = Vec::new();
+            let mut shift: i64 = 0;
+            for range in &ranges {
+                let caret = (range.start as i64 + shift) as u64 + inserted.len() as u64;
+                carets.push(at(caret, caret));
+                shift += inserted.len() as i64 - (range.end - range.start) as i64;
+            }
+            for range in ranges.iter().rev() {
+                self.text
+                    .replace_range(range.start as usize..range.end as usize, inserted);
+            }
+            self.all = carets;
+            self.merge();
         }
         fn insert(&mut self, inserted: &str) {
-            for index in (0..self.carets.len()).rev() {
-                self.text.insert_str(self.carets[index], inserted);
-                for later in &mut self.carets[index..] {
-                    *later += inserted.len();
-                }
-            }
-            self.merge();
+            let ranges = self
+                .all
+                .iter()
+                .map(|position| position.selection())
+                .collect();
+            self.replace(ranges, inserted);
         }
         fn delete(&mut self, backward: bool) {
-            for index in (0..self.carets.len()).rev() {
-                let caret = self.carets[index];
-                let at = if backward {
-                    caret.checked_sub(1)
-                } else {
-                    (caret < self.text.len()).then_some(caret)
-                };
-                let Some(at) = at else { continue };
-                // An earlier pass may already have removed this byte.
-                self.text.remove(at);
-                for later in &mut self.carets[index + 1..] {
-                    *later -= 1;
-                }
-                self.carets[index] = at;
+            let length = self.text.len() as u64;
+            let ranges: Vec<_> = self
+                .all
+                .iter()
+                .map(|position| {
+                    let range = position.selection();
+                    if !range.is_empty() {
+                        range
+                    } else if backward {
+                        range.start.saturating_sub(1)..range.end
+                    } else {
+                        range.start..(range.end + 1).min(length)
+                    }
+                })
+                .collect();
+            if ranges.iter().all(|range| range.is_empty()) {
+                return;
             }
-            self.merge();
+            self.replace(ranges, "");
         }
-        fn step(&mut self, right: bool) {
-            for caret in &mut self.carets {
-                *caret = if right {
-                    (*caret + 1).min(self.text.len())
+        fn step(&mut self, right: bool, extend: bool) {
+            let length = self.text.len() as u64;
+            for position in &mut self.all {
+                let range = position.selection();
+                let caret = if !extend && !range.is_empty() {
+                    if right { range.end } else { range.start }
+                } else if right {
+                    (position.caret + 1).min(length)
                 } else {
-                    caret.saturating_sub(1)
+                    position.caret.saturating_sub(1)
                 };
+                position.move_to(caret, extend);
             }
             self.merge();
         }
     }
 
-    /// A5: random multi-caret edit sequences match a simple in-memory model.
+    /// A5: random multi-caret edit sequences, over bare carets and
+    /// selections in both directions, match a simple in-memory model.
     #[test]
     fn random_multi_caret_edits_match_a_model() {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -1043,25 +1116,21 @@ mod tests {
             seed ^= seed << 17;
             seed % bound
         };
-        for round in 0..12 {
+        for round in 0..24 {
             let initial = "alpha beta\ngamma\n\ndelta epsilon\nzeta";
             let mut worker = worker_with(initial);
             let mut model = Model {
                 text: initial.into(),
-                carets: Vec::new(),
+                all: Vec::new(),
             };
             for _ in 0..1 + random(5) {
-                model.carets.push(random(initial.len() as u64 + 1) as usize);
+                let caret = random(initial.len() as u64 + 1);
+                model.all.push(at(caret, caret));
             }
             model.merge();
-            let all: Vec<_> = model
-                .carets
-                .iter()
-                .map(|&caret| at(caret as u64, caret as u64))
-                .collect();
-            select(&mut worker, &all, 0);
-            for step in 0..40 {
-                match random(6) {
+            select(&mut worker, &model.all, 0);
+            for step in 0..60 {
+                match random(9) {
                     0 => {
                         let text = ["x", "yz", "\n", " "][random(4) as usize];
                         worker.action(Action::Insert(text.into())).unwrap();
@@ -1079,13 +1148,15 @@ mod tests {
                         key(&mut worker, Command::Delete);
                         model.delete(false);
                     }
-                    4 => {
-                        key(&mut worker, Command::Move(Movement::Left, false));
-                        model.step(false);
-                    }
-                    _ => {
-                        key(&mut worker, Command::Move(Movement::Right, false));
-                        model.step(true);
+                    choice => {
+                        let (right, extend) = (choice % 2 == 0, choice >= 6);
+                        let movement = if right {
+                            Movement::Right
+                        } else {
+                            Movement::Left
+                        };
+                        key(&mut worker, Command::Move(movement, extend));
+                        model.step(right, extend);
                     }
                 }
                 assert_eq!(
@@ -1093,8 +1164,11 @@ mod tests {
                     model.text,
                     "round {round} step {step}"
                 );
-                let expected: Vec<_> = model.carets.iter().map(|&caret| caret as u64).collect();
-                assert_eq!(carets(&worker), expected, "round {round} step {step}");
+                assert_eq!(
+                    selections(&worker).0,
+                    model.all,
+                    "round {round} step {step}"
+                );
             }
         }
     }
