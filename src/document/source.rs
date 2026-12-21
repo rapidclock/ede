@@ -410,8 +410,8 @@ fn read_text(
     source: &Source,
     tree: &Tree,
     state: State,
-    mut offset: u64,
-    mut out: &mut [u8],
+    offset: u64,
+    out: &mut [u8],
 ) -> Result<(), Error> {
     if offset
         .checked_add(out.len() as u64)
@@ -419,14 +419,21 @@ fn read_text(
     {
         return Err(Error::InvalidRange);
     }
-    while !out.is_empty() {
-        let (piece, origin) = tree.piece_at(state.root, offset)?;
-        let within = offset - origin;
-        let count = (piece.bytes - within).min(out.len() as u64) as usize;
-        let (target, remaining) = out.split_at_mut(count);
-        source.read(piece.id + within, target)?;
-        offset += count as u64;
-        out = remaining;
+    if out.is_empty() {
+        return Ok(());
+    }
+    // One in-order walk serves the whole range, however many pieces it spans.
+    let mut filled = 0;
+    tree.walk(state.root, offset, &mut |piece, within| {
+        let count = (piece.bytes - within).min((out.len() - filled) as u64) as usize;
+        source.read(piece.id + within, &mut out[filled..filled + count])?;
+        filled += count;
+        Ok(filled < out.len())
+    })?;
+    // The length check above promised these bytes: a tree that ran out
+    // before supplying them does not match its own root.
+    if filled != out.len() {
+        return Err(Error::CorruptStorage);
     }
     Ok(())
 }

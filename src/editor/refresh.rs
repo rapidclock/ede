@@ -868,6 +868,40 @@ mod tests {
         shutdown(worker);
     }
 
+    /// A10: a refresh from disk changes the text under the carets, so only
+    /// the primary is mapped and the others are dropped; Undo of the refresh
+    /// brings the whole set back. A refresh that changes nothing keeps them.
+    #[test]
+    fn refresh_drops_the_other_carets_and_undo_restores_them() {
+        use crate::text::Selections;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "one two\nthree\n").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let document = worker.document().unwrap();
+        let at = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        let (set, _) = Selections::normalized(&[at(1), at(5), at(9)], 1);
+        worker.tab.set_selections(set.clone());
+        // The file is rewritten with the same bytes: nothing to drop.
+        std::fs::write(&path, "one two\nthree\n").unwrap();
+        let same = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, same).unwrap();
+        assert_eq!(worker.tab.selections(), set);
+        // Different text: the primary is mapped and the others go.
+        std::fs::write(&path, "ONE TWO!\nthree\n").unwrap();
+        let changed = prepared(&mut worker, document);
+        worker.install_refresh(tab, document, changed).unwrap();
+        assert_eq!(worker.tab.selections(), Selections::from(at(5)));
+        worker.action(Action::Command(Command::Undo)).unwrap();
+        assert_eq!(worker.tab.selections(), set);
+        shutdown(worker);
+    }
+
     /// F02: an old foreground cancellation never disables an unattended background handoff.
     #[test]
     fn foreground_cancellation_does_not_poison_refresh() {

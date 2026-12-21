@@ -6009,7 +6009,8 @@ mod tests {
                 caret: 11,
             },
         ]);
-        app.screen.hints = Arc::from([12..15]);
+        let occurrence = 12..15;
+        app.screen.hints = Arc::from(vec![occurrence.clone()]);
         let buffer = draw_80x24(&app);
         let selected = |x: u16, y: u16| buffer[(x, y)].bg == Color::Blue;
         let reversed = |x: u16, y: u16| buffer[(x, y)].modifier.contains(Modifier::REVERSED);
@@ -6046,7 +6047,7 @@ mod tests {
         assert!(status.contains("Ln 1, Col 4 · 4 carets"), "{status}");
 
         // The occurrence the next Select Next would take is also bold.
-        app.screen.hint_next = Some(12..15);
+        app.screen.hint_next = Some(occurrence);
         let buffer = draw_80x24(&app);
         assert!((4..7).all(|x| {
             buffer[(x, 5)]

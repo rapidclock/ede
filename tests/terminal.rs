@@ -11254,8 +11254,7 @@ fn expect_saved(process: &mut PtyChild, path: &std::path::Path, expected: &str) 
     }
     process.send(b"\x13");
     loop {
-        if !modified(process) && std::fs::read_to_string(path).is_ok_and(|text| text == expected)
-        {
+        if !modified(process) && std::fs::read_to_string(path).is_ok_and(|text| text == expected) {
             return;
         }
         assert!(
@@ -11412,16 +11411,20 @@ fn a_selected_word_underlines_its_other_occurrences() {
     // (underlined, bold) for the cells of the four `Tab`s, in order.
     let marks = |process: &mut PtyChild| {
         process.drain();
-        [(row, column), (row, column + 7), (row, column + 11), (row + 1, column)].map(
-            |(row, column)| {
-                let cell = process
-                    .parser
-                    .screen()
-                    .cell(row as u16 - 1, column as u16 - 1)
-                    .unwrap();
-                (cell.underline(), cell.bold())
-            },
-        )
+        [
+            (row, column),
+            (row, column + 7),
+            (row, column + 11),
+            (row + 1, column),
+        ]
+        .map(|(row, column)| {
+            let cell = process
+                .parser
+                .screen()
+                .cell(row as u16 - 1, column as u16 - 1)
+                .unwrap();
+            (cell.underline(), cell.bold())
+        })
     };
     let wait_for = |process: &mut PtyChild, expected: [(bool, bool); 4]| {
         let deadline = support::deadline();

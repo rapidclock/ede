@@ -525,6 +525,10 @@ impl Coordinator {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "the tests compare lists of byte ranges, some holding one range"
+)]
 mod tests {
     use super::*;
     use crate::editor::tests::{contents, coordinator};
@@ -1657,6 +1661,93 @@ mod tests {
         worker.occurrence_hints = false;
         worker.layout(false).unwrap();
         assert_eq!(hints(&worker), (Vec::new(), None));
+    }
+
+    /// C3: a settings change turns the underlines off and on at once,
+    /// without waiting for the next input.
+    #[test]
+    fn the_hints_setting_applies_immediately() {
+        let mut worker = worker_with("word word");
+        select(&mut worker, &[at(0, 4)], 0);
+        assert_eq!(hints(&worker).0, [5..9]);
+        let mut values = crate::settings::Values::default();
+        let apply = |worker: &mut Coordinator, values| {
+            worker
+                .action(Action::ApplySettings(
+                    values,
+                    Arc::new(crate::remote::Policy::default()),
+                    1,
+                ))
+                .unwrap();
+        };
+        values.occurrence_hints = Some(false);
+        apply(&mut worker, values);
+        assert_eq!(hints(&worker), (Vec::new(), None));
+        values.occurrence_hints = None;
+        apply(&mut worker, values);
+        assert_eq!(hints(&worker), (vec![5..9], Some(5..9)));
+    }
+
+    /// p50 and p95 of `samples`, in milliseconds.
+    fn percentiles(mut samples: Vec<f64>) -> (f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        (
+            samples[samples.len() / 2],
+            samples[samples.len() * 95 / 100],
+        )
+    }
+
+    /// L1: one typed character and one Down or Up at 1, 100 and 1,000
+    /// carets in a 1 MiB document. The figures are printed for the
+    /// validation record. The bounds are for an optimized build and sit
+    /// well above the measured figures: they catch a cost that grows out of
+    /// proportion to the caret count, not ordinary machine variation.
+    #[test]
+    #[ignore = "latency benchmark: run with the release test binary"]
+    fn a_thousand_carets_type_and_move_within_budget() {
+        let line = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do\n";
+        let lines = (1 << 20) / line.len() + 1;
+        let text = line.repeat(lines);
+        assert!(text.len() >= 1 << 20 && lines > 2 * MAX_SELECTIONS);
+        let measure = |carets: usize| {
+            let mut worker = worker_with(&text);
+            // One caret on every other line, in the middle of a word.
+            let all: Vec<_> = (0..carets as u64)
+                .map(|n| n * 2 * line.len() as u64 + 8)
+                .map(|offset| at(offset, offset))
+                .collect();
+            select(&mut worker, &all, 0);
+            let mut typed = Vec::new();
+            let mut moved = Vec::new();
+            for round in 0..20 {
+                let start = std::time::Instant::now();
+                worker.action(Action::Insert("x".into())).unwrap();
+                typed.push(start.elapsed().as_secs_f64() * 1000.0);
+                let movement = if round % 2 == 0 {
+                    Movement::Down
+                } else {
+                    Movement::Up
+                };
+                let start = std::time::Instant::now();
+                key(&mut worker, Command::Move(movement, false));
+                moved.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(worker.tab.selections().len(), carets);
+            }
+            let (typed, moved) = (percentiles(typed), percentiles(moved));
+            println!(
+                "multi-caret latency carets={carets} type_p50_ms={:.3} type_p95_ms={:.3} \
+                 move_p50_ms={:.3} move_p95_ms={:.3}",
+                typed.0, typed.1, moved.0, moved.1
+            );
+            (typed.1, moved.1)
+        };
+        measure(1);
+        let (typed, moved) = measure(100);
+        assert!(typed < 150.0, "typing at 100 carets: p95 {typed:.1} ms");
+        assert!(moved < 100.0, "movement at 100 carets: p95 {moved:.1} ms");
+        let (typed, moved) = measure(MAX_SELECTIONS);
+        assert!(typed < 1000.0, "typing at the limit: p95 {typed:.1} ms");
+        assert!(moved < 500.0, "movement at the limit: p95 {moved:.1} ms");
     }
 
     /// Cancels the active work at the first storage read once armed, and

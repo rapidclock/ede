@@ -766,6 +766,120 @@ mod tests {
             .validate(document.current.root, &store.source, true)
             .unwrap();
     }
+    /// Reads of a fragmented document walk its pieces in order. Every window,
+    /// across pieces, leaves and tree levels, returns exactly the bytes of a
+    /// plain in-memory copy, and the tree's pieces keep exact line counts
+    /// when an edit passes uncut pieces through unchanged.
+    #[test]
+    fn fragmented_reads_match_a_contiguous_copy() {
+        use crate::document::ByteOffset;
+        let directory = tempfile::tempdir().unwrap();
+        let options = OpenOptions {
+            working_directory: Some(directory.path().to_owned()),
+            force_copy: true,
+            limits: StorageLimits {
+                text_page_bytes: 32,
+                node_page_bytes: 256,
+                text_cache_bytes: 1024,
+                node_cache_bytes: 2048,
+                buffer_bytes: 1 << 20,
+                disk_reserve_bytes: 0,
+                ..StorageLimits::default()
+            },
+            faults: None,
+        };
+        let mut document = Document::new(options).unwrap();
+        let cancel = Cancellation::default();
+        let mut model = "line of text\n".repeat(120);
+        document
+            .apply(
+                document.revision(),
+                [Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text: &model,
+                }],
+                &cancel,
+            )
+            .unwrap();
+        // Many small edits in one transaction, then single edits that cut,
+        // delete across and append to the resulting pieces.
+        let inserts: Vec<u64> = (0..200).map(|i| i * 7).collect();
+        document
+            .apply(
+                document.revision(),
+                inserts.iter().map(|&at| Edit {
+                    range: TextRange::new(at, at).unwrap(),
+                    text: "é\n",
+                }),
+                &cancel,
+            )
+            .unwrap();
+        for &at in inserts.iter().rev() {
+            model.insert_str(at as usize, "é\n");
+        }
+        let singles: [(usize, usize, &str); 6] = [
+            (3, 3, "x"),
+            (40, 900, ""),
+            (0, 1, "head\n"),
+            (500, 500, "\n\n"),
+            (17, 18, "界"),
+            (1000, 1100, "tail"),
+        ];
+        for (start, end, text) in singles {
+            // Storage refuses an edit that cuts a character.
+            let floor = |mut at: usize| {
+                while !model.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let (start, end) = (floor(start), floor(end));
+            document
+                .apply(
+                    document.revision(),
+                    [Edit {
+                        range: TextRange::new(start as u64, end as u64).unwrap(),
+                        text,
+                    }],
+                    &cancel,
+                )
+                .unwrap();
+            model.replace_range(start..end, text);
+            let store = document.store.lock().unwrap();
+            store
+                .tree
+                .validate(document.current.root, &store.source, true)
+                .unwrap();
+            assert!(document.current.root.height > 0, "several tree levels");
+        }
+        let snapshot = document.snapshot().unwrap();
+        assert_eq!(snapshot.len(), model.len() as u64);
+        assert_eq!(
+            snapshot.line_count(),
+            model.matches('\n').count() as u64 + 1
+        );
+        let boundaries: Vec<usize> = (0..=model.len())
+            .filter(|&at| model.is_char_boundary(at))
+            .collect();
+        for (index, &start) in boundaries.iter().enumerate().step_by(3) {
+            for length in [4usize, 5, 31, 32, 33, 200, 4096] {
+                if start == model.len() {
+                    continue;
+                }
+                let window = snapshot
+                    .read_window(ByteOffset(start as u64), length)
+                    .unwrap();
+                let text = window.text();
+                assert!(
+                    model[start..].starts_with(text),
+                    "window {index} at {start} of {length}"
+                );
+                // A window stops early only to stay on a character boundary.
+                let wanted = length.min(model.len() - start);
+                assert!(text.len() + 4 > wanted, "short window at {start}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -161,6 +161,14 @@ jobs:
           "$EDE_REFRESH_PROBE" --ignored --exact \
             editor::tests::interactive_resource_and_incorporation_measurements --nocapture
 
+      # Ignored because its bounds are for an optimized build: one keystroke
+      # and one line move at 1, 100 and 1,000 carets in a 1 MiB document.
+      - name: Measure multi-caret editing latency (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          "$EDE_REFRESH_PROBE" --ignored --exact \
+            editor::carets::tests::a_thousand_carets_type_and_move_within_budget --nocapture
+
       - name: Validate search and replacement with constrained memory (Linux)
         if: runner.os == 'Linux'
         run: |
