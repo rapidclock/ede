@@ -116,13 +116,27 @@ keyboard protocol.
 | --- | --- | --- |
 | Ctrl+Alt+click, Alt+click | The SGR mouse protocol reports Shift, Alt and Ctrl on each event. xterm passes Alt and Ctrl+Alt clicks to the application. iTerm2 treats Option as "bypass mouse reporting", so neither arrives there. | [xterm notes](https://terminalguide.netlify.com/mode/p1002), [iTerm2 profile settings](https://iterm2.com/documentation-preferences-profiles-terminal.html) |
 | Ctrl+click | xterm keeps plain Ctrl+click for its own menus. iTerm2 opens its context menu unless **Ctrl-click reported to apps** is enabled. | Same xterm notes, [iTerm2 pointer settings](https://iterm2.com/documentation-preferences-pointer.html) |
-| Any of them in macOS Terminal, Ptyxis, Windows Terminal, kitty, tmux | Not verified. Ptyxis, Windows Terminal, kitty and tmux are expected to pass all three; macOS Terminal is unknown. | Live checks in [A9](#acceptance-criteria) |
+| Ctrl+Alt+click in macOS Terminal | Arrives with button code 24 (Ctrl+Alt+left). One click produced two press reports and one release at the same cell. | User's raw-protocol test, 2026-12-21 |
+| Ctrl+Alt+click in the user's Ubuntu terminal | Arrives with button code 24, one press and one release. | User's raw-protocol test, 2026-12-21 |
+| Ctrl+Alt+click in iTerm2 | Does not arrive with iTerm2's default settings. | User's test, 2026-12-21 |
+| Alt+click and Ctrl+click in those terminals; all three in Windows Terminal, kitty, xterm and tmux | Not verified live. | Live checks in [A9](#acceptance-criteria) |
 | Ctrl+D, Ctrl+E, Ctrl+L, Ctrl+T | Portable. Each is one control byte and passes `Chord::portable` in [`src/settings/keys.rs`](../../src/settings/keys.rs). | Code |
 | Ctrl+Shift+D (considered for Skip, rejected) | Sends the same byte as Ctrl+D without an enhanced keyboard protocol, and is Windows Terminal's default for Duplicate Tab. | [Windows Terminal actions](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions) |
 
 Recommended setting per terminal, for the README: iTerm2 users choose `Ctrl`
 and enable **Ctrl-click reported to apps**. Everyone else keeps `Ctrl+Alt`
 until a live check says otherwise.
+
+The raw-protocol test turns on mouse reporting, prints what the terminal
+sends for a click, and is stopped with Ctrl+C:
+
+```sh
+printf '\033[?1000h\033[?1006h'; cat -v
+printf '\033[?1000l\033[?1006l'
+```
+
+The first number of a report such as `^[[<24;56;21M` is the button code: 8 is
+Alt, 16 is Ctrl and 24 is Ctrl+Alt with the left button.
 
 ## Behavior
 
@@ -199,6 +213,10 @@ configured modifiers (Ctrl+Alt by default) while mouse capture is on.
 - Add-caret clicks do not count toward double-click or triple-click
   sequences, and they end a sequence in progress.
 - Dragging after an add-caret press does nothing more.
+- One add-caret click acts once. A second press report that arrives before the
+  button's release is ignored, so a terminal that reports the press twice, as
+  macOS Terminal was seen to, adds one caret instead of adding and removing
+  it.
 - A plain click, drag, double-click, triple-click or line-number click leaves
   one selection, exactly as in `0.3.1`.
 - Shift-click and Alt-click extend the primary from its anchor and keep the
@@ -551,7 +569,8 @@ Each criterion is checked by a focused test written first, unless marked
   caret at the clicked boundary and makes it primary. The same click on a bare
   caret, or inside a selection, removes it, and does nothing to the last one.
   A click against a changed view is ignored with the existing message. Add
-  clicks never start or continue a multi-click.
+  clicks never start or continue a multi-click. A click delivered as two
+  presses and one release adds exactly one caret.
 - **A2. Setting.** Each value of `add_caret_click` gives the row of the
   [setting table](#a-pointer). With `Ctrl+Alt`, Shift-click and Alt-click in
   text and on line numbers behave as in `0.3.1`. The value parses, is rejected
@@ -743,8 +762,11 @@ Pending. No tests or implementation exist yet.
   transaction's ordering rule; single-range edit, undo, clipboard and
   rendering paths; visible-row Find decorations capped at 256; persistence of
   one caret and anchor.
-- **Terminal delivery.** From documentation only, as cited in the
-  [table](#terminal-delivery). No live check has run.
+- **Terminal delivery.** The user ran the raw-protocol test on 2026-12-21:
+  Ctrl+Alt+click arrives in macOS Terminal (two presses, one release) and in
+  the user's Ubuntu terminal, and not in iTerm2 with default settings. This
+  checks what the terminals send, not ede. The other rows of the
+  [table](#terminal-delivery) are from documentation, and A9 is still pending.
 - **Sublime comparison.** From the forum thread cited in
   [C](#c-occurrence-hints) and the user's own test in Sublime on 2026-12-21.
 - **Checks by criterion.** A1–A10, B1–B8, L1, R1 and C1–C3: pending.
