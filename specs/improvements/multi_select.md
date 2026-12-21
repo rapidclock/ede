@@ -193,12 +193,11 @@ configured modifiers (Ctrl+Alt by default) while mouse capture is on.
 | Text outside every selection | A bare caret is added at the nearest character boundary, as a plain click would place it. It becomes primary. |
 | A bare caret, or anywhere inside a non-empty selection, including its edges | That selection is removed. With only one selection, nothing happens. |
 | Rows below the last line | A caret is added at the end of the document, or the caret there is removed. |
-| A line number | Nothing, unless [O1](#open-questions) is approved. |
+| A line number | Nothing. |
 
 - Add-caret clicks do not count toward double-click or triple-click
   sequences, and they end a sequence in progress.
-- Dragging after an add-caret press does nothing more, unless
-  [O1](#open-questions) is approved.
+- Dragging after an add-caret press does nothing more.
 - A plain click, drag, double-click, triple-click or line-number click leaves
   one selection, exactly as in `0.3.1`.
 - Shift-click and Alt-click extend the primary from its anchor and keep the
@@ -711,17 +710,6 @@ Each step is test-first and leaves the suite passing.
 
 ## Open questions
 
-- **O1. More pointer gestures.** The user is still deciding. Proposal if
-  wanted: a drag after an add-caret press adds a selection from the press to
-  the pointer; an add-caret double-click and triple-click add the word and the
-  line; an add-caret click on a line number adds that whole line. Without
-  them, those gestures do what the [pointer section](#a-pointer) says.
-- **O2. Add caret above and below.** The user is still deciding. Two keyboard
-  commands would add a caret on the neighboring line at the primary's column.
-  They are the only route to several carets with mouse capture off or in a
-  terminal that delivers no modified click, apart from Ctrl+D. No free
-  portable chord suits them, so they would ship unbound or on Ctrl+Alt+Up and
-  Ctrl+Alt+Down, which some desktops reserve.
 - **O3. What a word is.** [Words](#words) proposes letters, digits and
   underscores, with hyphens as separators. The alternative is the double-click
   rule for everything, so Ctrl+D on a caret selects what a double-click would
@@ -740,6 +728,11 @@ Each step is test-first and leaves the suite passing.
 
 ## Out of scope
 
+- Adding a selection by dragging, double-clicking or triple-clicking with the
+  add-caret modifier, or by an add-caret click on a line number. The author
+  raised these; the user did not ask for them.
+- Keyboard commands that add a caret on the line above or below. Also raised
+  by the author and not requested.
 - Column (box) selection.
 - Selections across tabs, sessions or folder files.
 - Dotted, dashed or colored underlines for hints.
