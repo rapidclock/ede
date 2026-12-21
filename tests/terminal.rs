@@ -3237,8 +3237,8 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> src");
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Right expands `src`.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; Right expands `src`.
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("v src");
     process.expect("  - main.rs");
@@ -3246,9 +3246,9 @@ fn folder_panel_opens_files_and_restores_after_relaunch() {
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect("panel readme body");
-    // Opening the first tab focused the document. Ctrl+E returns to the
+    // Opening the first tab focused the document. Ctrl+T returns to the
     // panel, where Alt+Right widens it by two columns: 20 -> 22.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[1;3C");
     let deadline = support::deadline();
     loop {
@@ -3297,9 +3297,9 @@ fn folder_panel_renames_and_creates_entries() {
     std::fs::write(folder.join("README.md"), "renamed body\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, End selects README.md, Ctrl+R opens the
+    // Ctrl+T focuses the panel, End selects README.md, Ctrl+R opens the
     // field with the stem selected, so typing replaces only `README`.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\x12");
     process.send(b"NOTES\r");
@@ -3348,9 +3348,9 @@ fn folder_panel_leaves_name_length_to_the_file_system() {
     };
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, Home selects README.md, Ctrl+R selects its
+    // Ctrl+T focuses the panel, Home selects README.md, Ctrl+R selects its
     // stem, which 300 typed letters replace.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x12");
     process.send("a".repeat(300).as_bytes());
@@ -3570,8 +3570,8 @@ fn folder_panel_deletes_after_confirmation() {
     std::fs::write(folder.join("README.md"), "body\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel, Home selects `build`, Delete asks.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel, Home selects `build`, Delete asks.
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x1b[3~");
     process.expect("2 files and 1 subfolder");
@@ -3651,8 +3651,8 @@ fn folder_session_search_lists_and_replaces_in_unopened_files() {
     };
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- zeta.txt");
-    // Ctrl+E focuses the panel; End selects zeta.txt and Enter opens it.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; End selects zeta.txt and Enter opens it.
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect_body("zzz", support::timeout());
@@ -3749,7 +3749,7 @@ fn folder_root_loss_preserves_a_dirty_tab() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> src");
     // Expand `src`, open main.rs and type at its start.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("  - main.rs");
     process.send(b"\x1b[F");
@@ -9748,10 +9748,10 @@ fn replace_all_current_session_across_two_tabs() {
 
 // ---- Coverage review: folders and search ----
 
-/// Open `name` from the folder panel (Ctrl+E, End selects the last row,
+/// Open `name` from the folder panel (Ctrl+T, End selects the last row,
 /// Enter opens it) and wait for its `body`.
 fn open_last_row(process: &mut PtyChild, body: &str) {
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[F");
     process.send(b"\r");
     process.expect_body(body, support::timeout());
@@ -9940,8 +9940,8 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     std::fs::write(folder.join("README.md"), "readme\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Right expands `src`, Down selects main.rs.
-    process.send(b"\x05");
+    // Ctrl+T focuses the panel; Right expands `src`, Down selects main.rs.
+    process.send(b"\x14");
     process.send(b"\x1b[C");
     process.expect("  - main.rs");
     process.send(b"\x1b[B\r");
@@ -9951,7 +9951,7 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     process.expect("* main.rs");
 
     // Back in the panel, Home selects `src` and Delete asks.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(b"\x1b[H");
     process.send(b"\x1b[3~");
     process.expect("1 file");
@@ -9993,10 +9993,10 @@ fn folder_panel_new_folder_shows_name_errors_inline() {
     std::fs::write(folder.join("README.md"), "readme\n").unwrap();
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("- README.md");
-    // Ctrl+E focuses the panel; Alt+Right four times widens it by eight
+    // Ctrl+T focuses the panel; Alt+Right four times widens it by eight
     // columns, room for the messages under the field. Shift+F10 opens the
     // menu for the selection; Down and Enter pick New Folder.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.send(&b"\x1b[1;3C".repeat(4));
     process.expect("[Ren] [Del]  │");
     process.send(b"\x1b[21;2~");
@@ -10075,9 +10075,9 @@ fn folder_panel_explains_loops_and_broken_links() {
     // key. So each step waits for the selection it acts on, and repeats
     // only what has no other effect.
     //
-    // Ctrl+E (a toggle, so pressed once) focuses the panel on the first
+    // Ctrl+T (a toggle, so pressed once) focuses the panel on the first
     // row, the loop; Enter does not expand it and says why.
-    process.send(b"\x05");
+    process.send(b"\x14");
     process.expect_selected_row(4);
     process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
     process.expect("> loop → loop");
@@ -10799,8 +10799,8 @@ fn workspace_drag_autoscrolls_sideways_past_both_edges() {
     process.expect("- long.txt");
     // An empty match waits only until settings have loaded and keys are read.
     process.expect_status("");
-    // Ctrl+E focuses the panel and Enter opens its only file.
-    process.send(b"\x05\r");
+    // Ctrl+T focuses the panel and Enter opens its only file.
+    process.send(b"\x14\r");
     process.expect_body("<start>", support::timeout());
     // The text is drawn first as a read-only preview, which takes no input;
     // "Ready" says the file has finished opening, so one click lands.

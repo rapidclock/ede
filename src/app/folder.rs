@@ -4044,7 +4044,7 @@ mod tests {
         app.focus = Some(Control::Content);
         let (layout, _) = frame(&mut app, 80, 24);
         assert_eq!(app.key_context(), Context::Editor);
-        key(&mut app, &layout, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(app.focus, Some(Control::FolderTree));
         assert_eq!(app.key_context(), Context::Folder);
         // Letters never reach the document.
@@ -4115,16 +4115,16 @@ mod tests {
             Some(Intent::Editor(Action::Guard(crate::editor::After::Quit)))
         ));
         app.focus = Some(Control::FolderTree);
-        // Escape and Ctrl+E return to the document.
+        // Escape and Ctrl+T return to the document.
         key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(app.focus, Some(Control::Content));
-        key(&mut app, &layout, KeyCode::Char('e'), KeyModifiers::CONTROL);
-        key(&mut app, &layout, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(app.focus, Some(Control::Content));
         // Ctrl+B collapses; focusing the panel expands it.
         key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(app.folder.as_ref().unwrap().collapsed);
-        key(&mut app, &layout, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        key(&mut app, &layout, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(!app.folder.as_ref().unwrap().collapsed);
         assert_eq!(app.focus, Some(Control::FolderTree));
         // Ctrl+B in the panel collapses it and returns focus.

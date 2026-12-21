@@ -216,6 +216,20 @@ pub(crate) struct Keymap {
 use Command as C;
 use Context as X;
 
+/// The occurrence commands and their bundled chords in the `editor`
+/// context: Select next, Skip and Select all occurrences.
+const OCCURRENCE_DEFAULTS: [(Command, Chord); 3] = [
+    (
+        Command::SelectNextOccurrence,
+        Chord(K::Char('d'), M::CONTROL),
+    ),
+    (Command::SkipOccurrence, Chord(K::Char('e'), M::CONTROL)),
+    (
+        Command::SelectAllOccurrences,
+        Chord(K::Char('l'), M::CONTROL),
+    ),
+];
+
 impl Default for Keymap {
     fn default() -> Self {
         let mut map = Self {
@@ -286,8 +300,11 @@ impl Default for Keymap {
         map.add(
             X::Global,
             C::FocusFolderPanel,
-            Some(Chord(K::Char('e'), M::CONTROL)),
+            Some(Chord(K::Char('t'), M::CONTROL)),
         );
+        for (command, chord) in OCCURRENCE_DEFAULTS {
+            map.add(X::Editor, command, Some(chord));
+        }
         map.add(
             X::Folder,
             C::WidenFolderPanel,
@@ -506,6 +523,7 @@ impl Keymap {
         }
         self.apply_picker_field_defaults();
         self.apply_folder_defaults();
+        self.apply_occurrence_defaults();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -609,13 +627,44 @@ impl Keymap {
         }
     }
 
+    /// The occurrence commands' defaults (added in 0.3.2) yield to
+    /// shortcuts a configuration already assigned, for the same reason as
+    /// [`Self::apply_folder_defaults`]: a file written for an earlier
+    /// version that uses `Ctrl+D`, `Ctrl+E` or `Ctrl+L` keeps loading, and
+    /// the command whose chord it took is left without a key.
+    ///
+    /// An editor row conflicts with another `editor` row and with a
+    /// `global` row, so a default yields to an override of either. That
+    /// includes an explicit `global.focus_folder_panel = ["Ctrl+E"]`, which
+    /// keeps the panel on its 0.3.0 chord. A row with an override of its
+    /// own is never changed.
+    fn apply_occurrence_defaults(&mut self) {
+        for (command, chord) in OCCURRENCE_DEFAULTS {
+            let taken = self.rows.iter().any(|row| {
+                matches!(row.context, X::Global | X::Editor)
+                    && !(row.context == X::Editor && row.command == command)
+                    && row
+                        .override_keys
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&chord))
+            });
+            let row = self
+                .rows
+                .iter_mut()
+                .find(|row| row.context == X::Editor && row.command == command)
+                .expect("occurrence command row");
+            row.defaults = if taken { Vec::new() } else { vec![chord] };
+        }
+    }
+
     /// The folder panel's defaults (added in 0.3.0) yield to shortcuts a
     /// configuration already assigned, so a configuration written for an
     /// earlier version still loads and its bindings keep working instead
     /// of becoming conflicts with rows it could not know about.
     ///
-    /// - The global `Ctrl+B` and `Ctrl+E` yield to an override of any
-    ///   global or workspace row.
+    /// - The global `Ctrl+B` and `Ctrl+T` yield to an override of any
+    ///   global or workspace row. (Focus Folder Panel was `Ctrl+E` until
+    ///   0.3.2 gave that chord to Skip occurrence.)
     /// - Every default of the `folder` context yields to an override of a
     ///   `global` row, because the panel dispatches globals; the panel's
     ///   own commands (resize, context menu, Rename, Delete) also yield to
@@ -630,7 +679,7 @@ impl Keymap {
     fn apply_folder_defaults(&mut self) {
         for (command, chord) in [
             (C::ToggleFolderPanel, Chord(K::Char('b'), M::CONTROL)),
-            (C::FocusFolderPanel, Chord(K::Char('e'), M::CONTROL)),
+            (C::FocusFolderPanel, Chord(K::Char('t'), M::CONTROL)),
         ] {
             let taken = self.rows.iter().any(|row| {
                 (row.context == X::Global || row.context.has_global())
@@ -972,19 +1021,20 @@ mod tests {
         );
     }
 
-    /// Configurations written before 0.3.0 that use Ctrl+B or Ctrl+E keep
-    /// them; the folder panel default steps aside.
+    /// Configurations that already use Ctrl+B or Ctrl+T keep them; the
+    /// folder panel default steps aside. (Focus Folder Panel moved from
+    /// Ctrl+E to Ctrl+T in 0.3.2.)
     #[test]
     fn folder_defaults_yield_to_existing_shortcuts() {
         let mut map = Keymap::default();
         map.set_override(X::Global, "quit", vec!["Ctrl+B".parse().unwrap()])
             .unwrap();
-        map.set_override(X::Editor, "select_all", vec!["Ctrl+E".parse().unwrap()])
+        map.set_override(X::Editor, "select_all", vec!["Ctrl+T".parse().unwrap()])
             .unwrap();
         map.revalidate().unwrap();
         let ctrl = |ch| KeyEvent::new(K::Char(ch), M::CONTROL);
         assert_eq!(map.command(X::Editor, ctrl('b')), Some(C::Quit));
-        assert_eq!(map.command(X::Editor, ctrl('e')), Some(C::SelectAll));
+        assert_eq!(map.command(X::Editor, ctrl('t')), Some(C::SelectAll));
         assert_eq!(map.shortcuts(X::Global, C::ToggleFolderPanel), "");
         assert_eq!(map.shortcuts(X::Global, C::FocusFolderPanel), "");
         // Removing the competing override restores the default.
@@ -995,6 +1045,80 @@ mod tests {
             map.command(X::Folder, ctrl('b')),
             Some(C::ToggleFolderPanel)
         );
+    }
+
+    /// B7: the four 0.3.2 defaults dispatch as documented, from the
+    /// document and from the panel, and each steps aside for a
+    /// configuration that already uses its chord.
+    #[test]
+    fn occurrence_defaults_dispatch_and_yield_to_existing_shortcuts() {
+        let map = Keymap::default();
+        for (chord, command) in [
+            ("Ctrl+D", C::SelectNextOccurrence),
+            ("Ctrl+E", C::SkipOccurrence),
+            ("Ctrl+L", C::SelectAllOccurrences),
+            ("Ctrl+T", C::FocusFolderPanel),
+        ] {
+            assert_eq!(map.command(X::Editor, press(chord)), Some(command));
+            assert!(chord.parse::<Chord>().unwrap().portable(), "{chord}");
+        }
+        // The panel no longer answers Ctrl+E, and Ctrl+T works inside it.
+        assert_eq!(map.command(X::Folder, press("Ctrl+E")), None);
+        assert_eq!(
+            map.command(X::Folder, press("Ctrl+T")),
+            Some(C::FocusFolderPanel)
+        );
+        // The occurrence commands exist only in the document.
+        assert_eq!(map.command(X::Search, press("Ctrl+D")), None);
+        // A file from an earlier version that binds one of the chords in
+        // the editor or globally keeps loading and keeps its binding.
+        for (context, id, bound) in [
+            (
+                X::Editor,
+                "move_page_down",
+                C::Move(Movement::PageDown, false),
+            ),
+            (X::Global, "tabs", C::Tabs),
+        ] {
+            for (chord, command) in [
+                ("Ctrl+D", C::SelectNextOccurrence),
+                ("Ctrl+E", C::SkipOccurrence),
+                ("Ctrl+L", C::SelectAllOccurrences),
+            ] {
+                let mut map = configured(&[(context, id, chord)])
+                    .unwrap_or_else(|error| panic!("{chord} on {id}: {error}"));
+                assert_eq!(map.command(X::Editor, press(chord)), Some(bound));
+                assert_eq!(map.shortcuts(X::Editor, command), "", "{chord} on {id}");
+                // The other two keep their keys.
+                let kept = OCCURRENCE_DEFAULTS
+                    .iter()
+                    .filter(|(other, _)| *other != command)
+                    .all(|(other, _)| !map.shortcuts(X::Editor, *other).is_empty());
+                assert!(kept, "{chord} on {id}");
+                // Without the override the default returns.
+                map.set_override(context, id, Vec::new()).unwrap();
+                map.revalidate().unwrap();
+                assert_eq!(map.command(X::Editor, press(chord)), Some(command));
+            }
+            let map = configured(&[(context, id, "Ctrl+T")]).unwrap();
+            assert_eq!(map.command(X::Editor, press("Ctrl+T")), Some(bound));
+            assert_eq!(map.shortcuts(X::Global, C::FocusFolderPanel), "");
+        }
+        // An explicit Ctrl+E on the panel keeps it there; Skip has no key.
+        let map = configured(&[(X::Global, "focus_folder_panel", "Ctrl+E")]).unwrap();
+        assert_eq!(
+            map.command(X::Editor, press("Ctrl+E")),
+            Some(C::FocusFolderPanel)
+        );
+        assert_eq!(map.shortcuts(X::Editor, C::SkipOccurrence), "");
+        assert_eq!(map.command(X::Editor, press("Ctrl+T")), None);
+        // A chord the file gives an occurrence command itself must not
+        // collide: that conflict was written for this version.
+        let error = configured(&[(X::Editor, "skip_occurrence", "Ctrl+Q")]).unwrap_err();
+        assert!(error.contains("conflicts"), "{error}");
+        // Select next and Skip repeat while held; Select all does not.
+        assert!(C::SelectNextOccurrence.repeatable() && C::SkipOccurrence.repeatable());
+        assert!(!C::SelectAllOccurrences.repeatable());
     }
 
     /// A keymap with `overrides` (context, command id, space-separated

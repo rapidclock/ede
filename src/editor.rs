@@ -2189,6 +2189,13 @@ impl Coordinator {
                 delay: values.poll_delay(),
             });
             self.default_line_ending = values.default_line_ending();
+            if self.occurrence_hints != values.occurrence_hints() {
+                self.occurrence_hints = values.occurrence_hints();
+                // Show or clear the underlines without waiting for input.
+                if self.tab.screen.view.is_some() {
+                    self.refresh_hints();
+                }
+            }
             self.clipboard_settings = values;
             if let Some(retention) = &mut self.retention {
                 retention.set_interval(Instant::now(), values.checkpoint());

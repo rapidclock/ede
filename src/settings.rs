@@ -15,7 +15,8 @@ pub(crate) use file::Base;
 pub(crate) use keys::{Chord, Context};
 pub(crate) use service::{SaveState, Service, Update};
 pub(crate) use values::{
-    ClipboardMode, ClipboardUnit, Flag, LineNumberStyle, Scalar, SyntaxLimits, Values,
+    AddCaretClick, ClipboardMode, ClipboardUnit, Flag, LineNumberStyle, Scalar, SyntaxLimits,
+    Values,
 };
 
 /// An indivisible set of effective settings plus the explicit overrides used by the UI.
