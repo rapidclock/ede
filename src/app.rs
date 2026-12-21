@@ -357,6 +357,9 @@ pub(crate) struct AppState {
     clipboard_feedback: Option<ClipboardFeedback>,
     pub(crate) settings_save_state: Option<settings::SaveState>,
     pub(crate) settings_saved: bool,
+    /// Enter was pressed in Go To while the editor still had earlier input
+    /// to process; [`AppState::tick`] submits once it has caught up.
+    pub(crate) go_to_waiting: bool,
     pub mouse_capture: bool,
     pub enhanced_keyboard: bool,
     pub pending: bool,
@@ -449,6 +452,7 @@ impl AppState {
             clipboard_feedback: None,
             settings_save_state: None,
             settings_saved: false,
+            go_to_waiting: false,
             mouse_capture: true,
             enhanced_keyboard: false,
             pending: false,
@@ -2421,29 +2425,34 @@ impl AppState {
                         pending.submit = true;
                         return None;
                     }
-                    if field.is_empty() {
-                        self.field_message("Enter a line number");
+                    let target = match crate::go_to::parse(field) {
+                        Ok(target) => target,
+                        Err(message) => {
+                            self.go_to_waiting = false;
+                            self.field_message(message);
+                            return None;
+                        }
+                    };
+                    // Keys typed before Enter may still be on their way to
+                    // the editor: check against the position they produce.
+                    if self.pending {
+                        self.go_to_waiting = true;
+                        self.field_error = None;
+                        self.dirty = true;
                         return None;
                     }
-                    let mut values = field.split(':');
-                    let line = values
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .filter(|n| *n > 0);
-                    let column = values
-                        .next()
-                        .map_or(Some(1), |n| n.parse::<u64>().ok())
-                        .filter(|n| *n > 0);
-                    if let (Some(line), Some(column), None) = (line, column, values.next()) {
-                        self.modal = None;
-                        self.focus = Some(Control::Content);
-                        self.dirty = true;
-                        return Some(Intent::Editor(Action::GoTo {
-                            line: line - 1,
-                            column: column - 1,
-                        }));
+                    self.go_to_waiting = false;
+                    let caret = self.screen.cursor_coordinates().map(|(line, _)| line);
+                    if let Err(message) =
+                        crate::go_to::check(target, caret, self.active_line_count())
+                    {
+                        self.field_message(&message);
+                        return None;
                     }
-                    self.field_message("Use LINE[:CELL], starting at 1");
+                    self.modal = None;
+                    self.focus = Some(Control::Content);
+                    self.dirty = true;
+                    return Some(Intent::Editor(Action::GoTo(target)));
                 }
                 Command::Tab | Command::FocusNext | Command::FocusPrevious => {
                     self.focus = layout.next(self.focus, command == Command::FocusPrevious);
@@ -3635,6 +3644,12 @@ impl AppState {
     /// Timer-driven drag autoscroll does not depend on another motion event.
     pub fn tick(&mut self, now: Duration, layout: &LayoutSnapshot) -> Option<Intent> {
         self.show_open_error();
+        if self.go_to_waiting && !self.pending {
+            if matches!(self.modal, Some(Modal::GoTo(_))) {
+                return self.command(Command::Activate, layout);
+            }
+            self.go_to_waiting = false;
+        }
         if self.field_submit == Some(self.field_generation)
             && self.field_open()
             && layout.area.width >= 40
@@ -3901,8 +3916,19 @@ impl AppState {
             self.search.set_field_cursor(target, caret);
         }
         self.field_error = None;
+        self.go_to_waiting = false;
         self.dirty = true;
         true
+    }
+
+    /// The active tab's line count, once its document information arrived.
+    pub(crate) fn active_line_count(&self) -> Option<u64> {
+        self.screen
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.screen.tab)
+            .and_then(|tab| tab.counts)
+            .map(|counts| counts.lines)
     }
 }
 
@@ -4801,6 +4827,13 @@ mod coverage_tests {
         app
     }
 
+    /// Give the active (first) tab a known line count.
+    fn set_lines(app: &mut AppState, lines: u64) {
+        let mut tabs = app.screen.tabs.to_vec();
+        tabs[0].counts = Some(crate::editor::DocumentCounts { lines, bytes: 0 });
+        app.screen.tabs = tabs.into();
+    }
+
     fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
         let layout = LayoutSnapshot::for_app(area, app, 1);
         app.sync_layout(&layout);
@@ -5044,51 +5077,79 @@ mod coverage_tests {
         );
     }
 
-    /// Go To takes LINE[:CELL] counted from 1; everything else is refused
-    /// with a message, and the dialog stays open.
+    /// A13/A8: Go To submits `[LINE][:CELL]` with plain or signed parts as
+    /// a target the editor resolves. Malformed input and lines outside the
+    /// document keep the prompt open with their message.
     #[test]
-    fn go_to_parses_line_and_cell_from_one() {
-        for (text, expected) in [
-            ("3", Some((2, 0))),
-            ("3:5", Some((2, 4))),
-            ("1", Some((0, 0))),
-            ("+3", Some((2, 0))),
-            ("18446744073709551615", Some((u64::MAX - 1, 0))),
-            ("0", None),
-            ("3:0", None),
-            ("3:", None),
-            (":3", None),
-            ("1:2:3", None),
-            ("-1", None),
-            (" 3", None),
-            ("x", None),
-            ("18446744073709551616", None),
-        ] {
+    fn go_to_submits_targets_and_refuses_lines_out_of_range() {
+        use crate::go_to::{Cell, Line, MALFORMED, Target};
+        let submit = |text: &str, counts: Option<u64>| {
             let mut app = two_tabs();
+            if let Some(lines) = counts {
+                set_lines(&mut app, lines);
+            }
             app.open_go_to();
             let wide = layout(&mut app, WIDE);
             app.input(Input::Text(text.into()), &wide);
             let intent = app.input(Input::Command(Command::Activate), &wide);
-            let got = match intent {
-                Some(Intent::Editor(Action::GoTo { line, column })) => Some((line, column)),
-                other => {
-                    assert!(other.is_none(), "{text:?}: {other:?}");
-                    None
+            (app, intent)
+        };
+        for (text, line, cell) in [
+            ("3", Line::At(2), Cell::Start),
+            ("3:5", Line::At(2), Cell::At(4)),
+            ("+3", Line::Down(3), Cell::Keep),
+            ("-1:+2", Line::Up(1), Cell::Right(2)),
+            (":3", Line::Caret, Cell::At(2)),
+            (" 3", Line::At(2), Cell::Start),
+        ] {
+            let (app, intent) = submit(text, Some(10));
+            match intent {
+                Some(Intent::Editor(Action::GoTo(target))) => {
+                    assert_eq!(target, Target { line, cell }, "{text:?}");
                 }
-            };
-            assert_eq!(got, expected, "{text:?}");
-            if expected.is_some() {
-                assert!(app.modal.is_none());
-                assert_eq!(app.focus, Some(Control::Content));
-            } else {
-                assert_eq!(
-                    app.field_error.as_deref(),
-                    Some("Use LINE[:CELL], starting at 1"),
-                    "{text:?}"
-                );
-                assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+                other => panic!("{text:?}: {other:?}"),
             }
+            assert!(app.modal.is_none());
+            assert_eq!(app.focus, Some(Control::Content));
         }
+        for text in ["0", "3:0", "3:", "1:2:3", "x", "+", "999:abc"] {
+            let (app, intent) = submit(text, Some(10));
+            assert!(intent.is_none(), "{text:?}");
+            assert_eq!(app.field_error.as_deref(), Some(MALFORMED), "{text:?}");
+            assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        }
+        let (app, intent) = submit("11", Some(10));
+        assert!(intent.is_none());
+        assert_eq!(app.field_error.as_deref(), Some("Last line is 10"));
+        // An unknown line count submits unchecked; the editor clamps.
+        let (_, intent) = submit("11", None);
+        assert!(matches!(intent, Some(Intent::Editor(Action::GoTo(_)))));
+        // Editing the field clears a message.
+        let (mut app, _) = submit("11", Some(10));
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Command(Command::Backspace), &wide);
+        assert_eq!(app.field_error, None);
+    }
+
+    /// A13: Enter while the editor still has earlier input waits for it,
+    /// showing `Working…`, and then checks and submits.
+    #[test]
+    fn go_to_waits_for_pending_input_before_checking() {
+        let mut app = two_tabs();
+        set_lines(&mut app, 10);
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Text("+5".into()), &wide);
+        app.pending = true;
+        assert!(app.input(Input::Command(Command::Activate), &wide).is_none());
+        assert!(app.go_to_waiting);
+        assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        assert!(app.tick(Duration::ZERO, &wide).is_none(), "still pending");
+        app.pending = false;
+        let intent = app.tick(Duration::ZERO, &wide);
+        assert!(matches!(intent, Some(Intent::Editor(Action::GoTo(_)))));
+        assert!(!app.go_to_waiting);
+        assert!(app.modal.is_none());
     }
 
     /// An empty Go To field asks for a line number (it takes no path).

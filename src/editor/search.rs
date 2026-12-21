@@ -405,6 +405,7 @@ struct ViewState {
     generation: u64,
     width: u16,
     height: u16,
+    numbers: bool,
 }
 struct Mapping {
     before: ViewState,
@@ -439,7 +440,7 @@ pub(super) fn clears_anchor(action: &Action) -> bool {
             | Action::NativeCopy { cut: true, .. }
             | Action::NativePaste { .. }
             | Action::Hit { .. }
-            | Action::GoTo { .. }
+            | Action::GoTo(_)
             | Action::ClearSelection
             | Action::ToggleFollow(_)
             | Action::Switch(_)
@@ -1367,8 +1368,9 @@ impl Coordinator {
             left: target.left,
             width: self.width,
             height: self.height,
-            reveal: true,
+            reveal: crate::text::Reveal::Caret,
             generation: self.generation,
+            gutter: self.gutter_for(&snapshot),
         };
         let same_tab = self.tab.screen.tab == Some(found.tab);
         let mut cache = if same_tab {
@@ -1403,6 +1405,8 @@ impl Coordinator {
                 self.tab.preferred = None;
                 self.tab.top = view.top;
                 self.tab.left = view.left;
+                self.tab.gutter = view.gutter;
+                self.tab.caret_visible = view.cursor.is_some();
                 self.tab.screen.view = Some(Arc::new(view));
                 self.tab.view_retry = None;
                 self.cache = cache;
@@ -1438,6 +1442,7 @@ impl Coordinator {
             generation: self.generation,
             width: self.width,
             height: self.height,
+            numbers: self.numbers,
         })
     }
     pub(super) fn poll_search(&mut self) -> Result<bool, Error> {
@@ -3997,7 +4002,7 @@ mod tests {
                 width: 80,
                 height: 24,
                 generation: 1,
-                search_cover: 0,
+                search_cover: 0, numbers: false,
             })
             .unwrap();
         assert!(worker.tab.screen.view.is_some(), "fixture needs a view");

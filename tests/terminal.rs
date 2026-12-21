@@ -10901,3 +10901,44 @@ fn quitting_while_following_leaves_no_working_directory() {
         );
     }
 }
+
+// ---- Line numbers and Go To (0.3.1) ----
+
+/// Write `count` lines reading `line N` to a new file in `directory`.
+fn numbered_file(directory: &std::path::Path, count: usize) -> std::path::PathBuf {
+    let path = directory.join("lines.txt");
+    let text: String = (1..=count).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// Document rows of the current screen: everything between the upper rule
+/// and the lower rule.
+fn document_rows(process: &mut PtyChild) -> Vec<String> {
+    process.drain();
+    let screen = process.parser.screen();
+    let height = usize::from(screen.size().0.get());
+    screen
+        .rows(0, ALL_COLUMNS)
+        .skip(2)
+        .take(height.saturating_sub(4))
+        .collect()
+}
+
+/// A10: Go To scrolls an off-screen target into view. In 0.3.0 the caret
+/// moved but the view stayed at the top.
+#[test]
+fn go_to_reveals_an_off_screen_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 201);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x07");
+    process.expect("Go to");
+    process.send(b"150\r");
+    process.expect_status("Ln 150, Col 1");
+    process.expect_body("line 150", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}

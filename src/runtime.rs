@@ -391,7 +391,7 @@ fn event_loop_impl(
                     width: geometry.0,
                     height: geometry.1,
                     generation: geometry.2,
-                    search_cover: geometry.3,
+                    search_cover: geometry.3, numbers: false,
                 }) {
                     requested_geometry = Some(geometry);
                     app.pending = true;
@@ -630,7 +630,7 @@ fn effect(
                         | Action::Scroll(..)
                         | Action::Hit { .. }
                         | Action::ClearSelection
-                        | Action::GoTo { .. }),
+                        | Action::GoTo(_)),
                     ) => Action::ForTab(tab, Box::new(action)),
                     (_, action) => action,
                 };
@@ -1979,7 +1979,7 @@ mod tests {
             .id;
         drop(screen);
         assert!(bridge.submit(Action::Switch(other_tab)));
-        assert!(bridge.submit(Action::GoTo { line: 1, column: 3 }));
+        assert!(bridge.submit(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(1), cell: crate::go_to::Cell::At(3) })));
         let sequence = bridge.sequence();
         app.update(
             wait_for(&bridge, &|screen| screen.acknowledged == sequence),

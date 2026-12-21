@@ -1441,7 +1441,7 @@ mod tests {
                     width: if height == 0 { 0 } else { 80 },
                     height,
                     generation,
-                    search_cover: 0,
+                    search_cover: 0, numbers: false,
                 })
                 .unwrap();
         };
