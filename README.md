@@ -268,7 +268,7 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Undo / Redo | Ctrl+Z / Ctrl+Y | Cmd+Z / Cmd+Shift+Z |
 | Move / extend selection | Arrows, Home, End, Page Up/Down; Shift extends | Same |
 | Document start / end | Ctrl+Home / Ctrl+End | Same |
-| Go to line or line:cell | Ctrl+G; numbers start at 1; an empty field asks for a line number | Same |
+| Go to line or line:cell | Ctrl+G; `LINE[:CELL]` from 1, or `+N`/`-N` from the caret | Same |
 | Find / Find & Replace | Ctrl+F / Ctrl+H | Cmd+F / Shift+Cmd+H |
 | Help / actions | F1 / F2 | Same |
 | Leave text / previous control | F6 / Shift+F6 | Same |
@@ -343,6 +343,72 @@ work, a running save, or a live stream in another window blocks the close until
 it is resolved there. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
+
+### Line numbers
+
+A gutter at the left of the document shows each row's line number. Numbers
+are dim, in the terminal's own text color, and the caret's line number is
+bold. The gutter is at least three digits and a blank column wide, so the
+text shifts right by one column only when a document reaches line 1,000 (and
+10,000, and so on). It stays put while long lines scroll sideways, and it hides
+while fewer than 20 text columns would remain beside it, for example at 40
+columns with the folder panel widened to half the window. A large file's
+preview numbers its rows while it loads. In stdin, Follow and remote tabs the
+numbers count the lines ede has retained: a followed file is read from its
+start, so they match the file until it is truncated or rewritten, and lines
+after that continue the count.
+
+**Settings → Editor** groups **Show line numbers** (default On) and
+**Numbering** under **Line numbers**. **Absolute** numbers every row.
+**Relative** shows the caret's own line number, bold and left-aligned, and the
+distance from the caret on every other row, as neovim's `number` and
+`relativenumber` do together. In `config.toml`:
+
+```toml
+[editor]
+line_numbers = false
+line_number_style = "relative"
+```
+
+ede writes `line_numbers` only when numbers are off and `line_number_style`
+only when it is `relative`; returning to a default removes the key. ede 0.3.0
+and older reject a `config.toml` that sets either key.
+
+**Menu → Settings → Toggle line numbers** (`toggle_line_numbers`, unbound by
+default) shows or hides the gutter in this window at once and saves the change
+to `config.toml`. If a settings read or write is running, the save waits for it,
+and the latest toggle wins. When the change cannot be saved, it stays in this
+window: the status row says `not saved (read-only)` with `--safe-config` or no
+config directory, and `unsaved (see Settings)` otherwise, with the reason in
+Settings. Settings then shows the window's own state, as in
+`Show line numbers · On (this window: Off)`. Saving or reloading Settings with
+a different value replaces it.
+
+Click a line number to select that line, as a triple-click does; drag over the
+numbers to select whole lines, and Shift-click or Alt-click a number to extend
+the selection to whole lines. Copying in ede never includes the numbers.
+Terminal-native selection copies what is on screen, so toggle the numbers off
+first.
+
+**Go To** (Ctrl+G) opens a small box at the bottom right of the document. Its
+title shows the document's lines, as in `Go to [±]line[:[±]cell] · 1–201`. Enter
+or **[Go]** moves; Escape, **[×]** or a click outside closes it. Each part is a
+number from 1 or a signed offset from the caret, and either part may be left
+out:
+
+| Input | Moves to |
+| --- | --- |
+| `40` | line 40, cell 1 |
+| `40:10` / `40:+3` | line 40, cell 10 / three cells right of the caret's cell |
+| `+5` / `-5` | five lines down or up, keeping the column as Up and Down do |
+| `+5:10` / `+5:-3` | five lines down, cell 10 / three cells left of the caret's cell |
+| `:10` / `:+10` | the caret's line, cell 10 / ten cells right |
+
+A line that does not exist keeps the box open with `Last line is 201`,
+`Only 19 lines above` or `No lines below`. A cell past the line's end stops at
+the end, and one before cell 1 at cell 1; cells are screen cells, as in the
+status row's `Col`. A target off screen lands about 80% down the window when it
+is below the view, and about 20% down when it is above.
 
 **Find** and **Find & Replace** open at the bottom right of the editor with
 matches above the form. **Settings → Editor → Find match rows** controls the
@@ -521,8 +587,9 @@ tmux_copy_all = false
 ```
 
 When clipboard writes are unavailable in Apple Terminal, you can copy text
-visible on screen using terminal-native selection. Press **F2** and toggle mouse
-capture off, drag to select the text, and press **Option+Shift+Cmd+C** to copy
+visible on screen using terminal-native selection. Turn line numbers off with
+**Menu → Settings → Toggle line numbers** if you do not want them copied. Press
+**F2** and toggle mouse capture off, drag to select the text, and press **Option+Shift+Cmd+C** to copy
 plain text. Toggle capture back on to restore clicks in ede. Apple Terminal also
 offers **View → Allow Mouse Reporting**. Use **Cmd+V** or **Edit → Paste** to send
 Mac clipboard text into ede.

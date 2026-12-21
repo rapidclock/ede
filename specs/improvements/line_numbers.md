@@ -108,9 +108,10 @@ never shows selection, search or syntax highlighting.
 
 - The gutter shows only when at least 20 text columns remain beside it. This is
   the same minimum the folder panel leaves the document. A 40-column window
-  with an open folder panel, for example, has a 20-column document and hides
-  the numbers. They return once the window is wide enough. The setting stays
-  unchanged.
+  with the folder panel widened to its maximum, half the window, has a
+  20-column document and hides the numbers. At its default width the panel
+  leaves 26 columns, and the numbers show. They return once there is room
+  again. The setting stays unchanged.
 - When the line count gains a digit past 999 (1,000, 10,000 and so on), the
   gutter widens by one cell and the text shifts right by one column.
 - The gutter stays fixed while text scrolls horizontally. Caret reveal,

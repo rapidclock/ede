@@ -6890,7 +6890,7 @@ fn large_file_interactive_benchmark() {
         sampled_rss = sampled_rss.max(rss());
     }
     process.send(b"\x07");
-    process.expect("Go to line[:cell]");
+    process.expect("Go to [±]line[:[±]cell]");
     let middle = if corpus == "long" {
         // The first 40 edits already shifted the original midpoint by 40 cells.
         format!("1:{}", length / 2 + 41)
@@ -7564,7 +7564,9 @@ impl Drop for TmuxServer {
     }
 }
 
-const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03";
+/// A drag from `c` on line 1 to after `3` on line 2; text starts after the
+/// 4-cell line-number gutter.
+const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;7;3M\x1b[<32;8;4M\x1b[<0;9;4m\x03";
 const TMUX_DOCUMENT: &str = "abc界def\n0123456789\nlast";
 const TMUX_SELECTION: &str = "c界def\n0123";
 
@@ -8018,7 +8020,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     // position later than the last drag event, through the isolated tmux server.
     process.send(b"\x1b[1;5H");
     process.expect("Ln 1, Col 1");
-    process.send(b"\x1b[<0;1;3M\x1b[<32;2;3M\x1b[<0;3;3m\x03\x1b[1;5F\r\x16\x13");
+    process.send(b"\x1b[<0;5;3M\x1b[<32;6;3M\x1b[<0;7;3m\x03\x1b[1;5F\r\x16\x13");
     process.expect("Saved");
     let expected = b"Xfirst\nsecond\nXfirst\nsecondI-external\n\x11TAIL\nXf";
     let deadline = support::deadline();
@@ -8092,7 +8094,8 @@ fn wheel_then_click_rejects_obsolete_cell_map() {
     process.send(b"\x1b[B");
     process.expect_status("Ln 2, Col 1");
     // Scroll three rows down; click the top content row before a fresh screen is available.
-    process.send(b"\x1b[<65;1;3M\x1b[<0;1;3M\x1b[<0;1;3m");
+    // Column 5 is the first text cell after the line-number gutter.
+    process.send(b"\x1b[<65;1;3M\x1b[<0;5;3M\x1b[<0;5;3m");
     process.send(b"!\x13");
     process.expect_status("Saved");
     let saved = std::fs::read_to_string(path).unwrap();
