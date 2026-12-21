@@ -335,8 +335,9 @@ actions in the table above.
 **Step 1 — expand.** If any selection is a bare caret, the press expands each
 bare caret to the [word](#words) it is inside or touching and searches
 nothing: the word that contains or starts at the caret, or else the word that
-ends at it. A caret with no word character on either side stays as it is. If at least one caret expanded, whole-word mode is set. If none did, the
-set is unchanged and the status row shows `No word at caret`.
+ends at it. A caret with no word character on either side stays as it is. If
+at least one caret expanded, whole-word mode is set. If none did, the set is
+unchanged and the status row shows `No word at caret`.
 
 **Step 2 — add.** Otherwise the *needle* is the primary's text.
 
