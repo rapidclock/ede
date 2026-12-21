@@ -1,17 +1,16 @@
 # Improvement Spec — Multiple carets and Select Next Occurrence
 
 **Status** — Draft for review, written 2026-12-21. No implementation, tests or
-version change yet. Sections are marked *approved*, *proposed* or *open*; only
-approved items are requirements. Next: the user answers the
+version change yet. Sections are marked *approved*, *accepted*, *proposed* or
+*open*; open items are not requirements. Next: the user answers the
 [open questions](#open-questions), then approves the spec; implementation needs
 a separate go-ahead.
-**Release** — Target `0.3.2`, a patch (stated by the user). It follows `0.3.1`,
-the line-number improvement on `enhance/line_numbers` (PR 57), which has not
-merged yet. Development builds will use `0.3.2-dev.N`.
-**Branch** — `enhance/multi_select`, based on `main` at `37f5bfc` (`0.3.0`).
-Merge `main` into this branch once `0.3.1` lands and before any code is
-written. This spec describes behavior on top of `0.3.1` and was checked against
-`enhance/line_numbers` at `2cdf57e`.
+**Release** — Target `0.3.2`, a patch from `0.3.1` on `main` (stated by the
+user). Development builds will use `0.3.2-dev.N`.
+**Branch** — `enhance/multi_select`, created from `main` at `37f5bfc`
+(`0.3.0`). `main` at `ec2f135` (`0.3.1`, the
+[line-number improvement](line_numbers.md)) was merged in on 2026-12-21, and
+this spec describes behavior on top of it.
 
 ## Current behavior (0.3.1 baseline)
 
@@ -58,14 +57,15 @@ Both parts apply to one tab's document. Nothing spans tabs or the folder.
    replaces them all.
 3. *Added in review:* **Skip occurrence** and **Select all occurrences**.
 
-### C. Occurrence hints (proposed by the user, not yet approved)
+### C. Occurrence hints (added by the user on 2026-12-21)
 
 1. While Ctrl+D is in use, the other occurrences are marked so the user can
    see what the next press will select or skip. The next one is marked more
    strongly.
 2. Whenever there is a selection, every other occurrence of it is marked.
 
-See [C. Occurrence hints](#c-occurrence-hints-proposed) for the evaluation.
+See [C. Occurrence hints](#c-occurrence-hints) for the evaluation and the
+form that fits a terminal.
 
 ## Decisions
 
@@ -82,8 +82,13 @@ See [C. Occurrence hints](#c-occurrence-hints-proposed) for the evaluation.
 | Skip shortcut | Ctrl+E. **Focus Folder Panel** moves from Ctrl+E to Ctrl+T. |
 | Select-all shortcut | Ctrl+L. |
 | Next-occurrence shortcut | Ctrl+D, as requested. |
+| Relaunch | Extra carets need not survive a restart. Only the primary is saved (P9). |
+| Occurrence hints | Wanted, in a form a terminal can draw. They show only when the selection is at least a word; Ctrl+D itself keeps working on any selection, including a single space. The exact condition is [O3](#open-questions). |
 
-### Proposed (defaults chosen by the author; confirm or change)
+### Accepted defaults
+
+Chosen by the author. The user accepted them in general on 2026-12-21 ("ok
+with most things") and P9 explicitly. Any of them may still be changed.
 
 | # | Topic | Proposal |
 | --- | --- | --- |
@@ -364,12 +369,14 @@ Command `editor.select_all_occurrences`, **Select all occurrences**, Ctrl+L.
 | Others found | `N occurrences selected`, counting the primary |
 | None found | `No other occurrences` |
 
-### C. Occurrence hints (proposed)
+### C. Occurrence hints
 
-Proposed by the user on 2026-12-21 and **not approved**. This section records
-the evaluation and the form the author recommends.
+Requested by the user on 2026-12-21 and wanted in principle. The drawing and
+cost rules below are fixed by what a terminal and ede's storage allow. The
+*When* rule is the author's reading of "at least a word" and is open as
+[O3](#open-questions).
 
-**Evaluation.**
+**Evaluation of the request.**
 
 - The idea is sound. Sublime outlines the other occurrences of a selected word
   and VS Code tints them. It answers "what will Ctrl+D take next" before the
@@ -389,51 +396,75 @@ the evaluation and the form the author recommends.
 - Marking occurrences of every selection is noisy for trivial ones. Selecting
   one space or the letter `e` would underline most of the screen.
 
-**Recommended behavior.**
+**What Sublime does.** Checked on 2026-12-21 against the Sublime forum, not in
+Sublime itself.
 
-- **When.** Hints show when every selection is non-empty and all hold the same
-  text, and that text is on one line, is at most 200 bytes, is not only
-  whitespace, and is at least two characters long unless whole-word mode is
-  set. This covers a single selection the user made as well as a Ctrl+D set.
-- **What.** Each occurrence in the visible rows that is not selected is
-  underlined. Its colors do not change. The matching rule is the one the next
-  Ctrl+D would use, so the hints are exactly what Ctrl+D and Ctrl+L can
-  select.
-- **Next.** The occurrence the next Ctrl+D would select is also bold, when it
-  lies in the visible rows after the primary. When the next one is off screen,
-  or would be reached by wrapping, no occurrence is bold.
-- **Selected.** Selected occurrences keep the normal selection colors.
-- **Find.** Find's background highlights are separate and can show together
-  with the underlines.
-- **Cost.** One literal scan of the visible rows per layout while hints show,
-  capped at 256 ranges. The whole document is never scanned.
-- **Setting.** **Settings → Editor → Highlight occurrences**, on by default,
-  saved as `[editor] occurrence_hints = false` when off.
+- Sublime's `match_selection` setting highlights other occurrences only when
+  the selection is a word. Its developers limited it to words on purpose, to
+  cut false positives, and a selection of several words is not highlighted
+  ([forum thread](https://forum.sublimetext.com/t/match-selection-of-a-few-words/54024)).
+- Ctrl+D in Sublime works on any selection, a single space included. This is
+  the user's own observation and matches [Step 2](#b-select-next-occurrence).
+- Not confirmed: whether Sublime's highlight marks only whole-word matches or
+  also the word inside longer words.
 
-**Recommendation.** Accept in this form. It depends only on the selection set
-and the existing visible-row scan, so it is built last and can move to a later
-release without affecting A or B.
+**When.** Hints show when all of these hold:
+
+- every selection is non-empty and all hold the same text;
+- the text is on one line and at most 200 bytes;
+- the text contains at least one word character;
+- the text cuts no word at either end: the selection itself passes Find's
+  Whole word test where it stands.
+
+So `foo`, `foo bar` and `foo.bar()` get hints when selected whole. A space,
+punctuation alone, or `oo` inside `foo` gets none. This is wider than Sublime,
+which stops at one word. The occurrence commands do not depend on hints and
+work on any non-empty selection.
+
+**What.** Each occurrence in the visible rows that is not selected is
+underlined. Its colors do not change. The matching rule is the one the next
+Ctrl+D would use, so the hints are exactly what Ctrl+D and Ctrl+L can select:
+whole words in whole-word mode, and the text anywhere otherwise.
+
+**Next.** The occurrence the next Ctrl+D would select is also bold, when it
+lies in the visible rows after the primary. When the next one is off screen,
+or would be reached by wrapping, no occurrence is bold.
+
+**Selected.** Selected occurrences keep the normal selection colors.
+
+**Find.** Find's background highlights are separate and can show together
+with the underlines.
+
+**Cost.** One literal scan of the visible rows per layout while hints show,
+capped at 256 ranges. The whole document is never scanned.
+
+**Setting.** **Settings → Editor → Highlight occurrences**, on by default,
+saved as `[editor] occurrence_hints = false` when off.
+
+**Order.** Hints depend only on the selection set and the existing
+visible-row scan. They are built last and can move to a later release without
+affecting A or B.
 
 ### Settings and shortcuts
 
-**Config.** One key under `[editor]`, or two if C is approved:
+**Config.** Two keys under `[editor]`:
 
 ```toml
 [editor]
 add_caret_click = "ctrl+alt"   # "ctrl+alt" | "alt" | "ctrl" | "off"
-occurrence_hints = true        # only if C is approved
+occurrence_hints = true        # true | false
 ```
 
-- Values are matched without regard to case. Anything else is rejected with
-  `editor.add_caret_click: expected ctrl+alt, alt, ctrl or off`.
+- Click values are matched without regard to case. Anything else is rejected
+  with `editor.add_caret_click: expected ctrl+alt, alt, ctrl or off`. A hints
+  value that is not a boolean is rejected like the other `[editor]` flags.
 - ede writes a key only when it differs from the default and removes it when
   it returns to the default, as `0.3.1` does for the line-number keys.
 
 **Settings rows.** Settings → Editor gains a `Multiple carets` group after
-`Line numbers`, holding **Add-caret click** with its four values. Enter or
-Space steps to the next value. **Highlight occurrences** joins the group if C
-is approved. The rows save, reload and restore defaults like the other Editor
-rows.
+`Line numbers`, holding **Add-caret click** with its four values and the
+**Highlight occurrences** toggle. Enter or Space steps to the next value. The
+rows save, reload and restore defaults like the other Editor rows.
 
 **Commands.**
 
@@ -593,19 +624,26 @@ Each criterion is checked by a focused test written first, unless marked
   The one-caret figures must not regress against `0.3.1`. A budget for the
   1,000-caret figures is set from the first measurement
   ([O4](#open-questions)).
-- **C1–C3 (only if C is approved).** Hints appear exactly under the *When*
-  conditions; underline the unselected visible occurrences under the current
-  matching rule; make bold only a visible next occurrence after the primary;
-  never scan beyond the visible rows; coexist with Find's highlights; and
-  follow the setting.
+- **C1. When.** Hints appear for a whole word, several whole words and a
+  Ctrl+D set, and for none of: a bare caret, a space, punctuation alone, part
+  of a word, a selection spanning lines, one over 200 bytes, or selections
+  with different text. Ctrl+D still adds the next occurrence in each of those
+  cases that has a selection.
+- **C2. What.** The unselected visible occurrences are underlined and keep
+  their colors, under whole-word matching in whole-word mode and plain
+  matching otherwise. Only a visible next occurrence after the primary is
+  bold. Selected occurrences show the selection colors, and Find's highlights
+  show alongside.
+- **C3. Cost and setting.** No read goes beyond the visible rows' text, and at
+  most 256 ranges are kept. `occurrence_hints = false` and the Settings row
+  turn hints off; the key parses, saves only when off, and reloads.
 - **R1. Regression.** The existing suite passes. With one selection, every
   pointer, movement, editing, clipboard, Undo, Find and Go To behavior is
   unchanged from `0.3.1`, apart from the Ctrl+E and Ctrl+T change.
 
 ## Implementation research
 
-Checked against `enhance/line_numbers` at `2cdf57e`. Files that arrive with
-`0.3.1` are named without links.
+Checked against `main` at `ec2f135` (`0.3.1`).
 
 | Area | Finding and consequence |
 | --- | --- |
@@ -615,12 +653,12 @@ Checked against `enhance/line_numbers` at `2cdf57e`. Files that arrive with
 | [`src/editor.rs`](../../src/editor.rs) `movement`, `TabState::preferred` | Movement reads one position and one preferred column. It becomes a loop over the set with a preferred column per selection, committing only when every caret resolved. |
 | `undo_views`, `redo_views` in [`src/editor/session.rs`](../../src/editor/session.rs) | Undo entries hold a `(Position, Position)` pair. They must hold the set before and after. Replace All and refresh push entries too. |
 | [`src/editor/clipboard.rs`](../../src/editor/clipboard.rs) | `Target` binds a delayed cut or paste to one `Position`. It must compare the whole set (A7's guard). `stage_selection` copies one range into a spool; multi-copy appends each range and the separator. |
-| [`src/app.rs`](../../src/app.rs) mouse handling, `Action::Hit` | `extend` is `Shift` or exactly `Alt`. The add-caret modifier comes from settings and travels on `Hit` as a third mode. `EditorClicks` counts unmodified clicks only, which already keeps add clicks out. `src/app/line_numbers.rs` handles gutter presses. |
+| [`src/app.rs`](../../src/app.rs) mouse handling, `Action::Hit` | `extend` is `Shift` or exactly `Alt`. The add-caret modifier comes from settings and travels on `Hit` as a third mode. `EditorClicks` counts unmodified clicks only, which already keeps add clicks out. [`src/app/line_numbers.rs`](../../src/app/line_numbers.rs) and `hit` in `src/app.rs` handle gutter presses. |
 | [`src/ui.rs`](../../src/ui.rs) document rendering | Selection painting, `render_run` and `paint_syntax` take one range. They need an ordered list with a search per glyph. Other carets are painted after text and search decorations. The status field comes from `format_cursor_position` in `src/app.rs`. |
 | [`src/search.rs`](../../src/search.rs) | `Query { match_case: true, whole_word }` gives exact and whole-word literal matching with CRLF safety, bounded chunks and cancellation, and `FIELD_BYTES` is the 4,096-byte needle limit. The occurrence commands scan from an offset and filter matches that overlap the set. |
 | [`src/editor/search.rs`](../../src/editor/search.rs) decorations | Find keeps at most 256 ranges for the visible rows, keyed by tab, revision and viewport. The hints (C) reuse that scan with a second range list. |
 | [`src/settings/keys.rs`](../../src/settings/keys.rs), [`src/command.rs`](../../src/command.rs) | `revalidate` rejects a file whose chord collides with another command's default. `apply_folder_defaults` already makes the Ctrl+B and Ctrl+E defaults yield to overrides; the same treatment covers the three new editor defaults and Ctrl+T. New commands also need `repeatable` (D and E), IDs, labels and menu entries in [`src/app/menu.rs`](../../src/app/menu.rs). |
-| `src/settings/values.rs`, [`src/settings/file.rs`](../../src/settings/file.rs), [`src/app/settings_ui.rs`](../../src/app/settings_ui.rs) | `LineNumberStyle` in `0.3.1` is the pattern for an enumerated `[editor]` key written only when non-default, with a Settings row that steps through its values. |
+| [`src/settings/values.rs`](../../src/settings/values.rs), [`src/settings/file.rs`](../../src/settings/file.rs), [`src/app/settings_ui.rs`](../../src/app/settings_ui.rs) | `LineNumberStyle` in `0.3.1` is the pattern for an enumerated `[editor]` key written only when non-default, with a Settings row that steps through its values. |
 | [`src/editor/streams.rs`](../../src/editor/streams.rs), [`src/editor/refresh.rs`](../../src/editor/refresh.rs), [`src/editor/recovery.rs`](../../src/editor/recovery.rs), [`src/editor/shared.rs`](../../src/editor/shared.rs) | These map or persist the single `Position`. They keep doing so for the primary; refresh and trimming drop the extras (P10), and persistence writes the primary only (P9). |
 
 ### Suggested order of work
@@ -634,7 +672,7 @@ Each step is test-first and leaves the suite passing.
 4. Add-caret click, its setting and Settings row.
 5. Occurrence commands, shortcuts, the Ctrl+E to Ctrl+T move and key
    compatibility.
-6. Occurrence hints, if approved.
+6. Occurrence hints.
 7. README, latency record, live terminal checks, independent review.
 
 ## Open questions
@@ -650,11 +688,14 @@ Each step is test-first and leaves the suite passing.
   terminal that delivers no modified click, apart from Ctrl+D. No free
   portable chord suits them, so they would ship unbound or on Ctrl+Alt+Up and
   Ctrl+Alt+Down, which some desktops reserve.
-- **O3. Occurrence hints.** Approve [C](#c-occurrence-hints-proposed) in the
-  recommended form, change it, or defer it. If approved: on by default?
+- **O3. When hints show.** [C](#c-occurrence-hints) reads "at least a word"
+  as: contains a word and cuts none at either end, so several whole words
+  qualify. The alternative is Sublime's stricter rule of exactly one whole
+  word. Also to confirm: on by default, and built in `0.3.2` rather than
+  deferred.
 - **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
   estimates. They are confirmed or changed after the first CI measurement.
-- **O5. Proposals P1–P12.** Each stands unless the user changes it.
+- **O5. Accepted defaults P1–P12.** Each stands unless the user changes it.
 
 ## Out of scope
 
@@ -670,8 +711,9 @@ Each step is test-first and leaves the suite passing.
 
 Pending. No tests or implementation exist yet.
 
-- **Design review, 2026-12-21.** Read against `main` at `37f5bfc` and
-  `enhance/line_numbers` at `2cdf57e`. Confirmed in code: the default
+- **Design review, 2026-12-21.** Read against `enhance/line_numbers` at
+  `2cdf57e` and rechecked on `main` at `ec2f135` after the `0.3.1` merge; the
+  source files are identical between the two. Confirmed in code: the default
   bindings listed under [Current behavior](#current-behavior-031-baseline);
   Alt-click and Shift-click as the only extend clicks; the staged
   transaction's ordering rule; single-range edit, undo, clipboard and
@@ -679,6 +721,8 @@ Pending. No tests or implementation exist yet.
   one caret and anchor.
 - **Terminal delivery.** From documentation only, as cited in the
   [table](#terminal-delivery). No live check has run.
+- **Sublime comparison.** From the forum thread cited in
+  [C](#c-occurrence-hints). Not checked in Sublime itself.
 - **Checks by criterion.** A1–A10, B1–B8, L1, R1 and C1–C3: pending.
 - **Environments.** None tested.
 - **Deferrals and limitations.** None agreed yet.
