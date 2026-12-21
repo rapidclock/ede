@@ -9934,7 +9934,15 @@ fn escape_cancels_a_running_folder_search() {
         let cancelled = loop {
             process.drain();
             let screen = process.parser.screen().contents();
-            if screen.contains("Folder search cancelled; ") {
+            // Escape usually lands in the folder scan, after the open tabs
+            // were searched: `…; Folder search cancelled; …`. On a slow
+            // host it can land while the tabs are still being searched; the
+            // message then starts `Cancelled; N processed; …` and the window
+            // border cuts off the folder part. Search Details, checked
+            // below, states the folder cancellation in both cases.
+            if screen.contains("Folder search cancelled; ")
+                || screen.contains(" Cancelled; ") && screen.contains(" processed; ")
+            {
                 break true;
             }
             if !screen.contains("Find & Replace") {
