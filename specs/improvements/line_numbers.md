@@ -70,6 +70,7 @@ final `0.3.1` once CI passes on the PR.
 | Numbering style | Offer Absolute and Relative and nothing else. Relative behaves like neovim's `number` + `relativenumber`: the caret's row shows its own line number, and every other row shows its distance from the caret ([details](#a-relative-numbering)). There is no separate Hybrid mode. |
 | Relative caret number | In Relative mode, the caret's line number is bold and left-aligned, as neovim does, so it stands apart from the distances. |
 | Relative Go To | Reuse the Go To prompt; there is no new dialog. Either part may be signed, and either may be left out. A signed line without a cell keeps the column, as Up and Down do. Lines out of range are refused, and cells clamp ([B1](#b-go-to-1)). |
+| Gutter style | Dim (SGR 2) numbers in the theme's own text color, a bold caret number, and one blank column before the text, with no divider line. A fixed grey (`#808080`) with a `│` divider was compared in xterm on plain dark, plain light, Solarized Dark and Solarized Light themes. The grey matched the text on Solarized, where the text itself is grey, while dim stayed fainter than the text on all four. |
 | Settings placement | Settings → Editor. A `Line numbers` group holds **Show line numbers** and **Numbering**, followed by a `General` group with the existing rows. |
 
 ## Behavior
