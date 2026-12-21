@@ -59,18 +59,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Dependencies change only with the lockfile or the toolchain, so the
-      # key is exact: a hit restores compiled dependencies, and the crate
-      # itself is always rebuilt from the checked-out sources.
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-${{ runner.os }}-check-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-check-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -135,18 +139,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Dependencies change only with the lockfile or the toolchain, so the
-      # key is exact: a hit restores compiled dependencies, and the crate
-      # itself is always rebuilt from the checked-out sources.
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-release-highlighting-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-${{ runner.os }}-release-highlighting-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-release-highlighting-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Validate syntax worker release and heap ceiling
         run: |
@@ -167,18 +175,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Dependencies change only with the lockfile or the toolchain, so the
-      # key is exact: a hit restores compiled dependencies, and the crate
-      # itself is always rebuilt from the checked-out sources.
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-storage-bench-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-${{ runner.os }}-storage-bench-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-storage-bench-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build storage benchmark
         shell: bash
@@ -187,6 +199,7 @@ jobs:
             jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["bench"] and .target.name == "storage_bench" and .executable != null) | .executable')
           {
             echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
             echo "EDE_STORAGE_BENCH=${benchmark#"$GITHUB_WORKSPACE/"}"
           } > bench.env
           tar -cf storage-bench.tar bench.env "${benchmark#"$GITHUB_WORKSPACE/"}"
@@ -197,7 +210,7 @@ jobs:
           name: storage-bench
           path: storage-bench.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build-terminal-bench:
     name: Build interactive benchmark (Linux)
@@ -213,31 +226,37 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Dependencies change only with the lockfile or the toolchain, so the
-      # key is exact: a hit restores compiled dependencies, and the crate
-      # itself is always rebuilt from the checked-out sources.
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-terminal-bench-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-${{ runner.os }}-terminal-bench-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-terminal-bench-${{ hashFiles('rust-toolchain.toml') }}-
 
-      # The terminal test binary starts the release `ede` beside it.
+      # The terminal test binary starts the release `ede` at the absolute path
+      # Cargo compiled into it, so both binaries of this build are shipped.
       - name: Build interactive benchmark
         shell: bash
         run: |
-          terminal_test=$(cargo test --release --locked --test terminal --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "terminal" and .executable != null) | .executable')
-          test -x target/release/ede
+          cargo test --release --locked --test terminal --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          terminal_test=$(jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "terminal" and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
+          editor=$(jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == "ede" and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
           {
             echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
             echo "EDE_TERMINAL_TEST=${terminal_test#"$GITHUB_WORKSPACE/"}"
           } > bench.env
-          tar -cf terminal-bench.tar bench.env target/release/ede "${terminal_test#"$GITHUB_WORKSPACE/"}"
+          tar -cf terminal-bench.tar bench.env "${editor#"$GITHUB_WORKSPACE/"}" "${terminal_test#"$GITHUB_WORKSPACE/"}"
 
       - name: Upload benchmark binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -245,7 +264,7 @@ jobs:
           name: terminal-bench
           path: terminal-bench.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build-refresh-probe:
     name: Build refresh resource probe (Linux)
@@ -261,18 +280,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Dependencies change only with the lockfile or the toolchain, so the
-      # key is exact: a hit restores compiled dependencies, and the crate
-      # itself is always rebuilt from the checked-out sources.
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-refresh-probe-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-${{ runner.os }}-refresh-probe-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-refresh-probe-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build refresh resource probe
         shell: bash
@@ -281,6 +304,7 @@ jobs:
             jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test == true and .executable != null) | .executable')
           {
             echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
             echo "EDE_REFRESH_PROBE=${probe#"$GITHUB_WORKSPACE/"}"
           } > bench.env
           tar -cf refresh-probe.tar bench.env "${probe#"$GITHUB_WORKSPACE/"}"
@@ -291,7 +315,7 @@ jobs:
           name: refresh-probe
           path: refresh-probe.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # One job per benchmark and corpus, each under its own memory limit.
   terminal-bench:
@@ -344,9 +368,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # The binaries were built in this workspace path on another runner, and
-      # the test binaries hold the absolute path of the release `ede` they
-      # start. bench.env lists each binary relative to the workspace.
+      # The binaries were built on another runner. The terminal test binary
+      # holds the absolute path of the release `ede` it starts, so the build
+      # must have used this workspace path. bench.env names the test binary
+      # relative to the workspace.
       - name: Fetch benchmark binaries
         shell: bash
         env:
@@ -354,17 +379,21 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name terminal-bench --dir "$RUNNER_TEMP/terminal-bench"
           tar -xf "$RUNNER_TEMP/terminal-bench/terminal-bench.tar"
-          while IFS='=' read -r key value; do
-            case "$key" in
-              WORKSPACE)
-                if [ "$value" != "$GITHUB_WORKSPACE" ]; then
-                  echo "Built in $value but running in $GITHUB_WORKSPACE" >&2
-                  exit 1
-                fi
-                ;;
-              EDE_*) echo "$key=$GITHUB_WORKSPACE/$value" >> "$GITHUB_ENV" ;;
-            esac
-          done < bench.env
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_TERMINAL_TEST=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_TERMINAL_TEST=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
 
       - name: Run benchmark
         shell: bash
@@ -372,8 +401,9 @@ jobs:
           BENCH_TEST: ${{ matrix.test }}
           BENCH_SETENV: ${{ matrix.setenv }}
         run: |
+          read -ra pairs <<< "$BENCH_SETENV"
           setenv=()
-          for pair in $BENCH_SETENV; do
+          for pair in "${pairs[@]}"; do
             setenv+=("--setenv=$pair")
           done
           sudo systemd-run --wait --pipe --collect \
@@ -405,9 +435,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # The binaries were built in this workspace path on another runner, and
-      # the test binaries hold the absolute path of the release `ede` they
-      # start. bench.env lists each binary relative to the workspace.
+      # The probe was built on another runner. bench.env names it relative to
+      # the workspace, which must be the path it was built in.
       - name: Fetch benchmark binaries
         shell: bash
         env:
@@ -415,17 +444,21 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name refresh-probe --dir "$RUNNER_TEMP/refresh-probe"
           tar -xf "$RUNNER_TEMP/refresh-probe/refresh-probe.tar"
-          while IFS='=' read -r key value; do
-            case "$key" in
-              WORKSPACE)
-                if [ "$value" != "$GITHUB_WORKSPACE" ]; then
-                  echo "Built in $value but running in $GITHUB_WORKSPACE" >&2
-                  exit 1
-                fi
-                ;;
-              EDE_*) echo "$key=$GITHUB_WORKSPACE/$value" >> "$GITHUB_ENV" ;;
-            esac
-          done < bench.env
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_REFRESH_PROBE=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_REFRESH_PROBE=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
 
       - name: Measure refresh storage under constrained memory
         run: |
@@ -466,9 +499,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # The binaries were built in this workspace path on another runner, and
-      # the test binaries hold the absolute path of the release `ede` they
-      # start. bench.env lists each binary relative to the workspace.
+      # The benchmark was built on another runner. bench.env names it relative
+      # to the workspace, which must be the path it was built in.
       - name: Fetch benchmark binaries
         shell: bash
         env:
@@ -476,17 +508,21 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name storage-bench --dir "$RUNNER_TEMP/storage-bench"
           tar -xf "$RUNNER_TEMP/storage-bench/storage-bench.tar"
-          while IFS='=' read -r key value; do
-            case "$key" in
-              WORKSPACE)
-                if [ "$value" != "$GITHUB_WORKSPACE" ]; then
-                  echo "Built in $value but running in $GITHUB_WORKSPACE" >&2
-                  exit 1
-                fi
-                ;;
-              EDE_*) echo "$key=$GITHUB_WORKSPACE/$value" >> "$GITHUB_ENV" ;;
-            esac
-          done < bench.env
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_STORAGE_BENCH=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_STORAGE_BENCH=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
 
       - name: Validate large-file storage with constrained memory
         run: |
