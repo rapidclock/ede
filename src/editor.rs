@@ -2688,7 +2688,10 @@ impl Coordinator {
                     self.tab.pause_follow();
                     self.tab.preferred = None;
                     self.tab.preferred_all.clear();
-                    self.layout(false)?;
+                    // Removing the primary hands over to a selection that
+                    // may be off screen: reveal it. Other clicks land where
+                    // the pointer is and never scroll.
+                    self.layout(gesture == PointerGesture::Toggle)?;
                 } else {
                     self.tab.screen.message = "Selection ignored: view changed; retry".into();
                 }
@@ -6441,6 +6444,55 @@ mod search_tests {
         assert_eq!(
             worker.search.status.replacement_ack.as_ref().unwrap().tab,
             c
+        );
+    }
+
+    /// A10: a Find result opened in another tab, and Replace All over
+    /// several tabs, leave one selection in a tab that held several. For a
+    /// background tab this is the only thing that keeps carets off text
+    /// that has just changed.
+    #[test]
+    fn search_into_another_tab_drops_its_other_carets() {
+        use crate::text::Selections;
+        let at = |anchor, caret| Position { anchor, caret };
+        let setup = || {
+            let mut worker = super::tests::coordinator(OpenOptions::default());
+            worker.action(Action::Insert("first A".into())).unwrap();
+            let a = worker.tab.screen.tab.unwrap();
+            worker.add_new().unwrap();
+            worker
+                .action(Action::Insert("x one B one y".into()))
+                .unwrap();
+            let b = worker.tab.screen.tab.unwrap();
+            let (set, _) = Selections::normalized(&[at(0, 1), at(6, 7), at(12, 13)], 1);
+            worker.tab.set_selections(set);
+            worker.switch_tab(a).unwrap();
+            assert_eq!(worker.state(b).unwrap().selections().len(), 3);
+            (worker, a, b)
+        };
+        // Find Next from the first tab lands on the match in the second.
+        let (mut worker, _, b) = setup();
+        let mut search = request(search::Operation::Next);
+        search.all = true;
+        worker.action(Action::Search(search.clone())).unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.tab.screen.tab, Some(b));
+        // Find marks its match and leaves a bare caret at its start, as
+        // it always has.
+        assert_eq!(worker.search.status.current.as_ref().unwrap().range, 2..5);
+        assert_eq!(worker.tab.selections(), Selections::from(at(2, 2)));
+        // Replace All rewrites the background tab.
+        let (mut worker, a, b) = setup();
+        search.operation = search::Operation::ReplaceAll;
+        worker.action(Action::Search(search)).unwrap();
+        settle(&mut worker);
+        assert_eq!(worker.tab.screen.tab, Some(a), "the active tab stays");
+        let state = worker.state(b).unwrap();
+        assert_eq!(state.selections().len(), 1);
+        worker.switch_tab(b).unwrap();
+        assert_eq!(
+            super::tests::contents(&mut worker),
+            "x 123456789 B 123456789 y"
         );
     }
 

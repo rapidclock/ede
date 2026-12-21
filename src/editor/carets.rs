@@ -168,7 +168,9 @@ impl Coordinator {
     /// *Expand:* while a selection is a bare caret (for [`Occurrence::All`],
     /// while the primary is), each bare caret grows to the word it is in or
     /// touches and the set enters whole-word mode. `Next` and `Skip` stop
-    /// there. *Search:* otherwise the primary's text is the needle, matched
+    /// there. A bare caret with no word stays bare; once no caret can grow,
+    /// such carets no longer hold up the search, unless the primary itself
+    /// is one, which reports `No word at caret`. *Search:* otherwise the primary's text is the needle, matched
     /// exactly and, in whole-word mode, only as a whole word. `Next` and
     /// `Skip` take the first match after the primary that shares no byte
     /// with a selection, wrapping past the end of the document; `All` takes
@@ -211,15 +213,18 @@ impl Coordinator {
                     expanded |= kind != Occurrence::All || index == primary;
                 }
             }
-            if !expanded {
+            if expanded {
+                (set, _) = Selections::normalized(&all, primary);
+                set.whole_word = true;
+                if kind != Occurrence::All {
+                    return self.select_occurrences(set, "Ready", Reveal::Caret);
+                }
+            } else if set.primary.selection().is_empty() {
                 self.tab.screen.message = "No word at caret".into();
                 return self.layout(false);
             }
-            (set, _) = Selections::normalized(&all, primary);
-            set.whole_word = true;
-            if kind != Occurrence::All {
-                return self.select_occurrences(set, "Ready", Reveal::Caret);
-            }
+            // Otherwise only carets with no word are left bare. They cannot
+            // expand, so they must not hold up the search from the primary.
         }
         let needle = set.primary.selection();
         if needle.end - needle.start > FIELD_BYTES as u64 {
@@ -256,11 +261,12 @@ impl Coordinator {
                 self.tab.screen.message = "More than 1,000 occurrences; use Find & Replace".into();
                 return self.layout(false);
             }
-            let message = if taken.is_empty() {
-                "No other occurrences".to_owned()
-            } else {
-                format!("{} occurrences selected", taken.len() + 1)
-            };
+            if taken.is_empty() {
+                // Nothing to select: the selections stay as they are, apart
+                // from a caret this press expanded to its word.
+                return self.select_occurrences(set, "No other occurrences", Reveal::None);
+            }
+            let message = format!("{} occurrences selected", taken.len() + 1);
             taken.push(set.primary);
             let (mut set, _) = Selections::normalized(&taken, taken.len() - 1);
             set.whole_word = whole_word;
@@ -460,7 +466,10 @@ impl Coordinator {
         }
         .compile()?;
         let mut hints = Vec::new();
-        whole.scan_range(
+        // The visible rows are at most [`HINT_SCAN_BYTES`], so this scan
+        // takes no search reservation: it must not compete with a running
+        // Find or Replace for the shared budget on every layout.
+        whole.scan_from(
             &snapshot,
             &cancel,
             ScanOptions {
@@ -480,6 +489,7 @@ impl Coordinator {
                     Verdict::Take
                 })
             },
+            |_| {},
         )?;
         // The next occurrence is known only when the search for it, which
         // starts at the primary's end, runs wholly inside the scanned rows.
@@ -499,7 +509,7 @@ impl Coordinator {
             }
             .compile()?;
             let mut first = None;
-            anywhere.scan_range(
+            anywhere.scan_from(
                 &snapshot,
                 &cancel,
                 ScanOptions {
@@ -515,6 +525,7 @@ impl Coordinator {
                     first = Some(range);
                     Ok(Verdict::Stop)
                 },
+                |_| {},
             )?;
             if first.as_ref() != Some(candidate) {
                 next = None;
@@ -674,6 +685,23 @@ mod tests {
             worker.tab.screen.message,
             "Selection ignored: view changed; retry"
         );
+    }
+
+    /// A8: removing the primary hands over to a selection that may be off
+    /// screen; the view then reveals it. Adding a caret never scrolls.
+    #[test]
+    fn removing_the_primary_reveals_the_new_one() {
+        let text = (0..200).map(|n| format!("line {n}\n")).collect::<String>();
+        let mut worker = worker_with(&text);
+        let far = text.len() as u64 - 4;
+        select(&mut worker, &[at(2, 2), at(far, far)], 1);
+        worker.layout(true).unwrap();
+        let top = worker.tab.top;
+        assert!(top > 100, "the primary near the end is shown");
+        click(&mut worker, far, false, PointerGesture::Toggle);
+        assert_eq!(selections(&worker), (vec![at(2, 2)], 0));
+        assert_eq!(worker.tab.top, 0, "the caret that took over is revealed");
+        assert!(worker.tab.screen.view.as_ref().unwrap().cursor.is_some());
     }
 
     /// P3: the set never grows past the limit, and says so.
@@ -1314,6 +1342,23 @@ mod tests {
         }
     }
 
+    /// A10: the line jump used for Find results and an Undo that has no
+    /// recorded selections both leave the primary alone.
+    #[test]
+    fn line_jumps_and_unrecorded_undo_keep_one_selection() {
+        let mut worker = worker_with("one two\nthree\nfour");
+        select(&mut worker, &[at(0, 3), at(4, 7), at(8, 8)], 1);
+        worker.go_to_line(2).unwrap();
+        assert_eq!(selections(&worker), (vec![at(14, 14)], 0));
+        // Storage still holds an undo step, but its selections are gone.
+        worker.action(Action::Insert("X".into())).unwrap();
+        select(&mut worker, &[at(0, 3), at(4, 7), at(15, 15)], 2);
+        worker.tab.undo_views.clear();
+        key(&mut worker, Command::Undo);
+        assert_eq!(contents(&mut worker), "one two\nthree\nfour");
+        assert_eq!(worker.tab.selections().len(), 1);
+    }
+
     /// A10: each tab keeps its own set across a tab switch, and a live tab
     /// that grows keeps every caret.
     #[test]
@@ -1470,6 +1515,52 @@ mod tests {
         key(&mut worker, Command::SelectNextOccurrence);
         assert_eq!(worker.tab.selections().len(), MAX_SELECTIONS);
         assert_eq!(worker.tab.screen.message, CARET_LIMIT);
+    }
+
+    /// B1/B2: a bare caret with no word stays bare and does not hold up
+    /// later presses, which search from the primary; only a primary with
+    /// no word reports `No word at caret`.
+    #[test]
+    fn a_caret_without_a_word_does_not_stall_the_search() {
+        let text = "foo  foo foo";
+        let mut worker = worker_with(text);
+        // The second caret sits between the two spaces.
+        select(&mut worker, &[at(1, 1), at(4, 4)], 0);
+        key(&mut worker, Command::SelectNextOccurrence);
+        assert_eq!(selections(&worker), (vec![at(0, 3), at(4, 4)], 0));
+        key(&mut worker, Command::SelectNextOccurrence);
+        assert_eq!(
+            selections(&worker),
+            (vec![at(0, 3), at(4, 4), at(5, 8)], 2),
+            "the next whole word is added past the bare caret"
+        );
+        assert!(worker.tab.whole_word);
+        key(&mut worker, Command::SkipOccurrence);
+        assert_eq!(
+            selections(&worker),
+            (vec![at(0, 3), at(4, 4), at(9, 12)], 2)
+        );
+        // The primary itself has no word: nothing to search for.
+        select(&mut worker, &[at(0, 3), at(4, 4)], 1);
+        key(&mut worker, Command::SelectNextOccurrence);
+        assert_eq!(selections(&worker), (vec![at(0, 3), at(4, 4)], 1));
+        assert_eq!(worker.tab.screen.message, "No word at caret");
+    }
+
+    /// B5: Select all that finds no other occurrence leaves the other
+    /// selections alone.
+    #[test]
+    fn select_all_without_another_occurrence_keeps_the_selections() {
+        let mut worker = worker_with("foo bar baz");
+        select(&mut worker, &[at(0, 3), at(4, 7)], 0);
+        key(&mut worker, Command::SelectAllOccurrences);
+        assert_eq!(selections(&worker), (vec![at(0, 3), at(4, 7)], 0));
+        assert_eq!(worker.tab.screen.message, "No other occurrences");
+        // From a bare caret the word is still selected.
+        select(&mut worker, &[at(5, 5), at(9, 9)], 0);
+        key(&mut worker, Command::SelectAllOccurrences);
+        assert_eq!(selections(&worker), (vec![at(4, 7), at(8, 11)], 0));
+        assert_eq!(worker.tab.screen.message, "No other occurrences");
     }
 
     /// B3: selected occurrences are ordinary selections: Left and Right

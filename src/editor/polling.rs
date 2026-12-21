@@ -878,11 +878,19 @@ mod tests {
         let first = document(&owner, tab);
         owner.tab.screen.position.move_to(3, true);
         owner.tab.top = 1;
+        // Two more carets: an unchanged check keeps them, an update drops
+        // them, because they would point into text that is gone.
+        let other = |offset| Position {
+            caret: offset,
+            anchor: offset,
+        };
+        owner.tab.screen.extra = Arc::from([other(10), other(14)]);
 
         wait(&mut owner, "a 304", |owner| {
             last_outcome(owner, tab) == Some(Outcome::Unchanged)
         });
         assert_eq!(document(&owner, tab), first, "304 keeps the text");
+        assert_eq!(owner.tab.screen.extra.len(), 2, "and the other carets");
         assert!(owner.tab.screen.message.starts_with("Remote | Checked "));
         assert!(
             owner
@@ -898,6 +906,7 @@ mod tests {
         });
         assert_eq!(text(&owner, tab), "line one\nversion 22\n");
         assert_ne!(document(&owner, tab), first);
+        assert!(owner.tab.screen.extra.is_empty(), "new text: one caret");
         let position = owner.tab.screen.position;
         assert_eq!(
             position.selection(),

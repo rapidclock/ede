@@ -366,9 +366,11 @@ pub(crate) struct AppState {
     pub(crate) go_to_waiting: bool,
     /// The pointer press that started a whole-line gutter gesture.
     line_drag: Option<u64>,
-    /// An add-caret click is down. Some terminals report one press twice
-    /// before its release; the repeat must not toggle the caret back off.
-    caret_press: bool,
+    /// The cell of an add-caret click that is down. Some terminals report
+    /// one press twice before its release; the repeat, at the same cell,
+    /// must not toggle the caret back off. A press at another cell is a new
+    /// click even if the release was never reported.
+    caret_press: Option<(u16, u16)>,
     /// This window's line-number state and the toggle's pending save.
     pub(crate) line_numbers: line_numbers::LineNumbers,
     /// Columns of the document area in the latest layout, gutter included.
@@ -467,7 +469,7 @@ impl AppState {
             settings_saved: false,
             go_to_waiting: false,
             line_drag: None,
-            caret_press: false,
+            caret_press: None,
             line_numbers: line_numbers::LineNumbers::default(),
             document_columns: 0,
             mouse_capture: true,
@@ -3126,7 +3128,7 @@ impl AppState {
         // Any release ends an add-caret click, wherever it lands, so a
         // release that takes an early return below cannot leave it held.
         if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
-            self.caret_press = false;
+            self.caret_press = None;
         }
         let hit = if matches!(
             mouse.kind,
@@ -3357,7 +3359,8 @@ impl AppState {
                     if self.adds_caret(mouse.modifiers) {
                         // The click acts once and starts no drag.
                         self.capture = None;
-                        if std::mem::replace(&mut self.caret_press, true) {
+                        let cell = Some((mouse.column, mouse.row));
+                        if std::mem::replace(&mut self.caret_press, cell) == cell {
                             return None;
                         }
                         return self.hit(
@@ -3368,7 +3371,7 @@ impl AppState {
                             PointerGesture::Toggle,
                         );
                     }
-                    self.caret_press = false;
+                    self.caret_press = None;
                     // Ptyxis and Windows Terminal reserve Shift-click for terminal selection.
                     let extend = mouse.modifiers.contains(KeyModifiers::SHIFT)
                         || mouse.modifiers == KeyModifiers::ALT;
@@ -4241,6 +4244,12 @@ mod tests {
         );
         assert!(send(&mut app, down, 6, CTRL).is_some());
         assert!(send(&mut app, up, 6, CTRL).is_none());
+        // A press whose release is never reported holds back only a repeat
+        // at the same cell: a click elsewhere still acts.
+        assert!(send(&mut app, down, 6, CTRL).is_some());
+        assert!(send(&mut app, down, 7, CTRL).is_some(), "another cell");
+        assert!(send(&mut app, down, 7, CTRL).is_none(), "its repeat");
+        assert!(send(&mut app, up, 7, CTRL).is_none());
         // With mouse capture off the click reaches nothing.
         app.mouse_capture = false;
         assert!(send(&mut app, down, 6, CTRL).is_none());
