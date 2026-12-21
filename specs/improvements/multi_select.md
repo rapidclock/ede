@@ -1,13 +1,12 @@
 # Improvement Spec — Multiple carets and Select Next Occurrence
 
-**Status** — Draft, written 2026-12-21. No implementation, tests or version
-change yet. Every behavior decision is settled: the user reviewed the full
-list of additions beyond the three requested features on 2026-12-21 and
-accepted them. The one remaining [open question](#open-questions) is settled
-by measurement during implementation. Next: the user approves the spec;
-implementation needs a separate go-ahead.
+**Status** — Implemented on `enhance/multi_select` as `0.3.2-dev.1`. The user
+settled every behavior decision and authorized implementation on 2026-12-21,
+with this order: implement, independent review, green CI, final version, green
+CI again, then the user's final review and squash to `main`. See the
+[validation record](#validation-record) for what has run.
 **Release** — Target `0.3.2`, a patch from `0.3.1` on `main` (stated by the
-user). Development builds will use `0.3.2-dev.N`.
+user). Development builds use `0.3.2-dev.N`.
 **Branch** — `enhance/multi_select`, created from `main` at `37f5bfc`
 (`0.3.0`). `main` at `ec2f135` (`0.3.1`, the
 [line-number improvement](line_numbers.md)) was merged in on 2026-12-21, and
@@ -553,8 +552,14 @@ rows save, reload and restore defaults like the other Editor rows.
 
 - One tab's document only. No selection spans tabs, sessions or folder files.
 - Application code and tests in Rust. No new dependencies are expected.
-- Storage is unchanged. A multi-caret edit uses the existing staged
-  transaction, which already takes sorted ranges that do not overlap.
+- The storage format and its write path are unchanged. A multi-caret edit
+  uses the existing staged transaction, which already takes sorted ranges
+  that do not overlap. Two cost fixes were needed to make it usable, found by
+  the latency check (L1); neither changes what is stored or read:
+  - a read that spans many pieces walks the piece tree once, in order,
+    instead of descending from the root for every piece;
+  - a leaf splice no longer recounts the lines of pieces the edit does not
+    cut.
 - The session catalog and recovery formats are unchanged (P9).
 - Memory stays bounded: the selection limit bounds the set, and no command
   keeps a list of all matches in a document.
@@ -676,10 +681,11 @@ Each criterion is checked by a focused test written first, unless marked
   Resident memory during Ctrl+L on a document with 1,000 occurrences stays
   within the existing search reservation.
 - **L1. Latency.** Record p50 and p95 on CI for one typed character and one
-  Down at 1,000 carets in a 1 MiB document, and for the same at one caret.
-  The one-caret figures must not regress against `0.3.1`. A budget for the
-  1,000-caret figures is set from the first measurement
-  ([O4](#open-questions)).
+  line move at 1, 100 and 1,000 carets in a 1 MiB document, with an optimized
+  build. The one-caret figures must not regress against `0.3.1`. Budgets, set
+  from the first measurements ([O4](#open-questions)): p95 under 150 ms to
+  type and 100 ms to move at 100 carets, and under 1,000 ms to type and
+  500 ms to move at 1,000 carets.
 - **C1. When.** Hints appear for one selected word (`foo`, `file_name`) and
   for a Ctrl+D set of the same word, and for none of: a bare caret, a space,
   punctuation alone, part of a word, two words, `my-file`, a word over 200
@@ -734,8 +740,12 @@ Each step is test-first and leaves the suite passing.
 
 ## Open questions
 
-- **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
-  estimates. They are confirmed or changed after the first CI measurement.
+None. O4, the latency budget, was settled by measurement: the 1,000-caret
+limit (P3) stays, with the budgets in L1. At the limit one keystroke takes
+about 0.13 s on the development machine, so typing there is noticeably slow;
+at 100 carets it takes about 10 ms. Most of the remaining cost is the storage
+tree, which applies one splice per caret. Applying a transaction's edits in a
+single tree pass would cut it further and is left for later work.
 
 ## Out of scope
 
@@ -754,25 +764,104 @@ Each step is test-first and leaves the suite passing.
 
 ## Validation record
 
-Pending. No tests or implementation exist yet.
+Status at `0.3.2-dev.1`. Independent review, CI and the final version are
+recorded below as they complete.
+
+**How the tests came about.** The tests were written with the code they
+check, not all before it. Each new test was first run against the
+implementation and its failures examined:
+
+- Four expectations in the editor tests and three steps in the terminal
+  tests were wrong when first written (arithmetic on offsets, a file named
+  `carets.txt` matching the status text, Escape sent glued to another key,
+  a save not yet acknowledged). They were corrected to what this spec says;
+  no expectation was changed to accept behavior the spec does not describe.
+- The latency check failed first: one keystroke at 1,000 carets took about
+  1.5 s in an optimized build. Profiling led to the two storage cost fixes
+  listed under [Scope and constraints](#scope-and-constraints).
+- Tests that encoded superseded behavior were updated to the approved
+  behavior: Focus Folder Panel on Ctrl+T instead of Ctrl+E (unit and terminal
+  tests), the Settings row list and one row-navigation step (two new rows),
+  and the README shortcut catalog.
+
+**Checks by criterion.** All pass at this revision on Linux.
+
+| Criterion | Checks |
+| --- | --- |
+| A1 | `add_caret_click_adds_and_removes`, `add_caret_click_stops_at_the_limit`, `the_configured_click_adds_a_caret` (repeated press, drag, release, multi-click, line number), terminal `ctrl_click_adds_carets_that_edit_together` |
+| A2 | `the_configured_click_adds_a_caret` (all four values), `multi_caret_settings_parse_and_save_minimally`, `multiple_caret_rows_step_with_minimal_overrides`, `sections_and_general_rows_follow_the_documented_order` |
+| A3 | `every_caret_moves_as_a_single_caret_would` (each movement, with and without Shift, against a single-caret oracle), `each_caret_keeps_its_own_preferred_column`, `a_failed_movement_moves_no_caret` |
+| A4 | `selections_merge_only_when_they_meet`, `selections_report_containment_and_overlap`, `plain_gestures_leave_one_selection_and_extending_ones_keep_the_rest` |
+| A5 | `typing_acts_at_every_caret_in_one_undo_step`, `backspace_and_delete_act_at_every_caret`, `random_multi_caret_edits_match_a_model` |
+| A6 | `a_failed_multi_caret_edit_changes_nothing` (injected write failure for insert, paste and cut; invalid paste; read-only) |
+| A7 | `copy_and_cut_join_the_selections`, `paste_distributes_lines_or_repeats_the_text`, `a_clipboard_target_covers_every_selection` |
+| A8 | `other_selections_carets_and_hints_are_painted`, `the_caret_count_yields_to_the_plain_position`, `a_caret_outside_the_columns_has_no_cell`, terminal test above |
+| A9 | Pending: live checks, see below |
+| A10 | `single_caret_actions_drop_the_other_selections`, `find_and_replace_work_from_one_selection`, `tabs_keep_their_own_selections`, `refresh_drops_the_other_carets_and_undo_restores_them`, `a_growing_live_tab_keeps_every_caret`, `a_relaunch_restores_only_the_primary_selection` |
+| B1 | `select_next_expands_bare_carets_to_words` |
+| B2 | `select_next_adds_occurrences_and_wraps`, `select_next_handles_edge_needles` |
+| B3 | `selected_occurrences_edit_together` |
+| B4 | `skip_replaces_the_primary_with_the_next_occurrence` |
+| B5 | `select_all_occurrences_takes_every_match` |
+| B6 | `input_queued_behind_a_scan_applies_to_its_result`: a storage fault hook queues the typed character, and in the second case cancels, from inside the scan's first read |
+| B7 | `occurrence_defaults_dispatch_and_yield_to_existing_shortcuts`, `folder_defaults_yield_to_existing_shortcuts`, `documented_default_catalog_matches_dispatch`, terminal `ctrl_d_selects_occurrences_that_are_replaced_together` (Menu → Edit) |
+| B8 | `select_next_finds_a_distant_occurrence`. Memory during Select all was not measured: the scan holds the existing search reservation and keeps at most 1,000 ranges |
+| C1 | `hints_show_only_for_one_selected_word` |
+| C2 | `hints_mark_whole_words_and_the_next_occurrence`, terminal `a_selected_word_underlines_its_other_occurrences` |
+| C3 | `hints_stay_within_the_view_and_follow_the_setting`, `the_hints_setting_applies_immediately`, the settings tests under A2 |
+| L1 | `a_thousand_carets_type_and_move_within_budget`, run by CI with the release test binary |
+| R1 | The full suite; storage reads and splices also by `fragmented_reads_match_a_contiguous_copy` |
+
+**Guard check (A7).** In an isolated copy of the branch, `clipboard_target`
+was changed to leave the other selections out of the target. The test
+`a_clipboard_target_covers_every_selection` then failed at its first
+assertion, that a target taken with one set differs from the target of a set
+with the same primary and a different other selection.
+
+**Latency (L1).** Release build, Linux x86-64 container, 1 MiB document.
+
+| Carets | Type p50 / p95 (ms) | Move p50 / p95 (ms) |
+| --- | --- | --- |
+| 1 on `main` at `ec2f135` (`0.3.1`) | 4.99 / 5.61 | 2.70 / 5.10 |
+| 1 | 4.73 / 5.49 | 2.52 / 2.67 |
+| 100 | 10.50 / 12.18 | 6.63 / 7.99 |
+| 1,000 | 134.28 / 207.40 | 68.18 / 73.60 |
+
+Before the two storage cost fixes the 1,000-caret figures were 1,562 / 2,124
+ms to type and 157 / 255 ms to move.
+
+**Suite.** `cargo fmt --check`, `cargo clippy --workspace --all-targets
+--locked -- -D warnings` and `cargo test --workspace --locked` with
+`ulimit -Sn 256` pass: 994 unit tests, 192 terminal tests, and the cli,
+document, highlighting, prepared-edit and search suites. Baseline on `main`
+at `ec2f135` was 953 unit and 189 terminal tests.
+
+**Environments.** Linux x86-64 container, Rust 1.100.0. macOS and the tmux
+and X11 suites run in CI only.
+
+**Implementation notes.**
+
+- Hints are skipped when the visible rows hold more than 1 MiB of text, so a
+  few very long lines cannot make every layout scan megabytes.
+- A successful occurrence command sets the status to `Ready` where this spec
+  says "no message", so an older message does not linger.
+
+**Limitations and pending checks.**
+
+- A9: no live terminal check has run in ede itself. The user's raw-protocol
+  test showed what macOS Terminal, their Ubuntu terminal and iTerm2 send.
+- Terminal delivery in Windows Terminal, kitty, xterm and tmux is from
+  documentation only.
+
+**Earlier evidence.**
 
 - **Design review, 2026-12-21.** Read against `enhance/line_numbers` at
   `2cdf57e` and rechecked on `main` at `ec2f135` after the `0.3.1` merge; the
-  source files are identical between the two. Confirmed in code: the default
-  bindings listed under [Current behavior](#current-behavior-031-baseline);
-  Alt-click and Shift-click as the only extend clicks; the staged
-  transaction's ordering rule; single-range edit, undo, clipboard and
-  rendering paths; visible-row Find decorations capped at 256; persistence of
-  one caret and anchor.
+  source files are identical between the two.
 - **Terminal delivery.** The user ran the raw-protocol test on 2026-12-21:
   Ctrl+Alt+click arrives in macOS Terminal (two presses, one release) and in
   the user's Ubuntu terminal, and not in iTerm2. The user then reported that
   Ctrl+click arrives in all three, with iTerm2's **Ctrl-click reported to
-  apps** enabled, and Ctrl+click became the default. This checks what the
-  terminals send, not ede. The other rows of the
-  [table](#terminal-delivery) are from documentation, and A9 is still pending.
+  apps** enabled, and Ctrl+click became the default.
 - **Sublime comparison.** From the forum thread cited in
   [C](#c-occurrence-hints) and the user's own test in Sublime on 2026-12-21.
-- **Checks by criterion.** A1–A10, B1–B8, L1, R1 and C1–C3: pending.
-- **Environments.** None tested.
-- **Deferrals and limitations.** None agreed yet.

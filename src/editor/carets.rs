@@ -1263,6 +1263,57 @@ mod tests {
         assert_eq!(worker.tab.screen.view.as_ref().unwrap().line, 1);
     }
 
+    /// A10: Find, Find Previous, Replace Next, Replace All and opening a
+    /// result drop the other selections as they start, even when nothing
+    /// matches; the passes that only highlight or list matches keep them.
+    #[test]
+    fn find_and_replace_work_from_one_selection() {
+        use crate::editor::search::{Operation, SearchRequest};
+        let request = |operation, literal: &str| SearchRequest {
+            replacement_scope: None,
+            navigation: None,
+            query: Query {
+                literal: literal.into(),
+                ..Query::default()
+            },
+            replacement: "x".into(),
+            all: false,
+            operation,
+            browse: false,
+            expected: None,
+            folder: None,
+            count: None,
+        };
+        let three = [at(0, 3), at(4, 7), at(8, 8)];
+        for operation in [Operation::Decorate, Operation::List] {
+            let mut worker = worker_with("one two three one");
+            select(&mut worker, &three, 1);
+            worker
+                .action(Action::Search(request(operation, "one")))
+                .unwrap();
+            assert_eq!(worker.tab.selections().len(), 3, "{operation:?}");
+        }
+        for operation in [
+            Operation::First,
+            Operation::Next,
+            Operation::Previous,
+            Operation::ReplaceNext,
+            Operation::ReplaceAll,
+        ] {
+            // No match at all: the others still go, and the primary stays.
+            let mut worker = worker_with("one two three one");
+            select(&mut worker, &three, 1);
+            worker
+                .action(Action::Search(request(operation, "absent")))
+                .unwrap();
+            assert_eq!(
+                selections(&worker),
+                (vec![at(4, 7)], 0),
+                "{operation:?} without a match"
+            );
+        }
+    }
+
     /// A10: each tab keeps its own set across a tab switch, and a live tab
     /// that grows keeps every caret.
     #[test]

@@ -1818,6 +1818,20 @@ impl Coordinator {
         true
     }
 
+    /// Find, Replace and opening a Find result work from one selection:
+    /// drop the others before the search starts, whether or not it then
+    /// finds anything, and redraw if that changed what is shown.
+    fn keep_primary_for_search(&mut self) -> Result<(), Error> {
+        if self.tab.screen.extra.is_empty() {
+            return Ok(());
+        }
+        self.tab.single();
+        if self.tab.screen.view.is_some() {
+            self.layout(false)?;
+        }
+        Ok(())
+    }
+
     /// The range of every selection in document order, and the primary's index.
     fn selection_ranges(&self) -> (Vec<std::ops::Range<u64>>, usize) {
         let (all, primary) = self.tab.selections().ordered();
@@ -2299,8 +2313,21 @@ impl Coordinator {
             self.reconcile_edit()?;
         }
         match action {
-            Action::Search(request) => self.start_search(request)?,
-            Action::SearchPage(request) => self.search.page(request),
+            Action::Search(request) => {
+                if !matches!(
+                    request.operation,
+                    search::Operation::Decorate | search::Operation::List
+                ) {
+                    self.keep_primary_for_search()?;
+                }
+                self.start_search(request)?
+            }
+            Action::SearchPage(request) => {
+                if request.jump.is_some() {
+                    self.keep_primary_for_search()?;
+                }
+                self.search.page(request)
+            }
             Action::CancelSearch | Action::InvalidateSearch => {
                 self.search
                     .cancel(matches!(action, Action::InvalidateSearch));
