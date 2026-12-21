@@ -7623,7 +7623,8 @@ fn tmux_mouse_copy_reaches_attached_client() {
     let (_directory, _server, mut client, _other) = tmux_mouse_copy_fixture();
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
     client.reset_output();
-    client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
+    // Text starts after the 4-cell line-number gutter: column 7 is `c`.
+    client.send(b"\x1b[<0;7;3M\x1b[<0;7;3m\x1b[<8;9;4M\x1b[<8;9;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
 }
