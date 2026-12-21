@@ -1,10 +1,9 @@
 # Improvement Spec — Line numbers and a compact Go To
 
-**Status** — Implemented on `enhance/line_numbers` (`0.3.1-dev.1`) and
-independently reviewed; review fixes are in. All decisions below were approved
-in chat on 2026-12-20 and 2026-12-21, including fixes from an independent
-review of this spec. Next: open the PR, wait for CI, then finalize `0.3.1`
-(see [Validation record](#validation-record)).
+**Status** — Implemented, independently reviewed, and version finalized at
+`0.3.1` after CI passed on PR #57 (see [Validation record](#validation-record)).
+All decisions below were approved in chat on 2026-12-20 and 2026-12-21. Not
+merged.
 **Release** — Target `0.3.1`, a patch from `0.3.0` on `main` (stated by the
 user). Development builds use `0.3.1-dev.N`. The user approved setting the
 final `0.3.1` once CI passes on the PR.
@@ -697,9 +696,16 @@ dim rendering and the look on macOS are unverified.
 | A13 | Unit `go_to_keeps_columns_and_clamps_cells`, `queued_input_before_a_relative_go_to_resolves_in_order` (Down, Down and `+5` queued before the editor runs any of them) and `go_to_waits_for_pending_input_before_checking`. PTY signed lines and cells. |
 | A14 | Run locally at each revision: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (953 lib, 189 terminal), the desktop-clipboard and tmux ignored tests, `cargo test --release --test highlighting`, and the release benchmarks at 32 MiB (interactive, search and replace for all three corpora, recovery and refresh, highlighting and search overlap). CI results are recorded below once the PR runs. |
 
-**Latency.** `main` CI at `37f5bfc` (Ubuntu, 1 GiB) recorded p50 and p95
-input latency for the interactive benchmark: ordinary 12.7/14.9 ms, dense
-12.4/14.5 ms, long 12.6/14.7 ms. The PR's CI numbers are recorded below.
+**Latency.** Interactive benchmark input latency (p50/p95, ms) in Ubuntu CI
+at 1 GiB, with the gutter on by default on the PR:
+
+| Corpus | `main` at `37f5bfc` | PR at `0e6b71a` |
+| --- | --- | --- |
+| ordinary | 12.7 / 14.9 | 10.5 / 10.5 |
+| dense | 12.4 / 14.5 | 10.4 / 10.4 |
+| long | 12.6 / 14.7 | 10.4 / 10.4 |
+
+There was no regression; the difference is within runner variation.
 
 **Review.** An independent review at `5ac1487` found four issues, all fixed in
 `dd70a7f`. A re-review of `dd70a7f` found nothing further and confirmed that
@@ -717,3 +723,21 @@ Two guard mutations had survived the tests; both are now caught.
 - The dim attribute depends on the terminal.
 - The narrow-hiding case was checked live and in unit tests, but not in a PTY
   test.
+
+### GitHub CI
+
+- **`2cdf57e`:** the macOS tmux job failed in
+  `tmux_mouse_copy_reaches_attached_client`. That Alt-click test is skipped on
+  Linux, so its fixed columns had not been moved past the gutter. `0e6b71a`
+  moved them.
+- **`0e6b71a`:** all four jobs passed:
+  - Format, lint, and test on `ubuntu-latest`;
+  - Format, lint, and test on `macos-latest`;
+  - tmux integration tests (macOS);
+  - Coverage report (Linux).
+
+### Final version
+
+- The user approved setting `0.3.1` once CI was green.
+- `Cargo.toml`, `Cargo.lock` and `ede --version` report `0.3.1`. CI on the
+  final commit is recorded on the PR.
