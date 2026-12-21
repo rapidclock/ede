@@ -392,6 +392,7 @@ fn event_loop_impl(
                     height: geometry.1,
                     generation: geometry.2,
                     search_cover: geometry.3,
+                    numbers: geometry.4,
                 }) {
                     requested_geometry = Some(geometry);
                     app.pending = true;
@@ -630,7 +631,7 @@ fn effect(
                         | Action::Scroll(..)
                         | Action::Hit { .. }
                         | Action::ClearSelection
-                        | Action::GoTo { .. }),
+                        | Action::GoTo(_)),
                     ) => Action::ForTab(tab, Box::new(action)),
                     (_, action) => action,
                 };
@@ -823,7 +824,7 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
 /// Nothing of the document is drawn while the window is too small, so the
 /// editor lays out no rows rather than the one or two the rules leave:
 /// following input then keeps its place for the full size.
-fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
+fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16, bool) {
     let content = layout.content();
     let (width, height) = layout.document_size();
     (
@@ -833,6 +834,7 @@ fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
         layout
             .search_bounds()
             .map_or(0, |window| content.bottom() - window.y),
+        layout.signature.line_numbers,
     )
 }
 
@@ -849,13 +851,36 @@ mod tests {
     fn editor_geometry_has_no_rows_while_the_window_is_too_small() {
         let app = AppState::new();
         let small = LayoutSnapshot::for_app(Rect::new(0, 0, 30, 5), &app, 3);
-        assert_eq!(editor_geometry(&small), (0, 0, 3, 0));
+        assert_eq!(editor_geometry(&small), (0, 0, 3, 0, true));
         let full = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 3);
         let content = full.content();
         assert_eq!(
             editor_geometry(&full),
-            (content.width, content.height, 3, 0)
+            (content.width, content.height, 3, 0, true)
         );
+    }
+
+    /// Review finding: the Go To prompt keeps the expanded Find window's
+    /// cover and the minimized bar's row, so the editor reveals a Go To
+    /// target above Find, and the document does not resize behind the box.
+    #[test]
+    fn go_to_keeps_the_find_cover_in_the_editor_geometry() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.search.open = true;
+        let area = Rect::new(0, 0, 80, 24);
+        let find = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert!(find.3 > 0, "{find:?}");
+        app.modal = Some(crate::app::Modal::GoTo(String::new()));
+        let go_to = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert_eq!((go_to.0, go_to.1, go_to.3), (find.0, find.1, find.3));
+        app.modal = None;
+        app.search.open = false;
+        app.search.minimized = true;
+        let bar = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        app.modal = Some(crate::app::Modal::GoTo(String::new()));
+        let go_to = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert_eq!((go_to.0, go_to.1), (bar.0, bar.1));
     }
 
     /// A sequence stops at the first rejected or quitting step, so a batch
@@ -1979,7 +2004,10 @@ mod tests {
             .id;
         drop(screen);
         assert!(bridge.submit(Action::Switch(other_tab)));
-        assert!(bridge.submit(Action::GoTo { line: 1, column: 3 }));
+        assert!(bridge.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(1),
+            cell: crate::go_to::Cell::At(3)
+        })));
         let sequence = bridge.sequence();
         app.update(
             wait_for(&bridge, &|screen| screen.acknowledged == sequence),

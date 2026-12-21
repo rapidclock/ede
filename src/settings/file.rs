@@ -1,7 +1,7 @@
 //! Parse an entire settings revision and publish edits using a verified disk base.
 
 use super::{
-    ClipboardMode, ClipboardUnit, Context, Flag, Revision, Scalar,
+    ClipboardMode, ClipboardUnit, Context, Flag, LineNumberStyle, Revision, Scalar,
     values::{HTTP, POLLING, REDIRECTS, REMOTE, SSL, Values},
 };
 use crate::document::Newline;
@@ -27,6 +27,10 @@ use toml_edit::{Array, DocumentMut, Item, TableLike};
 
 const NAME: &str = "config.toml";
 const DEFAULT_LINE_ENDING: &str = "default_line_ending";
+/// `[editor] line_numbers`: show the line-number gutter.
+const LINE_NUMBERS: &str = "line_numbers";
+/// `[editor] line_number_style`: `absolute` or `relative`.
+const LINE_NUMBER_STYLE: &str = "line_number_style";
 const RETIRED_LITERAL_PASTE: &str = "literal_terminal_paste";
 const STAGED_NAME: &str = "revision";
 const LIMIT: u64 = 64 * 1024;
@@ -241,6 +245,25 @@ fn parse(text: &str) -> io::Result<Revision> {
                     .validate(value.as_integer().and_then(|n| u64::try_from(n).ok()))
                     .map_err(invalid)?;
                 settings.values.set(find_rows, Some(value));
+                continue;
+            }
+            if key == LINE_NUMBERS {
+                settings.values.line_numbers = Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| invalid("editor.line_numbers: expected boolean"))?,
+                );
+                continue;
+            }
+            if key == LINE_NUMBER_STYLE {
+                settings.values.line_number_style = Some(
+                    value
+                        .as_str()
+                        .and_then(LineNumberStyle::parse)
+                        .ok_or_else(|| {
+                            invalid("editor.line_number_style: expected absolute or relative")
+                        })?,
+                );
                 continue;
             }
             if key != DEFAULT_LINE_ENDING {
@@ -730,6 +753,23 @@ fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
             remove(editor, DEFAULT_LINE_ENDING, &mut comments);
         }
     }
+    // Only non-default values are written, so files stay readable by ede
+    // 0.3.0 and older unless numbers are off or relative.
+    if previous.values.line_numbers != draft.values.line_numbers {
+        let editor = table(doc.as_table_mut(), "editor")?;
+        if draft.values.line_numbers() {
+            remove(editor, LINE_NUMBERS, &mut comments);
+        } else {
+            change(editor, LINE_NUMBERS, toml_edit::value(false));
+        }
+    }
+    if previous.values.line_number_style != draft.values.line_number_style {
+        let editor = table(doc.as_table_mut(), "editor")?;
+        match draft.values.line_number_style() {
+            LineNumberStyle::Absolute => remove(editor, LINE_NUMBER_STYLE, &mut comments),
+            style => change(editor, LINE_NUMBER_STYLE, toml_edit::value(style.id())),
+        }
+    }
     serialize_remote(&mut doc, &previous, draft, &mut comments)?;
     for (before, after) in previous.map.rows.iter().zip(&draft.map.rows) {
         if before.override_keys == after.override_keys {
@@ -1177,6 +1217,76 @@ mod tests {
         }
         assert!(parse("[editor]\ndefault_line_ending = 'cr'").is_err());
         assert!(parse("[editor]\ndefault_line_ending = true").is_err());
+    }
+
+    /// A5: `line_numbers` and `line_number_style` parse and validate. Saves
+    /// write only non-default values, remove a key returned to its default,
+    /// keep a hand-written default, and preserve comments.
+    #[test]
+    fn line_number_settings_parse_and_save_minimally() {
+        let defaults = parse("").unwrap();
+        assert!(defaults.values.line_numbers());
+        assert_eq!(
+            defaults.values.line_number_style(),
+            LineNumberStyle::Absolute
+        );
+        let parsed =
+            parse("[editor]\nline_numbers = false\nline_number_style = 'RELATIVE'").unwrap();
+        assert!(!parsed.values.line_numbers());
+        assert_eq!(parsed.values.line_number_style(), LineNumberStyle::Relative);
+        for (text, message) in [
+            (
+                "[editor]\nline_numbers = 'no'",
+                "editor.line_numbers: expected boolean",
+            ),
+            (
+                "[editor]\nline_numbers = 0",
+                "editor.line_numbers: expected boolean",
+            ),
+            (
+                "[editor]\nline_number_style = 'hybrid'",
+                "editor.line_number_style: expected absolute or relative",
+            ),
+            (
+                "[editor]\nline_number_style = true",
+                "editor.line_number_style: expected absolute or relative",
+            ),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(format!("{error:?}").contains(message), "{text}: {error:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "# mine\n[editor]\nfind_match_rows = 4 # rows\n").unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        // Off and Relative are written.
+        draft.values.line_numbers = Some(false);
+        draft.values.line_number_style = Some(LineNumberStyle::Relative);
+        let written = serialize(&base, &draft).unwrap();
+        assert!(written.contains("line_numbers = false"), "{written}");
+        assert!(
+            written.contains("line_number_style = \"relative\""),
+            "{written}"
+        );
+        assert!(written.contains("# mine") && written.contains("# rows"));
+        // Back to the defaults removes both keys.
+        fs::write(&path, &written).unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.line_numbers = None;
+        draft.values.line_number_style = None;
+        let restored = serialize(&base, &draft).unwrap();
+        assert!(!restored.contains(LINE_NUMBERS), "{restored}");
+        assert!(restored.contains("find_match_rows = 4 # rows"));
+        // A hand-written default stays when nothing changes it.
+        fs::write(&path, "[editor]\nline_numbers = true\n").unwrap();
+        let (mut draft, base) = load(root.path()).unwrap();
+        draft.values.set(Scalar::Checkpoint, Some(9));
+        assert!(
+            serialize(&base, &draft)
+                .unwrap()
+                .contains("line_numbers = true")
+        );
     }
 
     /// `[remote.http.ssl]` is off and empty by default, validates its list

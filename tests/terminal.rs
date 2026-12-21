@@ -658,7 +658,7 @@ fn settings_outside_click_protects_unaccepted_text() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     show_recovery(&mut process, "[Rec]");
     process.send(b"\r\x7f7\x1b[<0;40;8M\x1b[<0;40;8m");
     process.expect(">Keep Editing<");
@@ -972,7 +972,7 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.expect_absent("Document limit");
     process.expect_absent("[Config]");
     show_recovery(&mut process, "[Rec]");
@@ -1060,7 +1060,7 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.send(b"\x1b[B\x1b[B\x1b[B");
     process.expect("3600");
     process.send(b"\x1b");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.click_label("›", 5);
     process.expect(">Keys<");
     process.click_label("[›]", 2);
@@ -1112,7 +1112,7 @@ fn compact_find_does_not_draw_the_document_caret_over_its_title() {
     assert!(process.parser.screen().hide_cursor());
     process.resize(80, 24);
     process.expect("Match Whole Word off");
-    process.expect_visible_cursor((3, 0));
+    process.expect_visible_cursor((3, DOCUMENT_GUTTER));
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1143,27 +1143,27 @@ fn actions_settings_preserves_menu_focus_at_minimum_size() {
     process.expect("Actions (wheel/arrows)");
     process.send(b"\x1b[<0;17;1M\x1b[<0;17;1m");
     process.expect_absent("Actions (wheel/arrows)");
-    process.expect_absent("Default line ending");
+    process.expect_absent("Show line numbers");
     process.click_label("[Menu]", 1);
     process.expect("Actions (wheel/arrows)");
     process.send(&b"\x1b[<65;5;3M".repeat(6));
     process.expect("Reload Settings");
     mouse_clicks(&mut process, 18, 3, 0, 1); // The Settings command column.
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     mouse_clicks(&mut process, 40, 8, 0, 1);
-    process.expect_absent("Default line ending");
+    process.expect_absent("Show line numbers");
     process.expect(">Menu<");
     process.send(b"\r");
     process.send(&b"\x1b[B".repeat(6));
     process.send(b"\x1b[C\r");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.send(b"\x1b");
-    process.expect_absent("Default line ending");
+    process.expect_absent("Show line numbers");
     process.expect(">Menu<");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.send(b"\x1b");
-    process.expect_absent("Default line ending");
+    process.expect_absent("Show line numbers");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1284,7 +1284,7 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.resize(80, 24);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.click_label("[Remote]", 1);
     process.expect("Remote › Protocols");
     process.expect("HTTPS · On");
@@ -1334,7 +1334,7 @@ fn settings_footer_saves_pending_value() {
     process.resize(40, 8);
     process.expect("New Scratch");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     show_recovery(&mut process, "[Rec]");
     process.send(b"\r\x7f7");
     process.click_label("[Save]", 1);
@@ -1810,13 +1810,13 @@ fn workspace_dividers_reserve_their_rows() {
     check_dividers(&process, 80, 24);
     process.resize(40, 8);
     process.expect_status("│ Ln 1, Col 1 │ LF │ Plain Text");
-    process.expect_visible_cursor((2, 0));
-    mouse_clicks(&mut process, 2, 3, 0, 1);
+    process.expect_visible_cursor((2, DOCUMENT_GUTTER));
+    mouse_clicks(&mut process, 2 + DOCUMENT_GUTTER as usize, 3, 0, 1);
     process.expect_status("Ln 1, Col 2");
     process.send(b"\x1b[1;5F");
     process.expect_status("Ln 7, Col 18");
     process.expect_body("last document row", support::timeout());
-    process.expect_visible_cursor((5, 17));
+    process.expect_visible_cursor((5, 17 + DOCUMENT_GUTTER));
     check_dividers(&process, 40, 8);
 
     process.send(b"\x1b[1;2D"); // Select the last character.
@@ -4199,7 +4199,7 @@ fn invalid_general_config_preserves_previous_revision_and_default_quit() {
     let mut fallback = start();
     fallback.expect_status("Settings error");
     fallback.expect_status("Ready");
-    run_action(&mut fallback, "Settings", 2); // Pause mouse capture.
+    run_action(&mut fallback, "Settings", 3); // Pause mouse capture.
     fallback.send(b"X");
     fallback.expect_body("Xoriginal", support::timeout());
     fallback.send(b"\x11");
@@ -4291,7 +4291,7 @@ fn settings_keyboard_save_round_trips_at_minimum_size() {
     process.expect_status("User config");
     process.resize(40, 8);
     process.send(b"\x1b[20~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     show_recovery(&mut process, "[Rec]");
     process.expect("Checkpoint interval (s) 5");
     process.send(b"\r");
@@ -4313,7 +4313,7 @@ fn settings_keyboard_save_round_trips_at_minimum_size() {
     let mut restarted = start();
     restarted.expect_status("User config");
     restarted.send(b"\x1b[20~");
-    restarted.expect("Default line ending");
+    restarted.expect("Show line numbers");
     show_recovery(&mut restarted, "[Recovery]");
     restarted.expect("Checkpoint interval (s) 2");
     restarted.click_label("Restore Defaults", 1);
@@ -4356,7 +4356,7 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.expect_status("No open tabs");
     process.resize(40, 8);
     process.send(b"\x1b[20~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.click_label("›", 5);
     process.expect(">Keys<");
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
@@ -4706,7 +4706,7 @@ fn workspace_header_rejects_stale_release_after_resize() {
     process.send(format!("\x1b[<0;{menu};1m").as_bytes());
     // F5 opens Settings from the workspace. An open Actions pane consumes it.
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     process.send(b"\x1b");
     process.expect(">Menu<");
     process.send(b"\x11");
@@ -5540,7 +5540,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
         })
         .unwrap();
     for offset in 0..5 {
-        syntax_color(&mut process, row, col + offset, vt100::Color::Idx(1));
+        screen_color(&mut process, row, col + offset, vt100::Color::Idx(1));
     }
     assert_ne!(
         process
@@ -5746,8 +5746,8 @@ fn picker_path_segment_click_browses_that_directory() {
     let (row, column) = process.label_position("outer-dir");
     let (row, column) = (row as u16 - 1, column as u16 - 1);
     // Fixed 256-colour accents: blue directories, orange separators.
-    syntax_color(&mut process, row, column, vt100::Color::Idx(32));
-    syntax_color(&mut process, row, column + 9, vt100::Color::Idx(166));
+    screen_color(&mut process, row, column, vt100::Color::Idx(32));
+    screen_color(&mut process, row, column + 9, vt100::Color::Idx(166));
     process.click_label("outer-dir", 1);
     process.expect("> inner-dir/");
     process.expect("sibling.txt");
@@ -6098,7 +6098,7 @@ fn clipboard_opt_out_survives_save_and_restore_defaults_removes_it() {
     let mut process = launch(false);
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
-    process.expect("Default line ending");
+    process.expect("Show line numbers");
     show_recovery(&mut process, "[Recovery]");
     process.send(b"\r\x7f2\t\r");
     process.expect_status("Settings saved");
@@ -6284,9 +6284,9 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect("[Details]");
     // At 40×8 the actions sit right-aligned above Back with compact labels.
     process.expect(" [Details] [Switch] [Move] [Close]│");
-    syntax_color(&mut process, 4, 14, vt100::Color::Idx(32));
-    syntax_color(&mut process, 4, 23, vt100::Color::Idx(166));
-    syntax_color(&mut process, 4, 30, vt100::Color::Idx(1));
+    screen_color(&mut process, 4, 14, vt100::Color::Idx(32));
+    screen_color(&mut process, 4, 23, vt100::Color::Idx(166));
+    screen_color(&mut process, 4, 30, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
     process.expect_absent("Tabs — Enter to switch");
     process.resize(40, 8);
@@ -6506,9 +6506,12 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
     process.resize(40, 8);
     process.expect_status("Ready");
     process.send(b"\x1b[15~");
-    // Settings opens on Editor with Default line ending focused.
+    // Settings opens on Editor with Show line numbers focused; Default
+    // line ending is two rows down.
     process.expect("[Editor]");
-    process.expect("Default line ending · LF");
+    process.expect(">Show line numbers · On");
+    process.send(b"\x1b[B\x1b[B");
+    process.expect(">Default line ending · LF");
     process.send(b"\r");
     process.expect("Default line ending · CRLF");
     assert!(!config.exists());
@@ -6559,7 +6562,7 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
             .contains("default_line_ending = \"lf\"")
     );
     process.send(b"\x1b");
-    process.expect_absent("Default line ending");
+    process.expect_absent("Show line numbers");
     run_action(&mut process, "Tabs", 2);
     process.expect("Line ending: CRLF");
     process.send(b"\x1b");
@@ -6887,7 +6890,7 @@ fn large_file_interactive_benchmark() {
         sampled_rss = sampled_rss.max(rss());
     }
     process.send(b"\x07");
-    process.expect("Go to line[:cell]");
+    process.expect("Go to [±]line[:[±]cell]");
     let middle = if corpus == "long" {
         // The first 40 edits already shifted the original midpoint by 40 cells.
         format!("1:{}", length / 2 + 41)
@@ -7184,7 +7187,7 @@ fn text_mouse_drag_copy_paste_round_trip() {
     std::fs::write(&path, original).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("Ready");
-    process.send(b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03\x1b[1;5F\r\x16\x13");
+    process.send(b"\x1b[<0;7;3M\x1b[<32;8;4M\x1b[<0;9;4m\x03\x1b[1;5F\r\x16\x13");
     let expected = format!("{original}\nc界def\n0123");
     let deadline = support::deadline();
     while std::fs::read(&path).unwrap() != expected.as_bytes() {
@@ -7238,7 +7241,7 @@ fn mouse_clicks_copy_words_and_logical_lines() {
     expect_mouse_copy(&mut process, "next");
     process.click_label("next", 3);
     expect_mouse_copy(&mut process, second);
-    mouse_clicks(&mut process, 1, row + 2, 0, 3);
+    mouse_clicks(&mut process, 1 + DOCUMENT_GUTTER as usize, row + 2, 0, 3);
     expect_mouse_copy(&mut process, "");
     process.click_label("final", 3);
     expect_mouse_copy(&mut process, last);
@@ -7263,12 +7266,13 @@ fn mouse_click_sequence_is_local_to_the_cell_and_document() {
     process.expect_absent("↓ other.txt");
     process.expect_status("Ready");
 
-    process.send(b"\x1b[<0;1;3M\x1b[<0;1;3m\x1b[<0;2;3M\x1b[<0;2;3m\x03");
+    // Text starts after the 4-cell line-number gutter.
+    process.send(b"\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<0;6;3M\x1b[<0;6;3m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
     process.click_label("alpha", 2);
     expect_mouse_copy(&mut process, "alpha");
-    process.send(b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<0;2;3M\x1b[<32;3;3M\x1b[<32;2;3M\x1b[<0;2;3m\x1b[<0;2;3M\x1b[<0;2;3m\x03");
+    process.send(b"\x1b[<0;6;3M\x1b[<0;6;3m\x1b[<0;6;3M\x1b[<32;7;3M\x1b[<32;6;3M\x1b[<0;6;3m\x1b[<0;6;3M\x1b[<0;6;3m\x03");
     process.expect_status("No selection");
     process.expect_status("Ln 1, Col 2");
 
@@ -7316,7 +7320,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     process.expect_status("Ln 4, Col 5");
     // 30 notches of 3 rows settle with row 090 at the top.
     process.send(b"\x1b[<65;1;3M".repeat(30).as_slice());
-    process.expect_top_row("row 090");
+    process.expect_top_row(" 91 row 090");
     let (row, column) = process.label_position("093");
     process.expect_status("Ln 4, Col 5");
     mouse_clicks(&mut process, column + 2, row, button, 1);
@@ -7327,7 +7331,7 @@ fn check_mouse_copy_of_offscreen_ranges(button: u8) {
     mouse_clicks(&mut process, column + 2, row, 0, 1);
     process.expect_status("Ln 94, Col 7");
     process.send(b"\x1b[<64;1;3M".repeat(30).as_slice());
-    process.expect_top_row("row 000");
+    process.expect_top_row("  1 row 000");
     let (row, column) = process.label_position("003");
     process.expect_status("Ln 94, Col 7");
     mouse_clicks(&mut process, column, row, button, 1);
@@ -7560,7 +7564,9 @@ impl Drop for TmuxServer {
     }
 }
 
-const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;3;3M\x1b[<32;4;4M\x1b[<0;5;4m\x03";
+/// A drag from `c` on line 1 to after `3` on line 2; text starts after the
+/// 4-cell line-number gutter.
+const TMUX_MOUSE_COPY: &[u8] = b"\x1b[<0;7;3M\x1b[<32;8;4M\x1b[<0;9;4m\x03";
 const TMUX_DOCUMENT: &str = "abc界def\n0123456789\nlast";
 const TMUX_SELECTION: &str = "c界def\n0123";
 
@@ -7617,7 +7623,8 @@ fn tmux_mouse_copy_reaches_attached_client() {
     let (_directory, _server, mut client, _other) = tmux_mouse_copy_fixture();
     let payload = base64::engine::general_purpose::STANDARD.encode(TMUX_SELECTION);
     client.reset_output();
-    client.send(b"\x1b[<0;3;3M\x1b[<0;3;3m\x1b[<8;5;4M\x1b[<8;5;4m\x03");
+    // Text starts after the 4-cell line-number gutter: column 7 is `c`.
+    client.send(b"\x1b[<0;7;3M\x1b[<0;7;3m\x1b[<8;9;4M\x1b[<8;9;4m\x03");
     client.expect_raw(&format!(";{payload}\x07"));
     client.expect_status("Terminal copy sent | unconfirmed");
 }
@@ -8014,7 +8021,7 @@ fn isolated_tmux_editing_and_suspend_smoke() {
     // position later than the last drag event, through the isolated tmux server.
     process.send(b"\x1b[1;5H");
     process.expect("Ln 1, Col 1");
-    process.send(b"\x1b[<0;1;3M\x1b[<32;2;3M\x1b[<0;3;3m\x03\x1b[1;5F\r\x16\x13");
+    process.send(b"\x1b[<0;5;3M\x1b[<32;6;3M\x1b[<0;7;3m\x03\x1b[1;5F\r\x16\x13");
     process.expect("Saved");
     let expected = b"Xfirst\nsecond\nXfirst\nsecondI-external\n\x11TAIL\nXf";
     let deadline = support::deadline();
@@ -8028,8 +8035,8 @@ fn isolated_tmux_editing_and_suspend_smoke() {
         thread::sleep(Duration::from_millis(5));
     }
     // Pause native capture through the menu and keep it paused through suspend.
-    run_action(&mut process, "Settings", 2);
-    select_action(&mut process, "Settings", 2);
+    run_action(&mut process, "Settings", 3);
+    select_action(&mut process, "Settings", 3);
     process.expect("Mouse capture: paused");
     process.send(b"\x1b");
     let deadline = support::deadline();
@@ -8088,7 +8095,8 @@ fn wheel_then_click_rejects_obsolete_cell_map() {
     process.send(b"\x1b[B");
     process.expect_status("Ln 2, Col 1");
     // Scroll three rows down; click the top content row before a fresh screen is available.
-    process.send(b"\x1b[<65;1;3M\x1b[<0;1;3M\x1b[<0;1;3m");
+    // Column 5 is the first text cell after the line-number gutter.
+    process.send(b"\x1b[<65;1;3M\x1b[<0;5;3M\x1b[<0;5;3m");
     process.send(b"!\x13");
     process.expect_status("Saved");
     let saved = std::fs::read_to_string(path).unwrap();
@@ -8218,8 +8226,17 @@ fn background_color(process: &mut PtyChild, line: u16, column: u16, color: vt100
     }
 }
 
-/// Assert terminal-visible attributes, including repaint as asynchronous work settles.
+/// Cells the default line-number gutter takes in a document under 1,000 lines.
+const DOCUMENT_GUTTER: u16 = 4;
+
+/// Wait for a document text cell's foreground color. `column` counts text
+/// cells: the line-number gutter's cells come first.
 fn syntax_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Color) {
+    screen_color(process, line, column + DOCUMENT_GUTTER, color);
+}
+
+/// Assert terminal-visible attributes, including repaint as asynchronous work settles.
+fn screen_color(process: &mut PtyChild, line: u16, column: u16, color: vt100::Color) {
     let deadline = support::deadline();
     loop {
         process.drain();
@@ -8377,7 +8394,7 @@ fn safe_config_uses_bundled_theme_and_queries() {
     process.expect_status("Safe config");
     syntax_color(&mut process, 2, 0, vt100::Color::Idx(14));
     syntax_color(&mut process, 2, 22, vt100::Color::Idx(11));
-    run_action(&mut process, "Settings", 2); // Disable mouse capture.
+    run_action(&mut process, "Settings", 3); // Disable mouse capture.
     process.send(b"\x1bOP");
     process.expect(r"cfg-\u{1b}/ede/config.toml");
     process.send(b"\x1b");
@@ -8557,7 +8574,14 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
         let deadline = support::deadline();
         loop {
             process.drain();
-            if process.parser.screen().cell(2, 2).unwrap().fgcolor() == vt100::Color::Idx(13) {
+            if process
+                .parser
+                .screen()
+                .cell(2, 2 + DOCUMENT_GUTTER)
+                .unwrap()
+                .fgcolor()
+                == vt100::Color::Idx(13)
+            {
                 break;
             }
             if Instant::now() >= deadline {
@@ -8742,14 +8766,24 @@ fn syntax_color_yields_to_selection_and_current_match() {
     process.send(b"\x01");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(15));
     assert_eq!(
-        process.parser.screen().cell(2, 7).unwrap().bgcolor(),
+        process
+            .parser
+            .screen()
+            .cell(2, 7 + DOCUMENT_GUTTER)
+            .unwrap()
+            .bgcolor(),
         vt100::Color::Idx(4)
     );
     process.send(b"\x06Note\r");
     process.expect("1 match");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(0));
     assert_eq!(
-        process.parser.screen().cell(2, 2).unwrap().bgcolor(),
+        process
+            .parser
+            .screen()
+            .cell(2, 2 + DOCUMENT_GUTTER)
+            .unwrap()
+            .bgcolor(),
         vt100::Color::Idx(5)
     );
     process.send(b"\x1b");
@@ -8910,7 +8944,7 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     peer.expect_status("Ready");
     peer.expect_absent("…");
     peer.expect_absent("↓");
-    peer.expect_visible_cursor((2, 0));
+    peer.expect_visible_cursor((2, DOCUMENT_GUTTER));
     peer.send(b"\x1b[C");
     peer.expect_status("Col 2");
     peer.expect_absent("↓");
@@ -9054,7 +9088,7 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     editor.expect_body("two.txt", support::timeout());
     // Startup loads continue after "Ready", and a loading tab shows a
     // read-only preview that ignores typing. The caret appears once it loads.
-    editor.expect_visible_cursor((2, 0));
+    editor.expect_visible_cursor((2, DOCUMENT_GUTTER));
     editor.send(b"edited ");
     editor.expect_body("edited two.txt", support::timeout());
     editor.click_label("[Tabs]", 1);
@@ -9540,7 +9574,7 @@ fn wait_for_published_checkpoint(profile: &std::path::Path, text: &[u8]) {
 
 // ---- Coverage review: app-ui ----
 
-/// Go To moves the caret to a line and cell counted from 1, explains a
+/// Go To moves the caret to a line and cell counted from 1, refuses a
 /// zero, and asks for a line number when the field is empty.
 #[test]
 fn go_to_line_and_cell_moves_caret() {
@@ -9550,18 +9584,18 @@ fn go_to_line_and_cell_moves_caret() {
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect_status("Ready");
     process.send(b"\x07");
-    process.expect("Go to line[:cell]");
+    process.expect("Go to [±]line[:[±]cell] · 1–4");
     process.send(b"2:3\r");
-    process.expect_absent("Go to line[:cell]");
+    process.expect_absent("Go to [±]line");
     process.expect_status("Ln 2, Col 3");
     process.send(b"\x070\r");
-    process.expect("Use LINE[:CELL], starting at 1");
+    process.expect("Use LINE[:CELL]; ± for relative");
     process.send(b"\x1b");
-    process.expect_absent("Go to line[:cell]");
+    process.expect_absent("Go to [±]line");
     process.send(b"\x07\r");
     process.expect("Enter a line number");
     process.send(b"\x1b");
-    process.expect_absent("Go to line[:cell]");
+    process.expect_absent("Go to [±]line");
     process.expect_status("Ln 2, Col 3");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -10900,4 +10934,300 @@ fn quitting_while_following_leaves_no_working_directory() {
             "run {run} (SIGTERM: {terminate}) left working directories"
         );
     }
+}
+
+// ---- Line numbers and Go To (0.3.1) ----
+
+/// Write `count` lines reading `line N` to a new file in `directory`.
+fn numbered_file(directory: &std::path::Path, count: usize) -> std::path::PathBuf {
+    let path = directory.join("lines.txt");
+    let text: String = (1..=count).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// Document rows of the current screen: everything between the upper rule
+/// and the lower rule.
+fn document_rows(process: &mut PtyChild) -> Vec<String> {
+    process.drain();
+    let screen = process.parser.screen();
+    let height = usize::from(screen.size().0.get());
+    screen
+        .rows(0, ALL_COLUMNS)
+        .skip(2)
+        .take(height.saturating_sub(4))
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+/// A10: Go To scrolls an off-screen target into view. In 0.3.0 the caret
+/// moved but the view stayed at the top.
+#[test]
+fn go_to_reveals_an_off_screen_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 201);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x07");
+    process.expect("Go to");
+    process.send(b"150\r");
+    process.expect_status("Ln 150, Col 1");
+    process.expect_body("line 150", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A1/A2: with no config file the gutter shows right-aligned numbers in
+/// `max(3, digits) + 1` cells and widens when the document reaches line
+/// 1,000; rows past the end have no number.
+#[test]
+fn line_numbers_show_by_default_and_widen_at_line_1000() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.txt");
+    let text: Vec<String> = (1..=999).map(|n| format!("line {n}")).collect();
+    std::fs::write(&path, text.join("\n")).unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.expect_top_row("  1 line 1");
+    // Go to the last line and add line 1,000.
+    process.send(b"\x07999\r");
+    process.expect_status("Ln 999");
+    process.expect_body("999 line 999", support::timeout());
+    process.send(b"\x1b[F\r");
+    process.expect_status("Ln 1000, Col 1");
+    process.expect_body(" 999 line 999", support::timeout());
+    process.expect_body("1000 ", support::timeout());
+    // A short document leaves rows past its end blank.
+    process.send(b"\x11");
+    process.expect_quit_confirmation("lines.txt");
+    process.send(b"\x1b[Z\x1b[Z\r");
+    process.wait();
+    let short = directory.path().join("short.txt");
+    std::fs::write(&short, "a\nb").unwrap();
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&short));
+    process.expect_status("Ready");
+    process.expect_top_row("  1 a");
+    let rows = document_rows(&mut process);
+    assert_eq!(rows[1], "  2 b");
+    assert!(rows[2].trim().is_empty(), "{rows:?}");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A7: a click on a line number selects the line; a drag from a number
+/// selects whole lines; Shift-click extends to whole lines. Deleting the
+/// selection shows exactly what was selected.
+#[test]
+fn gutter_clicks_and_drags_select_whole_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 8);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.expect_top_row("  1 line 1");
+    // Rows are 1-based terminal rows: document line N is on row N + 2.
+    let click = |process: &mut PtyChild, button: u8, column: u16, row: u16| {
+        process.send(
+            format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m").as_bytes(),
+        );
+    };
+    // Click the number of line 3: the caret ends the selected line.
+    click(&mut process, 0, 2, 5);
+    process.expect_status("Ln 3, Col 7");
+    // Shift-click line 5 extends to its end; Backspace removes lines 3–5's text.
+    click(&mut process, 4, 3, 7);
+    process.expect_status("Ln 5, Col 7");
+    process.send(b"\x7f");
+    process.expect_status("Ln 3, Col 1");
+    let rows = document_rows(&mut process);
+    assert_eq!(
+        &rows[..4],
+        ["  1 line 1", "  2 line 2", "  3", "  4 line 6"],
+        "{rows:?}"
+    );
+    // Drag upwards from line 6 (now line 4) to line 2: from line 2's start to line 4's end.
+    process.send(b"\x1b[<0;2;6M\x1b[<32;2;5M\x1b[<32;2;4M\x1b[<0;2;4m");
+    process.expect_status("Ln 2, Col 1");
+    process.send(b"x");
+    process.expect_status("Ln 2, Col 2");
+    let rows = document_rows(&mut process);
+    assert_eq!(
+        &rows[..3],
+        ["  1 line 1", "  2 x", "  3 line 7"],
+        "{rows:?}"
+    );
+    process.send(b"\x11");
+    process.expect_quit_confirmation("lines.txt");
+    process.send(b"\x1b[Z\x1b[Z\r");
+    process.wait();
+}
+
+/// A8/A9/A13: the compact Go To prompt shows the range, refuses lines out
+/// of range in place, and moves by signed lines and cells.
+#[test]
+fn go_to_prompt_checks_ranges_and_moves_relatively() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 40);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x07");
+    process.expect("Go to [±]line[:[±]cell] · 1–41");
+    process.expect("[Go]");
+    process.send(b"42\r");
+    process.expect("Last line is 41");
+    process.send(b"\x7f\x7f20:3\r");
+    process.expect_absent("Go to [±]line");
+    process.expect_status("Ln 20, Col 3");
+    process.send(b"\x07+5\r");
+    process.expect_status("Ln 25, Col 3");
+    process.send(b"\x07-30\r");
+    process.expect("Only 24 lines above");
+    process.send(b"\x7f\x7f\x7f-4:+2\r");
+    process.expect_status("Ln 21, Col 5");
+    process.send(b"\x07:-99\r");
+    process.expect_status("Ln 21, Col 1");
+    process.send(b"\x07x\r");
+    process.expect("Use LINE[:CELL]; ± for relative");
+    process.send(b"\x1b");
+    process.expect_absent("Go to [±]line");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A6: Toggle line numbers hides the gutter at once and saves
+/// `line_numbers = false`; turning them back on removes the key. With
+/// `--safe-config` the change stays in the window.
+#[test]
+fn toggle_line_numbers_saves_or_stays_in_the_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 5);
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config.path().join("ede")).unwrap();
+    let file = config.path().join("ede/config.toml");
+    std::fs::write(&file, "# kept\n[editor]\nfind_match_rows = 4\n").unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [path.as_os_str()],
+        None,
+        Some(config.path()),
+        None,
+    );
+    process.expect_status("Ready");
+    process.expect_top_row("  1 line 1");
+    run_action(&mut process, "Settings", 2);
+    process.expect_status("Line numbers off (saved)");
+    process.expect_top_row("line 1");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("line_numbers = false"), "{saved}");
+    assert!(saved.contains("# kept") && saved.contains("find_match_rows = 4"));
+    run_action(&mut process, "Settings", 2);
+    process.expect_status("Line numbers on (saved)");
+    process.expect_top_row("  1 line 1");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("line_numbers"), "{saved}");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--safe-config"), path.as_os_str()],
+    );
+    process.expect_status("Ready");
+    process.expect_top_row("  1 line 1");
+    run_action(&mut process, "Settings", 2);
+    process.expect_status("Line numbers off · not saved (read-only)");
+    process.expect_top_row("line 1");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A4/A12: a Follow tab numbers its retained lines and keeps numbering
+/// after a truncation seam; Relative numbering counts from the caret.
+#[test]
+fn follow_tabs_number_retained_lines_across_a_seam() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    std::fs::write(&path, "first\nsecond\n").unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config.path().join("ede")).unwrap();
+    std::fs::write(
+        config.path().join("ede/config.toml"),
+        "[editor]\nline_number_style = \"relative\"\n",
+    )
+    .unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), path.as_os_str()],
+        None,
+        Some(config.path()),
+        None,
+    );
+    process.expect_body("second", support::timeout());
+    process.expect_status("Waiting for more");
+    // Truncate and rewrite: the new generation continues the count.
+    std::fs::write(&path, "third\n").unwrap();
+    process.expect_body("third", support::timeout());
+    // Relative numbering: Ctrl+Home puts the caret on line 1 (bold, left
+    // aligned); the other rows show their distance.
+    process.send(b"\x1b[1;5H");
+    process.expect_status("Ln 1, Col 1");
+    process.expect_top_row("1   first");
+    let rows = document_rows(&mut process);
+    assert_eq!(&rows[1..3], ["  1 second", "  2 third"], "{rows:?}");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A9/A10: with Find expanded, Go To opens over Find's corner and reveals
+/// its target above the Find window, about 80% down the rows left visible.
+#[test]
+fn go_to_with_find_open_reveals_above_the_find_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 201);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x06");
+    process.expect("Match Whole Word off");
+    process.send(b"\x07");
+    process.expect("Go to [±]line[:[±]cell] · 1–202");
+    process.send(b"150\r");
+    process.expect_absent("Go to [±]line");
+    process.expect_status("Ln 150, Col 1");
+    process.expect("Match Whole Word off");
+    let deadline = support::deadline();
+    loop {
+        let rows = document_rows(&mut process);
+        // Find covers the bottom rows: 13 stay visible, so m = 2 and the
+        // target is on row 10.
+        if rows[10].starts_with("150 line 150") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A1/A4: a stdin tab numbers the lines it has retained as they arrive.
+#[test]
+fn stdin_tabs_number_retained_lines() {
+    let (mut process, mut writer) = piped_editor();
+    writer.write_all(b"alpha\nbeta\n").unwrap();
+    process.expect_body("  2 beta", support::timeout());
+    writer.write_all(b"gamma\n").unwrap();
+    process.expect_body("  3 gamma", support::timeout());
+    let rows = document_rows(&mut process);
+    assert!(rows.iter().any(|row| row == "  1 alpha"), "{rows:?}");
+    drop(writer);
+    process.expect("Editable scratch");
+    process.send(b"\x11");
+    process.wait();
 }

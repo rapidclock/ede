@@ -12,7 +12,7 @@ use crate::{
     },
     spool::Spool,
     syntax,
-    text::{Checkpoints, Position, Text, View, ViewRequest},
+    text::{self, Checkpoints, Position, Reveal, Text, View, ViewRequest},
 };
 use std::{
     collections::VecDeque,
@@ -42,6 +42,8 @@ pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
 use recovery::{RetainedScratch, Retention};
+#[cfg(test)]
+pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
 pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
@@ -340,6 +342,8 @@ pub(crate) enum Action {
         height: u16,
         generation: u64,
         search_cover: u16,
+        /// Whether this window shows line numbers (when there is room).
+        numbers: bool,
     },
     Scroll(i64, i64),
     Hit {
@@ -353,10 +357,9 @@ pub(crate) enum Action {
         gesture: PointerGesture,
     },
     ClearSelection,
-    GoTo {
-        line: u64,
-        column: u64,
-    },
+    /// Go To from the prompt, resolved against the caret and document when
+    /// it runs (see [`crate::go_to`]).
+    GoTo(crate::go_to::Target),
 }
 /// Follow-up gestures require a press that established a caret in a valid viewport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -364,6 +367,13 @@ pub(crate) enum PointerGesture {
     Press(u64),
     Drag(u64),
     Select(u64, ClickSelection),
+    /// A press or drag on the line-number gutter: select whole lines from
+    /// the anchor's line to the line holding `caret`. `start` marks the
+    /// press that begins the gesture; later events continue it.
+    Lines {
+        press: u64,
+        start: bool,
+    },
 }
 
 /// The logical unit selected by a completed editor multi-click.
@@ -470,6 +480,36 @@ fn coalesce(current: &Action, next: &mut Action, left: u64) -> bool {
                 top: bt,
                 left: bl,
                 gesture: PointerGesture::Drag(bg),
+                ..
+            },
+        ) => a == b && ad == bd && ar == br && at == bt && al == bl && ag == bg,
+        (
+            Action::Hit {
+                extend: true,
+                generation: a,
+                document: ad,
+                revision: ar,
+                top: at,
+                left: al,
+                gesture:
+                    PointerGesture::Lines {
+                        press: ag,
+                        start: false,
+                    },
+                ..
+            },
+            Action::Hit {
+                extend: true,
+                generation: b,
+                document: bd,
+                revision: br,
+                top: bt,
+                left: bl,
+                gesture:
+                    PointerGesture::Lines {
+                        press: bg,
+                        start: false,
+                    },
                 ..
             },
         ) => a == b && ad == bd && ar == br && at == bt && al == bl && ag == bg,
@@ -1114,6 +1154,8 @@ struct Coordinator {
     width: u16,
     height: u16,
     search_cover: u16,
+    /// Whether this window shows the line-number gutter when there is room.
+    numbers: bool,
     generation: u64,
     counter: u64,
     active_sequence: u64,
@@ -1205,6 +1247,7 @@ impl Coordinator {
             width: 80,
             height: 22,
             search_cover: 0,
+            numbers: false,
             generation: 0,
             counter: 0,
             active_sequence: 0,
@@ -1491,15 +1534,25 @@ impl Coordinator {
 
     /// Render a fresh revision/geometry-tagged view; no snapshot is retained afterward.
     fn layout(&mut self, reveal: bool) -> Result<(), Error> {
+        self.layout_with(if reveal { Reveal::Caret } else { Reveal::None })
+    }
+
+    /// Lay out with an explicit reveal placement.
+    fn layout_with(&mut self, reveal: Reveal) -> Result<(), Error> {
         self.prepare_layout(reveal, None)
     }
 
     /// Leave the selected occurrence above the floating search window.
     fn layout_search(&mut self, last_byte: u64) -> Result<(), Error> {
-        self.prepare_layout(true, (self.search_cover != 0).then_some(last_byte))
+        self.prepare_layout(Reveal::Caret, (self.search_cover != 0).then_some(last_byte))
     }
 
-    fn prepare_layout(&mut self, reveal: bool, match_end: Option<u64>) -> Result<(), Error> {
+    /// The gutter width for the active tab's next layout of `snapshot`.
+    pub(super) fn gutter_for(&self, snapshot: &Snapshot) -> u16 {
+        text::gutter_width(snapshot.line_count(), self.width, self.numbers)
+    }
+
+    fn prepare_layout(&mut self, reveal: Reveal, match_end: Option<u64>) -> Result<(), Error> {
         self.tab.screen.view = None;
         if self.parked_action {
             return Ok(());
@@ -1536,11 +1589,33 @@ impl Coordinator {
         // A reveal with no rows or columns would put the caret at the top-left
         // corner: defer it to the next layout that has room.
         let drawable = self.width > 0 && self.height > 0;
-        let deferred = drawable && std::mem::take(&mut self.tab.reveal_pending);
+        let deferred = if drawable {
+            std::mem::take(&mut self.tab.reveal_pending)
+        } else {
+            Reveal::None
+        };
         if !drawable {
-            self.tab.reveal_pending |= reveal;
+            self.tab.reveal_pending = self.tab.reveal_pending.max(reveal);
         }
-        let reveal = drawable && (reveal || following || deferred);
+        // What this layout must still deliver if it is superseded or fails.
+        let owed = if drawable {
+            reveal.max(deferred)
+        } else {
+            Reveal::None
+        };
+        let gutter = self.gutter_for(&snapshot);
+        // A gutter that appears, hides or widens must not push a visible
+        // caret out of the text columns.
+        let resized = gutter != self.tab.gutter && self.tab.caret_visible;
+        let reveal = if !drawable {
+            Reveal::None
+        } else if following {
+            Reveal::Caret.max(owed)
+        } else if resized {
+            owed.max(Reveal::Columns)
+        } else {
+            owed
+        };
         let request = ViewRequest {
             position: self.tab.screen.position,
             top: self.tab.top,
@@ -1549,6 +1624,7 @@ impl Coordinator {
             height: self.height,
             reveal,
             generation: self.generation,
+            gutter,
         };
         let mut text = Text::new(&snapshot, &cancel);
         let result = match match_end {
@@ -1563,17 +1639,20 @@ impl Coordinator {
         let view = match result {
             Ok(view) => view,
             Err(Error::Cancelled) if !self.cancel.is_cancelled() => {
-                // A superseded layout leaves a deferred reveal to the next one.
-                self.tab.reveal_pending |= deferred;
+                // A superseded layout leaves its reveal, and any it was
+                // carrying, to the next one.
+                self.tab.reveal_pending = self.tab.reveal_pending.max(owed);
                 return Ok(());
             }
             Err(error) => {
-                self.tab.reveal_pending |= deferred;
+                self.tab.reveal_pending = self.tab.reveal_pending.max(owed);
                 return Err(error);
             }
         };
         self.tab.top = view.top;
         self.tab.left = view.left;
+        self.tab.gutter = view.gutter;
+        self.tab.caret_visible = view.cursor.is_some();
         self.tab.screen.view = Some(Arc::new(view));
         self.tab.view_retry = None;
         Ok(())
@@ -1597,6 +1676,75 @@ impl Coordinator {
         self.tab.screen.position.move_to(caret, false);
         self.tab.preferred = None;
         self.layout(true)
+    }
+
+    /// Go To from the prompt. The line and cell are resolved against the
+    /// caret and document now; a line that has gone out of range moves to
+    /// the nearest line and says why in the status row. The target is
+    /// revealed with context rows ([`Reveal::Context`]).
+    fn go_to_target(&mut self, target: crate::go_to::Target) -> Result<(), Error> {
+        use crate::go_to::{self, Cell};
+        let cancel = self
+            .cancel
+            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+        if let Ok(mut active) = self.view_cancel.lock() {
+            *active = cancel.clone();
+        }
+        let snapshot = self.snapshot()?;
+        let mut text = Text::new(&snapshot, &cancel);
+        let (caret_line, caret_cell) =
+            text.coordinates(self.tab.screen.position.caret, &mut self.cache)?;
+        let (line, message) = go_to::resolve_line(target.line, caret_line, snapshot.line_count());
+        let cell = go_to::resolve_cell(target.cell, caret_cell, self.tab.preferred);
+        let caret = text.at_column(line, cell, &mut self.cache)?;
+        drop(text);
+        drop(snapshot);
+        if caret != self.tab.screen.position.caret {
+            self.tab.pause_follow();
+        }
+        self.tab.screen.position.move_to(caret, false);
+        // A kept column stays remembered, as with Up and Down; a named cell
+        // clears it.
+        self.tab.preferred = (target.cell == Cell::Keep).then_some(cell);
+        if let Some(message) = message {
+            self.tab.screen.message = message;
+        }
+        self.layout_with(Reveal::Context {
+            cover: self.search_cover,
+        })
+    }
+
+    /// Select whole lines for a gutter gesture: from the anchor's line (or,
+    /// for a fresh press, the line itself) to the line holding `offset`.
+    /// Below the anchor line the selection runs from its start to the
+    /// target's end; above it, from the target's start to its end. Line
+    /// endings are excluded, as with a triple-click.
+    fn select_lines(&mut self, offset: u64, extend: bool) -> Result<(), Error> {
+        let snapshot = self.snapshot()?;
+        let cancel = self
+            .cancel
+            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+        let target = snapshot.line_of_offset(ByteOffset(offset))?;
+        let anchor = if extend {
+            snapshot.line_of_offset(ByteOffset(self.tab.screen.position.anchor))?
+        } else {
+            target
+        };
+        let text = Text::new(&snapshot, &cancel);
+        let (anchor_start, anchor_end) = text.line_bounds(anchor)?;
+        let (target_start, target_end) = text.line_bounds(target)?;
+        self.tab.screen.position = if target >= anchor {
+            Position {
+                anchor: anchor_start,
+                caret: target_end,
+            }
+        } else {
+            Position {
+                anchor: anchor_end,
+                caret: target_start,
+            }
+        };
+        Ok(())
     }
 
     /// Move the active tab to the start of zero-based `line`, or its last line.
@@ -2207,6 +2355,7 @@ impl Coordinator {
                 height,
                 generation,
                 search_cover,
+                numbers,
             } => {
                 let reveal_after_minimize =
                     self.search_cover != 0 && search_cover == 0 && height < self.height;
@@ -2215,6 +2364,7 @@ impl Coordinator {
                 self.height = height;
                 self.generation = generation;
                 self.search_cover = search_cover;
+                self.numbers = numbers;
                 if self.tab.screen.document.is_some() {
                     let found = self.search.status.current.as_ref().filter(|found| {
                         search_stayed_expanded
@@ -2267,11 +2417,14 @@ impl Coordinator {
                 if top < self.tab.top || left < self.tab.left {
                     self.tab.pause_follow();
                 }
+                // An explicit scroll positions the view itself: it drops a
+                // reveal still owed by a superseded layout.
+                self.tab.reveal_pending = Reveal::None;
                 self.tab.top = top;
                 self.tab.left = left;
                 self.layout(false)?;
             }
-            Action::GoTo { line, column } => self.go_to(line, column)?,
+            Action::GoTo(target) => self.go_to_target(target)?,
             Action::ClearSelection => {
                 if self.tab.screen.document.is_some() {
                     self.tab.screen.position.anchor = self.tab.screen.position.caret;
@@ -2290,7 +2443,9 @@ impl Coordinator {
             } => {
                 if matches!(
                     gesture,
-                    PointerGesture::Drag(id) | PointerGesture::Select(id, _)
+                    PointerGesture::Drag(id)
+                        | PointerGesture::Select(id, _)
+                        | PointerGesture::Lines { press: id, start: false }
                         if self.tab.screen.pointer_press != Some(id)
                 ) {
                     return Ok(());
@@ -2305,10 +2460,17 @@ impl Coordinator {
                         .as_ref()
                         .is_some_and(|info| info.revision == revision)
                 {
-                    if let PointerGesture::Press(id) = gesture {
+                    if let PointerGesture::Press(id)
+                    | PointerGesture::Lines {
+                        press: id,
+                        start: true,
+                    } = gesture
+                    {
                         self.tab.screen.pointer_press = Some(id);
                     }
-                    if let PointerGesture::Select(_, unit) = gesture {
+                    if let PointerGesture::Lines { .. } = gesture {
+                        self.select_lines(caret, extend)?;
+                    } else if let PointerGesture::Select(_, unit) = gesture {
                         let snapshot = self.snapshot()?;
                         // A queued wheel event may cancel paint, while this logical
                         // selection still has to take effect before the view moves.
@@ -2646,6 +2808,7 @@ mod tests {
             height: 10,
             generation: 0,
             search_cover: 0,
+            numbers: false,
         };
         assert!(coalesce(&size(80), &mut size(100), 0));
         for (current, mut next) in [
@@ -2901,7 +3064,12 @@ mod tests {
         worker
             .action(Action::Insert("row0\nrow1\nrow2\nrow3\nrow4".into()))
             .unwrap();
-        worker.action(Action::GoTo { line: 1, column: 0 }).unwrap();
+        worker
+            .action(Action::GoTo(crate::go_to::Target {
+                line: crate::go_to::Line::At(1),
+                cell: crate::go_to::Cell::At(0),
+            }))
+            .unwrap();
         let document = worker.document().unwrap();
         let revision = worker.tab.info.as_ref().unwrap().revision;
         let hit = |caret, top, gesture| Action::Hit {
@@ -3889,6 +4057,7 @@ mod tests {
                     height,
                     generation,
                     search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
         };
@@ -3953,6 +4122,7 @@ mod tests {
                 height,
                 generation,
                 search_cover: 0,
+                numbers: false,
             })
         };
         size(&mut worker, 80, 2, 1).unwrap();
@@ -3969,7 +4139,7 @@ mod tests {
         worker
             .action(Action::Command(Command::Move(Movement::Finish, false)))
             .unwrap();
-        assert!(worker.tab.reveal_pending);
+        assert_eq!(worker.tab.reveal_pending, Reveal::Caret);
 
         // The first drawable layout is superseded by a newer layout epoch.
         let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3979,7 +4149,7 @@ mod tests {
             "the layout was not cancelled"
         );
         assert!(
-            worker.tab.reveal_pending,
+            worker.tab.reveal_pending == Reveal::Caret,
             "a cancelled layout dropped the deferred reveal"
         );
         assert_eq!(worker.tab.top, 0);
@@ -3993,18 +4163,264 @@ mod tests {
         );
         fault.0.store(false, Ordering::Release);
         assert!(
-            worker.tab.reveal_pending,
+            worker.tab.reveal_pending == Reveal::Caret,
             "a failed layout dropped the deferred reveal"
         );
 
         size(&mut worker, 80, 2, 5).unwrap();
-        assert!(!worker.tab.reveal_pending);
+        assert_eq!(worker.tab.reveal_pending, Reveal::None);
         assert_eq!(
             (worker.tab.top, worker.tab.left),
             (3, 0),
             "the caret was not revealed by the first completed layout"
         );
     }
+    /// A10: closing the Go To prompt resizes the editor, which supersedes the
+    /// Go To layout before it finishes. The reveal it asked for must carry
+    /// to the next layout instead of leaving the caret off screen.
+    #[test]
+    fn a_superseded_go_to_still_reveals_its_line() {
+        let mut worker = coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, generation: u64| {
+            worker.action(Action::Size {
+                width: 80,
+                height: 12,
+                generation,
+                search_cover: 0,
+                numbers: false,
+            })
+        };
+        size(&mut worker, 1).unwrap();
+        let text = (1..=201).map(|n| format!("line {n}\n")).collect::<String>();
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        assert_eq!(worker.tab.top, 0);
+
+        // The Go To layout is superseded by a newer layout epoch.
+        let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        worker
+            .action(Action::GoTo(crate::go_to::Target {
+                line: crate::go_to::Line::At(149),
+                cell: crate::go_to::Cell::At(0),
+            }))
+            .unwrap();
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
+        worker.layout_epoch = next;
+        // The resize that closing the prompt causes lays out again.
+        size(&mut worker, 2).unwrap();
+        let top = worker.tab.top;
+        assert!(
+            (top..top + 12).contains(&149),
+            "line 150 is off screen: top is line {}",
+            top + 1
+        );
+    }
+    /// A10, second path: opening a Find result in an unopened file moves
+    /// the caret with `go_to_line`; a layout superseded before it finishes
+    /// still reveals the match line on the next layout, with the minimal
+    /// reveal caret moves use.
+    #[test]
+    fn a_superseded_find_result_reveal_carries_to_the_next_layout() {
+        let mut worker = coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, generation: u64| {
+            worker.action(Action::Size {
+                width: 80,
+                height: 12,
+                generation,
+                search_cover: 0,
+                numbers: false,
+            })
+        };
+        size(&mut worker, 1).unwrap();
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        worker.go_to_line(149).unwrap();
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
+        worker.layout_epoch = next;
+        size(&mut worker, 2).unwrap();
+        assert_eq!(worker.tab.top, 149 - 11, "minimal reveal: the bottom row");
+    }
+
+    /// Submit a Go To field as the prompt would.
+    fn go_to(worker: &mut Coordinator, field: &str) {
+        let target = crate::go_to::parse(field).unwrap();
+        worker.action(Action::GoTo(target)).unwrap();
+    }
+
+    /// The caret's zero-based line and cell, and the view's top line.
+    fn caret(worker: &Coordinator) -> (u64, u64, u64) {
+        let view = worker.tab.screen.view.as_ref().expect("a view");
+        (view.line, view.column, view.top)
+    }
+
+    /// B3: Go To leaves context rows. A target below lands about 80% down,
+    /// one above about 20% down, a visible one does not scroll, the end
+    /// clamps to the last screenful, and an expanded Find window's rows do
+    /// not count.
+    #[test]
+    fn go_to_places_targets_with_context() {
+        let mut worker = coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, cover: u16| {
+            worker.action(Action::Size {
+                width: 80,
+                height: 12,
+                generation: 1,
+                search_cover: cover,
+                numbers: false,
+            })
+        };
+        size(&mut worker, 0).unwrap();
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        // H = 12, m = (11 + 2) / 5 = 2.
+        go_to(&mut worker, "150");
+        assert_eq!(caret(&worker), (149, 0, 140), "below: row 9");
+        go_to(&mut worker, "11");
+        assert_eq!(caret(&worker), (10, 0, 8), "above: row 2");
+        go_to(&mut worker, "15");
+        assert_eq!(caret(&worker), (14, 0, 8), "visible: no scroll");
+        go_to(&mut worker, "201");
+        assert_eq!(caret(&worker), (200, 0, 189), "the end shows no empty rows");
+        go_to(&mut worker, "1");
+        assert_eq!(caret(&worker), (0, 0, 0), "the start stops at line 1");
+        // With Find covering 5 rows, H = 7 and m = 1: row 5.
+        size(&mut worker, 5).unwrap();
+        go_to(&mut worker, "100");
+        assert_eq!(caret(&worker), (99, 0, 94));
+    }
+
+    /// B1: a signed line without a cell keeps the column across a shorter
+    /// line and returns to it; named cells clamp to the line and clear the
+    /// kept column; a wide character's trailing cell lands before it.
+    #[test]
+    fn go_to_keeps_columns_and_clamps_cells() {
+        let mut worker = coordinator(OpenOptions::default());
+        worker
+            .action(Action::Insert(
+                "abcdefghijklmnop\nab\nabcdefghijklmnop\na界b".into(),
+            ))
+            .unwrap();
+        go_to(&mut worker, "1:13");
+        assert_eq!((caret(&worker).0, caret(&worker).1), (0, 12));
+        go_to(&mut worker, "+1");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "short line: its end"
+        );
+        go_to(&mut worker, "+1");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (2, 12),
+            "the kept column returns"
+        );
+        worker
+            .action(Action::Command(Command::Move(Movement::Up, false)))
+            .unwrap();
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "Up keeps it too"
+        );
+        go_to(&mut worker, ":+100");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "past the end: the end"
+        );
+        go_to(&mut worker, ":-100");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 0),
+            "before cell 1: cell 1"
+        );
+        go_to(&mut worker, "+2:3");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (3, 1),
+            "inside 界: its start"
+        );
+        go_to(&mut worker, "-1");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (2, 1),
+            "named cells clear the kept column"
+        );
+    }
+
+    /// A8/B1: a line that went out of range by the time the editor sees it
+    /// moves to the nearest line and says why, instead of failing with
+    /// `Invalid text range` (which 0.3.0 showed in a Details dialog).
+    #[test]
+    fn go_to_out_of_range_clamps_with_a_message() {
+        let mut worker = coordinator(OpenOptions::default());
+        worker.action(Action::Insert("a\nb\nc".into())).unwrap();
+        go_to(&mut worker, "500");
+        assert_eq!(caret(&worker).0, 2);
+        assert_eq!(worker.tab.screen.message, "Last line is 3");
+        go_to(&mut worker, "-9");
+        assert_eq!(caret(&worker).0, 0);
+        assert_eq!(worker.tab.screen.message, "First line is 1");
+        go_to(&mut worker, "+9");
+        assert_eq!(caret(&worker).0, 2);
+        assert_eq!(worker.tab.screen.message, "Last line is 3");
+    }
+
+    /// B3: a wheel scroll between a superseded Go To layout and the next
+    /// layout wins: it drops the reveal the Go To still owed.
+    #[test]
+    fn a_scroll_drops_a_superseded_reveal() {
+        let mut worker = coordinator(OpenOptions::default());
+        worker
+            .action(Action::Size {
+                width: 80,
+                height: 12,
+                generation: 1,
+                search_cover: 0,
+                numbers: false,
+            })
+            .unwrap();
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        go_to(&mut worker, "150");
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
+        worker.layout_epoch = next;
+        worker.action(Action::Scroll(3, 0)).unwrap();
+        assert_eq!(worker.tab.top, 3);
+        assert_eq!(worker.tab.reveal_pending, Reveal::None);
+    }
+
     /// A read failure after commit blocks later edits until caret/history reconciliation succeeds.
     #[test]
     fn committed_edit_recovers_history_after_read_failure() {
@@ -4304,6 +4720,7 @@ mod tests {
                     height: height - 2,
                     generation: 7,
                     search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
             let mut app = crate::app::AppState::new();
@@ -4540,6 +4957,7 @@ mod ordering_tests {
                 height: 6,
                 generation: 5,
                 search_cover: 0,
+                numbers: false,
             }));
             for action in actions(&ids) {
                 assert!(editor.submit(action), "{name}: admitted");
@@ -4569,13 +4987,17 @@ mod ordering_tests {
         worker.begin();
         worker.add_new().unwrap();
         worker.action(Action::Insert("abc".into())).unwrap();
-        assert!(editor.submit(Action::GoTo { line: 0, column: 1 }));
+        assert!(editor.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(0),
+            cell: crate::go_to::Cell::At(1)
+        })));
         let seek = inbox.recv().unwrap();
         assert!(editor.submit(Action::Size {
             width: 40,
             height: 6,
             generation: 2,
             search_cover: 0,
+            numbers: false,
         }));
         worker.begin_envelope(&seek);
         worker.action(seek.action.clone()).unwrap();
@@ -4585,7 +5007,10 @@ mod ordering_tests {
         worker.begin_envelope(&size);
         worker.action(size.action.clone()).unwrap();
         assert_eq!(worker.tab.screen.view.as_ref().unwrap().generation, 2);
-        assert!(editor.submit(Action::GoTo { line: 0, column: 3 }));
+        assert!(editor.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(0),
+            cell: crate::go_to::Cell::At(3)
+        })));
         let seek = inbox.recv().unwrap();
         assert!(editor.submit(Action::Guard(After::Quit)));
         worker.begin_envelope(&seek);
@@ -4602,6 +5027,176 @@ mod ordering_tests {
             Err(Error::Cancelled)
         ));
     }
+    /// A13: Down, Down and a relative Go To queued before the editor runs
+    /// any of them resolve in order: the Go To counts from the caret the
+    /// Down keys produced, not from where the window last saw it.
+    #[test]
+    fn queued_input_before_a_relative_go_to_resolves_in_order() {
+        let (mut editor, inbox) = bridge();
+        let (events, _) = mpsc::sync_channel(16);
+        let (_, receiver) = mpsc::sync_channel(256);
+        let mut worker = Coordinator::new(
+            StorageService::new(OpenOptions::default()).unwrap(),
+            receiver,
+            events,
+            Arc::new(Mutex::new(None)),
+            editor.stop.clone(),
+            editor.activity.clone(),
+            editor.view_cancel.clone(),
+        );
+        worker.begin();
+        worker.add_new().unwrap();
+        let text = (1..=30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        // The window submits all three before the editor takes the first.
+        for action in [
+            Action::Command(Command::Move(Movement::Down, false)),
+            Action::Command(Command::Move(Movement::Down, false)),
+            Action::GoTo(crate::go_to::parse("+5").unwrap()),
+        ] {
+            assert!(editor.submit(action));
+        }
+        for _ in 0..3 {
+            let envelope = inbox.recv().unwrap();
+            worker.begin_envelope(&envelope);
+            worker.action(envelope.action.clone()).unwrap();
+        }
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!(view.line, 7, "two lines down, then five more");
+    }
+
+    /// A7: gutter gestures select whole lines: a press selects its line,
+    /// a drag below or above selects from the pressed line through the
+    /// hovered one, and an extension keeps the anchor's line whole.
+    #[test]
+    fn gutter_gestures_select_whole_lines() {
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        worker
+            .action(Action::Size {
+                width: 80,
+                height: 10,
+                generation: 0,
+                search_cover: 0,
+                numbers: true,
+            })
+            .unwrap();
+        worker
+            .action(Action::Insert("aa\nbbb\ncccc\ndd".into()))
+            .unwrap();
+        assert_eq!(worker.tab.screen.view.as_ref().unwrap().gutter, 4);
+        let document = worker.document().unwrap();
+        let hit = |worker: &mut Coordinator, caret: u64, start: bool| {
+            let revision = worker.tab.info.as_ref().unwrap().revision;
+            worker
+                .action(Action::Hit {
+                    caret,
+                    extend: !start,
+                    generation: 0,
+                    document,
+                    revision,
+                    top: worker.tab.top,
+                    left: worker.tab.left,
+                    gesture: PointerGesture::Lines { press: 9, start },
+                })
+                .unwrap();
+            worker.tab.screen.position
+        };
+        // Line 2 ("bbb") spans 3..6.
+        assert_eq!(
+            hit(&mut worker, 6, true),
+            Position {
+                anchor: 3,
+                caret: 6
+            }
+        );
+        // Drag down onto line 3 (7..11): from line 2's start to line 3's end.
+        assert_eq!(
+            hit(&mut worker, 11, false),
+            Position {
+                anchor: 3,
+                caret: 11
+            }
+        );
+        // Drag up onto line 1 (0..2): from line 1's start to line 2's end.
+        assert_eq!(
+            hit(&mut worker, 2, false),
+            Position {
+                anchor: 6,
+                caret: 0
+            }
+        );
+        // Back down onto line 4 (12..14): the anchor's line stays whole.
+        assert_eq!(
+            hit(&mut worker, 14, false),
+            Position {
+                anchor: 3,
+                caret: 14
+            }
+        );
+        // A continuation from another press is ignored.
+        let revision = worker.tab.info.as_ref().unwrap().revision;
+        worker
+            .action(Action::Hit {
+                caret: 0,
+                extend: true,
+                generation: 0,
+                document,
+                revision,
+                top: worker.tab.top,
+                left: worker.tab.left,
+                gesture: PointerGesture::Lines {
+                    press: 8,
+                    start: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            worker.tab.screen.position,
+            Position {
+                anchor: 3,
+                caret: 14
+            }
+        );
+    }
+
+    /// A2: when the gutter appears or widens, a caret that was visible near
+    /// the right edge stays visible without vertical scrolling.
+    #[test]
+    fn a_widening_gutter_keeps_a_visible_caret_in_view() {
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, numbers: bool| {
+            worker
+                .action(Action::Size {
+                    width: 30,
+                    height: 5,
+                    generation: 0,
+                    search_cover: 0,
+                    numbers,
+                })
+                .unwrap();
+        };
+        size(&mut worker, false);
+        worker.action(Action::Insert("x".repeat(29))).unwrap();
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!((view.left, view.cursor), (0, Some((29, 0))));
+        size(&mut worker, true);
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!(view.gutter, 4);
+        assert_eq!(view.top, 0);
+        assert_eq!(
+            view.cursor,
+            Some((25, 0)),
+            "the caret stays in the 26 text columns"
+        );
+        assert_eq!(view.left, 4);
+    }
+
     /// Stale cell maps cannot move a caret after edits, and vertical movement retains a preferred cell.
     #[test]
     fn stale_hits_and_preferred_columns() {
@@ -4935,6 +5530,7 @@ mod search_tests {
                     height: 20,
                     generation: 1,
                     search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
             worker.poll_background();

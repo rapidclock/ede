@@ -59,6 +59,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         &[
             Command::Settings,
             Command::ReloadSettings,
+            Command::ToggleLineNumbers,
             Command::MouseCapture,
         ],
     ),
