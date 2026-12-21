@@ -9,8 +9,8 @@ Right-click on a tab heading or a group chip in the strip, or on a row of the
 Tabs pane, opens a menu of the actions that apply to it. Shift+F10 opens the
 same menu for the highlighted row in the Tabs pane, and the command
 `tab_context_menu` opens it for the active tab. Every action already exists
-from earlier stages; this stage adds the menus and lets the actions take a
-target other than the active tab.
+from earlier stages; this stage adds the menus, and lets Close Tab and Close
+Tabs to the Left and Right take a target other than the active tab.
 
 ## Menus
 
@@ -26,6 +26,7 @@ is dimmed.
 | Group chip in the strip | Collapse Group or Expand Group · Rename Group… · Ungroup All · Close Group |
 | Group row in the Tabs pane | Rename Group… · Ungroup All · Move to Session… · Close Group |
 | Pinned row in the Tabs pane | Unpin All · Close Pinned |
+| Checked tabs in the Tabs pane, Multi Select on | The actions of the pane's button row for the checked tabs, with their menu wording: Pin Tabs · Unpin Tabs · Add to Group… · Remove from Group · Move to Session… · Close N Tabs |
 
 - **Close Tabs to the Left** and **to the Right** are left out when that side
   has nothing to close
@@ -36,14 +37,14 @@ is dimmed.
   highlighted item in reverse video, Close items in the red close role.
 
 ```text
-│▪main.rs│▪lib.rs║   │ Docs ▸ │README.md ×│notes.txt ×│ Build ▸ │Cargo.toml ×│      6›│ [Session 1] [Tabs] [Menu] [Quit]
-──────────────────────━━━━━━━━━┌─────────────────────────┐━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────
-  1 // main.rs                 │ Add to Another Group…   │
-  2                            │ Remove from Group       │
-  3                            │ Close Tab               │
-  4                            │ Close Tabs to the Left  │
-  5                            │ Close Tabs to the Right │
-  6                            └─────────────────────────┘
+│▪main.rs│▪lib.rs║    │ Docs ▸ │README.md ×│notes.txt ×│ Build ▸ │Cargo.toml ×│     6›│ [Session 1] [Tabs] [Menu] [Quit]
+───────────────────────━━━━━━━━━┌─────────────────────────┐━━━━━━━━━━━━━━━━━━━━─────────────────────────────────────────
+  1 // main.rs                  │ Add to Another Group…   │
+  2                             │ Remove from Group       │
+  3                             │ Close Tab               │
+  4                             │ Close Tabs to the Left  │
+  5                             │ Close Tabs to the Right │
+  6                             └─────────────────────────┘
 ```
 
 ## Opening
@@ -60,12 +61,23 @@ is dimmed.
   `dialog` context. In the Tabs pane with Multi Select off and the list
   focused it opens the highlighted row's menu just below that row. In other
   dialogs it does nothing.
-- **Multi Select on.** No context menu, by pointer or key
+- **Multi Select on.** A right-click on a checked row, or Shift+F10 with the
+  list focused and at least one tab checked, opens the menu for the checked
+  tabs: at the pointer, or below the keyboard's row. Its items follow the
+  presence rules of the pane's buttons
+  ([stage 05](05_tabs_pane.md#multi-select-on)), including the Move refusal
+  for a mixed selection. A right-click on an unchecked row, a group row or a
+  Pinned row does nothing, and does not change any box
   ([overview decision 16](overview.md#decisions)).
+- **Over the pane.** A menu opened in the Tabs pane is drawn over it. The
+  pane stays visible underneath and keeps its mode, checks, current row and
+  scroll position while the menu is open and after it closes.
 - **Editor.** `tab_context_menu`, label **Tab Context Menu**, is in **Menu →
   Tabs** with no default key outside dialogs. It opens the active tab's menu
-  below its heading, or below the `▪+N` slot when the heading is not shown.
-  With no tab shown it does nothing.
+  below its heading. If the strip was scrolled so that the heading is out of
+  view, the strip first scrolls it into view. For a pinned tab behind the
+  `▪+N` or `▪N` slot the menu opens below the slot. With no tab shown it
+  does nothing.
 - With mouse capture off there are no right-clicks; the commands remain.
 
 ## Using
@@ -87,12 +99,13 @@ itself changes it.
 | Pin Tab, Unpin Tab, Remove from Group | The placement change of [stage 02](02_placement_model.md#transactions), with its status text. |
 | Add to Group…, Add to Another Group… | The [group chooser](03_group_chooser_and_commands.md#group-chooser) for the tab. It returns to where the menu was opened: the editor or the Tabs pane. |
 | Close Tab | The single-tab close that the heading's `×` runs today, for that tab, with its unsaved-changes prompt. |
-| Close Tabs to the Left, to the Right | [Stage 03](03_group_chooser_and_commands.md#close-tabs-to-the-left-and-right) with the menu's tab as the target. From the strip it returns to the editor, from the pane to the pane. |
+| Close Tabs to the Left, to the Right | [Stage 03](03_group_chooser_and_commands.md#close-tabs-to-the-left-and-right) with the menu's tab as the target. A completed batch returns to the editor. A cancelled or failed one returns to where the menu was opened. When the active tab was closed, the window shows the target tab if it is visible, and otherwise a visible tab chosen as after any close; a target inside a collapsed group stays collapsed. |
 | Collapse Group, Expand Group | The chip click of [stage 04](04_tab_strip.md#collapse-and-expand). |
 | Rename Group… | The [rename dialog](05_tabs_pane.md#rename-group), returning to the opener. |
 | Ungroup All, Unpin All | As the pane's buttons. |
-| Close Group, Close Pinned | The batch close of the section's tabs, returning to the opener. |
-| Move to Session… | The [group move](06_group_move.md) from the pane. |
+| Close Group, Close Pinned | The batch close of the section's tabs. A completed batch returns to the editor; a cancelled or failed one returns to the opener. |
+| Move to Session… | From a group row, the [group move](06_group_move.md). From the checked-tabs menu, the pane's move of the checked tabs. |
+| Pin Tabs, Unpin Tabs, Close N Tabs and the other checked-tabs items | The pane's buttons of [stage 05](05_tabs_pane.md#multi-select-on). |
 
 ## Acceptance and checks
 
@@ -101,15 +114,19 @@ itself changes it.
 | C1 | The item list for every target in the table, with and without a session, and with each side of Close Tabs to the Left and Right empty in turn. No dimmed item exists. |
 | C2 | Strip right-click: opens on pinned headings, unpinned headings, `×` and chips; does not switch, close or toggle; does nothing on arrows, slot, empty space and header buttons; a press and release on different targets does nothing. |
 | C3 | Placement at the pointer and fitted at the right and bottom edges, at 120, 60 and 40 columns. |
-| C4 | Pane: right-click highlights the row first; Shift+F10 opens below the highlighted row; neither opens anything with Multi Select on or on blank rows; Shift+F10 in another dialog does nothing. |
-| C5 | `tab_context_menu` from the Actions menu and a user binding opens the active tab's menu below its heading, below the slot for a pinned tab behind `▪+N`, and nothing with no tab shown. |
+| C4 | Pane, Multi Select off: right-click highlights the row first; Shift+F10 opens below the highlighted row; nothing opens on blank rows; Shift+F10 in another dialog does nothing. Multi Select on: the menu opens from a checked row and from Shift+F10 with a tab checked, lists exactly the button row's actions, acts on the checked tabs, and nothing opens from an unchecked, group or Pinned row or with nothing checked. The pane underneath keeps its mode, checks, current row and scroll. |
+| C5 | `tab_context_menu` from the Actions menu and a user binding opens the active tab's menu below its heading, scrolling the strip to it first when needed, below the slot for a pinned tab behind `▪+N`, and nothing with no tab shown. |
 | C6 | Keyboard and mouse use: wrap, Enter, click, Escape, outside click, outside right-click. |
 | C7 | Each item runs on the menu's target while a different tab is active, and the active tab stays unless it is closed or its group collapses. |
-| C8 | Return paths: chooser, rename and batch close opened from a strip menu return to the editor; opened from a pane menu they return to the pane with the row highlighted. |
+| C8 | Return paths: the chooser and the rename dialog opened from a strip menu return to the editor, and from a pane menu to the pane with the row highlighted. A cancelled batch close returns to its opener; a completed one returns to the editor. Close Tabs to the Right from a target in a collapsed group that closes the active tab leaves the group collapsed. |
 | C9 | The menu closes when its target is closed, pinned or grouped by another window. |
 | C10 | The folder panel's context menu and Shift+F10 there are unchanged. |
 | C11 | PTY: right-click a heading, pin it from the menu; right-click a chip, collapse it; Shift+F10 in the Tabs pane, remove a tab from its group. |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`. The README keymap-table test passes with `tab_context_menu`. |
+
+Mutation checks: run a menu item on the active tab instead of the menu's
+target and confirm C7 fails; let the Multi Select menu act on the row under
+the pointer instead of the checked tabs and confirm C4 fails.
 
 Live checks pending for stage 08: right-click delivery on headings and chips
 with mouse reporting on in macOS Terminal, iTerm2 (which keeps right-clicks

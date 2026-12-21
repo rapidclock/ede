@@ -60,7 +60,7 @@ Requirements as given by the user, with the decisions agreed during review.
 - Pinning or grouping a private saved-version comparison tab. It has no
   shared row, so it stays an ordinary tab of its window.
 - A `0.3.x` binary reading a profile that uses the new features
-  ([decision 1](#decisions)).
+  ([decisions 1 and 21](#decisions)).
 
 ## Terms
 
@@ -82,17 +82,24 @@ Requirements as given by the user, with the decisions agreed during review.
   Ungroup put it first among the ungrouped tabs. Several tabs handled at once
   keep their relative order.
 - A new tab, a tab moved in from another session and a scratch restored from
-  Recovery arrive ungrouped at the end.
+  Recovery arrive ungrouped at the end. (A restored scratch returns to its
+  old position today.)
 - A group exists only while it has tabs. When its last tab leaves or closes,
   the group is deleted.
-- Group names are trimmed, 1 to 24 terminal cells, without control
-  characters, and unique in the session ignoring case. `Pinned` is reserved.
+- Group names are trimmed, 1 to 24 terminal cells and at most 96 bytes,
+  without control characters, and unique in the session ignoring case.
+  `Pinned` is reserved.
 - A new group's color is drawn at random from the eight group colors not yet
   used in the session. When all eight are used, it is drawn from the colors
   used least often.
 - Stdin, follower and remote tabs can be pinned or grouped. Stdin and
-  follower tabs are still not restored after a restart.
-- Without a session (no recovery profile), pins and groups are unavailable.
+  follower tabs are still not restored after a restart. A group that holds a
+  live stream cannot move to another session, because the stream cannot.
+- A tab without a shared row (a private saved-version comparison, or a tab
+  still being admitted) cannot be pinned or grouped and is shown with the
+  ungrouped tabs.
+- A window with no attached session, as while it switches to `default` after
+  its session was closed, offers no pins or groups.
 
 ### Collapse and expand
 
@@ -104,42 +111,48 @@ Requirements as given by the user, with the decisions agreed during review.
   empty-session screen with **Open File** (Ctrl+O) and **New Scratch**
   (Ctrl+N), and no error.
 - Expanding a group from its chip shows the group's first tab.
-- Whenever a tab inside a collapsed group becomes the active tab, by any
-  route (Tabs pane, folder panel, Open of a file that is already open, a
-  search result, a change made by another window), its group expands first.
+- A request for one particular tab (Tabs pane, folder panel, Open of a file
+  that is already open, a search result, a prompt that must show the tab)
+  expands its group first.
 - Previous and Next tab (F7, F8) walk the visible tabs in display order and
   wrap.
-- Closing the active tab shows the next visible tab, or else the previous
-  visible one, or else the empty-session screen. It never expands a group.
+- When the shown tab goes away (closed, moved, closed by another window),
+  the replacement is chosen among visible tabs by today's rule for that
+  case, and no group is expanded for it. With no visible tab the window
+  shows the empty-session screen, and shows the first visible tab as soon as
+  one exists. [Stage 04](04_tab_strip.md#which-tab-is-shown) lists every
+  path.
 
 ### Tab strip
 
 ```text
-│▪main.rs│▪lib.rs║   │ Docs ▸ │README.md ×│notes.txt ×│ Build ▸ │Cargo.toml ×│      6›│ [Session 1] [Tabs] [Menu] [Quit]
-──────────────────────━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────
+│▪main.rs│▪lib.rs║    │ Docs ▸ │README.md ×│notes.txt ×│ Build ▸ │Cargo.toml ×│     6›│ [Session 1] [Tabs] [Menu] [Quit]
+───────────────────────━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─────────────────────────────────────────
 ```
 
 ```text
-│▪main.rs│▪lib.rs║   │ Docs ▸ │README.md ×│notes.txt ×│ Build 3 ▾ │app.rs ×│        3›│ [Session 1] [Tabs] [Menu] [Quit]
-──────────────────────━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─────────────────────────────────────────────────────
+│▪main.rs│▪lib.rs║    │ Docs ▸ │README.md ×│notes.txt ×│ Build 3 ▾ │app.rs ×│       3›│ [Session 1] [Tabs] [Menu] [Quit]
+───────────────────────━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━────────────────────────────────────────────────────
 ```
 
 ```text
-│▪main.rs│▪lib.rs║ ‹5│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│                         [Session 1] [Tabs] [Menu] [Quit]
+│▪main.rs│▪lib.rs║  ‹5│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│                      │ [Session 1] [Tabs] [Menu] [Quit]
 ```
 
 ```text
-│▪main…│▪lib.…│▪app.…│▪ui.rs│▪conf…│▪+3║   │ Docs 2 ▾ │todo.md ×│NOTES.md ×│        2›│ [Session 1] [Tabs] [Menu] [Quit]
+│▪main…│▪lib.…│▪app…│▪ui.…│▪con…│▪tod…│▪+2║ Docs 2 ▾ │NOTES.md ×│                     │ [Session 1] [Tabs] [Menu] [Quit]
 ```
 
 - **Pinned area.** A pinned heading is `▪` (blue 32) and the tab's markers
   and name in at most 12 cells, with no `×`. Ctrl+W, the context menu and the
   Tabs pane still close a pinned tab. `║` ends the pinned area. The area never
-  scrolls and never takes more than half of the strip: names shrink evenly to
-  4 cells, and then a last slot `▪+N` stands for the pinned tabs that do not
-  fit and opens the Tabs pane. The active pinned tab is always shown.
+  scrolls and never takes more than half of the strip, dividers included:
+  names shrink evenly to 4 cells, and then a last slot `▪+N` stands for the
+  pinned tabs that do not fit and opens the Tabs pane. The active pinned tab
+  is always shown.
 - **Scrolling area.** Chips and unpinned headings scroll together, right of
-  `║`. The `‹N` slot follows `║`. Counts have room for three digits.
+  `║`. While tabs are hidden, the `‹N` slot follows `║`. Counts have room
+  for three digits.
 - **Chip.** ` Docs ▸ ` when expanded and ` Docs 3 ▾ ` when collapsed, bold
   black on the group's color. `▸` says the tabs are laid out to the right;
   `▾` says they are folded in. A click toggles the group.
@@ -150,7 +163,7 @@ Requirements as given by the user, with the decisions agreed during review.
 When every tab is inside a collapsed group:
 
 ```text
-│ Build 3 ▾ │                                                                           [Session 1] [Tabs] [Menu] [Quit]
+│ Build 3 ▾ │                                                                         │ [Session 1] [Tabs] [Menu] [Quit]
 ─━━━━━━━━━━━━───────────────────────────────────────────────────────────────────────────────────────────────────────────
    Open File (Ctrl+O)
    New Scratch (Ctrl+N)
@@ -168,7 +181,7 @@ tab is tagged `· active`.
 
 ```text
 ┌ Tabs — Enter or double-click switches ───────────────────────────────┐
-│[Multi Select: Off]                                                   │
+│[Multi Select: Off]                                            11 tabs│
 │                                                                      │
 │ ▪ Pinned · 2 tabs                                                    │
 │   ├─ main.rs · active                                                │
@@ -208,7 +221,7 @@ action buttons.
 
 ```text
 ┌ Tabs — Space or click checks a tab ──────────────────────────────────┐
-│[Multi Select: On] [Select All] [Clear Selection]                     │
+│[Multi Select: On] [Select All] [Clear Selection]              11 tabs│
 │                                                                      │
 │[ ]  ▪ Pinned · 2 tabs                                                │
 │[ ]    ├─ main.rs · active                                            │
@@ -246,7 +259,9 @@ action buttons.
 Close Tabs to the Left and to the Right follow display order from the target
 tab, include grouped tabs whether shown or collapsed, never close a pinned
 tab, and run the normal close checks. An item with nothing to close is
-hidden. [Stage 07](07_context_menus.md) holds the full rules.
+hidden. In the Tabs pane the group row's menu has the pane's group actions,
+and with Multi Select on the menu lists the actions for the checked tabs.
+[Stage 07](07_context_menus.md) holds the full rules.
 
 ### Group dialogs
 
@@ -301,14 +316,14 @@ that does not apply reports why in the status row instead of being hidden.
 | Area | Current behavior and consequence |
 | --- | --- |
 | [Session catalog](../../../src/recovery/catalog.rs) and [codec](../../../src/recovery/catalog/codec.rs) | `EDECAT02` holds session, tab and receipt records. A tab row has `id`, `session`, `order`, `membership`, `kind` and a saved view; nothing says where it sits beyond `order`. Readers reject unknown record kinds and trailing bytes, and new features have so far been added as new record kinds written only when used (folder sessions, remote rows), so older binaries still read profiles that do not use them. Placement and groups follow the same pattern. Records are capped at 64 KiB. |
-| [Catalog audit](../../../src/recovery/catalog/audit.rs) | Rejects a session with more than `TAB_LIMIT` ordinary tabs, and dangling or duplicate references. The limit rises, and the audit gains the group invariants. A `0.3.x` binary refuses a profile with more than 64 tabs in a session. |
+| [Catalog audit](../../../src/recovery/catalog/audit.rs) | Runs on every read and before every publication, in batches of records. Rejects a session with more than `TAB_LIMIT` ordinary tabs, a duplicate `order` within a session (retained Recovery rows included), and dangling or duplicate references. The limit rises, and the audit gains the group invariants. A `0.3.x` binary, including one still running, refuses a catalog with more than 64 tabs in a session or with the new record kinds. |
 | [Registry transactions](../../../src/recovery/catalog/registry.rs), [tabs](../../../src/recovery/catalog/registry/tabs.rs), [movement](../../../src/recovery/catalog/registry/movement.rs), [closing](../../../src/recovery/catalog/registry/closing.rs) | Every change is one atomic catalog publication under the registry lock. A tab is addressed by `TabAuthority` (`id`, `session`, `membership`). New tabs and moved tabs take `order = max + 1`; nothing reorders tabs today. Move checks capacity, duplicate paths and live streams and is all or nothing. Close Session's **Move All** moves scratches to another session. Placement changes are new transactions; every transaction that removes a tab must also delete a group it empties. |
 | [Window reconcile](../../../src/editor/shared.rs) | `reconcile_shared` sorts the window's tabs by the catalog `order` it has cached, and `reconcile_existing` refreshes a cached row only when `membership` or scratch content changed (a rename is special-cased). A change of `order` or placement alone is ignored today. Placement changes must not change `membership`, because that would invalidate other windows' authority and reload their tabs; reconcile needs a path that adopts order and placement in place. |
-| [Tab lifecycle](../../../src/editor/session.rs) | `admit_tab` enforces the tab limit and charges 128 KiB of the 32 MiB buffer pool per tab. `cycle_tab` and the choice of the next tab after a close walk the tab list. Private comparison tabs (`comparison_of`) have no catalog row. Both walks must use visible tabs in display order. |
-| [Limits](../../../src/lib.rs) | `TAB_LIMIT = 64` is used for startup arguments, admission, movement, closing, search and recovery, and the text `64 open tabs` is written out in several messages. `provide_descriptor_headroom` raises the soft descriptor limit to at most 1024; a tab needs four descriptors, so 150 tabs need 600 before snapshots, I/O and workers. At 150 tabs the per-tab charge is 19.2 MiB of the 32 MiB pool. |
+| [Tab lifecycle](../../../src/editor/session.rs) and [departures](../../../src/editor/shared/movement.rs) | `admit_tab` enforces the tab limit per session and charges 128 KiB of the 32 MiB buffer pool per tab; a window keeps the tabs of every session it has visited. `cycle_tab`, `remove_tab`, `park_departing`, the attach fallback, `show_first_arrival` and startup each choose a tab from the tab list. Private comparison tabs (`comparison_of`) and tabs still being admitted have no catalog row and keep their index when shared rows are sorted. Every chooser must use visible tabs in display order. |
+| [Limits](../../../src/lib.rs) | `TAB_LIMIT = 64` is used for startup arguments, admission, movement, closing, search and recovery, and the text `64 open tabs` is written out in several messages. `provide_descriptor_headroom` raises the soft descriptor limit to at most 1024; a tab needs four descriptors, so 150 tabs need 600 before snapshots, I/O and workers. At 150 tabs the per-tab charge is 19.2 MiB of the 32 MiB pool. Both costs are per window over every session it has visited: three full sessions are 192 tabs today and 450 at the new limit. The legacy migration's overflow threshold also follows `TAB_LIMIT`. |
 | [Layout and strip](../../../src/ui.rs) | `add_tab_strip` lays out headings with a `×`, shrinks labels from 30 to 16 cells, then shows a window of tabs with counted arrows. The arrow slot assumes two digits. The Tabs pane is an overlay capped at 72×20 by `overlay_rect(76, 22)`. Its rows carry `>` for the active tab, a highlight bar and a checkbox. |
-| [Tabs pane commands](../../../src/app/dialogs.rs), [close batch](../../../src/app/closing.rs), [move](../../../src/app/sessions.rs) | Marks live in `marked_tabs`; Close and Move act on the marks, or on the highlighted row when nothing is marked. A cancelled or failed close returns to the pane with the marks kept. These flows are reused; only the way the target is chosen changes. |
-| [Folder context menu](../../../src/app/folder.rs), [input](../../../src/ingress.rs), [keys](../../../src/settings/keys.rs) | Right-click is parsed and routed for the folder panel, which opens a menu at the pointer; Shift+F10 opens it from the keyboard. The tab menus reuse that routing and rendering, but hide inapplicable items where the folder menu dims them. |
+| [Tabs pane commands and batch close](../../../src/app/dialogs.rs) (`close_tabs`; `advance_tab_close` in [app.rs](../../../src/app.rs)), [move](../../../src/app/sessions.rs) | Marks live in `marked_tabs`; Close and Move act on the marks, or on the highlighted row when nothing is marked. A completed close or move leaves the pane for the editor; a cancelled or failed close returns to the pane with the marks kept. The wheel moves the highlight three rows. `select_row` and `close_selected_tab` are bindable in the pane. These flows are reused; only the way the target is chosen changes. |
+| [Folder context menu](../../../src/app/folder.rs), [input](../../../src/ingress.rs), [keys](../../../src/settings/keys.rs) | Right-click is parsed and routed for the folder panel, which opens a menu at the pointer; Shift+F10 opens it from the keyboard. The tab menus reuse that routing and rendering, but hide inapplicable items where the folder menu dims them. The window holds one modal at a time, so a menu over the Tabs pane needs the pane kept and drawn beneath it. |
 | [Commands](../../../src/command.rs) and [Actions menu](../../../src/app/menu.rs) | Commands have a stable name, a label and one default binding table. **Menu → Tabs** lists Tabs, Close tab and Tab details. A README unit test checks the keymap table. |
 
 ### Persistence
@@ -322,8 +337,9 @@ Two new record kinds, written only when needed:
 
 A profile with no pinned tab and no group is therefore byte-for-byte what
 `0.3.2` writes, apart from the tab limit. The collapsed flag is an initial
-value: each window keeps its own state while attached and writes it back,
-debounced and at Quit, and the last write wins. Placement changes leave
+value: each window keeps its own state for the sessions it visits and writes
+it back, debounced, when it leaves the session and at Quit, and the last
+write wins. Placement changes leave
 `membership` revisions alone. [Stage 02](02_placement_model.md) holds the
 format and the transactions.
 
@@ -363,14 +379,13 @@ be built as written, stop and ask.
 
 ## Decisions
 
-Points 1 to 12 were approved by the user. Points 13 to 20 were added while
-writing this specification to close gaps and are proposed; the user may
-change any of them.
+Points 1 to 12 were approved by the user. Points 13 to 27 were added while
+writing and reviewing this specification, to close gaps; they are proposed
+and the user may change any of them.
 
-1. `0.3.x` binaries refuse a profile in which a session has more than 64
-   tabs, a pinned tab or a group. They report the catalog as invalid and
-   leave the data in place. The user is expected not to downgrade after
-   using those features.
+1. `0.3.x` binaries refuse a profile in which a session has a pinned tab or
+   a group. They report the catalog as invalid and leave the data in place.
+   The user is expected not to downgrade after using those features.
 2. Pinned is a reserved built-in section, not a user group.
 3. Strip and pane order is pinned, groups in creation order, ungrouped.
 4. Pins and groups are shared by all windows of a session; collapsed state is
@@ -398,9 +413,10 @@ change any of them.
     color unless the destination uses it, then draws a new one; the move is
     all or nothing under the existing move checks.
 15. *Proposed.* The group name `Pinned` is reserved, in any letter case.
-16. *Proposed.* With Multi Select on, the context menu is not offered in the
-    Tabs pane; the button row already lists every action for the checked
-    tabs.
+16. *Proposed.* With Multi Select on, the context menu in the Tabs pane opens
+    only from a checked row (or Shift+F10) and lists the same actions as the
+    button row, for the checked tabs. A menu for one row would bring back
+    the two-targets confusion the switch removes.
 17. *Proposed.* After Pin, Unpin, Add to Group or Ungroup in Multi Select,
     the boxes stay checked, so the opposite action is one click away.
 18. *Proposed.* Close Group, Close Pinned and Close Tabs to the Left or Right
@@ -411,6 +427,30 @@ change any of them.
 20. *Proposed.* A collapsed chip shows `!` when one of its tabs needs
     attention and `*` when one is modified, so folding a group never hides
     that a tab needs the user.
+21. *Proposed.* The 150-tab limit has the same consequence as decision 1: a
+    `0.3.x` binary refuses a profile in which a session has more than 64
+    tabs. A `0.3.x` window that is still running when `0.4.0` first writes a
+    pin, a group or a 65th tab stops saving session changes until it is
+    restarted with the new version; the README tells the user to quit older
+    windows first.
+22. *Proposed.* The Actions menu is a fixed list, so the new commands stay
+    listed there and report why they do not apply. Hiding applies to context
+    menus and button rows.
+23. *Proposed.* Private saved-version comparison tabs cannot be pinned or
+    grouped.
+24. *Proposed.* Details of the strip that the mockups did not settle: when
+    not even one pinned heading fits in half the strip, the pinned area is a
+    single `▪N` slot; chip names shrink to 8 cells before tabs are hidden;
+    once all eight colors are used, a new group takes one of the least-used
+    colors.
+25. *Proposed.* After collapsing the active tab's group, the window shows
+    the next visible tab after the group, or else the nearest one before it.
+26. *Proposed.* As today, a completed Close or Move started from the Tabs
+    pane returns to the editor, and only a cancelled or failed one returns
+    to the pane. Pin, Unpin, Add to Group, Ungroup and Rename Group keep the
+    pane open.
+27. *Proposed.* The pane's top row shows the session's tab count at its
+    right end, replacing the `N of M marked` total in today's border.
 
 ## Amendments
 
@@ -419,6 +459,7 @@ None yet.
 ## Validation record
 
 - Design reviewed against `main` at `0956474` (`0.3.2`).
-- Specification review: pending.
+- Specification review: one independent review on 2026-12-21 found no
+  blocker, 11 major and 9 minor gaps. All were addressed in this revision.
 - Stage results: each stage's validation record, linked from the
   [stage table](#stages). All pending.

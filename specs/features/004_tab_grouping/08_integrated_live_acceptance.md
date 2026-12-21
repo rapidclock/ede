@@ -31,18 +31,19 @@ version becomes `0.4.0`; the user merges `feat/tab-grouping` into `main`.
 
 | Check | Behavior to exercise on both platforms |
 | --- | --- |
-| A1 | Open 150 files. Scroll the strip by wheel and arrows through three-digit counts. Switch, edit and save at both ends. Open a 151st and read the refusal. |
+| A1 | Open 150 files. Scroll the strip by wheel and arrows through three-digit counts. Switch, edit and save at both ends. Open a 151st and read the refusal. Visit three full sessions in one window. |
 | A2 | Pin tabs from the Actions menu, a context menu and the Tabs pane. Pinned headings stay while the rest scrolls. Pin until the area reaches half the strip and the `▪+N` slot appears; click it. Resize the window from 120 to 40 columns and back. |
 | A3 | Create groups from the chooser by keyboard and by mouse. Check name errors, the color preview and that eight groups get eight colors. Read every color under bold black text on the dark and the light profile; note any shade that should change. |
 | A4 | Collapse and expand by clicking chips. Collapse the active tab's group with and without another visible tab; reach the empty screen; recover with Open File, New Scratch and the Tabs pane. F7 and F8 over collapsed groups. |
 | A5 | Every route that activates a tab in a collapsed group: Tabs pane, folder panel, Open of an open file, a search result, Find Next wrapping into another tab, Recovery. |
 | A6 | Tabs pane, Multi Select off: each row type's buttons, Details, Enter and double-click, Rename Group, Ungroup All, Close Group, Unpin All, Close Pinned. At full height, at 24 rows and at 40×8. |
-| A7 | Tabs pane, Multi Select on: checking by Space, Enter and click; group boxes; Select All and Clear Selection; each button's appearance rule; the mixed-selection Move refusal; a cancelled Close returning with boxes kept. |
+| A7 | Tabs pane, Multi Select on: checking by Space, Enter and click; group boxes; Select All and Clear Selection; each button's appearance rule; the mixed-selection Move refusal; a cancelled Close returning with boxes kept; the checked-tabs context menu. |
 | A8 | Context menus by right-click on pinned headings, headings, `×` and chips, and by Shift+F10 in the pane. Close Tabs to the Left and Right with unsaved tabs in range, cancelling midway. |
 | A9 | Move a group to another session: plain, with a name collision, into a nearly full session (refused), and with an unsaved tab. Confirm single grouped tabs and pinned tabs cannot move. Close Session with Move All from a session with pinned and grouped scratches. |
 | A10 | Two windows on one session: pin, group, rename, ungroup, close and move in one while typing in the other. The other window keeps its caret, unsaved text and collapsed groups, and shows the change within a poll. Then collapse different groups in each and quit both; relaunch and read the starting state. |
 | A11 | Quit and relaunch with pins, groups, a collapsed group, scratches in groups, a remote tab in a group and a pinned stdin tab. Everything except the stdin tab returns. |
-| A12 | Cross-version: `0.3.2` opens a `0.4.0` profile that has no pins, no groups and at most 64 tabs per session, and `0.4.0` opens it again unharmed. `0.3.2` refuses a profile with a pinned tab, with a group, and with 65 tabs, reports it, and leaves the files byte-identical. `0.4.0` opens a profile last written by `0.3.2`. |
+| A12 | Cross-version, one after the other: `0.3.2` opens a `0.4.0` profile that has no pins, no groups and at most 64 tabs per session, and `0.4.0` opens it again unharmed. `0.3.2` refuses a profile with a pinned tab, with a group, and with 65 tabs, reports it, and leaves the files byte-identical. `0.4.0` opens a profile last written by `0.3.2`. |
+| A16 | Cross-version, at the same time: a `0.3.2` window with unsaved text and a scratch is left open while a `0.4.0` window pins a tab, then creates a group, then opens a 65th tab. Record what the old window reports, that its text stays in memory and can be saved to files, that nothing in the profile is damaged, and that it works again once the pin, group or extra tab is gone or it is restarted with `0.4.0`. A `config.toml` that binds the new commands: record how `0.3.2` treats it. |
 | A13 | Mouse capture off: every action remains reachable from the Actions menu, bindings and the Tabs pane. |
 | A14 | Folder session: the folder panel beside a strip with pins and groups at 80 columns; opening a file from the panel into a session with collapsed groups. |
 | A15 | Glyphs: `▪`, `║`, `▸`, `▾`, `━`, `├─`, `└─` are one cell wide and aligned in each terminal's default font and in tmux. |
@@ -67,9 +68,12 @@ Record the numbers. A regression against the same measurement on `0.3.2` at
 
 Review the README as a whole against the built feature: the tab strip and
 Tabs pane sections, the command and keymap tables, the session and move
-sections, limits (150 tabs), and a short note on profiles and older
-versions. It stays self-contained, with no references to specifications or
-stages.
+sections, limits (150 tabs), that a group holding a live stream cannot
+move, and a note on profiles and older versions: quit windows of older
+versions before using pins, groups or more than 64 tabs, what an older
+version does with such a profile, and what it does with a configuration
+that binds the new commands. It stays self-contained, with no references to
+specifications or stages.
 
 ## Regression and handoff
 

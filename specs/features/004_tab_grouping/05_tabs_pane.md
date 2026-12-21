@@ -21,8 +21,11 @@ Multi Select is off.
 - Width as today: the window's width, at most 76, less 4. Height: the
   window's height less 2, with no 22-row cap.
 - Inside, top to bottom: the top button row, a blank row, the list, a blank
-  row, the bottom button row. In a pane under 12 rows both blank rows are
-  dropped.
+  row, the bottom button row. When the pane, borders included, is under 12
+  rows, both blank rows are dropped.
+- The top row ends, right-aligned and dim, with the session's tab count
+  (`13 tabs`, `1 tab`); it is dropped when fewer than two blank cells would
+  separate it from the row's buttons.
 - Title: `Tabs — Enter or double-click switches` with Multi Select off, `Tabs
   — Space or click checks a tab` with it on, and `Tabs` when that does not
   fit.
@@ -66,7 +69,9 @@ Rows in display order:
 - One blank row follows the Pinned section and each group. Blank rows scroll
   with the list, cannot be highlighted, and are skipped by the keyboard.
 - The list scrolls as today and keeps the current row in view. The wheel
-  scrolls it without moving the current row.
+  moves the current row three rows, as today.
+- A session with no tabs shows the pane with the top row, an empty list,
+  `[Back]` alone and `No tabs` in the bottom border.
 - The pane follows the session while open: rows appear, move and disappear as
   tabs and groups change here or in another window. The current row and the
   checks follow their tab or group by identity; when the current row's
@@ -78,7 +83,7 @@ The default whenever the pane opens.
 
 ```text
 ┌ Tabs — Enter or double-click switches ───────────────────────────────┐
-│[Multi Select: Off]                                                   │
+│[Multi Select: Off]                                             6 tabs│
 │                                                                      │
 │ ▪ Pinned · 2 tabs                                                    │
 │   ├─ main.rs · active                                                │
@@ -95,8 +100,8 @@ The default whenever the pane opens.
 └ Selected: app.rs ────────────────────────────────────────────────────┘
 ```
 
-- One row is highlighted with the list highlight bar (bold black on cyan).
-  It is the only target. There are no checkboxes.
+- One row is highlighted with today's list highlight bar (bold black on
+  cyan). It is the only target. There are no checkboxes.
 - The pane opens with the active tab's row highlighted, or the first row
   when no tab is shown.
 - Up, Down, Page Up, Page Down, Home and End move the highlight over tab,
@@ -120,7 +125,11 @@ apply is absent, never dim.
 | Group row | `[Rename Group] [Ungroup All] [Close Group]` (stage 06 adds `[Move to Session]` before `[Close Group]`) |
 | Pinned row | `[Unpin All] [Close Pinned]` |
 
-Without a session, Pin, Add to Group and Move to Session are absent.
+Without an attached session, Pin, Add to Group and Move to Session are
+absent.
+
+- `select_row` does what Enter does on the current row. `close_selected_tab`
+  closes the highlighted tab; on a group or Pinned row it does nothing.
 
 - **Details** opens Tab Details for the highlighted tab, as today; Back
   returns to the pane with the same row highlighted.
@@ -129,22 +138,28 @@ Without a session, Pin, Add to Group and Move to Session are absent.
 - **Add to Group** opens the
   [group chooser](03_group_chooser_and_commands.md#group-chooser) for the
   tab and returns to the pane.
-- **Move to Session** and **Close** run today's flows for the one tab. After
-  a close the row below becomes current, or the row above at the end.
+- **Move to Session** and **Close** run today's flows for the one tab. As
+  today, a completed close or move leaves the pane and returns to the
+  editor; a cancelled or failed close, and a cancelled move, return to the
+  pane with the row still highlighted.
 - **Rename Group** opens the [rename dialog](#rename-group).
-- **Ungroup All** and **Unpin All** make every tab of the section ungrouped,
-  first among the ungrouped tabs in their order. The highlight moves to the
-  first of them.
-- **Close Group** and **Close Pinned** close the section's tabs through the
-  batch close, in order, with the normal prompts and progress. Cancel or a
-  failed save stops there and returns to the pane; the group remains with
-  the tabs that are left.
+- **Ungroup All** and **Unpin All** dissolve the section in one transaction
+  ([stage 02](02_placement_model.md#transactions)): every tab the session
+  has in it becomes ungrouped, first among the ungrouped tabs in their
+  order. The pane stays open and the highlight moves to the first of them.
+- **Close Group** and **Close Pinned** close the tabs the section has when
+  the button is pressed, through the batch close, in order, with the normal
+  prompts and progress. A completed batch returns to the editor. Cancel or a
+  failed save stops there and returns to the pane with the section's row
+  highlighted; the group remains with the tabs that are left. A tab another
+  window adds to the group during the batch is not closed, and keeps the
+  group alive.
 
 ## Multi Select on
 
 ```text
 ┌ Tabs — Space or click checks a tab ──────────────────────────────────┐
-│[Multi Select: On] [Select All] [Clear Selection]                     │
+│[Multi Select: On] [Select All] [Clear Selection]               6 tabs│
 │                                                                      │
 │[ ]  ▪ Pinned · 2 tabs                                                │
 │[ ]    ├─ main.rs · active                                            │
@@ -186,7 +201,7 @@ only when it applies:
 | `[Unpin]` | Every checked tab is pinned. |
 | `[Add to Group]` | No checked tab is pinned and every one has a shared row. |
 | `[Ungroup]` | Every checked tab is in a group. |
-| `[Move to Session]` | At least one checked tab is ungrouped. |
+| `[Move to Session]` | The window has an attached session and at least one checked tab is ungrouped with a shared row. |
 | `[Close N]` | Always; `N` is the number of checked tabs. |
 
 - **Move to Session** with a pinned or grouped tab among the checked ones
@@ -194,11 +209,14 @@ only when it applies:
   tabs to move`. Otherwise it is today's move of the checked tabs.
 - **Add to Group** opens the chooser for the checked tabs.
 - **Close N** is today's batch close of the checked tabs.
-- After Pin, Unpin, Add to Group or Ungroup the boxes stay checked. Closed
-  and moved tabs leave the list; a tab kept by a cancelled or failed close
-  stays checked.
-- A close or move that returns to the pane with checked tabs reopens it with
-  Multi Select on. Otherwise the pane reopens with it off.
+- After Pin, Unpin, Add to Group or Ungroup the pane stays open and the
+  boxes stay checked.
+- As today, a completed Close N or move returns to the editor. A cancelled
+  or failed close, and a cancelled move, return to the pane with Multi
+  Select on and the remaining tabs still checked.
+- `select_row` toggles the current row's box. `close_selected_tab` runs
+  Close N, and does nothing with no tab checked.
+- The pane always opens with Multi Select off, except on those returns.
 
 ## Target line
 
@@ -211,6 +229,7 @@ The bottom border always says what the buttons act on:
 | Off, Pinned row | `Selected: Pinned · N tabs` |
 | On, some checked | `Selected: N tabs` (`Selected: 1 tab`) |
 | On, none checked | `Nothing selected` |
+| No tabs | `No tabs` |
 
 Long names are cut with `…`. When the pane is too narrow for the text, the
 border shows as much as fits.
@@ -248,7 +267,7 @@ return to, so stage 07 can open it from the strip.
 
 ```text
 ┌ Tabs ────────────────────────────┐
-│[Multi: On] [All] [Clear]         │
+│[Multi: On] [All] [Clear]   6 tabs│
 │[x]    ├─ README.md               │
 │[x]    └─ notes.txt               │
 │[Back] [Group] [Ungroup] [Close 2]│
@@ -273,25 +292,30 @@ status row and leave the pane as it was.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | Frame: full window height at 24, 40 and 60 rows; width unchanged; blank rows dropped under 12 rows; titles and their fallback. |
+| C1 | Frame: full window height at 24, 40 and 60 rows; width unchanged; blank rows dropped under 12 rows; titles and their fallback; the tab count in the top row and its omission when the row is full; the pane for a session with no tabs. |
 | C2 | List fixtures: no pins or groups (plain rows, no glyphs, no `>`), pins only, groups only, both, a collapsed group, 150 tabs with ten groups. Tree glyph colors, chip colors, `· N tabs`, `· collapsed`, `· active`, blank rows and clipping match the rules. |
 | C3 | Off: exactly one highlighted row; no checkbox is drawn; navigation keys cover every row type and skip blanks; click highlights. |
 | C4 | Off: Enter and double-click switch on a tab row and do nothing on group and Pinned rows; switching to a tab in a collapsed group expands it. |
 | C5 | Off: the button row for each row type in the table, including a private comparison tab and a window without a session; absent buttons leave no gap and no focus stop. |
-| C6 | Off: Details, Pin, Unpin, Ungroup, Add to Group, Move to Session and Close act on the highlighted tab only, whatever was checked before Multi Select was turned off. |
-| C7 | Group and Pinned rows: Rename Group, Ungroup All, Close Group, Unpin All, Close Pinned; a cancelled Close Group keeps the group with its remaining tabs. |
+| C6 | Off: Details, Pin, Unpin, Ungroup, Add to Group, Move to Session and Close act on the highlighted tab only, whatever was checked before Multi Select was turned off. Placement actions keep the pane open; a completed Close or Move returns to the editor; a cancelled one returns to the pane. |
+| C7 | Group and Pinned rows: Rename Group, Ungroup All, Close Group, Unpin All, Close Pinned; a cancelled Close Group returns to the pane and keeps the group with its remaining tabs; a completed one returns to the editor. Ungroup All includes a tab a peer added that this window has not seen; Close Group does not close a tab added after it began. |
 | C8 | On: no highlight bar; reverse-video box follows the keys; Space, Enter and click toggle; nothing switches tabs; double-click toggles twice. |
 | C9 | On: group and Pinned boxes show all, some, none and toggle their tabs; Select All and Clear Selection cover off-screen rows. |
 | C10 | On: each button's presence rule, one test per row of the table, including the mixed selection where Move stays and refuses with the count, and the all-pinned selection where Move is absent. |
 | C11 | On: actions apply to checked tabs only and never to the keyboard's row when it is unchecked. Boxes stay after placement changes. |
-| C12 | Switch transitions: Space while off turns on and checks the row; turning off clears checks; a cancelled close with checked tabs reopens on; a completed close reopens off. |
+| C12 | Switch transitions: Space while off turns on and checks the row; turning off clears checks; a cancelled or failed Close N returns to the pane on, with the remaining tabs checked; a completed one returns to the editor, and the pane next opens off with nothing checked. |
 | C13 | The target line for every state in its table. |
 | C14 | Rename dialog: selection on open, every validation message, same-name no-op, case-only rename, group deleted meanwhile. |
 | C15 | Following the session: a peer pins, groups, renames and closes tabs while the pane is open in both modes; rows, the current row and the checks update as specified. |
 | C16 | Short labels and wrapping at 60, 44 and 36 columns; the small mockup above at 40×8. |
-| C17 | Existing behavior kept: Tab Details content, Move to Session flow and its return to the pane, batch close prompts and progress, Select All over hidden rows. |
+| C17 | Existing behavior kept: Tab Details content, the Move to Session flow with its cancel back to the pane, batch close prompts and progress, Select All over hidden rows, the wheel step, and `select_row` and `close_selected_tab` in both modes and on group rows. |
 | C18 | PTY: open the pane, pin a tab with the button, turn Multi Select on, check two tabs, add them to a new group, rename the group from its row, close the group. |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`. |
+
+Mutation checks: let Close with Multi Select off use leftover checks and
+confirm C6 fails; let Close N include the keyboard's unchecked row and
+confirm C11 fails; let Move to Session accept a mixed selection and confirm
+C10 fails.
 
 Live checks pending for stage 08: the pane at full height in macOS Terminal
 and Ubuntu Ptyxis; reverse-video checkbox visibility on dark and light

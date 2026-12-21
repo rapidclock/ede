@@ -22,11 +22,15 @@ user.
   Stdin`, `Expected at most 150 startup paths`, the session search's free-tab
   count and the Replace All refusal.
 - The catalog audit accepts up to 150 ordinary tabs per session and still
-  refuses more.
+  refuses more. The legacy migration's overflow threshold follows the
+  constant too.
 - A `0.3.x` binary refuses a profile in which any session has more than 64
   tabs and leaves the data in place
-  ([overview decision 1](overview.md#decisions)). The README says so where it
-  describes upgrading.
+  ([overview decision 21](overview.md#decisions)). That includes a `0.3.x`
+  window still running when a 65th tab is added from a `0.4.0` window: its
+  session changes stop being saved until it is restarted with the new
+  version. The README says both where it describes upgrading, and tells the
+  user to quit windows of older versions first.
 
 ## Tab strip counters
 
@@ -38,11 +42,13 @@ user.
 
 ## File descriptors
 
-- A tab needs four descriptors. A full session needs 600, plus the
-  descriptors for snapshots, I/O and workers that a 64-tab session already
-  uses. `provide_descriptor_headroom` raises the soft limit to
-  `min(hard, 2048)`, so a full session keeps at least the spare descriptors
-  it has today (1024 − 256).
+- A tab needs four descriptors, and a window keeps the tabs of every
+  session it has visited. Three full sessions are 768 descriptors today,
+  leaving 256 of 1024 spare; at 150 tabs they are 1,800.
+  `provide_descriptor_headroom` raises the soft limit to `min(hard, 4096)`.
+  Verify by measurement that a window holding three full 150-tab sessions
+  keeps at least the spare descriptors that three full 64-tab sessions leave
+  today, and record the numbers.
 - When the hard limit is too low for the tabs being opened, the tab that
   cannot get its descriptors fails the way an open failure does today: an
   error on that tab or in the status row, the other tabs untouched, no data
@@ -55,10 +61,14 @@ user.
   32 MiB. At 64 tabs that leaves 24 MiB for document buffers; at 150 tabs it
   would leave 12.8 MiB.
 - A full 150-tab session must leave the document service at least the
-  24 MiB a full 64-tab session leaves today. Measure what an admitted, parked
-  tab really holds. Then either lower the per-tab charge to the measured
-  bound, or grow the pool by the difference, or both, and record the
-  measurement and the choice in the implementation notes.
+  24 MiB a full 64-tab session leaves today. A window that has visited three
+  full sessions (450 tabs) must keep at least the 8 MiB that three full
+  64-tab sessions leave today. Measure what an admitted, parked tab really
+  holds. Then either lower the per-tab charge to the measured bound, or grow
+  the pool by the difference, or both, and record the measurement and the
+  choice in the implementation notes.
+- When a further session cannot be admitted, the attach is refused as today
+  and the current session is untouched.
 - The memory-capped benchmarks in CI (256 MiB) keep passing with their caps
   unchanged.
 - Parking a highlighted tab still releases its projection charges: with 150
@@ -88,7 +98,9 @@ With 150 tabs open in one session:
 | C6 | The strip shows three-digit counts without clipping at 150 tabs, at widths from the minimum strip width up. |
 | C7 | With a soft descriptor limit of 256 and an ample hard limit, 150 highlighted tabs open, highlight and switch (the existing 64-tab budget test, at 150). |
 | C8 | With a hard descriptor limit of 256, opening tabs until descriptors run out reports an error on the failing tab, keeps the earlier tabs working, and Quit restores the terminal. |
-| C9 | The buffer pool headroom rule above holds, shown by a unit test on admission accounting. Large-file editing with 149 other tabs open works under the default limits. |
+| C9 | The buffer pool headroom rules above hold for one full session and for three, shown by a unit test on admission accounting. Large-file editing with 149 other tabs open works under the default limits. |
+| C11 | One window attaches a second and a third full 150-tab session in turn and returns to the first: every attach succeeds under a soft descriptor limit of 256 with an ample hard limit, tabs in each session open and edit, and the spare-descriptor rule holds. An attach that cannot be admitted is refused with the current session intact. |
+| C12 | The legacy migration's overflow threshold is 150. |
 | C10 | No source or README text contains a hard-coded `64` that means the tab limit. |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, and the CI benchmarks. |
 

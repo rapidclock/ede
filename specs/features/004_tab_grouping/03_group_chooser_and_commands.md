@@ -59,15 +59,18 @@ it for the Tabs pane's target and for a context menu's tab.
 - **Highlight.** The `>` marker and highlight bar of the Sessions list. The
   first group row is highlighted when the dialog opens, or `+ New Group` when
   no group is listed.
-- **Name field.** Active only while `+ New Group` is highlighted, and then it
-  has the keyboard: text keys edit the name, Up and Down still move the list
-  highlight. On any other row the field and the line under it are dim and
-  the typed text is kept. Clicking the field highlights `+ New Group`.
+- **Name field.** Part of the list's focus stop, not a stop of its own. It
+  is active only while `+ New Group` is highlighted and the list has focus:
+  the caret is in the field, text keys edit the name, and Up and Down still
+  move the list highlight. On any other row the field and the line under it
+  are dim, typed text is ignored, and the text typed earlier is kept.
+  Clicking the field highlights `+ New Group` and focuses the list.
 - **Color line.** Under the field: `Gets a random color:` and a chip preview
   of the typed name (`New Group` while the field is empty) in the candidate
-  color. The candidate is drawn once, when the dialog opens, with
-  `pick_color` over the groups this window knows. The registry uses it when
-  it is still free ([stage 02](02_placement_model.md#transactions)).
+  color, one of the [eight group colors](overview.md#tab-strip). The
+  candidate is drawn once, when the dialog opens, with `pick_color` over the
+  groups this window knows. The registry uses it when it is still free
+  ([stage 02](02_placement_model.md#transactions)).
 - **Errors.** A name the validation refuses shows its message in red in place
   of the color line and keeps the dialog open. Editing the name restores the
   color line. Names are checked when Add is pressed, against this window's
@@ -79,7 +82,7 @@ it for the Tabs pane's target and for a context menu's tab.
   NAME to GROUP`, `Added N tabs to GROUP`, or `Created GROUP with NAME` /
   `Created GROUP with N tabs`.
 - **Cancel.** Escape, **Cancel** or a click outside closes it with no change.
-- **Focus order.** List, Name field (when active), **Cancel**, **Add Here**.
+- **Focus order.** List (with the Name field), **Cancel**, **Add Here**.
 - **Size.** 56 cells wide and as tall as its rows need, within the window;
   in a narrower or shorter window it shrinks like the Sessions dialog, the
   list giving up rows first. The color line is dropped before the list falls
@@ -94,10 +97,14 @@ While the dialog is open it follows the session:
   title. When no target is left the dialog closes with `Tabs changed in
   another window.`
 - `That group no longer exists. Choose again.` from the registry is shown in
-  place of the color line and the list is refreshed. `Tabs changed in another
-  window. Try again.` closes the dialog and goes to the status row.
-- An uncertain catalog write is handled as other session changes handle it
-  today.
+  place of the color line and the list is refreshed. Every other refusal
+  (`Tabs changed in another window. Try again.`, a target pinned meanwhile)
+  closes the dialog and goes to the status row.
+- A target tab pinned in another window while the dialog is open leaves the
+  target list like a closed one.
+- An uncertain catalog write is resolved by the registry's receipt before
+  the dialog is answered ([stage 02](02_placement_model.md#transactions));
+  the dialog shows the committed result or the error.
 
 ## Close Tabs to the Left and Right
 
@@ -112,10 +119,16 @@ While the dialog is open it follows the session:
   with the normal checks; an unsaved tab asks Save / Discard / Cancel with
   progress such as `Close 2 of 5`; Cancel stops there and that tab and the
   later ones stay open; a failed save shows its error and stops.
+- **Pinned meanwhile.** Each tab's placement is checked again at its turn.
+  A tab that another window pinned after the batch began is skipped and
+  stays open.
 - **Where it ends.** A batch started from the editor returns to the editor,
-  not to the Tabs pane. The active tab is unchanged when it survives;
-  otherwise the target tab becomes active. Groups emptied by the batch are
-  gone ([stage 02](02_placement_model.md#existing-transactions)).
+  not to the Tabs pane. The active tab is unchanged when it survives. When
+  it was closed, the window shows the target tab if it is visible, and
+  otherwise a visible tab chosen as after any close. (In this stage the
+  target is the active tab and always survives; stage 07 adds other
+  targets.) Groups emptied by the batch are gone
+  ([stage 02](02_placement_model.md#existing-transactions)).
 - The status row reports the count, as the batch close does today.
 
 ## Acceptance and checks
@@ -132,9 +145,14 @@ While the dialog is open it follows the session:
 | C8 | Following the session: a peer deleting the highlighted group, renaming a group and closing the target tab each update the open dialog as specified. |
 | C9 | `remove_tab_from_group` ungroups, places the tab first among ungrouped, keeps it active and deletes an emptied group; outside a group it reports its message. |
 | C10 | Close Tabs to the Left and Right close exactly the specified tabs for an ungrouped, a grouped and a pinned target; pinned tabs survive; grouped tabs are included; empty sides report their message. |
-| C11 | An unsaved tab in the range prompts with progress; Cancel keeps it and the later ones; the batch returns to the editor; the active tab rule holds. |
+| C11 | An unsaved tab in the range prompts with progress; Cancel keeps it and the later ones; the batch returns to the editor with the target still active. Controlled ordering: another window pins a tab in the range after the batch has started and before its turn; it is skipped. |
 | C12 | PTY: open four files, add two to a new group through the chooser by keyboard, see the grouped pair first in the strip, close tabs to the right of the first, relaunch, and find the group restored. |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`. The README keymap-table test passes with the new commands. |
+
+Mutation checks: include pinned tabs in the Left and Right range and confirm
+C10 fails; bypass the unsaved-changes guard for the batch and confirm C11
+fails; drop the placement re-check at a tab's turn and confirm the ordering
+test in C11 fails.
 
 Live checks pending for stage 08: chip preview colors on dark and light
 themes; wide-character group names in the field and the list.
