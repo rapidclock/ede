@@ -74,8 +74,8 @@ form that fits a terminal.
 
 | Topic | Decision |
 | --- | --- |
-| Add-caret click | **Ctrl+Alt+click** by default. Shift-click and Alt-click keep extending the selection exactly as in `0.3.1`. |
-| Click setting | **Settings → Editor → Add-caret click**: `Ctrl+Alt`, `Alt`, `Ctrl` or `Off`. Alt-click stops extending only when `Alt` is chosen. |
+| Add-caret click | **Ctrl+click** by default, as in Sublime. The user first chose Ctrl+Alt+click, then changed to Ctrl+click after finding it reaches all three of their terminals. Shift-click and Alt-click keep extending the selection exactly as in `0.3.1`. |
+| Click setting | **Settings → Editor → Add-caret click**: `Ctrl`, `Ctrl+Alt`, `Alt` or `Off`. Alt-click stops extending only when `Alt` is chosen. |
 | Occurrence matching | Sublime rules. Always case-sensitive. Started from a bare caret, the first press selects the word and later presses match whole words. Started from a selection the user made, later presses match that text anywhere. The search wraps past the end of the document. |
 | Copy and Cut | The selections are joined top to bottom, one per line. |
 | Paste | One clipboard line per caret when the line count equals the caret count. Otherwise the whole clipboard at every caret. |
@@ -119,13 +119,15 @@ keyboard protocol.
 | Ctrl+Alt+click in macOS Terminal | Arrives with button code 24 (Ctrl+Alt+left). One click produced two press reports and one release at the same cell. | User's raw-protocol test, 2026-12-21 |
 | Ctrl+Alt+click in the user's Ubuntu terminal | Arrives with button code 24, one press and one release. | User's raw-protocol test, 2026-12-21 |
 | Ctrl+Alt+click in iTerm2 | Does not arrive. It opens iTerm2's context menu, also with **Ctrl-click reported to apps** enabled, because Option bypasses mouse reporting. | User's test, 2026-12-21 |
-| Alt+click and Ctrl+click in those terminals; all three in Windows Terminal, kitty, xterm and tmux | Not verified live. | Live checks in [A9](#acceptance-criteria) |
+| Ctrl+click in macOS Terminal, the user's Ubuntu terminal and iTerm2 | Arrives in all three while mouse reporting is on. iTerm2 needs **Ctrl-click reported to apps** enabled. | Reported by the user, 2026-12-21 |
+| Alt+click in those terminals; all three clicks in Windows Terminal, kitty, xterm and tmux | Not verified live. | Live checks in [A9](#acceptance-criteria) |
 | Ctrl+D, Ctrl+E, Ctrl+L, Ctrl+T | Portable. Each is one control byte and passes `Chord::portable` in [`src/settings/keys.rs`](../../src/settings/keys.rs). | Code |
 | Ctrl+Shift+D (considered for Skip, rejected) | Sends the same byte as Ctrl+D without an enhanced keyboard protocol, and is Windows Terminal's default for Duplicate Tab. | [Windows Terminal actions](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions) |
 
-Recommended setting per terminal, for the README: iTerm2 users choose `Ctrl`
-and enable **Ctrl-click reported to apps**. Everyone else keeps `Ctrl+Alt`
-until a live check says otherwise.
+Advice per terminal, for the README: iTerm2 users enable **Ctrl-click
+reported to apps**. xterm users choose `Ctrl+Alt`, because xterm keeps plain
+Ctrl+click for its menus. Everyone else keeps the default `Ctrl` until a live
+check says otherwise.
 
 The raw-protocol test turns on mouse reporting, prints what the terminal
 sends for a click, and is stopped with Ctrl+C:
@@ -201,7 +203,7 @@ it gets no hints.
 ### A. Pointer
 
 The *add-caret click* is a left click on document text with exactly the
-configured modifiers (Ctrl+Alt by default) while mouse capture is on.
+configured modifiers (Ctrl by default) while mouse capture is on.
 
 | Click lands on | Result |
 | --- | --- |
@@ -231,9 +233,9 @@ configured modifiers (Ctrl+Alt by default) while mouse capture is on.
 
 | Value | Ctrl+Alt+click | Alt+click | Ctrl+click |
 | --- | --- | --- | --- |
-| `Ctrl+Alt` (default) | Adds a caret | Extends | Plain click |
+| `Ctrl` (default) | Plain click | Extends | Adds a caret |
+| `Ctrl+Alt` | Adds a caret | Extends | Plain click |
 | `Alt` | Plain click | Adds a caret | Plain click |
-| `Ctrl` | Plain click | Extends | Adds a caret |
 | `Off` | Plain click | Extends | Plain click |
 
 "Plain click" and "Extends" are the `0.3.1` behavior of that click.
@@ -502,12 +504,12 @@ affecting A or B.
 
 ```toml
 [editor]
-add_caret_click = "ctrl+alt"   # "ctrl+alt" | "alt" | "ctrl" | "off"
+add_caret_click = "ctrl"       # "ctrl" | "ctrl+alt" | "alt" | "off"
 occurrence_hints = true        # true | false
 ```
 
 - Click values are matched without regard to case. Anything else is rejected
-  with `editor.add_caret_click: expected ctrl+alt, alt, ctrl or off`. A hints
+  with `editor.add_caret_click: expected ctrl, ctrl+alt, alt or off`. A hints
   value that is not a boolean is rejected like the other `[editor]` flags.
 - ede writes a key only when it differs from the default and removes it when
   it returns to the default, as `0.3.1` does for the line-number keys.
@@ -565,14 +567,14 @@ rows save, reload and restore defaults like the other Editor rows.
 Each criterion is checked by a focused test written first, unless marked
 *live*.
 
-- **A1. Add and remove.** With the default setting, Ctrl+Alt+click adds a bare
+- **A1. Add and remove.** With the default setting, Ctrl+click adds a bare
   caret at the clicked boundary and makes it primary. The same click on a bare
   caret, or inside a selection, removes it, and does nothing to the last one.
   A click against a changed view is ignored with the existing message. Add
   clicks never start or continue a multi-click. A click delivered as two
   presses and one release adds exactly one caret.
 - **A2. Setting.** Each value of `add_caret_click` gives the row of the
-  [setting table](#a-pointer). With `Ctrl+Alt`, Shift-click and Alt-click in
+  [setting table](#a-pointer). With `Ctrl`, Shift-click and Alt-click in
   text and on line numbers behave as in `0.3.1`. The value parses, is rejected
   when invalid with the stated message, saves only when non-default, reloads,
   and restores defaults. Saves preserve unrelated TOML and comments.
@@ -764,8 +766,10 @@ Pending. No tests or implementation exist yet.
   one caret and anchor.
 - **Terminal delivery.** The user ran the raw-protocol test on 2026-12-21:
   Ctrl+Alt+click arrives in macOS Terminal (two presses, one release) and in
-  the user's Ubuntu terminal, and not in iTerm2 with default settings. This
-  checks what the terminals send, not ede. The other rows of the
+  the user's Ubuntu terminal, and not in iTerm2. The user then reported that
+  Ctrl+click arrives in all three, with iTerm2's **Ctrl-click reported to
+  apps** enabled, and Ctrl+click became the default. This checks what the
+  terminals send, not ede. The other rows of the
   [table](#terminal-delivery) are from documentation, and A9 is still pending.
 - **Sublime comparison.** From the forum thread cited in
   [C](#c-occurrence-hints) and the user's own test in Sublime on 2026-12-21.
