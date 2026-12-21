@@ -23,6 +23,9 @@ pub(crate) struct LineNumbers {
     waiting: bool,
     /// The state a running toggle save writes.
     saving: Option<bool>,
+    /// The toggle's latest message. Editor updates rewrite the status row,
+    /// so it is kept until the next deliberate input.
+    notice: Option<String>,
 }
 
 /// `Line numbers on` or `Line numbers off`.
@@ -62,6 +65,20 @@ impl AppState {
             message.to_owned()
         };
         self.message(&text);
+        self.line_numbers.notice = Some(text);
+    }
+
+    /// The toggle's message while it still holds the status row.
+    pub(crate) fn line_numbers_notice(&self) -> Option<&str> {
+        self.line_numbers.notice.as_deref()
+    }
+
+    /// Release the status row to ordinary messages.
+    pub(crate) fn clear_line_numbers_notice(&mut self) {
+        if self.line_numbers.notice.take().is_some() {
+            let status = self.screen_status(&self.screen);
+            self.notify(status);
+        }
     }
 
     /// `toggle_line_numbers`: flip this window now, then save the new state.

@@ -1761,6 +1761,14 @@ impl AppState {
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         let focused = self.editor_focused();
+        // A toggle's notice stays until the next deliberate input.
+        if matches!(
+            input,
+            Input::Key(_) | Input::Text(_) | Input::Command(_) | Input::Paste(_)
+        ) || matches!(&input, Input::Pointer(mouse) if !matches!(mouse.kind, MouseEventKind::Moved))
+        {
+            self.clear_line_numbers_notice();
+        }
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
             self.folder_end_drag();
@@ -3808,7 +3816,7 @@ impl AppState {
     /// the clipboard outcome reported for the tab's message, or the message
     /// itself, through [`Self::input_status`]. Every path that redraws the
     /// row from the published screen uses this, so they show the same text.
-    fn screen_status(&self, screen: &Screen) -> StatusMessage {
+    pub(crate) fn screen_status(&self, screen: &Screen) -> StatusMessage {
         if let Some(warning) = self
             .folder
             .as_ref()
@@ -3816,6 +3824,9 @@ impl AppState {
             .and_then(|edit| edit.warning.clone())
         {
             return warning;
+        }
+        if let Some(notice) = self.line_numbers_notice() {
+            return StatusMessage::new(Severity::Info, notice);
         }
         let message = self
             .clipboard_feedback

@@ -1025,6 +1025,72 @@ mod tests {
         assert_eq!(view.rows[0].hit(5), 2);
         assert!(view.rows[0].spans.iter().all(|g| !g.text.contains('\x1b')));
     }
+    /// A2: the gutter reserves at least three digits and one blank cell,
+    /// grows with the line count, and hides when fewer than 20 text columns
+    /// would remain or numbers are off.
+    #[test]
+    fn gutter_width_follows_digits_and_room() {
+        assert_eq!(gutter_width(1, 80, true), 4);
+        assert_eq!(gutter_width(999, 80, true), 4);
+        assert_eq!(gutter_width(1_000, 80, true), 5);
+        assert_eq!(gutter_width(10_000_000, 80, true), 9);
+        assert_eq!(gutter_width(5, 80, false), 0);
+        assert_eq!(gutter_width(5, 24, true), 4, "exactly 20 text columns remain");
+        assert_eq!(gutter_width(5, 23, true), 0, "19 would remain");
+        assert_eq!(gutter_width(1_000, 24, true), 0);
+        assert_eq!(gutter_width(0, 80, true), 4);
+    }
+
+    /// A3: a view with a gutter lays text out in the columns right of it:
+    /// the caret, horizontal reveal and row spans use the text width.
+    #[test]
+    fn views_lay_text_out_beside_the_gutter() {
+        let doc = document("abcdefghijklmnopqrstuvwxyz");
+        let snapshot = doc.snapshot().unwrap();
+        let cancel = Cancellation::default();
+        let mut text = Text::new(&snapshot, &cancel);
+        let mut cache = Checkpoints::default();
+        let request = |caret: u64, reveal: Reveal| ViewRequest {
+            position: Position { caret, anchor: caret },
+            top: 0,
+            left: 0,
+            width: 14,
+            height: 2,
+            reveal,
+            generation: 1,
+            gutter: 4,
+        };
+        let view = text
+            .view(request(3, Reveal::None), &mut cache, &LayoutBudget::shared())
+            .unwrap();
+        assert_eq!((view.width, view.gutter), (14, 4));
+        assert_eq!(view.cursor, Some((3, 0)), "relative to the text columns");
+        let shown: u64 = view.rows[0].spans.iter().map(|span| span.width).sum();
+        assert_eq!(shown, 10, "only the 10 text columns are prepared");
+        // Revealing column 12 scrolls so it is the last of 10 text columns.
+        let view = text
+            .view(request(12, Reveal::Caret), &mut cache, &LayoutBudget::shared())
+            .unwrap();
+        assert_eq!(view.left, 3);
+        assert_eq!(view.cursor, Some((9, 0)));
+        // Columns keeps a caret in view horizontally without other changes.
+        let view = text
+            .view(request(12, Reveal::Columns), &mut cache, &LayoutBudget::shared())
+            .unwrap();
+        assert_eq!((view.left, view.top), (3, 0));
+    }
+
+    /// Deferred reveals only ever strengthen: Context beats Caret beats Columns.
+    #[test]
+    fn reveal_max_keeps_the_stronger_request() {
+        let context = Reveal::Context { cover: 2 };
+        assert_eq!(Reveal::None.max(Reveal::Columns), Reveal::Columns);
+        assert_eq!(Reveal::Columns.max(Reveal::Caret), Reveal::Caret);
+        assert_eq!(Reveal::Caret.max(context), context);
+        assert_eq!(context.max(Reveal::Caret), context);
+        assert_eq!(Reveal::Caret.max(Reveal::None), Reveal::Caret);
+    }
+
     /// A four-byte scalar immediately before LF needs five bytes of aligned tail context.
     #[test]
     fn supplementary_scalar_before_newline() {
