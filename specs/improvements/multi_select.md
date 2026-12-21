@@ -425,8 +425,8 @@ fixed by what a terminal and ede's storage allow. The user chose Sublime's
 - Marking occurrences of every selection is noisy for trivial ones. Selecting
   one space or the letter `e` would underline most of the screen.
 
-**What Sublime does.** Checked on 2026-12-21 against the Sublime forum, not in
-Sublime itself.
+**What Sublime does.** Checked on 2026-12-21 against the Sublime forum and by
+the user in Sublime.
 
 - Sublime's `match_selection` setting highlights other occurrences only when
   the selection is a word. Its developers limited it to words on purpose, to
@@ -434,8 +434,10 @@ Sublime itself.
   ([forum thread](https://forum.sublimetext.com/t/match-selection-of-a-few-words/54024)).
 - Ctrl+D in Sublime works on any selection, a single space included. This is
   the user's own observation and matches [Step 2](#b-select-next-occurrence).
-- Not confirmed: whether Sublime's highlight marks only whole-word matches or
-  also the word inside longer words.
+- Sublime's highlight marks whole-word matches only, while its Ctrl+D from a
+  user-made selection also takes the text inside longer words. The user
+  tested this on 2026-12-21: with `Tab` selected, `AllTab` was not
+  highlighted, and Ctrl+D then selected the `Tab` inside it.
 
 **When.** Hints show when all of these hold:
 
@@ -450,9 +452,11 @@ The occurrence commands do not depend on hints and work on any non-empty
 selection.
 
 **What.** Each occurrence in the visible rows that is not selected is
-underlined. Its colors do not change. The matching rule is the one the next
-Ctrl+D would use, so the hints are exactly what Ctrl+D and Ctrl+L can select:
-whole words in whole-word mode, and the text anywhere otherwise.
+underlined. Its colors do not change. *Proposed, open as
+[O6](#open-questions):* the matching rule is the one the next Ctrl+D would
+use, so the hints are exactly what Ctrl+D and Ctrl+L can select: whole words
+in whole-word mode, and the text anywhere otherwise. Sublime differs here and
+always highlights whole words only.
 
 **Next.** The occurrence the next Ctrl+D would select is also bold, when it
 lies in the visible rows after the primary. When the next one is off screen,
@@ -724,6 +728,12 @@ Each step is test-first and leaves the suite passing.
   (`my-file_name` whole). Its cost: `x` would count as a whole word inside
   `_x`, which is wrong for most code. Also to confirm for hints: on by
   default, and built in `0.3.2` rather than deferred.
+- **O6. Which occurrences hints mark.** Proposed: exactly what the next Ctrl+D
+  would select, so a hint never hides a match that Ctrl+D then takes. After
+  double-clicking `Tab`, the `Tab` in `AllTab` is underlined, because Ctrl+D
+  will select it. The alternative is Sublime's behavior: hints mark whole
+  words only, and Ctrl+D from a user-made selection can select an occurrence
+  that showed no hint.
 - **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
   estimates. They are confirmed or changed after the first CI measurement.
 - **O5. Accepted defaults P1–P12.** Each stands unless the user changes it.
@@ -753,7 +763,7 @@ Pending. No tests or implementation exist yet.
 - **Terminal delivery.** From documentation only, as cited in the
   [table](#terminal-delivery). No live check has run.
 - **Sublime comparison.** From the forum thread cited in
-  [C](#c-occurrence-hints). Not checked in Sublime itself.
+  [C](#c-occurrence-hints) and the user's own test in Sublime on 2026-12-21.
 - **Checks by criterion.** A1–A10, B1–B8, L1, R1 and C1–C3: pending.
 - **Environments.** None tested.
 - **Deferrals and limitations.** None agreed yet.
