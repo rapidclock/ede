@@ -7750,7 +7750,7 @@ fn tmux_clipboard_rechecks_policy_after_probe() {
     "$EDE_TEST_REAL_TMUX" "$1" "$2" set-option -s set-clipboard off
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     let mut client = server.attach("editor");
     client.expect_status("Ready");
     client.reset_output();
@@ -7799,6 +7799,60 @@ fn wrap_tmux(editor: &mut Command, directory: &std::path::Path, script: &str) {
         .env("EDE_TEST_REAL_TMUX", real_tmux);
 }
 
+/// Run a command whose program is a script written moments ago.
+///
+/// Tests run on several threads. While another thread is between `fork` and
+/// `exec`, its child still holds every descriptor this process has open,
+/// including one a thread was writing a script through a moment before. On
+/// Linux, executing a file that any process holds open for writing fails
+/// with `ETXTBSY` ("Text file busy"). The window closes as soon as that
+/// child reaches `exec`, so the spawn is retried, for that error only, within
+/// the shared test deadline.
+#[track_caller]
+fn status_of_fresh_script(command: &mut Command) -> ExitStatus {
+    let deadline = support::deadline();
+    loop {
+        match command.status() {
+            Ok(status) => return status,
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("could not run {command:?}: {error}"),
+        }
+    }
+}
+
+/// A script that another process still holds open for writing cannot be
+/// executed on Linux; [`status_of_fresh_script`] waits for the writer to go.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fresh_script_runs_once_its_writer_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("script");
+    std::fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Stand in for the forked child of another test thread: a descriptor
+    // open for writing, released a little later.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let busy = Command::new(&script).status().unwrap_err();
+    assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy, "{busy}");
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(writer);
+    });
+    let status = status_of_fresh_script(&mut Command::new(&script));
+    release.join().unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
 /// Change the target's active pane immediately before tmux evaluates the handoff.
 #[test]
 #[ignore = "requires tmux 3.4 or later"]
@@ -7825,7 +7879,7 @@ fn tmux_clipboard_skips_a_client_that_switches_sessions() {
     fi
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     server.run(&[
         "new-session",
         "-ds",
@@ -7877,7 +7931,7 @@ fn tmux_clipboard_uses_configured_timeout() {
     exec sleep 1
 fi"#,
     );
-    assert!(editor.status().unwrap().success());
+    assert!(status_of_fresh_script(&mut editor).success());
     let mut client = server.attach("editor");
     client.expect_status("Ready");
     client.reset_output();

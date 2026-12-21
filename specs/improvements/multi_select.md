@@ -875,6 +875,11 @@ the primary was removed, and `removing_the_primary_reveals_the_new_one` checks
 that adding a caret, removing another caret and a refused click do not
 scroll.
 
+**CI.** Green on `9a65042`. On `629a543` the coverage job failed once in an
+existing tmux test with `Text file busy`, unrelated to this change; it is
+fixed in the test fixture and recorded in
+[its own defect spec](../defects/tmux_wrapper_text_file_busy.md).
+
 **Suite.** `cargo fmt --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings` and `cargo test --workspace --locked` with
 `ulimit -Sn 256` pass: 999 unit tests, 192 terminal tests, and the cli,
