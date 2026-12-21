@@ -202,11 +202,11 @@ only when it applies:
 | `[Add to Group]` | No checked tab is pinned and every one has a shared row. |
 | `[Ungroup]` | Every checked tab is in a group. |
 | `[Move to Session]` | The window has an attached session and at least one checked tab is ungrouped with a shared row. |
-| `[Close N]` | Always; `N` is the number of checked tabs. |
+| `[Close N]` | Always; `N` is the number of checked tabs (`[Close 1]` for one). |
 
 - **Move to Session** with a pinned or grouped tab among the checked ones
   does not open the session list; the status row says `Unpin or ungroup N
-  tabs to move`. Otherwise it is today's move of the checked tabs.
+  tabs to move` (`1 tab` for one). Otherwise it is today's move of the checked tabs.
 - **Add to Group** opens the chooser for the checked tabs.
 - **Close N** is today's batch close of the checked tabs.
 - After Pin, Unpin, Add to Group or Ungroup the pane stays open and the
@@ -251,8 +251,10 @@ Opens with the current name selected. Enter or **OK** renames; Escape,
 to the current one after trimming closes without a change; a change of
 letter case only is a rename. Validation messages from
 [stage 02](02_placement_model.md#group-names) appear in red under the field
-and keep the dialog open. If the group was deleted meanwhile, the dialog
-closes with `That group no longer exists.` The dialog takes the place to
+and keep the dialog open. On `Group was renamed in another window.` the
+dialog stays open, shows the message under the field and reloads the current
+name. If the group was deleted meanwhile, the dialog closes with `That group
+no longer exists.` The dialog takes the place to
 return to, so stage 07 can open it from the strip.
 
 ## Narrow and short windows

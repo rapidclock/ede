@@ -149,7 +149,8 @@ Refusals leave the catalog untouched:
 | Condition | Message |
 | --- | --- |
 | A tab's authority or believed placement no longer matches | `Tabs changed in another window. Try again.` |
-| The target group, or the group to rename or dissolve, no longer exists | `That group no longer exists. Choose again.` |
+| The target group of a `Place` no longer exists | `That group no longer exists. Choose again.` |
+| The group to rename, dissolve or move no longer exists | `That group no longer exists.` |
 | `expected_name` is not the group's name | `Group was renamed in another window.` |
 | A tab is pinned and the target is a group | `Unpin NAME before adding it to a group.` (or `Unpin N tabs …` for several) |
 | A tab is grouped and the target is Pinned | `Remove NAME from its group before pinning it.` (or `Remove N tabs from their groups …`) |
@@ -176,12 +177,15 @@ Each keeps the invariants:
   **RetargetPaths** keep placement. Save and Save As keep a tab's placement
   whatever transactions they use.
 - **Move** refuses when any moved tab is pinned or grouped, with `Unpin or
-  ungroup N tabs to move`. Moved tabs arrive ungrouped at the end. (Moving a
-  whole group is stage 06.)
-- **Close Session with Move All** moves every scratch as today, in the order
-  it uses today; the moved scratches arrive ungrouped at the end of the
-  destination, and the closing session's groups go with it. The Close
+  ungroup N tabs to move` (`Unpin or ungroup 1 tab to move` for one). Moved
+  tabs arrive ungrouped at the end. (Moving a whole group is stage 06.)
+- **Close Session with Move All** moves every scratch as today; the moved
+  scratches arrive ungrouped at the end of the destination in the display
+  order they had, and the closing session's groups go with it. The Close
   Session dialog says nothing extra about pins and groups.
+- Where Move and Move All choose a session's focus tab because the old one
+  left or the destination had none, they choose the first tab in display
+  order, not the lowest `order`.
 
 ## Windows
 
@@ -193,8 +197,9 @@ Each keeps the invariants:
   puts the window's tabs in display order.
 - Tabs without a row (private saved-version comparisons, and tabs whose row
   is not yet committed) are ordered with the ungrouped section: each stays
-  directly after the ungrouped shared tab it followed before the change, or
-  first among the ungrouped tabs when there is none. They are never placed
+  directly after the nearest preceding shared tab that is still ungrouped
+  after the change. With none, it comes after any tabs the change put first
+  among the ungrouped tabs, and before the rest. They are never placed
   inside the pinned section or a group.
 - The window's tab list is kept in display order, so the strip, the Tabs
   pane, Previous and Next tab and the tab shown after a close follow it
@@ -207,8 +212,10 @@ Each keeps the invariants:
   window's first attach to it, and for groups it first sees later. A request
   from the terminal sets a group's collapsed state. The set is written with
   `GroupView`, listing every group of the session: debounced after a change,
-  when the window leaves the session, and at Quit. A refused write is
-  retried like the folder panel's and never blocks Quit. A deleted group
+  when the window leaves the session, and at Quit. A window writes only
+  when its set differs from what it last read or wrote, so an idle window
+  never overwrites another window's choice. A refused write is retried like
+  the folder panel's and never blocks Quit. A deleted group
   leaves the set. Stage 04 gives the set an effect on the screen.
 - A placement request for a tab without a row is refused with `This tab
   cannot be pinned or grouped.`
@@ -237,10 +244,10 @@ describe pinning as far as this stage shows it.
 | C5 | Name validation: every rule and its message, the 24-cell and 96-byte boundaries with wide and combining characters, case-insensitive uniqueness, rename to the same name and to a different case of the same name, a stale `expected_name`. |
 | C6 | `pick_color` never repeats a used color while one is free, and balances once all are used. A proposed color is honored only when free. |
 | C7 | Each refusal in the table leaves the catalog byte-identical and reports its message. A stale authority and a stale believed placement are both caught. `Dissolve` includes a tab a peer added that the requester has not seen. |
-| C8 | Move refuses pinned and grouped tabs and counts them; Move All drops placement; Convert, Checkpoint, View, Focus, Adopt and RetargetPaths keep it; Save As from a scratch and from a named file keep it; RestoreRetained returns the scratch ungrouped and last. |
+| C8 | Move refuses pinned and grouped tabs and counts them; Move All drops placement and delivers scratches in display order; a session whose focus tab moved away gets its first tab in display order as focus; Convert, Checkpoint, View, Focus, Adopt and RetargetPaths keep it; Save As from a scratch and from a named file keep it; RestoreRetained returns the scratch ungrouped and last. |
 | C9 | Two windows on one session: a pin, a new group, an ungroup, a dissolve and a rename made in one appear in the other after its next poll, in the same display order, with the other window's unsaved edits, caret, undo history and active tab untouched and no tab reloaded. Controlled ordering: the second window has a claim in flight during the change. A comparison tab open in the second window stays outside the group formed from its neighbours. |
 | C10 | No placement transaction changes a tab's or session's `membership`: a peer's in-flight Remove with the old authority still succeeds after a pin. |
-| C11 | Quit and relaunch restore pins, groups, names, colors, display order and each saved collapsed flag. Through the coordinator's request: a window's set survives a visit to another session and back; a change still inside the debounce is written when the window leaves the session; two windows writing different flags leave the last write for a third; `GroupView` skips a group deleted meanwhile; a refused write is retried. |
+| C11 | Quit and relaunch restore pins, groups, names, colors, display order and each saved collapsed flag. Through the coordinator's request: a window's set survives a visit to another session and back; a change still inside the debounce is written when the window leaves the session; two windows writing different flags leave the last write for a third; a window that changed nothing writes nothing; `GroupView` skips a group deleted meanwhile; a refused write is retried. |
 | C12 | `toggle_pin_tab` pins and unpins the active tab from the Actions menu and from a user binding, reports the grouped-tab refusal, and is refused for a private comparison tab, for a tab whose row is not yet committed, and without an attached session. |
 | C13 | An uncertain publication of `Place` and of `RenameGroup` is resolved by its receipt; the window reports the committed result once. |
 | C14 | PTY: start with three files, pin the third from the Actions menu, see it first in the strip, quit, relaunch, see it first again. |

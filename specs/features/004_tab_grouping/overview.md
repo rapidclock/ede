@@ -136,7 +136,7 @@ Requirements as given by the user, with the decisions agreed during review.
 ```
 
 ```text
-│▪main.rs│▪lib.rs║  ‹5│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│                      │ [Session 1] [Tabs] [Menu] [Quit]
+│▪main.rs│▪lib.rs║  ‹3│build.rs ×│ci.yml ×│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│  │ [Session 1] [Tabs] [Menu] [Quit]
 ```
 
 ```text
@@ -144,12 +144,12 @@ Requirements as given by the user, with the decisions agreed during review.
 ```
 
 - **Pinned area.** A pinned heading is `▪` (blue 32) and the tab's markers
-  and name in at most 12 cells, with no `×`. Ctrl+W, the context menu and the
+  and name, at most 12 cells in all, with no `×`. Ctrl+W, the context menu and the
   Tabs pane still close a pinned tab. `║` ends the pinned area. The area never
   scrolls and never takes more than half of the strip, dividers included:
   names shrink evenly to 4 cells, and then a last slot `▪+N` stands for the
   pinned tabs that do not fit and opens the Tabs pane. The active pinned tab
-  is always shown.
+  is always among the headings shown.
 - **Scrolling area.** Chips and unpinned headings scroll together, right of
   `║`. While tabs are hidden, the `‹N` slot follows `║`. Counts have room
   for three digits.
@@ -320,7 +320,7 @@ that does not apply reports why in the status row instead of being hidden.
 | [Registry transactions](../../../src/recovery/catalog/registry.rs), [tabs](../../../src/recovery/catalog/registry/tabs.rs), [movement](../../../src/recovery/catalog/registry/movement.rs), [closing](../../../src/recovery/catalog/registry/closing.rs) | Every change is one atomic catalog publication under the registry lock. A tab is addressed by `TabAuthority` (`id`, `session`, `membership`). New tabs and moved tabs take `order = max + 1`; nothing reorders tabs today. Move checks capacity, duplicate paths and live streams and is all or nothing. Close Session's **Move All** moves scratches to another session. Placement changes are new transactions; every transaction that removes a tab must also delete a group it empties. |
 | [Window reconcile](../../../src/editor/shared.rs) | `reconcile_shared` sorts the window's tabs by the catalog `order` it has cached, and `reconcile_existing` refreshes a cached row only when `membership` or scratch content changed (a rename is special-cased). A change of `order` or placement alone is ignored today. Placement changes must not change `membership`, because that would invalidate other windows' authority and reload their tabs; reconcile needs a path that adopts order and placement in place. |
 | [Tab lifecycle](../../../src/editor/session.rs) and [departures](../../../src/editor/shared/movement.rs) | `admit_tab` enforces the tab limit per session and charges 128 KiB of the 32 MiB buffer pool per tab; a window keeps the tabs of every session it has visited. `cycle_tab`, `remove_tab`, `park_departing`, the attach fallback, `show_first_arrival` and startup each choose a tab from the tab list. Private comparison tabs (`comparison_of`) and tabs still being admitted have no catalog row and keep their index when shared rows are sorted. Every chooser must use visible tabs in display order. |
-| [Limits](../../../src/lib.rs) | `TAB_LIMIT = 64` is used for startup arguments, admission, movement, closing, search and recovery, and the text `64 open tabs` is written out in several messages. `provide_descriptor_headroom` raises the soft descriptor limit to at most 1024; a tab needs four descriptors, so 150 tabs need 600 before snapshots, I/O and workers. At 150 tabs the per-tab charge is 19.2 MiB of the 32 MiB pool. Both costs are per window over every session it has visited: three full sessions are 192 tabs today and 450 at the new limit. The legacy migration's overflow threshold also follows `TAB_LIMIT`. |
+| [Limits](../../../src/lib.rs) | `TAB_LIMIT = 64` is used for startup arguments, admission, movement, closing, search and recovery, and the text `64 open tabs` is written out in several messages. `provide_descriptor_headroom` raises the soft descriptor limit to at most 1024; a tab needs four descriptors, so 150 tabs need 600 before snapshots, I/O and workers. At 150 tabs the per-tab charge is 18.75 MiB of the 32 MiB pool. Both costs are per window over every session it has visited: three full sessions are 192 tabs today and 450 at the new limit. The legacy migration's overflow threshold also follows `TAB_LIMIT`. |
 | [Layout and strip](../../../src/ui.rs) | `add_tab_strip` lays out headings with a `×`, shrinks labels from 30 to 16 cells, then shows a window of tabs with counted arrows. The arrow slot assumes two digits. The Tabs pane is an overlay capped at 72×20 by `overlay_rect(76, 22)`. Its rows carry `>` for the active tab, a highlight bar and a checkbox. |
 | [Tabs pane commands and batch close](../../../src/app/dialogs.rs) (`close_tabs`; `advance_tab_close` in [app.rs](../../../src/app.rs)), [move](../../../src/app/sessions.rs) | Marks live in `marked_tabs`; Close and Move act on the marks, or on the highlighted row when nothing is marked. A completed close or move leaves the pane for the editor; a cancelled or failed close returns to the pane with the marks kept. The wheel moves the highlight three rows. `select_row` and `close_selected_tab` are bindable in the pane. These flows are reused; only the way the target is chosen changes. |
 | [Folder context menu](../../../src/app/folder.rs), [input](../../../src/ingress.rs), [keys](../../../src/settings/keys.rs) | Right-click is parsed and routed for the folder panel, which opens a menu at the pointer; Shift+F10 opens it from the keyboard. The tab menus reuse that routing and rendering, but hide inapplicable items where the folder menu dims them. The window holds one modal at a time, so a menu over the Tabs pane needs the pane kept and drawn beneath it. |
@@ -379,7 +379,7 @@ be built as written, stop and ask.
 
 ## Decisions
 
-Points 1 to 12 were approved by the user. Points 13 to 27 were added while
+Points 1 to 12 were approved by the user. Points 13 to 32 were added while
 writing and reviewing this specification, to close gaps; they are proposed
 and the user may change any of them.
 
@@ -451,6 +451,18 @@ and the user may change any of them.
     pane open.
 27. *Proposed.* The pane's top row shows the session's tab count at its
     right end, replacing the `N of M marked` total in today's border.
+28. *Proposed.* A scratch restored from Recovery arrives last among the
+    ungrouped tabs. Today it returns to its old position.
+29. *Proposed.* A window attaching to a session shows the session's focus
+    tab and expands its group, even when the group was saved as collapsed.
+30. *Proposed.* A moved group arrives as the last group of the destination,
+    expanded.
+31. *Proposed.* Close Tabs to the Left and Right include private
+    saved-version comparison tabs in their range.
+32. *Proposed.* Close Session's Move All delivers the scratches in display
+    order (pinned, groups, ungrouped) rather than in raw catalog order, and
+    a session's replacement focus tab after a move is its first tab in
+    display order.
 
 ## Amendments
 
@@ -459,7 +471,10 @@ None yet.
 ## Validation record
 
 - Design reviewed against `main` at `0956474` (`0.3.2`).
-- Specification review: one independent review on 2026-12-21 found no
-  blocker, 11 major and 9 minor gaps. All were addressed in this revision.
+- Specification review, 2026-12-21: a first independent review found no
+  blocker, 11 major and 9 minor gaps, all addressed. A second independent
+  pass confirmed the fixes, verified the mockup arithmetic and the order
+  rule, and raised 1 major and 13 minor points, all addressed in this
+  revision.
 - Stage results: each stage's validation record, linked from the
   [stage table](#stages). All pending.

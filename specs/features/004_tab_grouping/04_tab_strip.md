@@ -27,13 +27,13 @@ the pinned area, then the scrolling area.
 
 - Present only when the session has pinned tabs.
 - A pinned heading is `▪` in blue 32 followed by the tab's label (markers,
-  then name). The label, not counting `▪`, is at most 12 cells and is cut
-  with `…` at the end so markers survive. It has no trailing space and no
+  then name). The heading, `▪` included, is at most 12 cells; the label is
+  cut with `…` at the end so markers survive. It has no trailing space and no
   `×`. The area starts with the strip's leading `│`, headings are separated
   by `│`, and `║` ends the area in place of the last divider.
 - The area, from the leading `│` through `║`, is at most `W / 2` cells,
   rounded down, and never scrolls:
-  1. Labels at up to 12 cells, if that fits.
+  1. Headings at up to 12 cells, if that fits.
   2. Otherwise labels shrink evenly, the longest first, to no less than 4
      cells.
   3. Otherwise the first `k` pinned tabs are shown, `k` as large as fits with
@@ -43,7 +43,9 @@ the pinned area, then the scrolling area.
      the last shown heading's place.
   4. When not even one heading fits beside the slot, the area is the slot
      alone, written `▪N` with `N` the number of pinned tabs.
-- The active pinned heading is bold reverse video, including its `▪`.
+- The active pinned heading is bold reverse video, including its `▪`. In the
+  slot-alone form the slot is bold reverse video while the active tab is
+  pinned.
 
 Eight pinned tabs in a strip of 86 cells (the area is 43):
 
@@ -64,9 +66,11 @@ Eight pinned tabs in a strip of 86 cells (the area is 43):
   tabs needs attention and `*` when any is modified (`!` first when both).
 - **Fitting.** When the items do not all fit, heading labels shrink to 16
   cells as today; then chip names shrink evenly to no less than 8 cells, cut
-  with `…`; then a window of items is shown with counted arrows. In a strip
-  too narrow for arrows no arrows are drawn, as today, and the item that
-  must be shown is cut to the cells left, a chip name down to one cell.
+  with `…`; then a window of items is shown with counted arrows. As today,
+  the window never starts further right than the first position from which
+  the last item still fits. In a strip too narrow for arrows no arrows are
+  drawn, as today, and the item that must be shown is cut to the cells left,
+  a chip name down to one cell.
 - **Scroll units.** An expanded chip and its first heading scroll together
   as one unit. A collapsed chip is a unit. Every other heading is a unit.
   The wheel over any part of the strip and a click on an arrow scroll by one
@@ -81,7 +85,8 @@ Eight pinned tabs in a strip of 86 cells (the area is 43):
   with it when it is the group's first tab.
 
 ```text
-│▪main.rs│▪lib.rs║  ‹5│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│                      │ [Session 1] [Tabs] [Menu] [Quit]
+│▪main.rs│▪lib.rs║  ‹3│build.rs ×│ci.yml ×│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│  │ [Session 1] [Tabs] [Menu] [Quit]
+───────────────────────━━━━━━━━━━━━━━━━━━━━─────────────────────────────────────────────────────────────────────────────
 ```
 
 ### Group rule
@@ -89,8 +94,8 @@ Eight pinned tabs in a strip of 86 cells (the area is 43):
 The rule row under the strip is drawn as `━` in the group's color from under
 the chip's first cell through the divider after the group's last shown
 heading, or after the chip when collapsed. When the chip is scrolled out of
-view the rule still marks the group's shown headings. Everywhere else the
-rule is unchanged.
+view the rule starts under the group's first shown heading, as under
+`build.rs` and `ci.yml` above. Everywhere else the rule is unchanged.
 
 ```text
 │▪main.rs│▪lib.rs║    │ Docs ▸ │README.md ×│notes.txt ×│ Build 3 ▾ │app.rs ×│       3›│ [Session 1] [Tabs] [Menu] [Quit]
@@ -136,7 +141,9 @@ a group. When a fallback finds no visible tab the window shows no tab.
 | Open or the folder panel on a file that is already open | Explicit |
 | A search result, and Previous or Next match moving into another tab | Explicit |
 | Opening a saved-version comparison, returning to its source, and the jump to a tab with a save conflict | Explicit |
-| A prompt that must show a tab: an unsaved tab during a batch close, Close Session's Save Individually | Explicit |
+| Close Session's Save Individually showing a scratch | Explicit |
+| The unsaved-changes prompt of a batch close, or of Close Tab on a tab that is not active | No tab is switched and no group expands; the prompt names the tab, as today |
+| A batch close removes the active tab | Fallback; Close Tabs to the Left or Right first prefers its target tab when that is visible ([stage 03](03_group_chooser_and_commands.md#close-tabs-to-the-left-and-right)) |
 | Attaching to a session whose focus tab exists | Explicit: the focus tab, expanding its group even when saved as collapsed |
 | A placement change, here or in another window, that puts the active tab into a group collapsed in this window | The group expands; the tab stays active |
 | Previous and Next tab (F7, F8) | Walk visible tabs in display order and wrap; nothing with no visible tab |
@@ -144,10 +151,10 @@ a group. When a fallback finds no visible tab the window shows no tab.
 | Another window closes or moves the active tab; this window moves it | Fallback |
 | A tab fails to open and is dropped | Fallback |
 | Attaching to a session with no usable focus tab; startup without a requested tab | Fallback: the first visible tab |
-| No tab is shown and a visible tab exists | Fallback: the first visible tab in display order is shown as soon as one exists, whether it was opened here, added by another window, or made visible by Pin, Ungroup or Ungroup All |
+| No tab is shown and a visible tab exists | Fallback: the first visible tab in display order is shown as soon as one exists, whether it was opened here, added by another window, or made visible by a placement change (Remove from Group, Ungroup All, or a move into a group that is expanded in this window) |
 
-A tab that is shown only to answer a prompt stays active afterwards if it
-survives, with its group expanded.
+A scratch shown by Save Individually stays active afterwards if it survives,
+with its group expanded.
 
 ### No tab shown
 
@@ -182,7 +189,7 @@ click is stage 07.
 | Check | Criterion |
 | --- | --- |
 | C1 | Layout fixtures at 120, 100, 80, 60 and 40 columns and at the 12-cell minimum strip, for: no pins or groups (identical to stage 03 output), two pinned and two groups, eight pinned, twelve groups, 150 tabs. Each follows the rules above cell for cell; the mockup rows in this file are among them. |
-| C2 | The pinned area never exceeds half the strip counting its dividers, never scrolls, always shows the active pinned tab, and its slot counts the pinned tabs not shown; the slot-alone form appears when no heading fits. |
+| C2 | The pinned area never exceeds half the strip counting its dividers, never scrolls, shows the active pinned tab whenever any heading is shown, and its slot counts the pinned tabs not shown; the slot-alone form appears when no heading fits and is bold reverse video while the active tab is pinned. |
 | C3 | Pinned labels keep markers when cut; wide characters are never split. |
 | C4 | Chips: expanded and collapsed forms, count, `!` and `*` on a collapsed chip, name shrinking, color per index. |
 | C5 | Scroll units and arrow counts: an expanded chip never scrolls apart from its first heading; counts equal hidden tabs including those behind hidden collapsed chips; three-digit counts fit the slot; wheel and arrow clicks move one unit; switching brings the active heading into view. |
@@ -190,7 +197,7 @@ click is stage 07.
 | C7 | Collapsing a group without the active tab hides its headings only. Collapsing the active tab's group switches to the next visible tab, else the nearest before, else shows no tab; the parked tab keeps its caret, selection, undo history and unsaved edits. |
 | C8 | Expanding from the chip shows the group's first tab. |
 | C9 | One test per row of the table in *Which tab is shown*: each explicit path expands the group before showing the tab; each fallback picks a visible tab, never expands a group, and shows no tab when none is visible. |
-| C10 | With every tab in a collapsed group: F7, F8 and Ctrl+W do nothing; polling does not show a collapsed tab; Ungroup All, Pin and a tab added by another window each make a tab visible and it is shown; quitting and relaunching returns to the same screen. |
+| C10 | With every tab in a collapsed group: F7, F8 and Ctrl+W do nothing; polling does not show a collapsed tab; Ungroup All, Remove from Group, another window moving a tab into a new group and a tab added by another window each make a tab visible and it is shown; quitting and relaunching returns to the same screen. |
 | C11 | No tab shown: screen, strip and status row as specified; Open File and New Scratch work and the new tab is shown. |
 | C12 | Collapsed state is per window: two windows on one session collapse different groups; each keeps its own; a third window starts from the last saved flags; relaunch restores them. |
 | C13 | Hit testing: every target in the mouse table, at each fixture width; a click on the divider or rule does nothing. |

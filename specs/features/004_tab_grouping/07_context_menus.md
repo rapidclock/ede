@@ -26,7 +26,7 @@ is dimmed.
 | Group chip in the strip | Collapse Group or Expand Group · Rename Group… · Ungroup All · Close Group |
 | Group row in the Tabs pane | Rename Group… · Ungroup All · Move to Session… · Close Group |
 | Pinned row in the Tabs pane | Unpin All · Close Pinned |
-| Checked tabs in the Tabs pane, Multi Select on | The actions of the pane's button row for the checked tabs, with their menu wording: Pin Tabs · Unpin Tabs · Add to Group… · Remove from Group · Move to Session… · Close N Tabs |
+| Checked tabs in the Tabs pane, Multi Select on | The actions of the pane's button row for the checked tabs, with their menu wording: Pin Tabs · Unpin Tabs · Add to Group… · Remove from Group · Move to Session… · Close N Tabs (singular wording for one checked tab) |
 
 - **Close Tabs to the Left** and **to the Right** are left out when that side
   has nothing to close
@@ -98,7 +98,7 @@ itself changes it.
 | --- | --- |
 | Pin Tab, Unpin Tab, Remove from Group | The placement change of [stage 02](02_placement_model.md#transactions), with its status text. |
 | Add to Group…, Add to Another Group… | The [group chooser](03_group_chooser_and_commands.md#group-chooser) for the tab. It returns to where the menu was opened: the editor or the Tabs pane. |
-| Close Tab | The single-tab close that the heading's `×` runs today, for that tab, with its unsaved-changes prompt. |
+| Close Tab | From the strip, the single-tab close that the heading's `×` runs today, for that tab, with its unsaved-changes prompt. From a pane menu, the pane's Close for that row: a cancelled or failed close returns to the pane with the row highlighted. |
 | Close Tabs to the Left, to the Right | [Stage 03](03_group_chooser_and_commands.md#close-tabs-to-the-left-and-right) with the menu's tab as the target. A completed batch returns to the editor. A cancelled or failed one returns to where the menu was opened. When the active tab was closed, the window shows the target tab if it is visible, and otherwise a visible tab chosen as after any close; a target inside a collapsed group stays collapsed. |
 | Collapse Group, Expand Group | The chip click of [stage 04](04_tab_strip.md#collapse-and-expand). |
 | Rename Group… | The [rename dialog](05_tabs_pane.md#rename-group), returning to the opener. |
@@ -118,7 +118,7 @@ itself changes it.
 | C5 | `tab_context_menu` from the Actions menu and a user binding opens the active tab's menu below its heading, scrolling the strip to it first when needed, below the slot for a pinned tab behind `▪+N`, and nothing with no tab shown. |
 | C6 | Keyboard and mouse use: wrap, Enter, click, Escape, outside click, outside right-click. |
 | C7 | Each item runs on the menu's target while a different tab is active, and the active tab stays unless it is closed or its group collapses. |
-| C8 | Return paths: the chooser and the rename dialog opened from a strip menu return to the editor, and from a pane menu to the pane with the row highlighted. A cancelled batch close returns to its opener; a completed one returns to the editor. Close Tabs to the Right from a target in a collapsed group that closes the active tab leaves the group collapsed. |
+| C8 | Return paths: the chooser and the rename dialog opened from a strip menu return to the editor, and from a pane menu to the pane with the row highlighted. A cancelled batch close, and a cancelled Close Tab from a pane menu, return to their opener; a completed one returns to the editor. Close Tabs to the Right from a target in a collapsed group that closes the active tab leaves the group collapsed. |
 | C9 | The menu closes when its target is closed, pinned or grouped by another window. |
 | C10 | The folder panel's context menu and Shift+F10 there are unchanged. |
 | C11 | PTY: right-click a heading, pin it from the menu; right-click a chip, collapse it; Shift+F10 in the Tabs pane, remove a tab from its group. |
