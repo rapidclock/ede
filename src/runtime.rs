@@ -391,7 +391,7 @@ fn event_loop_impl(
                     width: geometry.0,
                     height: geometry.1,
                     generation: geometry.2,
-                    search_cover: geometry.3, numbers: false,
+                    search_cover: geometry.3, numbers: geometry.4,
                 }) {
                     requested_geometry = Some(geometry);
                     app.pending = true;
@@ -823,7 +823,7 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
 /// Nothing of the document is drawn while the window is too small, so the
 /// editor lays out no rows rather than the one or two the rules leave:
 /// following input then keeps its place for the full size.
-fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
+fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16, bool) {
     let content = layout.content();
     let (width, height) = layout.document_size();
     (
@@ -833,6 +833,7 @@ fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16) {
         layout
             .search_bounds()
             .map_or(0, |window| content.bottom() - window.y),
+        layout.signature.line_numbers,
     )
 }
 
@@ -849,12 +850,12 @@ mod tests {
     fn editor_geometry_has_no_rows_while_the_window_is_too_small() {
         let app = AppState::new();
         let small = LayoutSnapshot::for_app(Rect::new(0, 0, 30, 5), &app, 3);
-        assert_eq!(editor_geometry(&small), (0, 0, 3, 0));
+        assert_eq!(editor_geometry(&small), (0, 0, 3, 0, true));
         let full = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 3);
         let content = full.content();
         assert_eq!(
             editor_geometry(&full),
-            (content.width, content.height, 3, 0)
+            (content.width, content.height, 3, 0, true)
         );
     }
 

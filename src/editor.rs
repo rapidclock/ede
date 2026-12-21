@@ -43,7 +43,9 @@ pub(crate) use recovery::RecoveryPage;
 pub(crate) use recovery::RecoveryRow;
 use recovery::{RetainedScratch, Retention};
 pub(crate) use session::absolute;
-pub(crate) use session::{DocumentCounts, LineEndingStatus, TabId, TabSummary};
+pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
+#[cfg(test)]
+pub(crate) use session::DocumentCounts;
 use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
@@ -365,6 +367,10 @@ pub(crate) enum PointerGesture {
     Press(u64),
     Drag(u64),
     Select(u64, ClickSelection),
+    /// A press or drag on the line-number gutter: select whole lines from
+    /// the anchor's line to the line holding `caret`. `start` marks the
+    /// press that begins the gesture; later events continue it.
+    Lines { press: u64, start: bool },
 }
 
 /// The logical unit selected by a completed editor multi-click.
@@ -471,6 +477,36 @@ fn coalesce(current: &Action, next: &mut Action, left: u64) -> bool {
                 top: bt,
                 left: bl,
                 gesture: PointerGesture::Drag(bg),
+                ..
+            },
+        ) => a == b && ad == bd && ar == br && at == bt && al == bl && ag == bg,
+        (
+            Action::Hit {
+                extend: true,
+                generation: a,
+                document: ad,
+                revision: ar,
+                top: at,
+                left: al,
+                gesture:
+                    PointerGesture::Lines {
+                        press: ag,
+                        start: false,
+                    },
+                ..
+            },
+            Action::Hit {
+                extend: true,
+                generation: b,
+                document: bd,
+                revision: br,
+                top: bt,
+                left: bl,
+                gesture:
+                    PointerGesture::Lines {
+                        press: bg,
+                        start: false,
+                    },
                 ..
             },
         ) => a == b && ad == bd && ar == br && at == bt && al == bl && ag == bg,
@@ -1671,6 +1707,39 @@ impl Coordinator {
         })
     }
 
+    /// Select whole lines for a gutter gesture: from the anchor's line (or,
+    /// for a fresh press, the line itself) to the line holding `offset`.
+    /// Below the anchor line the selection runs from its start to the
+    /// target's end; above it, from the target's start to its end. Line
+    /// endings are excluded, as with a triple-click.
+    fn select_lines(&mut self, offset: u64, extend: bool) -> Result<(), Error> {
+        let snapshot = self.snapshot()?;
+        let cancel = self
+            .cancel
+            .for_epoch(self.view_cancel.navigation.clone(), self.navigation_epoch);
+        let target = snapshot.line_of_offset(ByteOffset(offset))?;
+        let anchor = if extend {
+            snapshot.line_of_offset(ByteOffset(self.tab.screen.position.anchor))?
+        } else {
+            target
+        };
+        let text = Text::new(&snapshot, &cancel);
+        let (anchor_start, anchor_end) = text.line_bounds(anchor)?;
+        let (target_start, target_end) = text.line_bounds(target)?;
+        self.tab.screen.position = if target >= anchor {
+            Position {
+                anchor: anchor_start,
+                caret: target_end,
+            }
+        } else {
+            Position {
+                anchor: anchor_end,
+                caret: target_start,
+            }
+        };
+        Ok(())
+    }
+
     /// Move the active tab to the start of zero-based `line`, or its last line.
     pub(super) fn go_to_line(&mut self, line: u64) -> Result<(), Error> {
         let last = self.snapshot()?.line_count().saturating_sub(1);
@@ -2366,7 +2435,9 @@ impl Coordinator {
             } => {
                 if matches!(
                     gesture,
-                    PointerGesture::Drag(id) | PointerGesture::Select(id, _)
+                    PointerGesture::Drag(id)
+                        | PointerGesture::Select(id, _)
+                        | PointerGesture::Lines { press: id, start: false }
                         if self.tab.screen.pointer_press != Some(id)
                 ) {
                     return Ok(());
@@ -2381,10 +2452,17 @@ impl Coordinator {
                         .as_ref()
                         .is_some_and(|info| info.revision == revision)
                 {
-                    if let PointerGesture::Press(id) = gesture {
+                    if let PointerGesture::Press(id)
+                    | PointerGesture::Lines {
+                        press: id,
+                        start: true,
+                    } = gesture
+                    {
                         self.tab.screen.pointer_press = Some(id);
                     }
-                    if let PointerGesture::Select(_, unit) = gesture {
+                    if let PointerGesture::Lines { .. } = gesture {
+                        self.select_lines(caret, extend)?;
+                    } else if let PointerGesture::Select(_, unit) = gesture {
                         let snapshot = self.snapshot()?;
                         // A queued wheel event may cancel paint, while this logical
                         // selection still has to take effect before the view moves.

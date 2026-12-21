@@ -754,6 +754,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `tabs` | — |
 | `global` | `toggle_folder_panel` | Ctrl+B |
 | `global` | `toggle_follow` | — |
+| `global` | `toggle_line_numbers` | — |
 | `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
 | `editor` | `cancel` | Escape |

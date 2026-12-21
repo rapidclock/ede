@@ -264,6 +264,53 @@ impl ClipboardMode {
     }
 }
 
+/// How the line-number gutter numbers its rows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LineNumberStyle {
+    /// Every row shows its own line number.
+    #[default]
+    Absolute,
+    /// The caret's row shows its own line number; every other row shows its
+    /// distance from the caret's line.
+    Relative,
+}
+
+impl LineNumberStyle {
+    /// Both styles, in Settings order.
+    pub const ALL: [Self; 2] = [Self::Absolute, Self::Relative];
+
+    /// Stable `config.toml` value.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Absolute => "absolute",
+            Self::Relative => "relative",
+        }
+    }
+
+    /// Settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Absolute => "Absolute",
+            Self::Relative => "Relative",
+        }
+    }
+
+    /// Read a configuration value, ignoring ASCII case.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|style| value.eq_ignore_ascii_case(style.id()))
+    }
+
+    /// The other style.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Absolute => Self::Relative,
+            Self::Relative => Self::Absolute,
+        }
+    }
+}
+
 /// Explicit overrides are separate from their effective defaults.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Values {
@@ -274,6 +321,10 @@ pub(crate) struct Values {
     pub(crate) tmux_copy_all: Option<bool>,
     /// Fallback for documents with no LF or CRLF yet.
     pub(crate) default_line_ending: Option<Newline>,
+    /// `[editor] line_numbers`; unset means on.
+    pub(crate) line_numbers: Option<bool>,
+    /// `[editor] line_number_style`; unset means Absolute.
+    pub(crate) line_number_style: Option<LineNumberStyle>,
     flags: [Option<bool>; Flag::ALL.len()],
 }
 
@@ -351,6 +402,16 @@ impl Values {
             return Err("clipboard.tmux_timeout: duration too large for the selected unit".into());
         }
         Ok(())
+    }
+
+    /// Whether the line-number gutter is shown (on unless turned off).
+    pub fn line_numbers(self) -> bool {
+        self.line_numbers.unwrap_or(true)
+    }
+
+    /// Effective numbering style of the gutter.
+    pub fn line_number_style(self) -> LineNumberStyle {
+        self.line_number_style.unwrap_or_default()
     }
 
     /// Effective line ending for documents with no detected style.

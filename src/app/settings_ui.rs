@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::document::Newline;
-use crate::settings::{Base, Chord, ClipboardUnit, Flag, Revision, SaveState, Scalar, Update};
+use crate::settings::{
+    Base, Chord, ClipboardUnit, Flag, LineNumberStyle, Revision, SaveState, Scalar, Update,
+};
 use unicode_width::UnicodeWidthStr;
 
 mod shortcuts;
@@ -20,6 +22,8 @@ use shortcuts::{Category, command_label};
 /// and, for a plain numeric field, a [`Scalar`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum General {
+    LineNumbers,
+    LineNumberStyle,
     DefaultLineEnding,
     FindMatchRows,
     DocumentLimit,
@@ -45,7 +49,9 @@ enum General {
 
 impl General {
     /// Every general row in display order; index `i` holds the variant with discriminant `i`.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
+        Self::LineNumbers,
+        Self::LineNumberStyle,
         Self::DefaultLineEnding,
         Self::FindMatchRows,
         Self::DocumentLimit,
@@ -82,7 +88,10 @@ impl General {
     /// The sidebar section that shows this row.
     const fn section(self) -> Section {
         match self {
-            Self::DefaultLineEnding | Self::FindMatchRows => Section::Editor,
+            Self::LineNumbers
+            | Self::LineNumberStyle
+            | Self::DefaultLineEnding
+            | Self::FindMatchRows => Section::Editor,
             Self::DocumentLimit | Self::LineLimit | Self::ParseTimeout => Section::Highlighting,
             Self::RemoteCopyLimit | Self::TmuxTimeout | Self::TmuxCopyAll => Section::Clipboard,
             Self::CheckpointInterval => Section::Recovery,
@@ -122,6 +131,8 @@ impl General {
     /// The group heading shown above this row when it starts a group.
     const fn heading(self) -> Option<&'static str> {
         match self {
+            Self::LineNumbers => Some("Line numbers"),
+            Self::DefaultLineEnding => Some("General"),
             Self::RemoteHttp => Some("HTTP"),
             Self::RemoteEnabled => Some("General"),
             Self::FollowRedirects => Some("Redirects"),
@@ -168,7 +179,9 @@ impl General {
             Self::CheckpointInterval => Some(Scalar::Checkpoint),
             Self::MaxRedirects => Some(Scalar::MaxRedirects),
             Self::PollDelay => Some(Scalar::PollDelay),
-            Self::DefaultLineEnding
+            Self::LineNumbers
+            | Self::LineNumberStyle
+            | Self::DefaultLineEnding
             | Self::TmuxCopyAll
             | Self::RemoteEnabled
             | Self::PollEnabled
@@ -279,6 +292,8 @@ impl DomainList {
     }
 }
 
+/// The Show line numbers row, which can also show this window's own state.
+pub(crate) const LINE_NUMBERS: usize = General::LineNumbers.index();
 /// The Find match rows stepper row, which the layout gives extra hit targets.
 pub(crate) const FIND_MATCH_ROWS: usize = General::FindMatchRows.index();
 /// Number of general rows; shortcut rows start at this index.
@@ -503,6 +518,7 @@ impl Button {
 }
 
 /// Category labels occupy a display row without becoming editable targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ListEntry {
     Heading(&'static str),
     Row(usize),
@@ -612,6 +628,22 @@ impl Draft {
                     value.label(),
                     self.find_match_rows(),
                     value.maximum()
+                );
+            }
+            General::LineNumbers => {
+                return format!(
+                    "Show line numbers · {}",
+                    if self.revision.values.line_numbers() {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+            }
+            General::LineNumberStyle => {
+                return format!(
+                    "Numbering · {}",
+                    self.revision.values.line_number_style().label()
                 );
             }
             General::DefaultLineEnding => {
@@ -760,6 +792,30 @@ impl Draft {
     }
 
     /// Returning to the applied value restores its original override state.
+    /// Flip Show line numbers. Returning to the applied value restores its
+    /// override state; otherwise On is stored as unset, so saving writes the
+    /// key only when numbers are off.
+    fn toggle_line_numbers(&mut self) {
+        let shown = !self.revision.values.line_numbers();
+        self.revision.values.line_numbers = if shown == self.original.values.line_numbers() {
+            self.original.values.line_numbers
+        } else {
+            (!shown).then_some(false)
+        };
+    }
+
+    /// Switch Numbering between Absolute and Relative, storing Absolute as
+    /// unset unless the applied value was written that way.
+    fn toggle_line_number_style(&mut self) {
+        let style = self.revision.values.line_number_style().other();
+        self.revision.values.line_number_style =
+            if style == self.original.values.line_number_style() {
+                self.original.values.line_number_style
+            } else {
+                (style != LineNumberStyle::Absolute).then_some(style)
+            };
+    }
+
     fn toggle_default_line_ending(&mut self) {
         let ending = match self.revision.values.default_line_ending() {
             Newline::Lf => Newline::CrLf,
@@ -2275,6 +2331,16 @@ impl AppState {
                         draft.toggle_default_line_ending();
                     }
                     self.switch_settings(Page::List);
+                } else if general == Some(General::LineNumbers) {
+                    if writable {
+                        draft.toggle_line_numbers();
+                    }
+                    self.switch_settings(Page::List);
+                } else if general == Some(General::LineNumberStyle) {
+                    if writable {
+                        draft.toggle_line_number_style();
+                    }
+                    self.switch_settings(Page::List);
                 } else if general == Some(General::TmuxCopyAll) {
                     if writable {
                         draft.toggle_tmux_sharing();
@@ -2505,10 +2571,12 @@ mod tests {
         assert!(
             draft
                 .row_label(draft.selected)
-                .starts_with("Default line ending")
+                .starts_with("Show line numbers · On")
         );
 
         let expected = [
+            (Section::Editor, "Show line numbers · On"),
+            (Section::Editor, "Numbering · Absolute"),
             (Section::Editor, "Default line ending"),
             (Section::Editor, "Find match rows"),
             (Section::Highlighting, "Document limit"),
@@ -2544,6 +2612,44 @@ mod tests {
         }
         draft.selected = GENERAL_ROWS;
         assert_eq!(draft.section(), Section::Keyboard);
+    }
+
+    /// A5: the Editor section groups Show line numbers and Numbering under
+    /// "Line numbers", then the older rows under "General". Toggling stores
+    /// only non-default values and restores the applied state on return.
+    #[test]
+    fn line_number_rows_toggle_with_minimal_overrides() {
+        let mut draft = Draft::new(&settings::Service::default());
+        draft.selected = LINE_NUMBERS;
+        let entries = draft.entries(20);
+        assert_eq!(
+            entries.first(),
+            Some(&ListEntry::Heading("Line numbers")),
+            "{entries:?}"
+        );
+        assert!(entries.contains(&ListEntry::Heading("General")));
+        draft.toggle_line_numbers();
+        assert_eq!(draft.revision.values.line_numbers, Some(false));
+        assert_eq!(draft.row_label(LINE_NUMBERS), "Show line numbers · Off");
+        draft.toggle_line_numbers();
+        assert_eq!(draft.revision.values.line_numbers, None);
+        draft.toggle_line_number_style();
+        assert_eq!(
+            draft.revision.values.line_number_style,
+            Some(LineNumberStyle::Relative)
+        );
+        assert_eq!(draft.row_label(LINE_NUMBERS + 1), "Numbering · Relative");
+        draft.toggle_line_number_style();
+        assert_eq!(draft.revision.values.line_number_style, None);
+
+        // An applied `line_numbers = false`: turning on stores unset.
+        let mut service = settings::Service::default();
+        service.applied.values.line_numbers = Some(false);
+        let mut draft = Draft::new(&service);
+        draft.toggle_line_numbers();
+        assert_eq!(draft.revision.values.line_numbers, None);
+        draft.toggle_line_numbers();
+        assert_eq!(draft.revision.values.line_numbers, Some(false));
     }
 
     /// Remote toggles edit the draft, and toggling back restores the applied

@@ -271,6 +271,7 @@ impl Default for Keymap {
             C::RetryRefresh,
             C::Suspend,
             C::MouseCapture,
+            C::ToggleLineNumbers,
             C::Settings,
             C::ReloadSettings,
             C::FolderOptions,

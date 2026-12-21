@@ -26,6 +26,7 @@ use std::{
 pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
+mod line_numbers;
 pub(crate) mod menu;
 pub(crate) mod recovery;
 pub(crate) mod search;
@@ -360,6 +361,12 @@ pub(crate) struct AppState {
     /// Enter was pressed in Go To while the editor still had earlier input
     /// to process; [`AppState::tick`] submits once it has caught up.
     pub(crate) go_to_waiting: bool,
+    /// The pointer press that started a whole-line gutter gesture.
+    line_drag: Option<u64>,
+    /// This window's line-number state and the toggle's pending save.
+    pub(crate) line_numbers: line_numbers::LineNumbers,
+    /// Columns of the document area in the latest layout, gutter included.
+    pub(crate) document_columns: u16,
     pub mouse_capture: bool,
     pub enhanced_keyboard: bool,
     pub pending: bool,
@@ -453,6 +460,9 @@ impl AppState {
             settings_save_state: None,
             settings_saved: false,
             go_to_waiting: false,
+            line_drag: None,
+            line_numbers: line_numbers::LineNumbers::default(),
+            document_columns: 0,
             mouse_capture: true,
             enhanced_keyboard: false,
             pending: false,
@@ -769,6 +779,7 @@ impl AppState {
     }
     /// Preserve valid focus and invalidate capture after geometry or overlay changes.
     pub fn sync_layout(&mut self, layout: &LayoutSnapshot) {
+        self.document_columns = layout.document_size().0;
         let view = layout.signature.scroll_view();
         if view != self.scroll_view {
             self.scroll_view = view;
@@ -2036,6 +2047,7 @@ impl AppState {
         let old_clipboard = self.settings.applied.values;
         if let Some(update) = self.settings.poll(&self.config_location) {
             self.settings_updated(update);
+            self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
         let generation = self.settings_generation.wrapping_add(1);
@@ -2049,8 +2061,10 @@ impl AppState {
             self.capture = None;
             self.screen.syntax_projection = None;
             self.settings_updated(update);
+            self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
+        self.save_line_numbers();
         let save_state = self.settings.save_state();
         if self.settings_save_state != save_state {
             self.settings_save_state = save_state;
@@ -2943,6 +2957,10 @@ impl AppState {
             }
             Command::Save | Command::GoTo | Command::SaveAs | Command::OpenUrl => None,
             Command::Suspend => Some(Intent::Suspend),
+            Command::ToggleLineNumbers => {
+                self.toggle_line_numbers();
+                None
+            }
             Command::MouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
                 self.capture = None;
@@ -3623,14 +3641,35 @@ impl AppState {
         let y = y
             .saturating_sub(content.y)
             .min(content.height.saturating_sub(1));
-        let column = view.left + u64::from(x);
-        let caret = match view.rows.get(usize::from(y)) {
-            Some(row) if matches!(gesture, PointerGesture::Select(..)) => row.grapheme_at(column),
-            Some(row) => row.hit(column),
-            None if matches!(gesture, PointerGesture::Select(..)) => return None,
-            None => view.rows.last().map_or(0, |row| row.end),
+        let row = view.rows.get(usize::from(y));
+        // A press on a numbered gutter row starts a whole-line gesture, and
+        // its drags continue it wherever the pointer goes.
+        let lines = match gesture {
+            PointerGesture::Press(press) if x < view.gutter && row.is_some() => Some((press, true)),
+            PointerGesture::Drag(press) if self.line_drag == Some(press) => Some((press, false)),
+            _ => None,
         };
-        Some(Intent::Editor(Action::Hit {
+        // Text columns start after the gutter; the gutter itself hits the
+        // first visible column.
+        let column = view.left + u64::from(x.saturating_sub(view.gutter));
+        let (caret, gesture) = if let Some((press, start)) = lines {
+            let row = row.or(view.rows.last());
+            (
+                row.map_or(0, |row| row.end),
+                PointerGesture::Lines { press, start },
+            )
+        } else {
+            let caret = match row {
+                Some(row) if matches!(gesture, PointerGesture::Select(..)) => {
+                    row.grapheme_at(column)
+                }
+                Some(row) => row.hit(column),
+                None if matches!(gesture, PointerGesture::Select(..)) => return None,
+                None => view.rows.last().map_or(0, |row| row.end),
+            };
+            (caret, gesture)
+        };
+        let action = Action::Hit {
             caret,
             extend,
             generation: layout.document_generation,
@@ -3639,7 +3678,20 @@ impl AppState {
             top: view.top,
             left: view.left,
             gesture,
-        }))
+        };
+        match gesture {
+            PointerGesture::Lines { press, start: true } => {
+                // Gutter clicks never count toward double or triple clicks.
+                self.line_drag = Some(press);
+                if let Some(capture) = &mut self.capture {
+                    capture.click = false;
+                }
+                self.reset_editor_clicks();
+            }
+            PointerGesture::Press(_) => self.line_drag = None,
+            _ => {}
+        }
+        Some(Intent::Editor(action))
     }
     /// Timer-driven drag autoscroll does not depend on another motion event.
     pub fn tick(&mut self, now: Duration, layout: &LayoutSnapshot) -> Option<Intent> {
@@ -3695,7 +3747,16 @@ impl AppState {
         } else {
             0
         };
-        let horizontal = if capture.x < content.x {
+        let (gutter, left) = self
+            .screen
+            .view
+            .as_ref()
+            .map_or((0, 0), |view| (view.gutter, view.left));
+        // A whole-line drag never scrolls sideways. A text drag into the
+        // gutter scrolls left while there is text to the left.
+        let horizontal = if self.line_drag == Some(capture.press) {
+            0
+        } else if capture.x < content.x || (capture.x < content.x + gutter && left > 0) {
             -4
         } else if capture.x >= content.right() {
             4

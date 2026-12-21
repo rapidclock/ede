@@ -113,14 +113,6 @@ pub(crate) struct View {
     /// Cells of the line-number gutter at the left of `width`; text starts
     /// after it. Zero when no gutter is shown.
     pub gutter: u16,
-    /// Logical line count of the laid-out revision.
-    pub lines: u64,
-}
-impl View {
-    /// Cells available for text, right of the gutter.
-    pub(crate) fn text_width(&self) -> u16 {
-        self.width - self.gutter
-    }
 }
 
 /// Admission limit for one window's live layouts.
@@ -824,7 +816,6 @@ impl<'a> Text<'a> {
             line,
             column,
             gutter,
-            lines: self.snapshot.line_count(),
         })
     }
 }
