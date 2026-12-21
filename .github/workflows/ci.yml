@@ -49,8 +49,7 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft
             && '["macos-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # Linux also builds release artifacts and runs the 1 GiB benchmark cases.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 30 || 20 }}
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -59,6 +58,23 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
+
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
+      - name: Restore Cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-check-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-check-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -93,56 +109,358 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --locked --test macos_pasteboard -- --ignored
 
-      - name: Build storage benchmark (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          benchmark=$(cargo bench --locked --bench storage_bench --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["bench"] and .target.name == "storage_bench" and .executable != null) | .executable')
-          echo "EDE_STORAGE_BENCH=$benchmark" >> "$GITHUB_ENV"
+      # PTY tests quote only the end of the raw output in a failure and save
+      # the full transcript; keep those transcripts when any step fails.
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-${{ matrix.os }}
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
 
-      - name: Build interactive benchmark (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          terminal_test=$(cargo test --release --locked --test terminal --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "terminal" and .executable != null) | .executable')
-          echo "EDE_TERMINAL_TEST=$terminal_test" >> "$GITHUB_ENV"
+  # The Linux benchmarks run as separate jobs so they do not wait for one
+  # another: three jobs build the release binaries, and each benchmark job
+  # downloads the binary it needs. Draft PRs skip all of them.
+  #
+  # Ignored for its size: the release syntax worker and its fixed heap ceiling.
+  release-highlighting:
+    name: Highlighting release tests (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      - name: Validate syntax worker release and heap ceiling (Linux)
-        if: runner.os == 'Linux'
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
+      - name: Restore Cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-release-highlighting-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-release-highlighting-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Validate syntax worker release and heap ceiling
         run: |
           cargo test --release --locked --test highlighting
           cargo test --release --locked --test highlighting oversized_projection_reaches_fixed_heap_ceiling -- --ignored --exact --nocapture
 
-      - name: Validate highlighting alongside search with constrained memory (Linux)
-        if: runner.os == 'Linux'
+  build-storage-bench:
+    name: Build storage benchmark (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
+      - name: Restore Cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-storage-bench-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-storage-bench-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Build storage benchmark
+        shell: bash
         run: |
+          benchmark=$(cargo bench --locked --bench storage_bench --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["bench"] and .target.name == "storage_bench" and .executable != null) | .executable')
+          {
+            echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
+            echo "EDE_STORAGE_BENCH=${benchmark#"$GITHUB_WORKSPACE/"}"
+          } > bench.env
+          tar -cf storage-bench.tar bench.env "${benchmark#"$GITHUB_WORKSPACE/"}"
+
+      - name: Upload benchmark binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: storage-bench
+          path: storage-bench.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  build-terminal-bench:
+    name: Build interactive benchmark (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
+      - name: Restore Cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-terminal-bench-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-terminal-bench-${{ hashFiles('rust-toolchain.toml') }}-
+
+      # The terminal test binary starts the release `ede` at the absolute path
+      # Cargo compiled into it, so both binaries of this build are shipped.
+      - name: Build interactive benchmark
+        shell: bash
+        run: |
+          cargo test --release --locked --test terminal --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          terminal_test=$(jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["test"] and .target.name == "terminal" and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
+          editor=$(jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == "ede" and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
+          {
+            echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
+            echo "EDE_TERMINAL_TEST=${terminal_test#"$GITHUB_WORKSPACE/"}"
+          } > bench.env
+          tar -cf terminal-bench.tar bench.env "${editor#"$GITHUB_WORKSPACE/"}" "${terminal_test#"$GITHUB_WORKSPACE/"}"
+
+      - name: Upload benchmark binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terminal-bench
+          path: terminal-bench.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  build-refresh-probe:
+    name: Build refresh resource probe (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # The key changes with the toolchain and the lockfile, which also holds
+      # this crate's version. An exact hit restores the compiled dependencies;
+      # after a version or dependency change the newest older cache is
+      # restored and Cargo rebuilds what differs. The crate itself is always
+      # rebuilt from the checked-out sources.
+      - name: Restore Cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-refresh-probe-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-refresh-probe-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Build refresh resource probe
+        shell: bash
+        run: |
+          probe=$(cargo test --release --locked --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test == true and .executable != null) | .executable')
+          {
+            echo "WORKSPACE=$GITHUB_WORKSPACE"
+            echo "IMAGE=${ImageOS:-unknown}"
+            echo "EDE_REFRESH_PROBE=${probe#"$GITHUB_WORKSPACE/"}"
+          } > bench.env
+          tar -cf refresh-probe.tar bench.env "${probe#"$GITHUB_WORKSPACE/"}"
+
+      - name: Upload benchmark binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: refresh-probe
+          path: refresh-probe.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  # One job per benchmark and corpus, each under its own memory limit.
+  terminal-bench:
+    name: ${{ matrix.name }} (Linux)
+    needs: build-terminal-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Highlighting alongside search with constrained memory
+            id: highlighting-search
+            test: large_highlighting_and_search_overlap
+            setenv: EDE_BENCH_PEAK_RSS=1
+          - name: Scratch recovery and refresh with constrained memory
+            id: recovery-refresh
+            test: large_recovery_and_refresh_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_PASTE_MIB=64 EDE_BENCH_PEAK_RSS=1
+          - name: Search and replacement with constrained memory, ordinary corpus
+            id: search-ordinary
+            test: large_search_and_replace_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=ordinary EDE_BENCH_PEAK_RSS=1
+          - name: Search and replacement with constrained memory, dense corpus
+            id: search-dense
+            test: large_search_and_replace_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=dense EDE_BENCH_PEAK_RSS=1
+          - name: Search and replacement with constrained memory, long corpus
+            id: search-long
+            test: large_search_and_replace_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=long EDE_BENCH_PEAK_RSS=1
+          - name: Large-file editing with constrained memory, ordinary corpus
+            id: editing-ordinary
+            test: large_file_interactive_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=ordinary
+          - name: Large-file editing with constrained memory, dense corpus
+            id: editing-dense
+            test: large_file_interactive_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=dense
+          - name: Large-file editing with constrained memory, long corpus
+            id: editing-long
+            test: large_file_interactive_benchmark
+            setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=long
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The binaries were built on another runner. The terminal test binary
+      # holds the absolute path of the release `ede` it starts, so the build
+      # must have used this workspace path. bench.env names the test binary
+      # relative to the workspace.
+      - name: Fetch benchmark binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name terminal-bench --dir "$RUNNER_TEMP/terminal-bench"
+          tar -xf "$RUNNER_TEMP/terminal-bench/terminal-bench.tar"
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_TERMINAL_TEST=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_TERMINAL_TEST=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
+
+      - name: Run benchmark
+        shell: bash
+        env:
+          BENCH_TEST: ${{ matrix.test }}
+          BENCH_SETENV: ${{ matrix.setenv }}
+        run: |
+          read -ra pairs <<< "$BENCH_SETENV"
+          setenv=()
+          for pair in "${pairs[@]}"; do
+            setenv+=("--setenv=$pair")
+          done
           sudo systemd-run --wait --pipe --collect \
             --property=MemoryMax=256M --property=MemorySwapMax=0 \
-            --setenv="TMPDIR=$RUNNER_TEMP" --setenv="EDE_BENCH_PEAK_RSS=1" \
+            --setenv="TMPDIR=$RUNNER_TEMP" "${setenv[@]}" \
             --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
-            "$EDE_TERMINAL_TEST" --ignored --exact large_highlighting_and_search_overlap --nocapture
+            "$EDE_TERMINAL_TEST" --ignored --exact "$BENCH_TEST" --nocapture
 
-      - name: Build refresh resource probe (Linux)
-        if: runner.os == 'Linux'
+      - name: Upload PTY transcripts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pty-transcripts-${{ matrix.id }}
+          path: target/tmp/pty-transcripts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  refresh-probe:
+    name: Refresh storage, editor resources and multi-caret latency (Linux)
+    needs: build-refresh-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The probe was built on another runner. bench.env names it relative to
+      # the workspace, which must be the path it was built in.
+      - name: Fetch benchmark binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo test --release --locked --lib --no-run --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test == true) | "EDE_REFRESH_PROBE=\(.executable)"' >> "$GITHUB_ENV"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name refresh-probe --dir "$RUNNER_TEMP/refresh-probe"
+          tar -xf "$RUNNER_TEMP/refresh-probe/refresh-probe.tar"
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_REFRESH_PROBE=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_REFRESH_PROBE=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
 
-      - name: Validate scratch recovery and refresh with constrained memory (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo systemd-run --wait --pipe --collect \
-            --property=MemoryMax=256M --property=MemorySwapMax=0 \
-            --setenv="TMPDIR=$RUNNER_TEMP" \
-            --setenv="EDE_BENCH_MIB=1024" --setenv="EDE_PASTE_MIB=64" \
-            --setenv="EDE_BENCH_PEAK_RSS=1" \
-            --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
-            "$EDE_TERMINAL_TEST" --ignored --exact large_recovery_and_refresh_benchmark --nocapture
-
-      - name: Measure refresh storage under constrained memory (Linux)
-        if: runner.os == 'Linux'
+      - name: Measure refresh storage under constrained memory
         run: |
           sudo systemd-run --wait --pipe --collect \
             --property=MemoryMax=256M --property=MemorySwapMax=0 \
@@ -153,8 +471,7 @@ jobs:
 
       # Ignored for its size: the editor's managed-resource and incorporation
       # bounds over 64 MiB of each corpus, with the release lib test binary.
-      - name: Measure editor resources and incorporation (Linux)
-        if: runner.os == 'Linux'
+      - name: Measure editor resources and incorporation
         env:
           EDE_RESOURCE_MIB: "64"
         run: |
@@ -163,27 +480,51 @@ jobs:
 
       # Ignored because its bounds are for an optimized build: one keystroke
       # and one line move at 1, 100 and 1,000 carets in a 1 MiB document.
-      - name: Measure multi-caret editing latency (Linux)
-        if: runner.os == 'Linux'
+      - name: Measure multi-caret editing latency
         run: |
           "$EDE_REFRESH_PROBE" --ignored --exact \
             editor::carets::tests::a_thousand_carets_type_and_move_within_budget --nocapture
 
-      - name: Validate search and replacement with constrained memory (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          for corpus in ordinary dense long; do
-            sudo systemd-run --wait --pipe --collect \
-              --property=MemoryMax=256M --property=MemorySwapMax=0 \
-              --setenv="TMPDIR=$RUNNER_TEMP" \
-              --setenv="EDE_BENCH_MIB=1024" --setenv="EDE_BENCH_CORPUS=$corpus" \
-              --setenv="EDE_BENCH_PEAK_RSS=1" \
-              --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
-              "$EDE_TERMINAL_TEST" --ignored --exact large_search_and_replace_benchmark --nocapture
-          done
+  storage-bench:
+    name: Large-file storage with constrained memory (Linux)
+    needs: build-storage-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      - name: Validate large-file storage with constrained memory (Linux)
-        if: runner.os == 'Linux'
+      # The benchmark was built on another runner. bench.env names it relative
+      # to the workspace, which must be the path it was built in.
+      - name: Fetch benchmark binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name storage-bench --dir "$RUNNER_TEMP/storage-bench"
+          tar -xf "$RUNNER_TEMP/storage-bench/storage-bench.tar"
+          built_in=$(sed -n 's/^WORKSPACE=//p' bench.env)
+          built_on=$(sed -n 's/^IMAGE=//p' bench.env)
+          binary=$(sed -n 's/^EDE_STORAGE_BENCH=//p' bench.env)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "Built in '$built_in' but running in $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          if [ ! -f "$GITHUB_WORKSPACE/$binary" ] || [ ! -x "$GITHUB_WORKSPACE/$binary" ]; then
+            echo "bench.env names no runnable binary: '$binary'" >&2
+            exit 1
+          fi
+          if [ "$built_on" != "${ImageOS:-unknown}" ]; then
+            echo "::warning::Built on $built_on but running on ${ImageOS:-unknown}"
+          fi
+          echo "EDE_STORAGE_BENCH=$GITHUB_WORKSPACE/$binary" >> "$GITHUB_ENV"
+
+      - name: Validate large-file storage with constrained memory
         run: |
           findmnt -T /tmp -o TARGET,SOURCE,FSTYPE
           findmnt -T "$RUNNER_TEMP" -o TARGET,SOURCE,FSTYPE
@@ -201,30 +542,6 @@ jobs:
             --setenv="TMPDIR=$RUNNER_TEMP" \
             --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
             "$EDE_STORAGE_BENCH" ordinary 1024 copy
-
-      - name: Validate large-file editing with constrained memory (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          for corpus in ordinary dense long; do
-            sudo systemd-run --wait --pipe --collect \
-              --property=MemoryMax=256M --property=MemorySwapMax=0 \
-              --setenv="TMPDIR=$RUNNER_TEMP" \
-              --setenv="EDE_BENCH_MIB=1024" --setenv="EDE_BENCH_CORPUS=$corpus" \
-              --property="WorkingDirectory=$GITHUB_WORKSPACE" --uid="$(id -u)" \
-              "$EDE_TERMINAL_TEST" --ignored --exact large_file_interactive_benchmark --nocapture
-          done
-
-      # PTY tests quote only the end of the raw output in a failure and save
-      # the full transcript; keep those transcripts when any step fails. Last, so a
-      # failure in any earlier step, the benchmarks included, still uploads.
-      - name: Upload PTY transcripts
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pty-transcripts-${{ matrix.os }}
-          path: target/tmp/pty-transcripts/
-          if-no-files-found: ignore
-          retention-days: 14
 
   # Line and function coverage of the whole test suite on Linux, including the
   # ignored tmux and X11 tests the check job runs. It reports and does not
