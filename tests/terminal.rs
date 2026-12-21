@@ -11182,3 +11182,51 @@ fn follow_tabs_number_retained_lines_across_a_seam() {
     assert!(process.wait().success());
     process.assert_restored();
 }
+
+/// A9/A10: with Find expanded, Go To opens over Find's corner and reveals
+/// its target above the Find window, about 80% down the rows left visible.
+#[test]
+fn go_to_with_find_open_reveals_above_the_find_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = numbered_file(directory.path(), 201);
+    let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
+    process.expect_status("Ready");
+    process.send(b"\x06");
+    process.expect("Match Whole Word off");
+    process.send(b"\x07");
+    process.expect("Go to [±]line[:[±]cell] · 1–202");
+    process.send(b"150\r");
+    process.expect_absent("Go to [±]line");
+    process.expect_status("Ln 150, Col 1");
+    process.expect("Match Whole Word off");
+    let deadline = support::deadline();
+    loop {
+        let rows = document_rows(&mut process);
+        // Find covers the bottom rows: 13 stay visible, so m = 2 and the
+        // target is on row 10.
+        if rows[10].starts_with("150 line 150") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// A1/A4: a stdin tab numbers the lines it has retained as they arrive.
+#[test]
+fn stdin_tabs_number_retained_lines() {
+    let (mut process, mut writer) = piped_editor();
+    writer.write_all(b"alpha\nbeta\n").unwrap();
+    process.expect_body("  2 beta", support::timeout());
+    writer.write_all(b"gamma\n").unwrap();
+    process.expect_body("  3 gamma", support::timeout());
+    let rows = document_rows(&mut process);
+    assert!(rows.iter().any(|row| row == "  1 alpha"), "{rows:?}");
+    drop(writer);
+    process.expect("Editable scratch");
+    process.send(b"\x11");
+    process.wait();
+}

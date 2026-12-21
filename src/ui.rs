@@ -670,7 +670,8 @@ impl LayoutSnapshot {
             Some(Modal::Menu(menu)) => (1, menu.layout_key()),
             Some(Modal::Language { row, .. }) => (12, *row as u64),
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
-            Some(Modal::GoTo(_)) => (2, 0),
+            // The box widens with the line count in its title.
+            Some(Modal::GoTo(_)) => (2, app.active_line_count().unwrap_or(0)),
             Some(Modal::OpenUrl(_)) => (23, 0),
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             // The buttons depend on the named tab's state, which can
@@ -874,6 +875,16 @@ impl LayoutSnapshot {
                 }
             }
             return result;
+        }
+        // Go To leaves Find where it is: the editor keeps laying the
+        // document out above the Find window, so the target it reveals is
+        // not hidden once the prompt closes. Only the targets go.
+        if matches!(app.modal, Some(Modal::GoTo(_))) && !app.help {
+            if app.search.open {
+                result.add_search_window(app);
+            } else if app.search.minimized {
+                result.add_search_bar(app);
+            }
         }
         result.targets.clear();
         let overlay = if matches!(app.modal, Some(Modal::Settings)) {
@@ -1982,7 +1993,6 @@ impl LayoutSnapshot {
         self.list_rows
     }
 
-    /// Center an overlay entirely within a supported terminal geometry.
     /// The Go To box: three rows at the bottom right of the document area,
     /// bottom border just above the status rule. Find's width rule with a
     /// 42-cell cap, widened up to the window to fit the title.
@@ -2002,6 +2012,7 @@ impl LayoutSnapshot {
         )
     }
 
+    /// Center an overlay entirely within a supported terminal geometry.
     fn overlay_rect(&self, max_width: u16, max_height: u16) -> Rect {
         let width = self.area.width.min(max_width).saturating_sub(4);
         let height = self.area.height.min(max_height).saturating_sub(2);
@@ -4246,8 +4257,6 @@ fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: 
 /// Label in front of the Open Remote File field.
 const OPEN_URL_LABEL: &str = "URL: ";
 
-/// Draw Open Remote File: the `URL:` row, then two notes, or the validation
-/// error in red where the notes would be.
 /// Go To's submit button, at the right of its field row.
 const GO_TO_SUBMIT: &str = "[Go]";
 /// Go To's close button, at the right end of its top border.
@@ -4314,6 +4323,8 @@ fn render_go_to(
     }
 }
 
+/// Draw Open Remote File: the `URL:` row, then two notes, or the validation
+/// error in red where the notes would be.
 fn render_open_url(frame: &mut Frame<'_>, app: &AppState, field: &str, inner: Rect) {
     let label = OPEN_URL_LABEL.width() as u16;
     frame.render_widget(

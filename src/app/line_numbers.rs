@@ -38,6 +38,11 @@ fn state(shown: bool) -> &'static str {
 }
 
 impl AppState {
+    /// Whether a toggle's save is running.
+    pub(crate) fn line_numbers_saving(&self) -> bool {
+        self.line_numbers.saving.is_some()
+    }
+
     /// Whether this window shows line numbers (where there is room).
     pub(crate) fn line_numbers_shown(&self) -> bool {
         self.line_numbers
@@ -102,7 +107,12 @@ impl AppState {
     /// Start a waiting toggle save once settings are free. Called after each
     /// toggle and from [`AppState::poll_settings`].
     pub(crate) fn save_line_numbers(&mut self) {
-        if !self.line_numbers.waiting || self.line_numbers.saving.is_some() || self.settings.busy()
+        // An open Settings pane owns the draft: wait until it closes, so a
+        // toggle's write never replaces unsaved Settings edits.
+        if !self.line_numbers.waiting
+            || self.line_numbers.saving.is_some()
+            || self.settings.busy()
+            || self.settings_ui.is_some()
         {
             return;
         }
@@ -304,15 +314,50 @@ mod tests {
         assert!(file(config.path()).contains("line_numbers = false"));
         assert_eq!(app.line_numbers_notice(), Some("Line numbers off (saved)"));
         assert_eq!(app.window_line_numbers(), None);
-        // An even number of toggles while held writes nothing at all.
+        // An even number of toggles while held writes nothing at all: the
+        // file is not even replaced.
+        use std::os::unix::fs::MetadataExt;
+        let identity = || {
+            let metadata = std::fs::metadata(config.path().join("config.toml")).unwrap();
+            (metadata.ino(), metadata.mtime_nsec(), metadata.mtime())
+        };
+        let before = identity();
         app.settings.starting = true;
         app.toggle_line_numbers();
         app.toggle_line_numbers();
         app.settings.starting = false;
-        let before = file(config.path());
         settle(&mut app);
-        assert_eq!(file(config.path()), before);
+        assert_eq!(identity(), before);
         assert!(!app.line_numbers_shown());
+    }
+
+    /// A toggle waits while Settings is open; a reload that applies a
+    /// different value meanwhile does not drop it, and the save runs once
+    /// Settings closes.
+    #[test]
+    fn a_waiting_toggle_survives_an_open_settings_pane_and_a_reload() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("config.toml");
+        let mut app = loaded(config.path());
+        app.open_settings();
+        app.toggle_line_numbers();
+        settle(&mut app);
+        assert!(app.line_numbers.waiting, "held while Settings is open");
+        assert!(!path.exists());
+        // A reload applying a different value keeps the waiting toggle.
+        std::fs::write(&path, "[editor]\nline_numbers = false\n").unwrap();
+        std::fs::write(&path, "[recovery]\ncheckpoint_interval_seconds = 9\n").unwrap();
+        app.settings.applied.values.line_numbers = Some(false);
+        app.settings.reload();
+        settle(&mut app);
+        assert!(!app.line_numbers_shown());
+        assert!(app.line_numbers.waiting);
+        app.close_settings();
+        settle(&mut app);
+        let saved = file(config.path());
+        assert!(saved.contains("line_numbers = false"), "{saved}");
+        assert!(saved.contains("checkpoint_interval_seconds = 9"), "{saved}");
+        assert_eq!(app.line_numbers_notice(), Some("Line numbers off (saved)"));
     }
 
     /// A6: after a failed save the window keeps its state through reloads

@@ -1701,6 +1701,7 @@ impl AppState {
             self.opener = self.focus;
         }
         self.reset_path_field();
+        self.go_to_waiting = false;
         self.modal = Some(Modal::GoTo(String::new()));
         self.focus = Some(Control::PathField);
     }
@@ -2053,8 +2054,13 @@ impl AppState {
     pub(crate) fn poll_settings(&mut self, mut editor: Option<&mut crate::editor::Editor>) {
         let clipboard_mode = self.clipboard_mode();
         let old_clipboard = self.settings.applied.values;
+        let toggle_write = self.line_numbers_saving();
         if let Some(update) = self.settings.poll(&self.config_location) {
-            self.settings_updated(update);
+            if toggle_write && update == crate::settings::Update::WriteApplied {
+                self.settings_written_by_toggle();
+            } else {
+                self.settings_updated(update);
+            }
             self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
@@ -2068,7 +2074,11 @@ impl AppState {
             self.settings_generation = generation;
             self.capture = None;
             self.screen.syntax_projection = None;
-            self.settings_updated(update);
+            if toggle_write && update == crate::settings::Update::WriteApplied {
+                self.settings_written_by_toggle();
+            } else {
+                self.settings_updated(update);
+            }
             self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
@@ -3183,9 +3193,10 @@ impl AppState {
             }
             return None;
         }
-        if layout
-            .search_bounds()
-            .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
+        if self.modal.is_none()
+            && layout
+                .search_bounds()
+                .is_some_and(|area| area.contains((mouse.column, mouse.row).into()))
             && matches!(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -3706,6 +3717,8 @@ impl AppState {
         self.show_open_error();
         if self.go_to_waiting && !self.pending {
             if matches!(self.modal, Some(Modal::GoTo(_))) {
+                // Submit the field, whichever control has focus now.
+                self.focus = Some(Control::PathField);
                 return self.command(Command::Activate, layout);
             }
             self.go_to_waiting = false;
@@ -5225,6 +5238,41 @@ mod coverage_tests {
         assert!(matches!(intent, Some(Intent::Editor(Action::GoTo(_)))));
         assert!(!app.go_to_waiting);
         assert!(app.modal.is_none());
+    }
+
+    /// Review finding: closing a waiting prompt and opening Go To again
+    /// starts fresh, and a wait that ends submits the field even if focus
+    /// moved to `[×]`.
+    #[test]
+    fn go_to_waiting_resets_and_submits_the_field() {
+        let mut app = two_tabs();
+        set_lines(&mut app, 10);
+        app.open_go_to();
+        let wide = layout(&mut app, WIDE);
+        app.input(Input::Text("3".into()), &wide);
+        app.pending = true;
+        app.input(Input::Command(Command::Activate), &wide);
+        assert!(app.go_to_waiting);
+        app.input(Input::Command(Command::Cancel), &wide);
+        assert!(app.modal.is_none());
+        app.open_go_to();
+        assert!(!app.go_to_waiting, "a new prompt is not waiting");
+        let wide = layout(&mut app, WIDE);
+        app.pending = false;
+        assert!(app.tick(Duration::ZERO, &wide).is_none());
+        assert!(matches!(app.modal, Some(Modal::GoTo(_))));
+        assert_eq!(app.field_error, None);
+        // Waiting, then focus moves to the close button.
+        app.input(Input::Text("4".into()), &wide);
+        app.pending = true;
+        app.input(Input::Command(Command::Activate), &wide);
+        app.focus = Some(Control::PathCancel);
+        app.pending = false;
+        let intent = app.tick(Duration::ZERO, &wide);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::GoTo(_)))),
+            "{intent:?}"
+        );
     }
 
     /// An empty Go To field asks for a line number (it takes no path).

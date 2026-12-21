@@ -791,7 +791,6 @@ impl Draft {
         self.revision.values.get(Scalar::FindMatchRows)
     }
 
-    /// Returning to the applied value restores its original override state.
     /// Flip Show line numbers. Returning to the applied value restores its
     /// override state; otherwise On is stored as unset, so saving writes the
     /// key only when numbers are off.
@@ -816,6 +815,7 @@ impl Draft {
             };
     }
 
+    /// Returning to the applied value restores its original override state.
     fn toggle_default_line_ending(&mut self) {
         let ending = match self.revision.values.default_line_ending() {
             Newline::Lf => Newline::CrLf,
@@ -1340,6 +1340,19 @@ impl Draft {
         }
     }
 
+    /// Take in a write the toggle made while this draft was open: the new
+    /// base and applied values, keeping the user's edits. A Show line
+    /// numbers row the user left alone follows the saved value.
+    fn rebase(&mut self, service: &settings::Service) {
+        let before = self.original.values.line_numbers;
+        self.base = service.base.clone();
+        self.original = service.applied.clone();
+        if self.revision.values.line_numbers == before {
+            self.revision.values.line_numbers = self.original.values.line_numbers;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn reset(&mut self, service: &settings::Service) {
         let (selected, domain, domain_text) = (self.selected, self.domain, self.domain_text);
         let generation = self.generation.wrapping_add(1);
@@ -1516,7 +1529,7 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn close_settings(&mut self) {
+    pub(super) fn close_settings(&mut self) {
         self.settings_ui = None;
         self.modal = None;
         self.focus = self.opener.take().or(Some(Control::Content));
@@ -1525,6 +1538,15 @@ impl AppState {
         self.field_generation = self.field_generation.wrapping_add(1);
         self.dirty = true;
         self.show_open_error();
+    }
+
+    /// A write the line-number toggle made: rebase an open draft instead of
+    /// resetting it, so unsaved Settings edits survive.
+    pub(super) fn settings_written_by_toggle(&mut self) {
+        if let Some(draft) = self.settings_ui.as_mut() {
+            draft.rebase(&self.settings);
+            self.dirty = true;
+        }
     }
 
     pub(super) fn settings_updated(&mut self, update: Update) {
@@ -2650,6 +2672,54 @@ mod tests {
         assert_eq!(draft.revision.values.line_numbers, None);
         draft.toggle_line_numbers();
         assert_eq!(draft.revision.values.line_numbers, Some(false));
+    }
+
+    /// Review finding: a toggle's write that lands while Settings is open
+    /// keeps the user's unsaved edits and rebases the draft, so a later
+    /// Settings save still succeeds and keeps both changes.
+    #[test]
+    fn a_toggle_write_rebases_an_open_settings_draft() {
+        let config = tempfile::tempdir().unwrap();
+        let mut app = AppState::new();
+        app.config_location = crate::settings::Location::isolated(config.path().to_owned());
+        app.settings.startup(&app.config_location);
+        let settle = |app: &mut AppState| {
+            let deadline = std::time::Instant::now() + crate::test_support::timeout();
+            while app.settings.busy() || app.line_numbers_saving() {
+                app.poll_settings(None);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        settle(&mut app);
+        // The toggle's save starts, then Settings opens and is edited.
+        app.toggle_line_numbers();
+        assert!(app.line_numbers_saving());
+        app.open_settings();
+        app.settings_ui
+            .as_mut()
+            .unwrap()
+            .toggle_default_line_ending();
+        settle(&mut app);
+        let draft = app.settings_ui.as_ref().unwrap();
+        assert!(draft.dirty(), "the unsaved edit survives");
+        assert_eq!(draft.revision.values.default_line_ending(), Newline::CrLf);
+        assert!(
+            !draft.revision.values.line_numbers(),
+            "follows the saved value"
+        );
+        let path = config.path().join("config.toml");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("line_numbers = false")
+        );
+        // Saving Settings now succeeds against the rebased base.
+        app.save_settings(false);
+        settle(&mut app);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("line_numbers = false"), "{saved}");
+        assert!(saved.contains("default_line_ending = \"crlf\""), "{saved}");
     }
 
     /// Remote toggles edit the draft, and toggling back restores the applied

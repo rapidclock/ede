@@ -860,6 +860,29 @@ mod tests {
         );
     }
 
+    /// Review finding: the Go To prompt keeps the expanded Find window's
+    /// cover and the minimized bar's row, so the editor reveals a Go To
+    /// target above Find, and the document does not resize behind the box.
+    #[test]
+    fn go_to_keeps_the_find_cover_in_the_editor_geometry() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.search.open = true;
+        let area = Rect::new(0, 0, 80, 24);
+        let find = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert!(find.3 > 0, "{find:?}");
+        app.modal = Some(crate::app::Modal::GoTo(String::new()));
+        let go_to = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert_eq!((go_to.0, go_to.1, go_to.3), (find.0, find.1, find.3));
+        app.modal = None;
+        app.search.open = false;
+        app.search.minimized = true;
+        let bar = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        app.modal = Some(crate::app::Modal::GoTo(String::new()));
+        let go_to = editor_geometry(&LayoutSnapshot::for_app(area, &app, 1));
+        assert_eq!((go_to.0, go_to.1), (bar.0, bar.1));
+    }
+
     /// A sequence stops at the first rejected or quitting step, so a batch
     /// close never guards the next tab after the previous removal was refused.
     #[test]
