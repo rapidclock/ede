@@ -598,7 +598,8 @@ mod tests {
                 width: 40,
                 height: 8,
                 generation: 2,
-                search_cover: 0, numbers: false,
+                search_cover: 0,
+                numbers: false,
             })
             .unwrap();
         release.send(()).unwrap();

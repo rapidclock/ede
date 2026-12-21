@@ -862,7 +862,11 @@ impl Reveal {
             Self::Caret => 2,
             Self::Context { .. } => 3,
         };
-        if rank(other) > rank(self) { other } else { self }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
     }
 }
 
@@ -1014,7 +1018,7 @@ mod tests {
                     width: 8,
                     height: 3,
                     reveal: Reveal::None,
- gutter: 0,
+                    gutter: 0,
                     generation: 7,
                 },
                 &mut cache,
@@ -1035,7 +1039,11 @@ mod tests {
         assert_eq!(gutter_width(1_000, 80, true), 5);
         assert_eq!(gutter_width(10_000_000, 80, true), 9);
         assert_eq!(gutter_width(5, 80, false), 0);
-        assert_eq!(gutter_width(5, 24, true), 4, "exactly 20 text columns remain");
+        assert_eq!(
+            gutter_width(5, 24, true),
+            4,
+            "exactly 20 text columns remain"
+        );
         assert_eq!(gutter_width(5, 23, true), 0, "19 would remain");
         assert_eq!(gutter_width(1_000, 24, true), 0);
         assert_eq!(gutter_width(0, 80, true), 4);
@@ -1051,7 +1059,10 @@ mod tests {
         let mut text = Text::new(&snapshot, &cancel);
         let mut cache = Checkpoints::default();
         let request = |caret: u64, reveal: Reveal| ViewRequest {
-            position: Position { caret, anchor: caret },
+            position: Position {
+                caret,
+                anchor: caret,
+            },
             top: 0,
             left: 0,
             width: 14,
@@ -1061,7 +1072,11 @@ mod tests {
             gutter: 4,
         };
         let view = text
-            .view(request(3, Reveal::None), &mut cache, &LayoutBudget::shared())
+            .view(
+                request(3, Reveal::None),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
             .unwrap();
         assert_eq!((view.width, view.gutter), (14, 4));
         assert_eq!(view.cursor, Some((3, 0)), "relative to the text columns");
@@ -1069,13 +1084,21 @@ mod tests {
         assert_eq!(shown, 10, "only the 10 text columns are prepared");
         // Revealing column 12 scrolls so it is the last of 10 text columns.
         let view = text
-            .view(request(12, Reveal::Caret), &mut cache, &LayoutBudget::shared())
+            .view(
+                request(12, Reveal::Caret),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
             .unwrap();
         assert_eq!(view.left, 3);
         assert_eq!(view.cursor, Some((9, 0)));
         // Columns keeps a caret in view horizontally without other changes.
         let view = text
-            .view(request(12, Reveal::Columns), &mut cache, &LayoutBudget::shared())
+            .view(
+                request(12, Reveal::Columns),
+                &mut cache,
+                &LayoutBudget::shared(),
+            )
             .unwrap();
         assert_eq!((view.left, view.top), (3, 0));
     }
@@ -1195,7 +1218,7 @@ mod tests {
                         width: 8,
                         height: 2,
                         reveal: Reveal::None,
- gutter: 0,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
@@ -1225,7 +1248,7 @@ mod tests {
                     width: 40,
                     height: 3,
                     reveal: Reveal::None,
- gutter: 0,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut cache,
@@ -1268,7 +1291,7 @@ mod tests {
                     width: 240,
                     height: 80,
                     reveal: Reveal::None,
- gutter: 0,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
@@ -1302,7 +1325,7 @@ mod tests {
                         width: 300,
                         height: 100,
                         reveal: Reveal::None,
- gutter: 0,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut cache,
@@ -1331,7 +1354,7 @@ mod tests {
                     width: 40,
                     height: 1,
                     reveal: Reveal::None,
- gutter: 0,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut Checkpoints::default(),
@@ -1360,7 +1383,7 @@ mod tests {
             width: 10,
             height: 2,
             reveal: Reveal::None,
- gutter: 0,
+            gutter: 0,
             generation: 1,
         };
         let view = |layouts: &Arc<LayoutBudget>| {
@@ -1412,7 +1435,7 @@ mod tests {
                         width,
                         height,
                         reveal: Reveal::None,
- gutter: 0,
+                        gutter: 0,
                         generation: 1,
                     },
                     &mut Checkpoints::default(),
@@ -1458,7 +1481,7 @@ mod tests {
                     width: 40,
                     height: 4,
                     reveal: Reveal::None,
- gutter: 0,
+                    gutter: 0,
                     generation: 1,
                 },
                 &mut cache,

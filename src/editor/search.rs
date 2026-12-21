@@ -4002,7 +4002,8 @@ mod tests {
                 width: 80,
                 height: 24,
                 generation: 1,
-                search_cover: 0, numbers: false,
+                search_cover: 0,
+                numbers: false,
             })
             .unwrap();
         assert!(worker.tab.screen.view.is_some(), "fixture needs a view");

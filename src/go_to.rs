@@ -250,28 +250,52 @@ mod tests {
             super::check(parse(field).unwrap(), caret, lines)
         };
         assert_eq!(check("201", Some(19), Some(201)), Ok(()));
-        assert_eq!(check("202", Some(19), Some(201)), Err("Last line is 201".into()));
+        assert_eq!(
+            check("202", Some(19), Some(201)),
+            Err("Last line is 201".into())
+        );
         assert_eq!(
             check("99999999999999999999", Some(0), Some(201)),
             Err("Last line is 201".into())
         );
         assert_eq!(check("+181", Some(19), Some(201)), Ok(()));
-        assert_eq!(check("+182", Some(19), Some(201)), Err("Only 181 lines below".into()));
-        assert_eq!(check("+2", Some(199), Some(201)), Err("Only 1 line below".into()));
-        assert_eq!(check("+1", Some(200), Some(201)), Err("No lines below".into()));
+        assert_eq!(
+            check("+182", Some(19), Some(201)),
+            Err("Only 181 lines below".into())
+        );
+        assert_eq!(
+            check("+2", Some(199), Some(201)),
+            Err("Only 1 line below".into())
+        );
+        assert_eq!(
+            check("+1", Some(200), Some(201)),
+            Err("No lines below".into())
+        );
         assert_eq!(
             check("+99999999999999999999", Some(19), Some(201)),
             Err("Only 181 lines below".into())
         );
         assert_eq!(check("-19", Some(19), Some(201)), Ok(()));
-        assert_eq!(check("-20", Some(19), Some(201)), Err("Only 19 lines above".into()));
-        assert_eq!(check("-2", Some(1), Some(201)), Err("Only 1 line above".into()));
-        assert_eq!(check("-1", Some(0), Some(201)), Err("No lines above".into()));
+        assert_eq!(
+            check("-20", Some(19), Some(201)),
+            Err("Only 19 lines above".into())
+        );
+        assert_eq!(
+            check("-2", Some(1), Some(201)),
+            Err("Only 1 line above".into())
+        );
+        assert_eq!(
+            check("-1", Some(0), Some(201)),
+            Err("No lines above".into())
+        );
         assert_eq!(check("+0", Some(0), Some(1)), Ok(()));
         // Unknown values skip what needs them.
         assert_eq!(check("500", Some(0), None), Ok(()));
         assert_eq!(check("+500", None, Some(201)), Ok(()));
-        assert_eq!(check("500", None, Some(201)), Err("Last line is 201".into()));
+        assert_eq!(
+            check("500", None, Some(201)),
+            Err("Last line is 201".into())
+        );
     }
 
     /// The editor clamps a line that went out of range and says why.

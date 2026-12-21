@@ -1226,14 +1226,23 @@ mod tests {
     fn line_number_settings_parse_and_save_minimally() {
         let defaults = parse("").unwrap();
         assert!(defaults.values.line_numbers());
-        assert_eq!(defaults.values.line_number_style(), LineNumberStyle::Absolute);
+        assert_eq!(
+            defaults.values.line_number_style(),
+            LineNumberStyle::Absolute
+        );
         let parsed =
             parse("[editor]\nline_numbers = false\nline_number_style = 'RELATIVE'").unwrap();
         assert!(!parsed.values.line_numbers());
         assert_eq!(parsed.values.line_number_style(), LineNumberStyle::Relative);
         for (text, message) in [
-            ("[editor]\nline_numbers = 'no'", "editor.line_numbers: expected boolean"),
-            ("[editor]\nline_numbers = 0", "editor.line_numbers: expected boolean"),
+            (
+                "[editor]\nline_numbers = 'no'",
+                "editor.line_numbers: expected boolean",
+            ),
+            (
+                "[editor]\nline_numbers = 0",
+                "editor.line_numbers: expected boolean",
+            ),
             (
                 "[editor]\nline_number_style = 'hybrid'",
                 "editor.line_number_style: expected absolute or relative",
@@ -1256,7 +1265,10 @@ mod tests {
         draft.values.line_number_style = Some(LineNumberStyle::Relative);
         let written = serialize(&base, &draft).unwrap();
         assert!(written.contains("line_numbers = false"), "{written}");
-        assert!(written.contains("line_number_style = \"relative\""), "{written}");
+        assert!(
+            written.contains("line_number_style = \"relative\""),
+            "{written}"
+        );
         assert!(written.contains("# mine") && written.contains("# rows"));
         // Back to the defaults removes both keys.
         fs::write(&path, &written).unwrap();
@@ -1270,7 +1282,11 @@ mod tests {
         fs::write(&path, "[editor]\nline_numbers = true\n").unwrap();
         let (mut draft, base) = load(root.path()).unwrap();
         draft.values.set(Scalar::Checkpoint, Some(9));
-        assert!(serialize(&base, &draft).unwrap().contains("line_numbers = true"));
+        assert!(
+            serialize(&base, &draft)
+                .unwrap()
+                .contains("line_numbers = true")
+        );
     }
 
     /// `[remote.http.ssl]` is off and empty by default, validates its list

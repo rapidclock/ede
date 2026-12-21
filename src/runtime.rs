@@ -391,7 +391,8 @@ fn event_loop_impl(
                     width: geometry.0,
                     height: geometry.1,
                     generation: geometry.2,
-                    search_cover: geometry.3, numbers: geometry.4,
+                    search_cover: geometry.3,
+                    numbers: geometry.4,
                 }) {
                     requested_geometry = Some(geometry);
                     app.pending = true;
@@ -1980,7 +1981,10 @@ mod tests {
             .id;
         drop(screen);
         assert!(bridge.submit(Action::Switch(other_tab)));
-        assert!(bridge.submit(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(1), cell: crate::go_to::Cell::At(3) })));
+        assert!(bridge.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(1),
+            cell: crate::go_to::Cell::At(3)
+        })));
         let sequence = bridge.sequence();
         app.update(
             wait_for(&bridge, &|screen| screen.acknowledged == sequence),

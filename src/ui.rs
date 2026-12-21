@@ -1137,7 +1137,9 @@ impl LayoutSnapshot {
                     Rect::new(
                         overlay.x + 1,
                         overlay.y + 1,
-                        overlay.width.saturating_sub(2 + GO_TO_SUBMIT.width() as u16 + 1),
+                        overlay
+                            .width
+                            .saturating_sub(2 + GO_TO_SUBMIT.width() as u16 + 1),
                         1,
                     ),
                 );
@@ -2619,12 +2621,7 @@ const GUTTER_CARET_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 /// Draw the line-number gutter, `gutter` cells wide at the left of `area`:
 /// one row per entry of `rows`, then blank rows. Each number fills all but
 /// the last cell, which stays blank before the text.
-fn render_gutter(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    gutter: u16,
-    rows: &[GutterRow],
-) {
+fn render_gutter(frame: &mut Frame<'_>, area: Rect, gutter: u16, rows: &[GutterRow]) {
     let digits = usize::from(gutter.saturating_sub(1));
     for y in 0..area.height {
         let (text, style) = match rows.get(usize::from(y)) {
@@ -2635,18 +2632,12 @@ fn render_gutter(
             Some(GutterRow::Caret(line, true)) => {
                 (format!("{:<digits$} ", line + 1), GUTTER_CARET_STYLE)
             }
-            Some(GutterRow::Distance(distance)) => {
-                (format!("{distance:>digits$} "), GUTTER_STYLE)
-            }
+            Some(GutterRow::Distance(distance)) => (format!("{distance:>digits$} "), GUTTER_STYLE),
             None => (" ".repeat(usize::from(gutter)), Style::new()),
         };
-        frame.buffer_mut().set_stringn(
-            area.x,
-            area.y + y,
-            &text,
-            usize::from(gutter),
-            style,
-        );
+        frame
+            .buffer_mut()
+            .set_stringn(area.x, area.y + y, &text, usize::from(gutter), style);
     }
 }
 
@@ -2743,7 +2734,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             .collect::<Vec<_>>();
         if gutter > 0 {
             let numbers = (0..visible.len() as u64)
-                .map(|line| GutterRow::Line(line))
+                .map(GutterRow::Line)
                 .collect::<Vec<_>>();
             render_gutter(frame, content, gutter, &numbers);
         }
@@ -4266,7 +4257,9 @@ const GO_TO_CANCEL: &str = "[×]";
 /// it: the syntax and the range, then the range alone, then just `Go to`.
 /// The range is left out while the line count is unknown.
 pub(crate) fn go_to_title(lines: Option<u64>, width: u16) -> String {
-    let range = lines.map(|lines| format!(" · 1–{lines}")).unwrap_or_default();
+    let range = lines
+        .map(|lines| format!(" · 1–{lines}"))
+        .unwrap_or_default();
     let room = usize::from(width.saturating_sub(GO_TO_CANCEL.width() as u16 + 2));
     [
         format!(" Go to [±]line[:[±]cell]{range} "),
@@ -5738,6 +5731,164 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Lay out `text` with a 4-cell gutter, caret at `caret`, from `top`.
+    fn gutter_view(text: &str, caret: u64, top: u64) -> crate::text::View {
+        use crate::{
+            document::{Cancellation, Document, Edit, OpenOptions, TextRange},
+            text::{Checkpoints, Position, Text, ViewRequest},
+        };
+        let mut document = Document::new(OpenOptions::default()).unwrap();
+        document
+            .apply(
+                document.revision(),
+                [Edit {
+                    range: TextRange::new(0, 0).unwrap(),
+                    text,
+                }],
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let snapshot = document.snapshot().unwrap();
+        Text::new(&snapshot, &Cancellation::default())
+            .view(
+                ViewRequest {
+                    position: Position {
+                        caret,
+                        anchor: caret,
+                    },
+                    top,
+                    left: 0,
+                    width: 80,
+                    height: 20,
+                    reveal: crate::text::Reveal::None,
+                    gutter: 4,
+                    generation: 1,
+                },
+                &mut Checkpoints::default(),
+                &crate::text::LayoutBudget::shared(),
+            )
+            .unwrap()
+    }
+
+    /// Render `app` at 80×24 and return the buffer.
+    fn draw_80x24(app: &AppState) -> ratatui::buffer::Buffer {
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, app, &layout)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Text of buffer row `y` from column `x`, `width` cells.
+    fn cells(buffer: &ratatui::buffer::Buffer, x: u16, y: u16, width: u16) -> String {
+        (x..x + width).map(|x| buffer[(x, y)].symbol()).collect()
+    }
+
+    /// A1/A12: Absolute numbers are right-aligned and dim with the caret's
+    /// number bold; Relative shows the caret's own number left-aligned and
+    /// bold and distances elsewhere; rows past the end stay blank; the text
+    /// and the caret start after the gutter; the gutter takes no selection.
+    #[test]
+    fn gutter_numbers_absolute_and_relative() {
+        use std::sync::Arc;
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        set_lines(&mut app, 3);
+        app.screen.document = Some(crate::document::DocumentId(1));
+        app.focus = Some(Control::Content);
+        // Caret on line 2 ("bb" starts at byte 3), selection over line 1.
+        app.screen.position = crate::text::Position {
+            caret: 4,
+            anchor: 0,
+        };
+        app.screen.view = Some(Arc::new(gutter_view("aa\nbb\ncc", 4, 0)));
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  1 aa");
+        assert_eq!(cells(&buffer, 0, 3, 6), "  2 bb");
+        assert_eq!(cells(&buffer, 0, 4, 6), "  3 cc");
+        assert_eq!(cells(&buffer, 0, 5, 6), "      ");
+        assert!(buffer[(2, 2)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(2, 3)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(2, 3)].modifier.contains(Modifier::DIM));
+        assert_eq!(
+            buffer[(2, 2)].bg,
+            Color::Reset,
+            "no selection in the gutter"
+        );
+        assert_eq!(buffer[(4, 2)].bg, Color::Blue, "the text is selected");
+
+        app.settings.applied.values.line_number_style = Some(LineNumberStyle::Relative);
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  1 aa");
+        assert_eq!(cells(&buffer, 0, 3, 6), "2   bb");
+        assert_eq!(cells(&buffer, 0, 4, 6), "  1 cc");
+        assert!(buffer[(0, 3)].modifier.contains(Modifier::BOLD));
+
+        // The caret's line scrolled off: every row shows its distance.
+        app.screen.position = crate::text::Position::default();
+        app.screen.view = Some(Arc::new(gutter_view("aa\nbb\ncc\ndd", 0, 2)));
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 6), "  2 cc");
+        assert_eq!(cells(&buffer, 0, 3, 6), "  3 dd");
+        assert!(!buffer[(2, 2)].modifier.contains(Modifier::BOLD));
+    }
+
+    /// A1: the loading preview numbers its rows from line 1, and the
+    /// window's toggle hides the numbers.
+    #[test]
+    fn loading_preview_numbers_its_rows() {
+        let mut app = AppState::new();
+        app.screen.preview = Some("first\nsecond".into());
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 9), "  1 first");
+        assert_eq!(cells(&buffer, 0, 3, 10), "  2 second");
+        app.settings.applied.values.line_numbers = Some(false);
+        let buffer = draw_80x24(&app);
+        assert_eq!(cells(&buffer, 0, 2, 5), "first");
+    }
+
+    /// A9: the Go To box sits at the bottom right above the status rule,
+    /// 42 cells wide at 80 columns and 40 at 40 columns; long titles widen
+    /// it up to the window, then shorten.
+    #[test]
+    fn go_to_box_geometry_and_titles() {
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.modal = Some(Modal::GoTo(String::new()));
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert_eq!(layout.overlay, Some(Rect::new(38, 19, 42, 3)));
+        assert_eq!(
+            layout.target_area(Control::PathSubmit),
+            Some(Rect::new(75, 20, 4, 1))
+        );
+        assert_eq!(
+            layout.target_area(Control::PathCancel),
+            Some(Rect::new(76, 19, 3, 1))
+        );
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
+        assert_eq!(layout.overlay, Some(Rect::new(0, 3, 40, 3)));
+
+        assert_eq!(
+            go_to_title(Some(201), 42),
+            " Go to [±]line[:[±]cell] · 1–201 "
+        );
+        assert_eq!(go_to_title(None, 42), " Go to [±]line[:[±]cell] ");
+        assert_eq!(go_to_title(Some(99_999), 40).width(), 33 + 2);
+        assert_eq!(go_to_title(Some(100_000), 40), " Go to · 1–100000 ");
+        assert_eq!(go_to_title(Some(10_000_000), 42), " Go to · 1–10000000 ");
+        assert_eq!(go_to_title(Some(u64::MAX), 20), " Go to ");
+        set_lines(&mut app, 10_000_000);
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
+        assert_eq!(layout.overlay.unwrap().width, 43, "widened to fit");
+    }
+
+    /// Give a single active tab a known line count.
+    fn set_lines(app: &mut AppState, lines: u64) {
+        let mut tab = crate::editor::TabSummary::sample(TabId(1), "one.txt");
+        tab.counts = Some(crate::editor::DocumentCounts { lines, bytes: 0 });
+        app.screen.tabs = vec![tab].into();
+        app.screen.tab = Some(TabId(1));
     }
 
     /// Modal targets and all rendered cells remain safe at zero/minimum/large dimensions.

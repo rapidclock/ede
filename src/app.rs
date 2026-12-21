@@ -5213,7 +5213,10 @@ mod coverage_tests {
         let wide = layout(&mut app, WIDE);
         app.input(Input::Text("+5".into()), &wide);
         app.pending = true;
-        assert!(app.input(Input::Command(Command::Activate), &wide).is_none());
+        assert!(
+            app.input(Input::Command(Command::Activate), &wide)
+                .is_none()
+        );
         assert!(app.go_to_waiting);
         assert!(matches!(app.modal, Some(Modal::GoTo(_))));
         assert!(app.tick(Duration::ZERO, &wide).is_none(), "still pending");

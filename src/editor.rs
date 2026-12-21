@@ -42,10 +42,10 @@ pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
 use recovery::{RetainedScratch, Retention};
-pub(crate) use session::absolute;
-pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
+pub(crate) use session::absolute;
+pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
@@ -370,7 +370,10 @@ pub(crate) enum PointerGesture {
     /// A press or drag on the line-number gutter: select whole lines from
     /// the anchor's line to the line holding `caret`. `start` marks the
     /// press that begins the gesture; later events continue it.
-    Lines { press: u64, start: bool },
+    Lines {
+        press: u64,
+        start: bool,
+    },
 }
 
 /// The logical unit selected by a completed editor multi-click.
@@ -1595,7 +1598,11 @@ impl Coordinator {
             self.tab.reveal_pending = self.tab.reveal_pending.max(reveal);
         }
         // What this layout must still deliver if it is superseded or fails.
-        let owed = if drawable { reveal.max(deferred) } else { Reveal::None };
+        let owed = if drawable {
+            reveal.max(deferred)
+        } else {
+            Reveal::None
+        };
         let gutter = self.gutter_for(&snapshot);
         // A gutter that appears, hides or widens must not push a visible
         // caret out of the text columns.
@@ -2347,7 +2354,8 @@ impl Coordinator {
                 width,
                 height,
                 generation,
-                search_cover, numbers,
+                search_cover,
+                numbers,
             } => {
                 let reveal_after_minimize =
                     self.search_cover != 0 && search_cover == 0 && height < self.height;
@@ -2799,7 +2807,8 @@ mod tests {
             width,
             height: 10,
             generation: 0,
-            search_cover: 0, numbers: false,
+            search_cover: 0,
+            numbers: false,
         };
         assert!(coalesce(&size(80), &mut size(100), 0));
         for (current, mut next) in [
@@ -3055,7 +3064,12 @@ mod tests {
         worker
             .action(Action::Insert("row0\nrow1\nrow2\nrow3\nrow4".into()))
             .unwrap();
-        worker.action(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(1), cell: crate::go_to::Cell::At(0) })).unwrap();
+        worker
+            .action(Action::GoTo(crate::go_to::Target {
+                line: crate::go_to::Line::At(1),
+                cell: crate::go_to::Cell::At(0),
+            }))
+            .unwrap();
         let document = worker.document().unwrap();
         let revision = worker.tab.info.as_ref().unwrap().revision;
         let hit = |caret, top, gesture| Action::Hit {
@@ -4042,7 +4056,8 @@ mod tests {
                     width,
                     height,
                     generation,
-                    search_cover: 0, numbers: false,
+                    search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
         };
@@ -4106,7 +4121,8 @@ mod tests {
                 width,
                 height,
                 generation,
-                search_cover: 0, numbers: false,
+                search_cover: 0,
+                numbers: false,
             })
         };
         size(&mut worker, 80, 2, 1).unwrap();
@@ -4170,7 +4186,8 @@ mod tests {
                 width: 80,
                 height: 12,
                 generation,
-                search_cover: 0, numbers: false,
+                search_cover: 0,
+                numbers: false,
             })
         };
         size(&mut worker, 1).unwrap();
@@ -4183,8 +4200,16 @@ mod tests {
 
         // The Go To layout is superseded by a newer layout epoch.
         let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
-        worker.action(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(149), cell: crate::go_to::Cell::At(0) })).unwrap();
-        assert!(worker.tab.screen.view.is_none(), "the layout was not cancelled");
+        worker
+            .action(Action::GoTo(crate::go_to::Target {
+                line: crate::go_to::Line::At(149),
+                cell: crate::go_to::Cell::At(0),
+            }))
+            .unwrap();
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
         worker.layout_epoch = next;
         // The resize that closing the prompt causes lays out again.
         size(&mut worker, 2).unwrap();
@@ -4195,6 +4220,42 @@ mod tests {
             top + 1
         );
     }
+    /// A10, second path: opening a Find result in an unopened file moves
+    /// the caret with `go_to_line`; a layout superseded before it finishes
+    /// still reveals the match line on the next layout, with the minimal
+    /// reveal caret moves use.
+    #[test]
+    fn a_superseded_find_result_reveal_carries_to_the_next_layout() {
+        let mut worker = coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, generation: u64| {
+            worker.action(Action::Size {
+                width: 80,
+                height: 12,
+                generation,
+                search_cover: 0,
+                numbers: false,
+            })
+        };
+        size(&mut worker, 1).unwrap();
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
+        worker.go_to_line(149).unwrap();
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
+        worker.layout_epoch = next;
+        size(&mut worker, 2).unwrap();
+        assert_eq!(worker.tab.top, 149 - 11, "minimal reveal: the bottom row");
+    }
+
     /// Submit a Go To field as the prompt would.
     fn go_to(worker: &mut Coordinator, field: &str) {
         let target = crate::go_to::parse(field).unwrap();
@@ -4224,7 +4285,10 @@ mod tests {
             })
         };
         size(&mut worker, 0).unwrap();
-        let text = (1..=201).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         worker.action(Action::Insert(text)).unwrap();
         worker
             .action(Action::Command(Command::Move(Movement::Start, false)))
@@ -4253,26 +4317,56 @@ mod tests {
     fn go_to_keeps_columns_and_clamps_cells() {
         let mut worker = coordinator(OpenOptions::default());
         worker
-            .action(Action::Insert("abcdefghijklmnop\nab\nabcdefghijklmnop\na界b".into()))
+            .action(Action::Insert(
+                "abcdefghijklmnop\nab\nabcdefghijklmnop\na界b".into(),
+            ))
             .unwrap();
         go_to(&mut worker, "1:13");
         assert_eq!((caret(&worker).0, caret(&worker).1), (0, 12));
         go_to(&mut worker, "+1");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (1, 2), "short line: its end");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "short line: its end"
+        );
         go_to(&mut worker, "+1");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (2, 12), "the kept column returns");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (2, 12),
+            "the kept column returns"
+        );
         worker
             .action(Action::Command(Command::Move(Movement::Up, false)))
             .unwrap();
-        assert_eq!((caret(&worker).0, caret(&worker).1), (1, 2), "Up keeps it too");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "Up keeps it too"
+        );
         go_to(&mut worker, ":+100");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (1, 2), "past the end: the end");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 2),
+            "past the end: the end"
+        );
         go_to(&mut worker, ":-100");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (1, 0), "before cell 1: cell 1");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (1, 0),
+            "before cell 1: cell 1"
+        );
         go_to(&mut worker, "+2:3");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (3, 1), "inside 界: its start");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (3, 1),
+            "inside 界: its start"
+        );
         go_to(&mut worker, "-1");
-        assert_eq!((caret(&worker).0, caret(&worker).1), (2, 1), "named cells clear the kept column");
+        assert_eq!(
+            (caret(&worker).0, caret(&worker).1),
+            (2, 1),
+            "named cells clear the kept column"
+        );
     }
 
     /// A8/B1: a line that went out of range by the time the editor sees it
@@ -4307,14 +4401,20 @@ mod tests {
                 numbers: false,
             })
             .unwrap();
-        let text = (1..=201).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let text = (1..=201)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         worker.action(Action::Insert(text)).unwrap();
         worker
             .action(Action::Command(Command::Move(Movement::Start, false)))
             .unwrap();
         let next = worker.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1;
         go_to(&mut worker, "150");
-        assert!(worker.tab.screen.view.is_none(), "the layout was not cancelled");
+        assert!(
+            worker.tab.screen.view.is_none(),
+            "the layout was not cancelled"
+        );
         worker.layout_epoch = next;
         worker.action(Action::Scroll(3, 0)).unwrap();
         assert_eq!(worker.tab.top, 3);
@@ -4619,7 +4719,8 @@ mod tests {
                     width,
                     height: height - 2,
                     generation: 7,
-                    search_cover: 0, numbers: false,
+                    search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
             let mut app = crate::app::AppState::new();
@@ -4855,7 +4956,8 @@ mod ordering_tests {
                 width: 40,
                 height: 6,
                 generation: 5,
-                search_cover: 0, numbers: false,
+                search_cover: 0,
+                numbers: false,
             }));
             for action in actions(&ids) {
                 assert!(editor.submit(action), "{name}: admitted");
@@ -4885,13 +4987,17 @@ mod ordering_tests {
         worker.begin();
         worker.add_new().unwrap();
         worker.action(Action::Insert("abc".into())).unwrap();
-        assert!(editor.submit(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(0), cell: crate::go_to::Cell::At(1) })));
+        assert!(editor.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(0),
+            cell: crate::go_to::Cell::At(1)
+        })));
         let seek = inbox.recv().unwrap();
         assert!(editor.submit(Action::Size {
             width: 40,
             height: 6,
             generation: 2,
-            search_cover: 0, numbers: false,
+            search_cover: 0,
+            numbers: false,
         }));
         worker.begin_envelope(&seek);
         worker.action(seek.action.clone()).unwrap();
@@ -4901,7 +5007,10 @@ mod ordering_tests {
         worker.begin_envelope(&size);
         worker.action(size.action.clone()).unwrap();
         assert_eq!(worker.tab.screen.view.as_ref().unwrap().generation, 2);
-        assert!(editor.submit(Action::GoTo(crate::go_to::Target { line: crate::go_to::Line::At(0), cell: crate::go_to::Cell::At(3) })));
+        assert!(editor.submit(Action::GoTo(crate::go_to::Target {
+            line: crate::go_to::Line::At(0),
+            cell: crate::go_to::Cell::At(3)
+        })));
         let seek = inbox.recv().unwrap();
         assert!(editor.submit(Action::Guard(After::Quit)));
         worker.begin_envelope(&seek);
@@ -4918,6 +5027,176 @@ mod ordering_tests {
             Err(Error::Cancelled)
         ));
     }
+    /// A13: Down, Down and a relative Go To queued before the editor runs
+    /// any of them resolve in order: the Go To counts from the caret the
+    /// Down keys produced, not from where the window last saw it.
+    #[test]
+    fn queued_input_before_a_relative_go_to_resolves_in_order() {
+        let (mut editor, inbox) = bridge();
+        let (events, _) = mpsc::sync_channel(16);
+        let (_, receiver) = mpsc::sync_channel(256);
+        let mut worker = Coordinator::new(
+            StorageService::new(OpenOptions::default()).unwrap(),
+            receiver,
+            events,
+            Arc::new(Mutex::new(None)),
+            editor.stop.clone(),
+            editor.activity.clone(),
+            editor.view_cancel.clone(),
+        );
+        worker.begin();
+        worker.add_new().unwrap();
+        let text = (1..=30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker
+            .action(Action::Command(Command::Move(Movement::Start, false)))
+            .unwrap();
+        // The window submits all three before the editor takes the first.
+        for action in [
+            Action::Command(Command::Move(Movement::Down, false)),
+            Action::Command(Command::Move(Movement::Down, false)),
+            Action::GoTo(crate::go_to::parse("+5").unwrap()),
+        ] {
+            assert!(editor.submit(action));
+        }
+        for _ in 0..3 {
+            let envelope = inbox.recv().unwrap();
+            worker.begin_envelope(&envelope);
+            worker.action(envelope.action.clone()).unwrap();
+        }
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!(view.line, 7, "two lines down, then five more");
+    }
+
+    /// A7: gutter gestures select whole lines: a press selects its line,
+    /// a drag below or above selects from the pressed line through the
+    /// hovered one, and an extension keeps the anchor's line whole.
+    #[test]
+    fn gutter_gestures_select_whole_lines() {
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        worker
+            .action(Action::Size {
+                width: 80,
+                height: 10,
+                generation: 0,
+                search_cover: 0,
+                numbers: true,
+            })
+            .unwrap();
+        worker
+            .action(Action::Insert("aa\nbbb\ncccc\ndd".into()))
+            .unwrap();
+        assert_eq!(worker.tab.screen.view.as_ref().unwrap().gutter, 4);
+        let document = worker.document().unwrap();
+        let hit = |worker: &mut Coordinator, caret: u64, start: bool| {
+            let revision = worker.tab.info.as_ref().unwrap().revision;
+            worker
+                .action(Action::Hit {
+                    caret,
+                    extend: !start,
+                    generation: 0,
+                    document,
+                    revision,
+                    top: worker.tab.top,
+                    left: worker.tab.left,
+                    gesture: PointerGesture::Lines { press: 9, start },
+                })
+                .unwrap();
+            worker.tab.screen.position
+        };
+        // Line 2 ("bbb") spans 3..6.
+        assert_eq!(
+            hit(&mut worker, 6, true),
+            Position {
+                anchor: 3,
+                caret: 6
+            }
+        );
+        // Drag down onto line 3 (7..11): from line 2's start to line 3's end.
+        assert_eq!(
+            hit(&mut worker, 11, false),
+            Position {
+                anchor: 3,
+                caret: 11
+            }
+        );
+        // Drag up onto line 1 (0..2): from line 1's start to line 2's end.
+        assert_eq!(
+            hit(&mut worker, 2, false),
+            Position {
+                anchor: 6,
+                caret: 0
+            }
+        );
+        // Back down onto line 4 (12..14): the anchor's line stays whole.
+        assert_eq!(
+            hit(&mut worker, 14, false),
+            Position {
+                anchor: 3,
+                caret: 14
+            }
+        );
+        // A continuation from another press is ignored.
+        let revision = worker.tab.info.as_ref().unwrap().revision;
+        worker
+            .action(Action::Hit {
+                caret: 0,
+                extend: true,
+                generation: 0,
+                document,
+                revision,
+                top: worker.tab.top,
+                left: worker.tab.left,
+                gesture: PointerGesture::Lines {
+                    press: 8,
+                    start: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            worker.tab.screen.position,
+            Position {
+                anchor: 3,
+                caret: 14
+            }
+        );
+    }
+
+    /// A2: when the gutter appears or widens, a caret that was visible near
+    /// the right edge stays visible without vertical scrolling.
+    #[test]
+    fn a_widening_gutter_keeps_a_visible_caret_in_view() {
+        let mut worker = crate::editor::tests::coordinator(OpenOptions::default());
+        let size = |worker: &mut Coordinator, numbers: bool| {
+            worker
+                .action(Action::Size {
+                    width: 30,
+                    height: 5,
+                    generation: 0,
+                    search_cover: 0,
+                    numbers,
+                })
+                .unwrap();
+        };
+        size(&mut worker, false);
+        worker.action(Action::Insert("x".repeat(29))).unwrap();
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!((view.left, view.cursor), (0, Some((29, 0))));
+        size(&mut worker, true);
+        let view = worker.tab.screen.view.as_ref().unwrap();
+        assert_eq!(view.gutter, 4);
+        assert_eq!(view.top, 0);
+        assert_eq!(
+            view.cursor,
+            Some((25, 0)),
+            "the caret stays in the 26 text columns"
+        );
+        assert_eq!(view.left, 4);
+    }
+
     /// Stale cell maps cannot move a caret after edits, and vertical movement retains a preferred cell.
     #[test]
     fn stale_hits_and_preferred_columns() {
@@ -5250,7 +5529,8 @@ mod search_tests {
                     width: 71,
                     height: 20,
                     generation: 1,
-                    search_cover: 0, numbers: false,
+                    search_cover: 0,
+                    numbers: false,
                 })
                 .unwrap();
             worker.poll_background();

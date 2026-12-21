@@ -8570,7 +8570,14 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
         let deadline = support::deadline();
         loop {
             process.drain();
-            if process.parser.screen().cell(2, 2 + DOCUMENT_GUTTER).unwrap().fgcolor() == vt100::Color::Idx(13) {
+            if process
+                .parser
+                .screen()
+                .cell(2, 2 + DOCUMENT_GUTTER)
+                .unwrap()
+                .fgcolor()
+                == vt100::Color::Idx(13)
+            {
                 break;
             }
             if Instant::now() >= deadline {
@@ -8755,14 +8762,24 @@ fn syntax_color_yields_to_selection_and_current_match() {
     process.send(b"\x01");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(15));
     assert_eq!(
-        process.parser.screen().cell(2, 7 + DOCUMENT_GUTTER).unwrap().bgcolor(),
+        process
+            .parser
+            .screen()
+            .cell(2, 7 + DOCUMENT_GUTTER)
+            .unwrap()
+            .bgcolor(),
         vt100::Color::Idx(4)
     );
     process.send(b"\x06Note\r");
     process.expect("1 match");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(0));
     assert_eq!(
-        process.parser.screen().cell(2, 2 + DOCUMENT_GUTTER).unwrap().bgcolor(),
+        process
+            .parser
+            .screen()
+            .cell(2, 2 + DOCUMENT_GUTTER)
+            .unwrap()
+            .bgcolor(),
         vt100::Color::Idx(5)
     );
     process.send(b"\x1b");
@@ -11007,7 +11024,9 @@ fn gutter_clicks_and_drags_select_whole_lines() {
     process.expect_top_row("  1 line 1");
     // Rows are 1-based terminal rows: document line N is on row N + 2.
     let click = |process: &mut PtyChild, button: u8, column: u16, row: u16| {
-        process.send(format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m").as_bytes());
+        process.send(
+            format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m").as_bytes(),
+        );
     };
     // Click the number of line 3: the caret ends the selected line.
     click(&mut process, 0, 2, 5);
@@ -11018,14 +11037,22 @@ fn gutter_clicks_and_drags_select_whole_lines() {
     process.send(b"\x7f");
     process.expect_status("Ln 3, Col 1");
     let rows = document_rows(&mut process);
-    assert_eq!(&rows[..4], ["  1 line 1", "  2 line 2", "  3", "  4 line 6"], "{rows:?}");
+    assert_eq!(
+        &rows[..4],
+        ["  1 line 1", "  2 line 2", "  3", "  4 line 6"],
+        "{rows:?}"
+    );
     // Drag upwards from line 6 (now line 4) to line 2: from line 2's start to line 4's end.
     process.send(b"\x1b[<0;2;6M\x1b[<32;2;5M\x1b[<32;2;4M\x1b[<0;2;4m");
     process.expect_status("Ln 2, Col 1");
     process.send(b"x");
     process.expect_status("Ln 2, Col 2");
     let rows = document_rows(&mut process);
-    assert_eq!(&rows[..3], ["  1 line 1", "  2 x", "  3 line 7"], "{rows:?}");
+    assert_eq!(
+        &rows[..3],
+        ["  1 line 1", "  2 x", "  3 line 7"],
+        "{rows:?}"
+    );
     process.send(b"\x11");
     process.expect_quit_confirmation("lines.txt");
     process.send(b"\x1b[Z\x1b[Z\r");
