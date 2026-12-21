@@ -83,7 +83,8 @@ form that fits a terminal.
 | Select-all shortcut | Ctrl+L. |
 | Next-occurrence shortcut | Ctrl+D, as requested. |
 | Relaunch | Extra carets need not survive a restart. Only the primary is saved (P9). |
-| Occurrence hints | Wanted, in a form a terminal can draw. They show only when the selection is exactly one word, as in Sublime. Ctrl+D itself keeps working on any selection, including a single space. What counts as a word is [O3](#open-questions). |
+| Occurrence hints | Wanted, in a form a terminal can draw. They show only when the selection is exactly one word, as in Sublime. Ctrl+D itself keeps working on any selection, including a single space. Hints mark whole-word occurrences only, as Sublime does. On by default. |
+| Word | Sublime's rule: letters, digits and underscores; hyphens, other punctuation, spaces and line endings separate words. See [Words](#words). |
 
 ### Accepted defaults
 
@@ -98,7 +99,7 @@ with most things") and P9 explicitly. Any of them may still be changed.
 | P4 | Escape | The first Escape drops every caret except the primary, which keeps its selection. A second Escape clears that selection, as today. |
 | P5 | Other carets on screen | Reverse video on the caret's cell. The terminal has one real cursor, and the primary keeps it. |
 | P6 | Status row | The cursor field reads `Ln 12, Col 8 · 3 carets` while there is more than one. |
-| P7 | Word | One rule for this whole improvement, defined under [Words](#words): letters, digits and underscores. It is Find's **Whole word** rule and Sublime's default. Double-click keeps its own rule. Open as [O3](#open-questions). |
+| P7 | Word | One rule for this whole improvement, defined under [Words](#words): letters, digits and underscores. It is Find's **Whole word** rule and Sublime's default. Double-click keeps its own rule. Approved 2026-12-21. |
 | P8 | Extend clicks | With several selections, Shift-click and Alt-click extend the primary and keep the others. |
 | P9 | Persistence | Only the primary is saved for relaunch, recovery and moved tabs. The session catalog format does not change. |
 | P10 | Outside changes | When the text changes other than by this tab's own caret edits, Undo or Redo, the extra carets are dropped. Appended stream text keeps them. |
@@ -154,7 +155,7 @@ it in document order becomes primary, or the one after it when it was first.
 
 ### Words
 
-*Proposed (P7); open as [O3](#open-questions).*
+*Approved 2026-12-21: Sublime's behavior.*
 
 A *word* is a run of word characters: letters and digits of any script,
 underscores, and the marks that combine with them. Everything else ends a
@@ -451,15 +452,15 @@ The occurrence commands do not depend on hints and work on any non-empty
 selection.
 
 **What.** Each occurrence in the visible rows that is not selected is
-underlined. Its colors do not change. *Proposed, open as
-[O6](#open-questions):* the matching rule is the one the next Ctrl+D would
-use, so the hints are exactly what Ctrl+D and Ctrl+L can select: whole words
-in whole-word mode, and the text anywhere otherwise. Sublime differs here and
-always highlights whole words only.
+underlined. Its colors do not change. Hints mark whole-word occurrences only,
+as Sublime does (approved 2026-12-21). Ctrl+D from a selection the user made
+can therefore select an occurrence inside a longer word that showed no hint,
+such as the `Tab` in `AllTab`.
 
 **Next.** The occurrence the next Ctrl+D would select is also bold, when it
-lies in the visible rows after the primary. When the next one is off screen,
-or would be reached by wrapping, no occurrence is bold.
+is an underlined occurrence in the visible rows after the primary. When the
+next one is off screen, would be reached by wrapping, or is inside a longer
+word and so not underlined, no occurrence is bold.
 
 **Selected.** Selected occurrences keep the normal selection colors.
 
@@ -663,8 +664,9 @@ Each criterion is checked by a focused test written first, unless marked
   bytes, or selections with different text. Ctrl+D still adds the next
   occurrence in each of those cases that has a selection.
 - **C2. What.** The unselected visible occurrences are underlined and keep
-  their colors, under whole-word matching in whole-word mode and plain
-  matching otherwise. Only a visible next occurrence after the primary is
+  their colors, always under whole-word matching: with `Tab` selected,
+  `Tab` is underlined and the `Tab` in `AllTab` is not, in both matching
+  modes. Only a visible, underlined next occurrence after the primary is
   bold. Selected occurrences show the selection colors, and Find's highlights
   show alongside.
 - **C3. Cost and setting.** No read goes beyond the visible rows' text, and at
@@ -710,18 +712,6 @@ Each step is test-first and leaves the suite passing.
 
 ## Open questions
 
-- **O3. What a word is.** [Words](#words) proposes letters, digits and
-  underscores, with hyphens as separators. The alternative is the double-click
-  rule for everything, so Ctrl+D on a caret selects what a double-click would
-  (`my-file_name` whole). Its cost: `x` would count as a whole word inside
-  `_x`, which is wrong for most code. Also to confirm for hints: on by
-  default, and built in `0.3.2` rather than deferred.
-- **O6. Which occurrences hints mark.** Proposed: exactly what the next Ctrl+D
-  would select, so a hint never hides a match that Ctrl+D then takes. After
-  double-clicking `Tab`, the `Tab` in `AllTab` is underlined, because Ctrl+D
-  will select it. The alternative is Sublime's behavior: hints mark whole
-  words only, and Ctrl+D from a user-made selection can select an occurrence
-  that showed no hint.
 - **O4. Latency budget.** The 1,000-caret limit (P3) and its budget in L1 are
   estimates. They are confirmed or changed after the first CI measurement.
 - **O5. Accepted defaults P1–P12.** Each stands unless the user changes it.
