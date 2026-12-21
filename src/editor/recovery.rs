@@ -422,6 +422,7 @@ impl Coordinator {
         )?;
         let cursor = text.coordinates(caret, &mut Checkpoints::default()).ok();
         let state = self.state_mut(id).ok_or(Error::Closed)?;
+        state.single();
         state.screen.position = Position { caret, anchor };
         state.parked_cursor = cursor;
         state.top = entry.view.top.min(snapshot.line_count().saturating_sub(1));

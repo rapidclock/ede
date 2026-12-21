@@ -181,6 +181,7 @@ impl Coordinator {
         };
         state.input.value.fetch_add(2, Ordering::AcqRel);
         state.screen.document = Some(document);
+        state.single();
         state.screen.position = Position::default();
         state.screen.pointer_press = None;
         state.screen.view = None;

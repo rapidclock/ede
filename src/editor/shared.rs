@@ -1081,6 +1081,7 @@ impl Coordinator {
         state.screen.preview = None;
         state.screen.view = None;
         state.screen.pointer_press = None;
+        state.single();
         state.screen.position = Position {
             caret: view.caret,
             anchor: view.anchor,

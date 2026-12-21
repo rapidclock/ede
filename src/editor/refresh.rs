@@ -581,6 +581,11 @@ impl Coordinator {
         };
         let state = self.state_mut(tab).ok_or(Error::Closed)?;
         state.apply_info(report.info);
+        let before = state.selections();
+        if report.changed {
+            // The text changed under the carets: only the primary is mapped.
+            state.single();
+        }
         state.screen.position = view.position;
         state.parked_cursor = view.cursor;
         state.top = view.top;
@@ -601,7 +606,14 @@ impl Coordinator {
             if report.undo_reset {
                 state.undo_views.clear();
             } else {
-                state.undo_views.push_back((view.before, view.position));
+                // Undo returns to the selections held before the refresh
+                // when its mapped caret was still the live primary.
+                let before = if before.primary == view.before {
+                    before
+                } else {
+                    view.before.into()
+                };
+                state.undo_views.push_back((before, view.position.into()));
                 for _ in 0..report.history_pruned.min(state.undo_views.len() as u64) {
                     state.undo_views.pop_front();
                 }

@@ -551,6 +551,14 @@ impl Coordinator {
         let status = state.screen.stream.as_mut().expect("stream status");
         let len = snapshot.len();
         status.retained = len + u64::from(snapshot.format().bom) * 3;
+        if old.is_some_and(|(_, previous_len)| len < previous_len) {
+            // Shorter text can leave the other carets past its end: keep
+            // only the primary (the body of `TabState::single`, spelled out
+            // because `live` and `status` still borrow `state`).
+            state.screen.extra = Arc::default();
+            state.whole_word = false;
+            state.preferred_all.clear();
+        }
         let position = &mut state.screen.position;
         let previous_caret = position.caret;
         if status.following {

@@ -716,6 +716,10 @@ impl Coordinator {
         }
         state.top = top;
         state.preferred = None;
+        // The body of `TabState::single`; `live` still borrows `state`.
+        state.screen.extra = Arc::default();
+        state.whole_word = false;
+        state.preferred_all.clear();
         state.screen.position.move_to(caret, false);
         state.screen.document = Some(snapshot.document());
         state.screen.loading = false;
