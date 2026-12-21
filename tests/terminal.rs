@@ -11231,3 +11231,252 @@ fn stdin_tabs_number_retained_lines() {
     process.send(b"\x11");
     process.wait();
 }
+
+/// Save the edit just typed and wait for it to be acknowledged.
+///
+/// The tab strip marks a modified tab with `*`. Waiting for the mark before
+/// saving shows the edit was applied; after the save, the mark going away
+/// shows the editor acknowledged it, so a following Quit asks nothing.
+fn expect_saved(process: &mut PtyChild, path: &std::path::Path, expected: &str) {
+    let modified = |process: &mut PtyChild| {
+        process.drain();
+        let strip = process.parser.screen().rows(0, ALL_COLUMNS).next().unwrap();
+        strip.contains('*')
+    };
+    let deadline = support::deadline();
+    while !modified(process) {
+        assert!(
+            Instant::now() < deadline,
+            "the edit never showed as modified\n{}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x13");
+    loop {
+        if !modified(process) && std::fs::read_to_string(path).is_ok_and(|text| text == expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "file holds {:?}, not {expected:?}\n{}",
+            std::fs::read_to_string(path),
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A1, A5, A7, A8: Ctrl+click adds carets that type, copy and undo
+/// together; the status row counts them; a press reported twice adds one
+/// caret; Ctrl+click on a caret removes it; Escape returns to one caret.
+#[test]
+fn ctrl_click_adds_carets_that_edit_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("multi.txt");
+    std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    // Button 16 is the left button with Ctrl held.
+    let (row, column) = process.label_position("two");
+    mouse_clicks(&mut process, column, row, 16, 1);
+    process.expect_status("Ln 2, Col 1 · 2 carets");
+    mouse_clicks(&mut process, column, row + 1, 16, 1);
+    process.expect_status("Ln 3, Col 1 · 3 carets");
+    // The other carets are drawn in reverse video; the last keeps the cursor.
+    process.drain();
+    let cell = |process: &PtyChild, row: usize, column: usize| {
+        process
+            .parser
+            .screen()
+            .cell(row as u16 - 1, column as u16 - 1)
+            .unwrap()
+            .clone()
+    };
+    assert!(cell(&process, row - 1, column).inverse(), "the first caret");
+    assert!(cell(&process, row, column).inverse(), "the second caret");
+    assert!(!cell(&process, row + 1, column).inverse(), "the primary");
+    process.send(b"X");
+    process.expect("Xthree");
+    process.expect("Xone");
+    process.expect("Xtwo");
+    process.expect_status("Ln 3, Col 2 · 3 carets");
+    // One Undo removes all three, and Redo brings them back.
+    process.send(b"\x1a");
+    process.expect_status("Ln 3, Col 1 · 3 carets");
+    process.expect_absent("Xone");
+    process.send(b"\x19");
+    process.expect("Xone");
+    // Shift+End selects to each line's end; Copy joins the selections.
+    process.send(b"\x1b[1;2F");
+    expect_mouse_copy(&mut process, "one\ntwo\nthree");
+    // macOS Terminal reports one press twice before its release.
+    let (row, column) = process.label_position("four");
+    let press = format!("\x1b[<16;{column};{row}M");
+    process.send(format!("{press}{press}\x1b[<16;{column};{row}m").as_bytes());
+    process.expect_status("Ln 4, Col 1 · 4 carets");
+    // Ctrl+click on that caret removes it again.
+    mouse_clicks(&mut process, column, row, 16, 1);
+    process.expect_status("· 3 carets");
+    // Typing replaces the three selections; Enter splits all three lines.
+    process.send(b"Y\r");
+    expect_saved(&mut process, &path, "XY\n\nXY\n\nXY\n\nfour\n");
+    process.expect_status("· 3 carets");
+    // Escape returns to one caret, where typing lands once.
+    process.send(b"\x1b");
+    process.expect_absent("3 carets");
+    process.send(b"!");
+    expect_saved(&mut process, &path, "XY\n\nXY\n\nXY\n!\nfour\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// B1–B5, B7: Ctrl+D selects the word and then each next occurrence,
+/// reporting the wrap and the end; Ctrl+E skips; Ctrl+L selects all; the
+/// selections are typed over together. Menu → Edit lists the commands.
+#[test]
+fn ctrl_d_selects_occurrences_that_are_replaced_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("words.txt");
+    std::fs::write(&path, "cat dog cat\ncatalog cat\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    // The word, then the next whole-word occurrences; `catalog` is passed.
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    process.send(b"\x04");
+    process.expect_status("Ln 2, Col 12 · 3 carets");
+    process.send(b"\x04");
+    process.expect_status("No more occurrences");
+    expect_mouse_copy(&mut process, "cat\ncat\ncat");
+    process.send(b"emu");
+    expect_saved(&mut process, &path, "emu dog emu\ncatalog emu\n");
+    // Undo restores the three selections; Escape leaves the last one.
+    process.send(b"\x1a\x1a\x1a");
+    process.expect("cat dog cat");
+    // The save's status message is long, so the row shows the plain
+    // position; the copy proves all three selections are back.
+    expect_mouse_copy(&mut process, "cat\ncat\ncat");
+    process.send(b"\x1b\x1b");
+    process.expect_absent("carets");
+    // From the last `cat`: Ctrl+D wraps to the first, and Ctrl+E skips it
+    // for the one after.
+    process.send(b"\x04");
+    process.expect_status("Ln 2, Col 12");
+    process.send(b"\x04");
+    process.expect_status("Wrapped to the top");
+    process.expect_status("Ln 1, Col 4 · 2 carets");
+    process.send(b"\x05");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    process.send(b"X");
+    expect_saved(&mut process, &path, "cat dog X\ncatalog X\n");
+    // Ctrl+L from a bare caret at the end of `X` selects every `X`.
+    process.send(b"\x1b");
+    process.expect_absent("carets");
+    process.send(b"\x1b[1;5H\x1b[F");
+    process.expect_status("Ln 1, Col 10");
+    process.send(b"\x0c");
+    process.expect_status("2 occurrences selected");
+    process.send(b"Z");
+    expect_saved(&mut process, &path, "cat dog Z\ncatalog Z\n");
+    // The commands are in Menu → Edit with their shortcuts.
+    process.send(b"\x1b");
+    process.expect_absent("carets");
+    process.send(b"\x1bOQ");
+    process.click_label("Edit", 1);
+    process.expect("Select next occurrence");
+    process.expect("Skip occurrence");
+    process.expect("Select all occurrences");
+    process.send(b"\x1b");
+    process.expect_absent("Skip occurrence");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C1–C3: with one word selected its other whole-word occurrences are
+/// underlined and the next one is bold; a space gets none; the setting
+/// turns them off.
+#[test]
+fn a_selected_word_underlines_its_other_occurrences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hints.txt");
+    std::fs::write(&path, "Tab AllTab Tab\nTab\n").unwrap();
+    let mut process = mouse_copy_editor(&directory, &[&path]);
+    process.expect_status("Ln 1, Col 1");
+    let (row, column) = process.label_position("Tab AllTab");
+    // (underlined, bold) for the cells of the four `Tab`s, in order.
+    let marks = |process: &mut PtyChild| {
+        process.drain();
+        [(row, column), (row, column + 7), (row, column + 11), (row + 1, column)].map(
+            |(row, column)| {
+                let cell = process
+                    .parser
+                    .screen()
+                    .cell(row as u16 - 1, column as u16 - 1)
+                    .unwrap();
+                (cell.underline(), cell.bold())
+            },
+        )
+    };
+    let wait_for = |process: &mut PtyChild, expected: [(bool, bool); 4]| {
+        let deadline = support::deadline();
+        loop {
+            let got = marks(process);
+            if got == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "marks {got:?}, not {expected:?}\n{}",
+                process.parser.screen().contents()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (none, plain, next) = ((false, false), (true, false), (true, true));
+    wait_for(&mut process, [none; 4]);
+    // Ctrl+D selects the word: the whole-word occurrences are underlined,
+    // the next one in bold, and the `Tab` inside `AllTab` is left alone.
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    wait_for(&mut process, [none, none, next, plain]);
+    process.send(b"\x04");
+    process.expect_status("· 2 carets");
+    wait_for(&mut process, [none, none, none, next]);
+    // A selected space has no underlines, and Ctrl+D still takes the next.
+    process.send(b"\x1b\x1b\x1b[1;5H\x1b[C\x1b[C\x1b[C\x1b[1;2C");
+    process.expect_status("Ln 1, Col 5");
+    wait_for(&mut process, [none; 4]);
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 12 · 2 carets");
+    // Off in the configuration: no underlines.
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    std::fs::write(
+        directory.path().join("ede").join("config.toml"),
+        "[clipboard]\ncopy_to_system = true\n[editor]\noccurrence_hints = false\n",
+    )
+    .unwrap();
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        [&path],
+        None,
+        Some(directory.path()),
+        None,
+    );
+    process.expect_status("Ln 1, Col 1");
+    process.send(b"\x04");
+    process.expect_status("Ln 1, Col 4");
+    process.send(b"\x04");
+    process.expect_status("· 2 carets");
+    wait_for(&mut process, [none; 4]);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
