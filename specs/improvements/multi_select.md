@@ -1,9 +1,10 @@
 # Improvement Spec — Multiple carets and Select Next Occurrence
 
-**Status** — Implemented on `enhance/multi_select` as `0.3.2-dev.1`. The user
-settled every behavior decision and authorized implementation on 2026-12-21,
-with this order: implement, independent review, green CI, final version, green
-CI again, then the user's final review and squash to `main`. See the
+**Status** — Implemented, independently reviewed and finalized as `0.3.2` on
+`enhance/multi_select` (PR 58). The user settled every behavior decision and
+authorized implementation on 2026-12-21, with this order: implement,
+independent review, green CI, final version, green CI again, then the user's
+final review and squash to `main`. Next: the user's final review. See the
 [validation record](#validation-record) for what has run.
 **Release** — Target `0.3.2`, a patch from `0.3.1` on `main` (stated by the
 user). Development builds use `0.3.2-dev.N`.
@@ -776,8 +777,7 @@ single tree pass would cut it further and is left for later work.
 
 ## Validation record
 
-Status at `0.3.2-dev.1`. Independent review, CI and the final version are
-recorded below as they complete.
+Independent review, CI and the final version are recorded below.
 
 **How the tests came about.** The tests were written with the code they
 check, not all before it. Each new test was first run against the
@@ -875,14 +875,31 @@ the primary was removed, and `removing_the_primary_reveals_the_new_one` checks
 that adding a caret, removing another caret and a refused click do not
 scroll.
 
-**CI.** Green on `9a65042`. On `629a543` the coverage job failed once in an
-existing tmux test with `Text file busy`, unrelated to this change; it is
-fixed in the test fixture and recorded in
-[its own defect spec](../defects/tmux_wrapper_text_file_busy.md).
+**CI.** All four jobs (Ubuntu, macOS, coverage, macOS tmux) passed on
+`9a65042`, `e6c2519` and `1c147dd`, the last development revision. Three
+failures in between were each in an existing test that this change does not
+touch:
+
+- `629a543`, coverage job: a tmux test failed with `Text file busy`. Fixed in
+  the test fixture; see
+  [its defect spec](../defects/tmux_wrapper_text_file_busy.md).
+- `da3c92a`, Ubuntu job: the folder-search cancel test missed an early
+  Escape. Fixed in the test; see
+  [its defect spec](../defects/folder_search_cancel_message_race.md).
+- `629a543`, macOS job: `zero_and_tiny_terminal_sizes_keep_the_editor_running`
+  timed out; ede produced no output for 30 s after a one-row resize. It
+  passed on the two macOS runs before and the two after. Not reproduced (72
+  loaded runs on Linux pass; no macOS machine was available) and not
+  explained. The resize code (`src/ingress.rs`, `src/runtime.rs`,
+  `src/terminal.rs`) is unchanged by this branch.
+
+**Final version.** `main` was rechecked at `ec2f135` with version `0.3.1`.
+The branch uses `0.3.2` in both `Cargo.toml` and `Cargo.lock`, set after the
+review fixes and a green CI on `1c147dd`, as the user directed.
 
 **Suite.** `cargo fmt --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings` and `cargo test --workspace --locked` with
-`ulimit -Sn 256` pass: 999 unit tests, 192 terminal tests, and the cli,
+`ulimit -Sn 256` pass: 999 unit tests, 193 terminal tests, and the cli,
 document, highlighting, prepared-edit and search suites. Baseline on `main`
 at `ec2f135` was 953 unit and 189 terminal tests.
 
