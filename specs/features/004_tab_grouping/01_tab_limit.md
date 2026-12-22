@@ -244,7 +244,22 @@ Mutation checks:
 
 Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
---locked` with `ulimit -Sn 256` pass. The memory-capped benchmarks run in CI.
+--locked` with `ulimit -Sn 256` pass. In CI on
+[PR 60](https://github.com/rapidclock/ede/pull/60) the memory-capped
+benchmarks pass with their caps unchanged, and every new test passes on macOS.
+
+The first macOS run failed two older terminal tests, both timing races that a
+busier machine exposes. Each was reproduced with a forced delay and fixed in
+the test:
+
+- `escape_cancels_a_running_folder_search`: with many files found before
+  Escape, the notice it looks for is below the visible rows of Search Details.
+  The test now scrolls to the end.
+- `tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel`: a late frame
+  could be taken for the next one, so the size was changed back before the
+  editor saw it. The test now waits for that frame.
+
+Tests that open about a hundred tabs or more now run one at a time.
 
 ### Review
 

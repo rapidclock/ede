@@ -5372,6 +5372,7 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
 /// Two windows share the 150 ordinary slots and can reuse a slot after its peer closes a tab.
 #[test]
 fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let launch = || {
@@ -8630,6 +8631,7 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
 fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let paths: Vec<_> = (0..ede::TAB_LIMIT)
         .map(|index| {
@@ -8692,6 +8694,15 @@ fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
     process.assert_restored();
 }
 
+/// Hold the returned guard for a test that opens about a hundred tabs or more.
+/// Such tests run one at a time, so that together they do not take every core
+/// from the timing of the tests beside them.
+fn full_session_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Write `count` small files named after `prefix` and their index, each
 /// holding its own name.
 fn numbered_files(
@@ -8713,6 +8724,7 @@ fn numbered_files(
 /// its carets and scratches.
 #[test]
 fn a_full_session_survives_quit_and_relaunch() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 2);
@@ -8767,6 +8779,7 @@ fn a_full_session_survives_quit_and_relaunch() {
 /// session under the default storage limits.
 #[test]
 fn a_large_file_edits_beside_a_full_session() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let mut paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 1);
     let large = directory.path().join("large.txt");
@@ -8797,6 +8810,7 @@ fn a_large_file_edits_beside_a_full_session() {
 /// terminal.
 #[test]
 fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let paths = numbered_files(directory.path(), "f", 100);
     let mut process = PtyChild::editor_with_options(
@@ -8844,6 +8858,7 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
 /// 64 tabs left of the 1,024 asked for before.
 #[test]
 fn a_window_visits_three_full_sessions() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let names = ["one", "two", "three"];
@@ -10193,6 +10208,8 @@ fn escape_cancels_a_running_folder_search() {
     // Results still arriving can move the row under the pointer, so the
     // click is repeated until Search Details opens.
     process.click_label_until("[Summary]", "Search Details");
+    // The notice follows the files found so far, which can fill the window.
+    process.send(b"\x1b[F");
     process.expect("Folder search cancelled after ");
     process.send(b"\x1b");
     process.expect_absent("Search Details");
@@ -11055,6 +11072,9 @@ fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
     process.resize_observed(20, 4);
+    // Drawn before the barrier, or this frame could be taken for its first
+    // one and the size after it change back unseen.
+    process.expect("Resize to 40x8");
     process.send(b"\t");
     process.barrier();
     process.resize_observed(80, 24);
