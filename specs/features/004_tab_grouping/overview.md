@@ -379,9 +379,10 @@ be built as written, stop and ask.
 
 ## Decisions
 
-Points 1 to 12 were approved by the user. Points 13 to 32 were added while
-writing and reviewing this specification, to close gaps; they are proposed
-and the user may change any of them.
+Points 1 to 12 were approved by the user before the specification was
+written. Points 13 to 32 were added while writing and reviewing it, to close
+gaps, and the user approved them on 2026-12-21, together with keeping the
+limit at 150 tabs.
 
 1. `0.3.x` binaries refuse a profile in which a session has a pinned tab or
    a group. They report the catalog as invalid and leave the data in place.
@@ -405,61 +406,61 @@ and the user may change any of them.
 11. The Tabs pane grows to the window's height; its width stays 72 cells.
 12. Stage PRs are squash-merged into `feat/tab-grouping` and their branches
     deleted.
-13. *Proposed.* `collapse_tab_group` exists so the keyboard can collapse the
+13. `collapse_tab_group` exists so the keyboard can collapse the
     active tab's group. Expanding from the keyboard is done by opening one of
     its tabs in the Tabs pane. Without it, collapsing would need a mouse.
-14. *Proposed.* A moved group keeps its name, or becomes `Name (2)`,
+14. A moved group keeps its name, or becomes `Name (2)`,
     `Name (3)` and so on when the destination has that name; it keeps its
     color unless the destination uses it, then draws a new one; the move is
     all or nothing under the existing move checks.
-15. *Proposed.* The group name `Pinned` is reserved, in any letter case.
-16. *Proposed.* With Multi Select on, the context menu in the Tabs pane opens
+15. The group name `Pinned` is reserved, in any letter case.
+16. With Multi Select on, the context menu in the Tabs pane opens
     only from a checked row (or Shift+F10) and lists the same actions as the
     button row, for the checked tabs. A menu for one row would bring back
     the two-targets confusion the switch removes.
-17. *Proposed.* After Pin, Unpin, Add to Group or Ungroup in Multi Select,
+17. After Pin, Unpin, Add to Group or Ungroup in Multi Select,
     the boxes stay checked, so the opposite action is one click away.
-18. *Proposed.* Close Group, Close Pinned and Close Tabs to the Left or Right
+18. Close Group, Close Pinned and Close Tabs to the Left or Right
     ask nothing beyond the normal unsaved-changes prompts, like Close on
     several checked tabs today.
-19. *Proposed.* The strip's arrow counts say how many tabs are hidden on that
+19. The strip's arrow counts say how many tabs are hidden on that
     side, counting the tabs of a hidden collapsed chip.
-20. *Proposed.* A collapsed chip shows `!` when one of its tabs needs
+20. A collapsed chip shows `!` when one of its tabs needs
     attention and `*` when one is modified, so folding a group never hides
     that a tab needs the user.
-21. *Proposed.* The 150-tab limit has the same consequence as decision 1: a
+21. The 150-tab limit has the same consequence as decision 1: a
     `0.3.x` binary refuses a profile in which a session has more than 64
     tabs. A `0.3.x` window that is still running when `0.4.0` first writes a
     pin, a group or a 65th tab stops saving session changes until it is
     restarted with the new version; the README tells the user to quit older
     windows first.
-22. *Proposed.* The Actions menu is a fixed list, so the new commands stay
+22. The Actions menu is a fixed list, so the new commands stay
     listed there and report why they do not apply. Hiding applies to context
     menus and button rows.
-23. *Proposed.* Private saved-version comparison tabs cannot be pinned or
+23. Private saved-version comparison tabs cannot be pinned or
     grouped.
-24. *Proposed.* Details of the strip that the mockups did not settle: when
+24. Details of the strip that the mockups did not settle: when
     not even one pinned heading fits in half the strip, the pinned area is a
     single `▪N` slot; chip names shrink to 8 cells before tabs are hidden;
     once all eight colors are used, a new group takes one of the least-used
     colors.
-25. *Proposed.* After collapsing the active tab's group, the window shows
+25. After collapsing the active tab's group, the window shows
     the next visible tab after the group, or else the nearest one before it.
-26. *Proposed.* As today, a completed Close or Move started from the Tabs
+26. As today, a completed Close or Move started from the Tabs
     pane returns to the editor, and only a cancelled or failed one returns
     to the pane. Pin, Unpin, Add to Group, Ungroup and Rename Group keep the
     pane open.
-27. *Proposed.* The pane's top row shows the session's tab count at its
+27. The pane's top row shows the session's tab count at its
     right end, replacing the `N of M marked` total in today's border.
-28. *Proposed.* A scratch restored from Recovery arrives last among the
+28. A scratch restored from Recovery arrives last among the
     ungrouped tabs. Today it returns to its old position.
-29. *Proposed.* A window attaching to a session shows the session's focus
+29. A window attaching to a session shows the session's focus
     tab and expands its group, even when the group was saved as collapsed.
-30. *Proposed.* A moved group arrives as the last group of the destination,
+30. A moved group arrives as the last group of the destination,
     expanded.
-31. *Proposed.* Close Tabs to the Left and Right include private
+31. Close Tabs to the Left and Right include private
     saved-version comparison tabs in their range.
-32. *Proposed.* Close Session's Move All delivers the scratches in display
+32. Close Session's Move All delivers the scratches in display
     order (pinned, groups, ungrouped) rather than in raw catalog order, and
     a session's replacement focus tab after a move is its first tab in
     display order.
@@ -476,5 +477,7 @@ None yet.
   pass confirmed the fixes, verified the mockup arithmetic and the order
   rule, and raised 1 major and 13 minor points, all addressed in this
   revision.
+- Approval, 2026-12-21: the user approved decisions 13 to 32 and the
+  150-tab limit after reading the specification.
 - Stage results: each stage's validation record, linked from the
   [stage table](#stages). All pending.
