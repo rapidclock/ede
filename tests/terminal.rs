@@ -2663,6 +2663,14 @@ impl PtyChild {
         self.send(click.repeat(count).as_bytes());
     }
 
+    /// Press and release the right button over a visible label.
+    #[track_caller]
+    fn right_click_label(&mut self, label: &str) {
+        let (row, column) = self.label_position(label);
+        let click = format!("\x1b[<2;{column};{row}M\x1b[<2;{column};{row}m");
+        self.send(click.as_bytes());
+    }
+
     /// Click `label` until the screen shows `text`.
     ///
     /// Use this while background loads can still reflow the row under the
@@ -5424,6 +5432,74 @@ fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();
+}
+
+/// Tab grouping stage 07, C11: tabs are pinned and grouped from the menus of
+/// their headings and a group is collapsed from the menu of its chip, all while
+/// another tab stays active. Shift+F10 in the Tabs pane takes a tab out of the
+/// collapsed group.
+#[test]
+fn context_menus_change_tabs_that_are_not_active() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    process.expect("body of a.txt");
+    process.expect_status("Ready");
+    // A tab that finishes loading changes the strip, which drops a click.
+    process.expect("│a.txt ×│b.txt ×│c.txt ×│d.txt ×│");
+    process.expect_absent("…");
+
+    process.right_click_label("c.txt");
+    process.expect("│ Close Tabs to the Right │");
+    process.click_label(" Pin Tab ", 1);
+    process.expect_status("Pinned c.txt");
+    process.expect("│▪c.txt║a.txt ×│b.txt ×│d.txt ×│");
+    process.expect_absent("Close Tabs to the Right");
+
+    process.right_click_label("b.txt");
+    process.click_label(" Add to Group… ", 1);
+    process.expect("Add b.txt to a group");
+    process.send(b"Docs\r");
+    process.expect_status("Created Docs with b.txt");
+    process.expect("║ Docs ▸ │b.txt ×│a.txt ×│d.txt ×│");
+    process.right_click_label("d.txt");
+    process.expect(" Close Tabs to the Left ");
+    process.send(b"\x1b[B\r");
+    process.expect("Add d.txt to a group");
+    process.send(b"\r");
+    process.expect_status("Added d.txt to Docs");
+    process.expect("║ Docs ▸ │b.txt ×│d.txt ×│a.txt ×│");
+
+    process.right_click_label(" Docs ▸ ");
+    process.expect(" Collapse Group ");
+    process.send(b"\r");
+    process.expect("║ Docs 2 ▾ │a.txt ×│");
+    process.expect_active_tab("a.txt");
+    process.expect_body("body of a.txt", support::timeout());
+
+    process.click_label("[Tabs]", 1);
+    process.expect(" a.txt · active ");
+    process.click_row(" b.txt");
+    process.expect(" Selected: b.txt ");
+    process.send(b"\x1b[21;2~");
+    process.expect(" Add to Another Group… ");
+    process.expect(" Remove from Group ");
+    process.send(b"\x1b[B\r");
+    process.expect_status("Removed b.txt from Docs");
+    process.expect(" Selected: b.txt ");
+    process.expect(" Docs  · 1 tab · collapsed ");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Tabs ");
+    process.expect("║ Docs 1 ▾ │b.txt ×│a.txt ×│");
+    process.expect_active_tab("a.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse

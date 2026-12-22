@@ -27,6 +27,7 @@ pub(crate) use folder::FolderLayout;
 mod groups;
 mod search;
 mod strip;
+mod tab_menu;
 mod tabs;
 #[cfg(test)]
 pub(crate) use strip::StripAnchor;
@@ -237,6 +238,8 @@ pub(crate) enum Control {
     /// A context menu item: 0 **New File**, 1 **New Folder**, 2 **Rename**,
     /// 3 **Delete**, 4 **Refresh**.
     FolderMenuItem(u8),
+    /// An item of the context menu of tabs and groups.
+    TabMenuItem(crate::app::tab_menu::Item),
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -268,7 +271,8 @@ impl Control {
             | Self::FolderRow(_)
             | Self::FolderDivider
             | Self::FolderName
-            | Self::FolderMenuItem(_) => None,
+            | Self::FolderMenuItem(_)
+            | Self::TabMenuItem(_) => None,
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::FolderRetry => Some(Command::RefreshFolderPanel),
@@ -418,7 +422,7 @@ impl Control {
             Self::FolderOptionsRefresh => "Refresh",
             Self::FolderOptionsClose => "Close",
             Self::FolderRetry => "Retry",
-            Self::FolderName => "",
+            Self::FolderName | Self::TabMenuItem(_) => "",
             Self::FolderMenuItem(index) => {
                 folder::MENU_LABELS[usize::from(index) % folder::MENU_LABELS.len()]
             }
@@ -460,6 +464,9 @@ pub(crate) struct Signature {
     strip_sections: strip::Sections,
     /// The open Tabs pane's rows and buttons.
     tabs_pane: Option<tabs::Key>,
+    /// The context menu of a tab or group, over what the other fields
+    /// describe.
+    tab_menu: Option<tab_menu::Key>,
     /// The side panel's session, chosen width, collapsed flag, action row,
     /// tree revision and first row: everything that moves its targets or
     /// the document.
@@ -506,8 +513,32 @@ pub(crate) struct LayoutSnapshot {
     group_rules: Vec<strip::GroupRule>,
     /// The folder side panel, when a folder session shows one.
     pub(crate) folder: Option<FolderLayout>,
+    /// The layout of the surface under the context menu of a tab or group. It
+    /// is drawn first and takes no input.
+    under: Option<Box<Self>>,
 }
 impl LayoutSnapshot {
+    /// The layout of the editor or the dialog on the screen, which a context
+    /// menu of a tab or group may partly cover.
+    fn surface(&self) -> &Self {
+        self.under.as_deref().unwrap_or(self)
+    }
+
+    /// Keep the document as the layout before this one had it, when nothing
+    /// that the document depends on has changed.
+    pub(crate) fn keep_document(&mut self, previous: &Self) {
+        let covered = |layout: &Self| layout.surface().overlay.is_some();
+        if previous.area == self.area
+            && previous.content() == self.content()
+            && covered(previous) == covered(self)
+        {
+            self.document_generation = previous.document_generation;
+            if let Some(under) = &mut self.under {
+                under.document_generation = previous.document_generation;
+            }
+        }
+    }
+
     /// The non-modal window covers part of the editor's otherwise full viewport.
     pub(crate) fn search_bounds(&self) -> Option<Rect> {
         self.search_window
@@ -658,6 +689,7 @@ impl LayoutSnapshot {
             tab_scroll: None,
             group_rules: Vec::new(),
             folder: None,
+            under: None,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -677,7 +709,7 @@ impl LayoutSnapshot {
     }
     /// Stable key for changes that invalidate pointer capture or hit geometry.
     pub fn signature(app: &AppState) -> Signature {
-        let (modal, detail) = match &app.modal {
+        let (modal, detail) = match app.surface() {
             Some(Modal::ReplaceAll(_)) => (11, 0),
             None => (0, 0),
             Some(Modal::Menu(menu)) => (1, menu.layout_key()),
@@ -738,6 +770,8 @@ impl LayoutSnapshot {
                 (27, dialog.revision ^ ((dialog.highlight as u64) << 32))
             }
             Some(Modal::RenameGroup(_)) => (28, 0),
+            // Its key is in `tab_menu`.
+            Some(Modal::TabMenu(_)) => (29, 0),
             Some(Modal::SessionName { .. }) => (21, 0),
             Some(Modal::CloseSession(dialog)) => (
                 23,
@@ -753,7 +787,7 @@ impl LayoutSnapshot {
                     .map_or(0, |text| text.width() as u64),
             ),
         };
-        let (picker_revision, picker_request) = match &app.modal {
+        let (picker_revision, picker_request) = match app.surface() {
             Some(Modal::Open(dialog)) => (dialog.revision, dialog.generation),
             Some(Modal::Recovery(dialog) | Modal::DiscardRecovery(dialog, _)) => {
                 (dialog.revision, dialog.generation)
@@ -770,7 +804,7 @@ impl LayoutSnapshot {
                 .tabs
                 .iter()
                 .map(|tab| {
-                    let width = if app.help || app.modal.is_some() {
+                    let width = if app.help || app.surface().is_some() {
                         0
                     } else {
                         tab_label_width(tab)
@@ -797,13 +831,17 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
-            strip_sections: if app.help || app.modal.is_some() {
+            strip_sections: if app.help || app.surface().is_some() {
                 strip::Sections::default()
             } else {
                 strip::Sections::new(&app.screen)
             },
-            tabs_pane: match &app.modal {
+            tabs_pane: match app.surface() {
                 Some(Modal::Tabs(pane)) => Some(tabs::Key::new(&app.screen, pane)),
+                _ => None,
+            },
+            tab_menu: match &app.modal {
+                Some(Modal::TabMenu(menu)) => Some(tab_menu::Key::new(&app.screen, menu)),
                 _ => None,
             },
             folder: app.folder.as_ref().map(|panel| {
@@ -821,6 +859,17 @@ impl LayoutSnapshot {
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
     pub fn for_app(area: Rect, app: &AppState, generation: u64) -> Self {
+        let mut result = Self::for_surface(area, app, generation);
+        if let Some(Modal::TabMenu(menu)) = &app.modal
+            && !result.too_small()
+        {
+            result.add_tab_menu(app, menu);
+        }
+        result
+    }
+
+    /// The layout without a tab's or group's context menu.
+    fn for_surface(area: Rect, app: &AppState, generation: u64) -> Self {
         let mut result = Self::new(area, app.help, generation);
         result.signature = Self::signature(app);
         if app.settings.starting {
@@ -847,7 +896,7 @@ impl LayoutSnapshot {
                 panel,
             )
         });
-        if app.modal.is_none() {
+        if app.surface().is_none() {
             if !app.help {
                 result.targets.retain(|target| {
                     target.control != Control::Content
@@ -904,7 +953,7 @@ impl LayoutSnapshot {
         // Go To leaves Find where it is: the editor keeps laying the
         // document out above the Find window, so the target it reveals is
         // not hidden once the prompt closes. Only the targets go.
-        if matches!(app.modal, Some(Modal::GoTo(_))) && !app.help {
+        if matches!(app.surface(), Some(Modal::GoTo(_))) && !app.help {
             if app.search.open {
                 result.add_search_window(app);
             } else if app.search.minimized {
@@ -912,7 +961,7 @@ impl LayoutSnapshot {
             }
         }
         result.targets.clear();
-        let overlay = if matches!(app.modal, Some(Modal::Settings)) {
+        let overlay = if matches!(app.surface(), Some(Modal::Settings)) {
             let width = area.width.min(100);
             let height = (area.height - 1).min(30);
             Rect::new(
@@ -921,7 +970,7 @@ impl LayoutSnapshot {
                 width,
                 height,
             )
-        } else if let Some(Modal::SearchDetails(report)) = &app.modal {
+        } else if let Some(Modal::SearchDetails(report)) = app.surface() {
             let width = result.overlay_rect(76, 22).width - 2;
             let lines = search::details(report, width).line_count(width);
             let overlay = result.overlay_rect(76, (lines + 5).clamp(8, 22) as u16);
@@ -929,21 +978,21 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
-        } else if matches!(app.modal, Some(Modal::GoTo(_))) {
+        } else if matches!(app.surface(), Some(Modal::GoTo(_))) {
             result.go_to_rect(app.active_line_count())
-        } else if matches!(app.modal, Some(Modal::FolderOptions)) {
+        } else if matches!(app.surface(), Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
-        } else if let Some(Modal::GroupChooser(dialog)) = &app.modal {
+        } else if let Some(Modal::GroupChooser(dialog)) = app.surface() {
             result.group_chooser_rect(dialog)
-        } else if matches!(app.modal, Some(Modal::RenameGroup(_))) {
+        } else if matches!(app.surface(), Some(Modal::RenameGroup(_))) {
             result.group_rename_rect()
-        } else if matches!(app.modal, Some(Modal::Tabs(_))) {
+        } else if matches!(app.surface(), Some(Modal::Tabs(_))) {
             result.tabs_rect()
-        } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
+        } else if matches!(app.surface(), Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
-        } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
+        } else if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::menu_rect(area, menu)
-        } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
+        } else if matches!(app.surface(), Some(Modal::CloseSession(_))) && area.height < 12 {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
             Rect::new(
@@ -956,7 +1005,7 @@ impl LayoutSnapshot {
             result.overlay_rect(76, 22)
         };
         result.overlay = Some(overlay);
-        if let Some(Modal::ReplaceAll(request)) = &app.modal {
+        if let Some(Modal::ReplaceAll(request)) = app.surface() {
             // Home, End and paging stop at the text's ends; see `move_replace_all_text`.
             let width = overlay.width.saturating_sub(2);
             let lines = Paragraph::new(replace_all_text(app, request))
@@ -967,7 +1016,7 @@ impl LayoutSnapshot {
                 .min(usize::from(u16::MAX)) as u16;
         }
         let y = overlay.bottom() - 2;
-        match &app.modal {
+        match app.surface() {
             Some(Modal::Settings) => {
                 if let Some(draft) = &app.settings_ui {
                     let compact = settings_compact(overlay);
@@ -1138,7 +1187,7 @@ impl LayoutSnapshot {
                 let rows = overlay.height.saturating_sub(3);
                 result.list_rows = rows;
                 let start = list_start(*row, rows);
-                let count = match &app.modal {
+                let count = match app.surface() {
                     Some(Modal::SyntaxTheme { config, .. }) => config.themes().count(),
                     _ => Choice::options().count(),
                 };
@@ -1604,7 +1653,7 @@ impl LayoutSnapshot {
                     None
                 } else {
                     app.details_stream()
-                        .filter(|_| matches!(app.modal, Some(Modal::TabDetails { .. })))
+                        .filter(|_| matches!(app.surface(), Some(Modal::TabDetails { .. })))
                 };
                 let controls: &[(Control, u16)] = match stream {
                     Some(stream) if stream.remote.is_some() => {
@@ -1651,7 +1700,7 @@ impl LayoutSnapshot {
                     }
                 }
             }
-            None => {}
+            Some(Modal::TabMenu(_)) | None => {}
         }
         result
     }
@@ -2442,10 +2491,13 @@ fn render_gutter(frame: &mut Frame<'_>, area: Rect, gutter: u16, rows: &[GutterR
 
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
 pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
-    render_workspace(frame, app, layout);
+    render_workspace(frame, app, layout.surface());
     frame
         .buffer_mut()
         .set_style(layout.status_row(), STATUS_BAR_STYLE);
+    if let Some(Modal::TabMenu(menu)) = &app.modal {
+        tab_menu::render(frame, app, layout, menu);
+    }
 }
 
 /// Paint workspace surfaces and controls before applying the full status row colors.
@@ -2461,7 +2513,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         let hint = app.settings.applied.map.portable_hint(context, command);
         let text = if app.settings.starting {
             "Escape uses defaults".to_owned()
-        } else if matches!(app.modal, Some(Modal::Settings))
+        } else if matches!(app.surface(), Some(Modal::Settings))
             && app
                 .settings_ui
                 .as_ref()
@@ -2728,24 +2780,24 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         search::render_bar(frame, app, layout, bar);
     }
     if let Some(overlay) = layout.overlay {
-        if matches!(app.modal, Some(Modal::Settings)) {
+        if matches!(app.surface(), Some(Modal::Settings)) {
             render_settings(frame, app, layout, overlay);
             return;
         }
         frame.render_widget(Clear, overlay);
-        if let Some(Modal::GoTo(field)) = &app.modal {
+        if let Some(Modal::GoTo(field)) = app.surface() {
             render_go_to(frame, app, layout, overlay, field);
             return;
         }
-        if let Some(Modal::GroupChooser(dialog)) = &app.modal {
+        if let Some(Modal::GroupChooser(dialog)) = app.surface() {
             groups::render(frame, app, layout, overlay, dialog);
             return;
         }
-        if let Some(Modal::RenameGroup(dialog)) = &app.modal {
+        if let Some(Modal::RenameGroup(dialog)) = app.surface() {
             groups::render_rename(frame, app, layout, overlay, dialog);
             return;
         }
-        if let Some(Modal::Tabs(pane)) = &app.modal {
+        if let Some(Modal::Tabs(pane)) = app.surface() {
             tabs::render(frame, app, layout, overlay, pane);
             return;
         }
@@ -2756,15 +2808,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             .portable_hint(Context::Dialog, Command::Activate);
         let language_title = format!(" Language — {activate} to apply ");
         let theme_title = format!(" Syntax Theme — {activate} to apply ");
-        let close_title = match &app.modal {
+        let close_title = match app.surface() {
             Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
             _ => String::new(),
         };
-        let move_title = match &app.modal {
+        let move_title = match app.surface() {
             Some(Modal::Sessions(dialog)) => move_title(dialog, overlay.width - 2),
             _ => String::new(),
         };
-        let title = match &app.modal {
+        let title = match app.surface() {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
             Some(Modal::Menu(_)) => " Actions (wheel/arrows) ",
@@ -2796,7 +2848,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
             Some(
-                Modal::GoTo(_) | Modal::GroupChooser(_) | Modal::RenameGroup(_) | Modal::Tabs(_),
+                Modal::GoTo(_)
+                | Modal::GroupChooser(_)
+                | Modal::RenameGroup(_)
+                | Modal::Tabs(_)
+                | Modal::TabMenu(_),
             ) => {
                 unreachable!("draws its own box")
             }
@@ -2822,21 +2878,21 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
         if matches!(
-            app.modal,
+            app.surface(),
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
         ) {
             block = block.border_style(Style::default().fg(ACCENT_ORANGE));
         }
         frame.render_widget(block, overlay);
-        if let Some(Modal::Menu(menu)) = app.modal {
+        if let Some(&Modal::Menu(menu)) = app.surface() {
             render_actions(frame, app, layout, overlay, menu);
             return;
         }
-        if matches!(app.modal, Some(Modal::FolderOptions)) {
+        if matches!(app.surface(), Some(Modal::FolderOptions)) {
             folder::render_options(frame, app, layout);
             return;
         }
-        if let Some(Modal::FolderMenu(menu)) = &app.modal {
+        if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::render_menu(frame, app, layout, menu);
             return;
         }
@@ -2847,10 +2903,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    (matches!(app.modal, Some(Modal::SaveConflict(..))) && overlay.width < 48)
-                        || (matches!(app.modal, Some(Modal::ScratchConflict(..)))
+                    (matches!(app.surface(), Some(Modal::SaveConflict(..))) && overlay.width < 48)
+                        || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
-                        || matches!(app.modal, Some(Modal::CloseSession(_))
+                        || matches!(app.surface(), Some(Modal::CloseSession(_))
                             if layout.dialog_button_rows > 1),
                 ),
         );
@@ -2859,7 +2915,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             0 => inner,
             rows => Rect::new(inner.x, inner.y, inner.width, rows),
         };
-        let text = match &app.modal {
+        let text = match app.surface() {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
             Some(
@@ -2875,7 +2931,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::Open(_)
                 | Modal::Tabs(_)
                 | Modal::FolderOptions
-                | Modal::FolderMenu(_),
+                | Modal::FolderMenu(_)
+                | Modal::TabMenu(_),
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
                 let notice = sessions_notice(dialog);
@@ -3029,9 +3086,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 lines.join("\n")
             }
         };
-        if let Some(Modal::Open(dialog)) = &app.modal {
+        if let Some(Modal::Open(dialog)) = app.surface() {
             render_picker_body(frame, app, layout, dialog, inner);
-        } else if let Some(Modal::SessionName { text, .. }) = &app.modal {
+        } else if let Some(Modal::SessionName { text, .. }) = app.surface() {
             frame.render_widget(
                 Paragraph::new("Name (optional)"),
                 Rect::new(inner.x, inner.y, inner.width, 1),
@@ -3048,10 +3105,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     Rect::new(inner.x, inner.y + 2, inner.width, 1),
                 );
             }
-        } else if let Some(Modal::OpenUrl(field)) = &app.modal {
+        } else if let Some(Modal::OpenUrl(field)) = app.surface() {
             render_open_url(frame, app, field, inner);
         } else {
-            let paragraph = if let Some(Modal::SearchDetails(report)) = &app.modal {
+            let paragraph = if let Some(Modal::SearchDetails(report)) = app.surface() {
                 search::details(report, inner.width)
             } else {
                 Paragraph::new(text)
@@ -3060,7 +3117,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 paragraph.wrap(Wrap { trim: false }).scroll((
                     if app.help
                         || matches!(
-                            app.modal,
+                            app.surface(),
                             Some(
                                 Modal::Details(..)
                                     | Modal::SearchDetails(_)
@@ -3122,7 +3179,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             continue;
         }
-        let row = match (target.control, &app.modal) {
+        let row = match (target.control, app.surface()) {
             (Control::SessionRow(id), Some(Modal::Sessions(dialog))) if !dialog.loading => dialog
                 .rows
                 .iter()
@@ -3239,7 +3296,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
-                (target.control, &app.modal)
+                (target.control, app.surface())
                 && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
             {
                 render_session_folder(frame.buffer_mut(), target.area, label_width, row);
@@ -3412,7 +3469,7 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .portable_hint(Context::Dialog, Command::Cancel);
         return format!("Waiting for tab state or save | {cancel} cancels");
     }
-    if app.modal.is_none() && !app.help && app.reports_clipboard() {
+    if app.surface().is_none() && !app.help && app.reports_clipboard() {
         return app.status.text().to_owned();
     }
     let severity = match app.status.severity {
@@ -3618,7 +3675,7 @@ fn button_label(app: &AppState, target: &Target) -> String {
 /// The details dialogs' close button: **Dismiss** on an alert (an open or
 /// close error), which leaves any tab it is about open, else **Close**.
 fn details_close_label(app: &AppState) -> &'static str {
-    if matches!(app.modal, Some(Modal::Details(..))) {
+    if matches!(app.surface(), Some(Modal::Details(..))) {
         "Dismiss"
     } else {
         Control::DetailsClose.label()
@@ -3642,7 +3699,7 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         Control::SessionNew | Control::MoveHere | Control::GroupAdd => Color::Green,
         Control::PathSubmit
             if matches!(
-                app.modal,
+                app.surface(),
                 Some(Modal::SessionName { .. } | Modal::RenameGroup(_))
             ) =>
         {

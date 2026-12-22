@@ -420,11 +420,13 @@ impl Coordinator {
     ///
     /// The catalog is read at the tab's turn, since another window may have
     /// placed the tab elsewhere after the batch began. The section stays part
-    /// of the close until it is decided.
+    /// of the close until it is decided, and so does `beside`, the tab to show
+    /// when `tab` is the active one.
     pub(in crate::editor) fn guard_in_section(
         &mut self,
         tab: TabId,
         section: Placement,
+        beside: Option<TabId>,
     ) -> Result<(), Error> {
         // A comparison has no row, so no other window can place it.
         let row = self
@@ -453,6 +455,7 @@ impl Coordinator {
             }
         }
         self.guard(After::Close(tab))?;
+        self.close_beside = beside.map(|beside| (tab, beside));
         if let Some(guard) = self
             .shared
             .as_mut()
@@ -781,6 +784,7 @@ pub(in crate::editor::shared) mod tests {
     use crate::{
         app::{
             AppState, Intent, Modal,
+            tab_menu::{Item, tests::open_for},
             tabs::{
                 self, Button, Row,
                 tests::{check, current, open_at, row},
@@ -1841,7 +1845,7 @@ pub(in crate::editor::shared) mod tests {
                     Action::Guard(after) | Action::Discard(after, _) => {
                         self.app.expect_guard_for(self.sequence, after);
                     }
-                    Action::GuardInSection(tab, _) => {
+                    Action::GuardInSection(tab, ..) => {
                         let after = After::Close(tab);
                         self.app.expect_guard_for(self.sequence, after);
                     }
@@ -1864,6 +1868,20 @@ pub(in crate::editor::shared) mod tests {
         ) {
             open_at(&mut self.app, row);
             self.app.focus = Some(Control::TabsButton(button));
+            self.command(Command::Activate, before);
+        }
+
+        /// Open the context menu of a tab or a group, from the strip or from
+        /// the pane, and choose an item.
+        fn choose(
+            &mut self,
+            name: &str,
+            item: Item,
+            in_pane: bool,
+            before: impl FnMut(&mut Coordinator, &Action),
+        ) {
+            open_for(&mut self.app, name, in_pane);
+            self.app.focus = Some(Control::TabMenuItem(item));
             self.command(Command::Activate, before);
         }
 
@@ -2089,7 +2107,7 @@ pub(in crate::editor::shared) mod tests {
         let first = tab(&window.local, "b");
         let mut turns = Vec::new();
         window.command(Command::CloseTabsToRight, |_, action| {
-            if let Action::GuardInSection(tab, _) = action {
+            if let Action::GuardInSection(tab, ..) = action {
                 turns.push(*tab);
             }
             // `b` was approved, and nothing else had its turn yet.
@@ -2452,5 +2470,305 @@ pub(in crate::editor::shared) mod tests {
         window.show();
         assert_eq!(shown(&mut window.local), "a b c");
         assert_eq!(current(&window.app), Some(row(&window.app, "a")));
+    }
+
+    /// Stage 07, C8: **Close Tabs to the Left** and **Right** for a tab that is
+    /// not active. When they close the active tab, the window shows the menu's
+    /// tab. Otherwise the active tab stays, and a collapsed group collapsed.
+    #[test]
+    fn closing_beside_a_tab_that_is_not_active() {
+        const LEFT: Item = Item::CloseToLeft;
+        const RIGHT: Item = Item::CloseToRight;
+        for (target, item, active, folded, expected, then, message) in [
+            (
+                "c",
+                RIGHT,
+                "e",
+                false,
+                "Docs:b Docs:c a f g h",
+                "c",
+                "Closed 2 tabs",
+            ),
+            (
+                "c",
+                RIGHT,
+                "d",
+                false,
+                "Docs:b Docs:c a f g h",
+                "c",
+                "Closed 2 tabs",
+            ),
+            (
+                "d",
+                LEFT,
+                "b",
+                false,
+                "Docs:d Docs:e a f g h",
+                "d",
+                "Closed 2 tabs",
+            ),
+            (
+                "c",
+                RIGHT,
+                "g",
+                false,
+                "Docs:b Docs:c a f g h",
+                "g",
+                "Closed 2 tabs",
+            ),
+            (
+                "c",
+                RIGHT,
+                "b",
+                false,
+                "Docs:b Docs:c a f g h",
+                "b",
+                "Closed 2 tabs",
+            ),
+            (
+                "c",
+                RIGHT,
+                "g",
+                true,
+                "Docs:b Docs:c a f g h",
+                "g",
+                "Closed 2 tabs",
+            ),
+            (
+                "d",
+                LEFT,
+                "a",
+                true,
+                "Docs:d Docs:e a f g h",
+                "a",
+                "Closed 2 tabs",
+            ),
+            (
+                "f",
+                RIGHT,
+                "h",
+                false,
+                "Docs:b Docs:c Docs:d Docs:e a f",
+                "f",
+                "Closed 2 tabs",
+            ),
+            (
+                "f",
+                LEFT,
+                "a",
+                true,
+                "Docs:b Docs:c Docs:d Docs:e f g h",
+                "f",
+                "Closed 1 tab",
+            ),
+            (
+                "f",
+                LEFT,
+                "b",
+                false,
+                "Docs:b Docs:c Docs:d Docs:e f g h",
+                "b",
+                "Closed 1 tab",
+            ),
+        ] {
+            for in_pane in [false, true] {
+                if folded && !in_pane && target != "f" {
+                    continue; // It has no heading.
+                }
+                let root = tempfile::tempdir().unwrap();
+                let mut local = window(&options(&root));
+                open(&mut local, &root, "abcdefgh");
+                let docs = new_group(&mut local, "bcde", "Docs");
+                let mut window = Window::new(local, active);
+                if folded {
+                    collapse(&mut window.local, docs, true);
+                    window.show();
+                }
+                window.choose(target, item, in_pane, |_, _| {});
+                let case = format!("{target} {item:?} {active} {in_pane}");
+                assert_eq!(shown(&mut window.local), expected, "{case}");
+                let then = tab(&window.local, then);
+                assert_eq!(window.local.tab.screen.tab, Some(then), "{case}");
+                assert_eq!(collapsed(&window.local), [folded], "{case}");
+                assert_eq!(window.app.status.text(), message, "{case}");
+                assert!(window.app.modal.is_none() && window.app.tab_close.is_none());
+                window.layout();
+                assert_eq!(window.app.focus, Some(Control::Content));
+            }
+        }
+    }
+
+    /// Stage 07, C8: the menu's tab is shown also when the active tab asked
+    /// about its edits. A cancelled close goes back to the menu's opener, and
+    /// the tabs that are left stay.
+    #[test]
+    fn a_menu_close_asks_about_unsaved_tabs() {
+        for in_pane in [false, true] {
+            for cancel in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let mut local = window(&options(&root));
+                open(&mut local, &root, "abcde");
+                new_group(&mut local, "abcd", "Docs");
+                local.switch_tab(tab(&local, "d")).unwrap();
+                local.action(Action::Insert("mine ".into())).unwrap();
+                let mut window = Window::new(local, "d");
+                window.choose("b", Item::CloseToRight, in_pane, |_, _| {});
+                assert_eq!(window.progress(), Some((2, 2)));
+                assert_eq!(shown(&mut window.local), "Docs:a Docs:b Docs:d e");
+                if cancel {
+                    window.command(Command::Cancel, |_, _| {});
+                    assert_eq!(shown(&mut window.local), "Docs:a Docs:b Docs:d e");
+                    let d = tab(&window.local, "d");
+                    assert_eq!(window.local.tab.screen.tab, Some(d));
+                } else {
+                    window.app.focus = Some(Control::ConfirmDiscard);
+                    window.command(Command::Activate, |_, _| {});
+                    assert_eq!(shown(&mut window.local), "Docs:a Docs:b e");
+                    let b = tab(&window.local, "b");
+                    assert_eq!(window.local.tab.screen.tab, Some(b));
+                    assert_eq!(window.app.status.text(), "Closed 2 tabs");
+                }
+                assert!(window.app.tab_close.is_none());
+                if cancel && in_pane {
+                    assert_eq!(current(&window.app), Some(row(&window.app, "b")));
+                } else {
+                    assert!(window.app.modal.is_none());
+                    window.layout();
+                    assert_eq!(window.app.focus, Some(Control::Content));
+                }
+            }
+        }
+    }
+
+    /// The tab beside which a batch closes is shown only in place of the tab
+    /// that the batch closes, not when another one goes first.
+    #[test]
+    fn a_batch_shows_its_tab_only_for_its_own_close() {
+        let docs_and = |own: bool| {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            open(&mut local, &root, "abcde");
+            let docs = new_group(&mut local, "abcd", "Docs");
+            let [a, c, d] = ["a", "c", "d"].map(|label| tab(&local, label));
+            local.switch_tab(d).unwrap();
+            let guarded = if own { d } else { c };
+            let section = Placement::Group(docs);
+            local.guard_in_section(guarded, section, Some(a)).unwrap();
+            local.remove_tab(d).unwrap();
+            let screen = local.tab.screen.tab;
+            (screen, a, tab(&local, "e"))
+        };
+        let (shown, a, _) = docs_and(true);
+        assert_eq!(shown, Some(a));
+        let (shown, _, e) = docs_and(false);
+        assert_eq!(shown, Some(e));
+    }
+
+    /// Stage 07, C7: the strip's menu changes tabs and groups while another tab
+    /// is active, which stays so.
+    #[test]
+    fn the_strip_menu_changes_other_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abcd");
+        let mut window = Window::new(local, "d");
+        let button = Item::Button;
+        for (target, item, message, expected) in [
+            ("b", button(Button::Pin), "Pinned b", "*b a c d"),
+            ("b", button(Button::Unpin), "Unpinned b", "b a c d"),
+            (
+                "a",
+                button(Button::AddToGroup),
+                "Created Docs with a",
+                "Docs:a b c d",
+            ),
+            (
+                "c",
+                button(Button::AddToGroup),
+                "Added c to Docs",
+                "Docs:a Docs:c b d",
+            ),
+            (
+                "a",
+                button(Button::Ungroup),
+                "Removed a from Docs",
+                "Docs:c a b d",
+            ),
+            (
+                "Docs",
+                button(Button::RenameGroup),
+                "Renamed Docs to Text",
+                "Text:c a b d",
+            ),
+            ("Text", Item::Toggle, "", "Text:c a b d"),
+            (
+                "Text",
+                button(Button::UngroupAll),
+                "Ungrouped Text",
+                "c a b d",
+            ),
+            ("a", button(Button::Close), "", "c b d"),
+        ] {
+            window.choose(target, item, false, |_, _| {});
+            if let Item::Button(Button::AddToGroup | Button::RenameGroup) = item {
+                assert!(window.app.modal.is_some(), "{message}");
+                let layout = window.layout();
+                if message.starts_with("Created") {
+                    window.app.input(Input::Text("Docs".into()), &layout);
+                } else if message.starts_with("Renamed") {
+                    window.app.input(Input::Text("Text".into()), &layout);
+                }
+                window.command(Command::Activate, |_, _| {});
+            }
+            if !message.is_empty() {
+                assert_eq!(window.app.status.text(), message);
+            }
+            assert_eq!(shown(&mut window.local), expected, "{target} {item:?}");
+            assert!(window.app.modal.is_none(), "{:?}", window.app.modal);
+            assert_eq!(window.app.focus, Some(Control::Content));
+            let d = tab(&window.local, "d");
+            assert_eq!(window.local.tab.screen.tab, Some(d));
+            let folded = item == Item::Toggle;
+            assert!(collapsed(&window.local).iter().all(|now| *now == folded));
+        }
+    }
+
+    /// Stage 07, C9: another window's change to the menu's tab closes the menu.
+    #[test]
+    fn a_change_in_another_window_closes_the_menu() {
+        for in_pane in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, "abc");
+            let mut peer = window(&options);
+            settle(&mut peer, loaded);
+            let mut window = Window::new(local, "a");
+            open_for(&mut window.app, "b", in_pane);
+            pin(&mut peer, "c");
+            settle(&mut window.local, |local| {
+                local.tabs.iter().any(|tab| {
+                    &*tab.label == "c" && {
+                        let placed = local.shown_placement(tab);
+                        placed == Placement::Pinned
+                    }
+                })
+            });
+            window.show();
+            assert!(matches!(window.app.modal, Some(Modal::TabMenu(_))));
+            place(&mut peer, "b", PlaceTo::Pinned);
+            settle(&mut window.local, |local| {
+                let mut tabs = local.tabs.iter();
+                tabs.any(|tab| {
+                    &*tab.label == "b" && local.shown_placement(tab) == Placement::Pinned
+                })
+            });
+            window.show();
+            if in_pane {
+                assert_eq!(current(&window.app), Some(row(&window.app, "b")));
+            } else {
+                assert!(window.app.modal.is_none());
+            }
+        }
     }
 }

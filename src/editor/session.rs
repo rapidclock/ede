@@ -930,7 +930,12 @@ impl Coordinator {
                 .unwrap_or_else(|poison| poison.into_inner()) = None;
             self.tab = self.nothing_shown();
             self.cache = Checkpoints::default();
-            if let Some(next) = self.visible_beside(index) {
+            let beside = self.close_beside.filter(|(closed, beside)| {
+                let mut tabs = self.tabs.iter();
+                *closed == id && tabs.any(|tab| tab.id == *beside && self.visible(tab))
+            });
+            let next = beside.map(|(_, beside)| beside);
+            if let Some(next) = next.or_else(|| self.visible_beside(index)) {
                 self.switch_tab(next)?;
             }
         }
@@ -1823,6 +1828,7 @@ impl Coordinator {
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
         self.stream_guard = None;
+        self.close_beside = None;
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {

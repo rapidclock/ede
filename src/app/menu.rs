@@ -45,6 +45,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::CollapseTabGroup,
             Command::CloseTabsToLeft,
             Command::CloseTabsToRight,
+            Command::TabContextMenu,
         ],
     ),
     (
