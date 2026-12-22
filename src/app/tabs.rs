@@ -477,14 +477,19 @@ impl AppState {
 
     /// Whether `mouse` presses what a button of the pane opened, as the second
     /// click of a double-click on that button. It is not meant for whatever
-    /// came up under the pointer, which can be a button such as Move Here.
+    /// came up under the pointer, which can be a button such as Move Here. Nor
+    /// is any further click that follows as quickly.
     pub(super) fn repeats_tabs_button(&mut self, mouse: &MouseEvent) -> bool {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
         let same = |click: &Click| click.is_recent() && click.is_at(mouse);
         self.button_click = self.button_click.filter(same);
-        self.button_click.is_some() && !matches!(self.modal, Some(Modal::Tabs(_)))
+        if matches!(self.modal, Some(Modal::Tabs(_))) {
+            return false;
+        }
+        let repeated = self.button_click.as_mut();
+        repeated.map(|click| click.at = Instant::now()).is_some()
     }
 
     /// Space, wherever the focus is: turn Multi Select on if it is off, and
@@ -701,6 +706,11 @@ pub(crate) mod tests {
             Some(Modal::Tabs(pane)) => pane,
             modal => panic!("the Tabs pane is not open: {modal:?}"),
         }
+    }
+
+    /// Make the last click on a button of the pane `age` old.
+    pub(crate) fn age_button_click(app: &mut AppState, age: std::time::Duration) {
+        app.button_click.as_mut().unwrap().at = Instant::now() - age;
     }
 
     /// The highlighted or, with Multi Select on, the keyboard's row.
@@ -1107,6 +1117,84 @@ pub(crate) mod tests {
         // A quick click beside it is on another button.
         click_in(&mut app, area, place.x + 4, place.y);
         assert_eq!(checks(&app), "");
+    }
+
+    /// Quick clicks at the place of a button that opened something do not reach
+    /// it, however many there are. A later click does, and so does one at
+    /// another place or after a key.
+    #[test]
+    fn repeated_clicks_stay_out_of_what_a_button_opens() {
+        // Whether a press at this place is taken by anything.
+        let press_at = |app: &mut AppState, area, x, y| {
+            let layout = layout(app, area);
+            let mouse = |kind| {
+                Input::Pointer(MouseEvent {
+                    kind,
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let left = MouseButton::Left;
+            app.input(mouse(MouseEventKind::Down(left)), &layout);
+            let taken = app.capture.take().is_some();
+            assert!(
+                app.input(mouse(MouseEventKind::Up(left)), &layout)
+                    .is_none()
+            );
+            taken
+        };
+        let later = CLICK_INTERVAL + std::time::Duration::from_millis(1);
+        for (name, button) in [
+            ("Docs", Button::Move),
+            ("Docs", Button::RenameGroup),
+            ("x", Button::Move),
+            ("x", Button::AddToGroup),
+            ("x", Button::Details),
+        ] {
+            for area in [Rect::new(0, 0, 40, 8), Rect::new(0, 0, 40, 14), AREA] {
+                let start = || {
+                    let mut app = session("*p Docs:a Docs:b x", "x");
+                    open_at(&mut app, name);
+                    let control = Control::TabsButton(button);
+                    let place = layout(&mut app, area).target_area(control).unwrap();
+                    click_in(&mut app, area, place.x + 2, place.y);
+                    if let Some(Modal::Sessions(_)) = app.modal {
+                        let mut target = app.screen.session.clone().unwrap();
+                        target.id = Id::fresh().unwrap();
+                        app.sessions_reply(vec![target].into(), None);
+                    }
+                    assert!(!matches!(app.modal, Some(Modal::Tabs(_))));
+                    (app, place.x + 2, place.y)
+                };
+                let (mut app, x, y) = start();
+                let shown = dialog_rows(&mut app, area);
+                for _ in 0..4 {
+                    // Together they take longer than a double-click may.
+                    age_button_click(&mut app, CLICK_INTERVAL / 2);
+                    assert!(!press_at(&mut app, area, x, y), "{button:?} {area}");
+                    assert_eq!(dialog_rows(&mut app, area), shown);
+                }
+                age_button_click(&mut app, later);
+                // What is there now takes it, a blank part of the frame aside.
+                let there = layout(&mut app, area);
+                let dialog = there.overlay.unwrap();
+                let there = !dialog.contains((x, y).into()) || there.hit(x, y).is_some();
+                assert_eq!(press_at(&mut app, area, x, y), there, "{button:?} {area}");
+
+                // A click outside the dialog is one at another place.
+                let (mut app, x, y) = start();
+                assert!(press_at(&mut app, area, 0, area.height - 1));
+                assert_eq!(press_at(&mut app, area, x, y), there);
+                let (mut app, x, y) = start();
+                let layout = layout(&mut app, area);
+                app.input(
+                    Input::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+                    &layout,
+                );
+                assert_eq!(press_at(&mut app, area, x, y), there);
+            }
+        }
     }
 
     /// C5: each kind of row has its own buttons.

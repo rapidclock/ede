@@ -108,14 +108,15 @@ confirm C5 fails.
   makes the second one a first click, as a tab that comes or goes did before.
 - **A second click on the button.** Move to Session puts the list under the
   pointer. The second click of a double-click on it could press Move Here, or
-  count as a click outside. It now does nothing, and that goes for every dialog
-  that a button of the Tabs pane opens.
+  count as a click outside. That click, and each one that follows as quickly,
+  now does nothing. This goes for every dialog that a button of the Tabs pane
+  opens.
 - **Clicks below the last session** chose the highlighted one, here and in the
   Sessions pane. They now only move the focus to the list.
 - **Long refusals.** `Group changed in another window. Try again.` is wider than
   the list in a window of 40 columns and ran into the first session. A notice now
-  takes the rows it needs, as long as one session still shows, and is cut with
-  `…` otherwise.
+  takes the rows it needs, as long as Back and one session still fit, and is cut
+  with `…` otherwise.
 
 ### The move
 
@@ -166,7 +167,7 @@ Tests are inline in the file they test. `registry` below is
 | C7 | `move`: `a_visible_tab_is_shown_after_a_group_move`, `a_group_moves_with_its_unsaved_tabs` (text and undo history), `the_report_outlasts_a_load`. |
 | C8 | `move`: `a_group_arrives_expanded_in_another_window`. |
 | C9 | `registry`: `pinned_and_grouped_tabs_do_not_move`; `tabs`: `a_mixed_selection_is_not_moved`. |
-| C10 | `list`: `a_cancelled_group_move_returns_to_its_row`, `a_group_moves_from_its_row`, `only_a_choice_moves_the_group`. |
+| C10 | `list`: `a_cancelled_group_move_returns_to_its_row`, `a_group_moves_from_its_row`, `only_a_choice_moves_the_group`; `tabs`: `repeated_clicks_stay_out_of_what_a_button_opens`. |
 | C11 | `tests/terminal.rs`: `a_group_moves_to_another_session`. |
 | Regression | `cargo fmt --check`, clippy without warnings, and the workspace tests with 256 file descriptors pass on Linux. |
 
@@ -196,5 +197,9 @@ Mutation checks, each on an isolated copy. The named test fails:
 | The heading is never cut | C1, `a_narrow_heading_keeps_the_tab_count` |
 | A change of placement does not start a double-click over | C6, `a_double_click_does_not_span_a_change_of_the_group` |
 | A second click on the button reaches the list | C10, `only_a_choice_moves_the_group` |
+| A third quick click reaches the list | C10, `repeated_clicks_stay_out_of_what_a_button_opens` |
+| A later click, or one elsewhere or after a key, is ignored too | C10, `repeated_clicks_stay_out_of_what_a_button_opens` |
+| Only the session list ignores the second click | C10, `repeated_clicks_stay_out_of_what_a_button_opens` |
 | A click below the last session chooses one | C10, `only_a_choice_moves_the_group` |
+| A refusal that is cut does not end in `…` | C6, `a_long_refusal_leaves_the_sessions_readable` |
 | A refusal has one row, whatever its length | C6, `a_long_refusal_leaves_the_sessions_readable` |

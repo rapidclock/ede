@@ -801,7 +801,7 @@ pub(in crate::editor::shared) mod tests {
         fs,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc::{Receiver, sync_channel},
         },
     };
@@ -962,20 +962,26 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.quit_ready);
     }
 
-    /// Fails the directory sync of the next publication after it is armed, so
-    /// the publication has to be resolved by its receipt.
+    /// Fails the directory sync of the next publication after it is armed, and
+    /// `more` syncs after that one, so the publication has to be resolved by
+    /// its receipt.
     #[derive(Debug, Default)]
     pub(in crate::editor::shared) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
-        renamed: AtomicBool,
+        pub(in crate::editor::shared) more: AtomicUsize,
+        /// The syncs that are still to fail.
+        pub(in crate::editor::shared) left: AtomicUsize,
     }
 
     impl FaultInjector for FailSync {
         fn check(&self, point: IoPoint) -> io::Result<()> {
             if point == IoPoint::Publish && self.armed.swap(false, Ordering::AcqRel) {
-                self.renamed.store(true, Ordering::Release);
+                let more = self.more.load(Ordering::Acquire);
+                self.left.store(1 + more, Ordering::Release);
             }
-            if point == IoPoint::DirectorySync && self.renamed.swap(false, Ordering::AcqRel) {
+            let left = self.left.load(Ordering::Acquire);
+            if point == IoPoint::DirectorySync && left > 0 {
+                self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
             Ok(())

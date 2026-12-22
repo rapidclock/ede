@@ -440,7 +440,7 @@ mod tests {
             AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout, session,
             update,
         },
-        tabs::tests::{current, open_at, press, row},
+        tabs::tests::{age_button_click, current, open_at, press, row},
     };
     use ratatui::layout::Rect;
 
@@ -1029,7 +1029,7 @@ mod tests {
                     assert!(!asked(&app), "{width}x{height} {name}");
                 }
                 // Too late for a double-click.
-                app.button_click = None;
+                age_button_click(&mut app, CLICK_INTERVAL * 2);
                 let layout = layout(&mut app, area);
                 let row = layout.target_area(Control::SessionRow(target.id)).unwrap();
                 if layout.hit(row.x, row.y + 1) == Some(Control::SessionList) {
@@ -1054,32 +1054,49 @@ mod tests {
     #[test]
     fn a_long_refusal_leaves_the_sessions_readable() {
         const CHANGED: &str = "Group changed in another window. Try again.";
-        for (width, height, paged, expected) in [
-            (100, 26, false, &[CHANGED, "  Target"] as &[&str]),
+        const MISSING: &str =
+            "work: Folder not found. Restore the folder or choose another session.";
+        const WRAPPED: &[&str] = &["Group changed in another window.", "Try again.", "  Target"];
+        for (width, height, paged, reason, expected) in [
+            (100, 26, false, CHANGED, &[CHANGED, "  Target"] as &[&str]),
+            (40, 14, true, CHANGED, WRAPPED),
+            (40, 8, false, CHANGED, WRAPPED),
+            (
+                40,
+                8,
+                true,
+                CHANGED,
+                &["Group changed in another window. …", "  Target"],
+            ),
             (
                 40,
                 14,
-                true,
-                &["Group changed in another window.", "Try again.", "  Target"],
+                false,
+                MISSING,
+                &[
+                    "work: Folder not found. Restore",
+                    "the folder or choose another",
+                    "session.",
+                    "  Target",
+                ],
             ),
             (
                 40,
                 8,
                 false,
-                &["Group changed in another window.", "Try again.", "  Target"],
-            ),
-            (
-                40,
-                8,
-                true,
-                &["Group changed in another window. …", "  Target"],
+                MISSING,
+                &[
+                    "work: Folder not found. Restore",
+                    "the folder or choose another sess…",
+                    "  Target",
+                ],
             ),
         ] {
             let area = Rect::new(0, 0, width, height);
             let mut app = session(DOCS, "x");
             let target = choosing(&mut app);
             let request = move_request(key(&mut app, KeyCode::Enter));
-            app.event(Event::Moved(request.gate, Err(CHANGED.into())));
+            app.event(Event::Moved(request.gate, Err(reason.into())));
             if let Some(Modal::Sessions(dialog)) = &mut app.modal {
                 dialog.next = paged.then(Cursor::sample);
             }
@@ -1088,12 +1105,20 @@ mod tests {
             let shown = shown.map(|row| row.trim_matches('│').trim_end());
             assert_eq!(shown.collect::<Vec<_>>(), expected, "{width}x{height}");
             // The row is where it is drawn.
+            let before = LayoutSnapshot::signature(&app);
             let layout = layout(&mut app, area);
             let overlay = layout.overlay.unwrap();
             let line = overlay.y + expected.len() as u16;
             let hit = layout.hit(overlay.x + 3, line);
             assert_eq!(hit, Some(Control::SessionRow(target.id)));
+            let list = layout.target_area(Control::SessionList).unwrap();
+            assert_eq!(list.y, line, "the list starts below the notice");
             assert!(layout.contains(Control::TabListBack));
+            // Another notice moves the rows, which drops a press on them.
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.error = Some("Busy".into());
+            }
+            assert!(LayoutSnapshot::signature(&app) != before);
         }
     }
 

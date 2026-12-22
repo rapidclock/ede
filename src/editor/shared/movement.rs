@@ -1091,29 +1091,34 @@ mod tests {
     }
 
     /// C2: when it is not certain that the move was written, the window waits
-    /// for the receipt and then reports the name that the group got.
+    /// for the receipt, however often that fails, and then reports the name
+    /// that the group got.
     #[test]
     fn an_uncertain_group_move_is_reported() {
-        let root = tempfile::tempdir().unwrap();
-        let fail = Arc::new(FailSync::default());
-        let options = Options {
-            faults: Some(fail.clone()),
-            ..options(&root)
-        };
-        let mut local = window(&options);
-        open(&mut local, &root, "ab");
-        let other = other_session(&mut local, &root, "f", "Docs");
-        new_group(&mut local, "a", "Docs");
-        let mut window = Window::new(local, "a");
-        move_from_pane(&mut window, "Docs", |_| {
-            fail.armed.store(true, Ordering::Release);
-        });
-        assert!(!fail.armed.load(Ordering::Acquire), "the write failed");
-        let report = "Moved group Docs to Other as Docs (2)";
-        assert_eq!(window.app.status.text(), report);
-        assert_eq!(shown(&mut window.local), "b");
-        select(&mut window.local, other);
-        assert_eq!(shown(&mut window.local), "Docs:f Docs (2):a");
+        for more in [0, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let fail = Arc::new(FailSync::default());
+            let options = Options {
+                faults: Some(fail.clone()),
+                ..options(&root)
+            };
+            let mut local = window(&options);
+            open(&mut local, &root, "ab");
+            let other = other_session(&mut local, &root, "f", "Docs");
+            new_group(&mut local, "a", "Docs");
+            let mut window = Window::new(local, "a");
+            fail.more.store(more, Ordering::Release);
+            move_from_pane(&mut window, "Docs", |_| {
+                fail.armed.store(true, Ordering::Release);
+            });
+            assert!(!fail.armed.load(Ordering::Acquire), "it was uncertain");
+            assert_eq!(fail.left.load(Ordering::Acquire), 0);
+            let report = "Moved group Docs to Other as Docs (2)";
+            assert_eq!(window.app.status.text(), report);
+            assert_eq!(shown(&mut window.local), "b");
+            select(&mut window.local, other);
+            assert_eq!(shown(&mut window.local), "Docs:f Docs (2):a");
+        }
     }
 
     /// C5: a tab that cannot move keeps its whole group where it is, until it

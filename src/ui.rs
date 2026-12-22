@@ -1261,14 +1261,12 @@ impl LayoutSnapshot {
                 let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
                 // A notice wraps when the window has the rows for it, and is cut otherwise.
                 let notice = if dialog.error.is_some() || dialog.busy() {
-                    let lines = Paragraph::new(sessions_notice(dialog))
-                        .wrap(Wrap { trim: false })
-                        .line_count(inner.width);
+                    let lines = wrapped_rows(&sessions_notice(dialog), inner.width);
                     let room = overlay
                         .height
                         .saturating_sub(3 + with_dismiss.1 + paging)
                         .max(1);
-                    (lines as u16).min(room)
+                    lines.min(usize::from(room)) as u16
                 } else {
                     0
                 };
@@ -2322,6 +2320,25 @@ fn render_session_folder(
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
 }
 
+/// How many rows `text` takes when it wraps in `cells` cells.
+fn wrapped_rows(text: &str, cells: u16) -> usize {
+    let text = Paragraph::new(text).wrap(Wrap { trim: false });
+    text.line_count(cells)
+}
+
+/// Fit `text`, wrapped in `cells` cells, into `rows` rows, replacing its tail
+/// with `…` when it needs more.
+fn fit_rows(text: &str, cells: u16, rows: u16) -> String {
+    let fits = |text: &str| wrapped_rows(text, cells) <= usize::from(rows);
+    if fits(text) {
+        return text.to_owned();
+    }
+    let cut = |end: usize| format!("{}…", &text[..end]);
+    let ends: Vec<_> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+    let fitting = ends.partition_point(|end| fits(&cut(*end)));
+    cut(fitting.checked_sub(1).map_or(0, |last| ends[last]))
+}
+
 /// Open mode's folder button label, then its compact forms for narrow dialogs.
 const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
 const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
@@ -2863,8 +2880,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Sessions(dialog)) => {
                 let notice = sessions_notice(dialog);
                 match layout.notice_rows {
-                    1 => fit_cells(&notice, inner.width),
-                    _ => notice,
+                    0 => notice,
+                    rows => fit_rows(&notice, inner.width, rows),
                 }
             }
             Some(Modal::CloseSession(dialog)) => dialog.text(),
