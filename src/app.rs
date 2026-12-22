@@ -468,6 +468,8 @@ pub(crate) struct AppState {
     pub(crate) tab_close: Option<TabCloseBatch>,
     /// A tab command's message, kept until the next deliberate input.
     tab_notice: Option<String>,
+    /// A placement change sent from the Tabs pane is not on the screen yet.
+    placing: bool,
     /// The scrolled tab strip position, if any.
     tab_strip: Option<TabStrip>,
     /// Counts editor actions refused as busy, so a sequence can stop at one.
@@ -563,6 +565,7 @@ impl AppState {
             error_return: None,
             tab_close: None,
             tab_notice: None,
+            placing: false,
             tab_strip: None,
             editor_rejections: 0,
             quit_remaining: None,
@@ -1136,6 +1139,7 @@ impl AppState {
         }) {
             self.finish_tab_close();
         }
+        self.placing &= pending;
         self.follow_tabs();
         self.follow_groups();
         self.follow_rename();
@@ -1957,7 +1961,7 @@ impl AppState {
             self.chip_used = None;
         }
         if !matches!(input, Input::Pointer(_)) {
-            self.forget_tabs_click(|_, _| false);
+            self.forget_tabs_click();
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
                 dialog.click = None;
             }
@@ -3340,9 +3344,11 @@ impl AppState {
         }) {
             Some(Control::PaneOutside)
         } else {
-            layout
-                .hit(mouse.column, mouse.row)
-                .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
+            self.tabs_second_click(&mouse).or_else(|| {
+                layout
+                    .hit(mouse.column, mouse.row)
+                    .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
+            })
         };
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             let left = matches!(
@@ -3356,9 +3362,7 @@ impl AppState {
                     }),
                     _ => self.capture.is_none(),
                 };
-            self.forget_tabs_click(|row, line| {
-                valid && hit == Some(Control::TabsRow(row)) && mouse.row == line
-            });
+            self.keep_tabs_click(hit.filter(|_| valid), &mouse);
             if let Some(Modal::Sessions(dialog)) = &mut self.modal
                 && (!valid
                     || dialog.click.is_some_and(|(id, line, _)| {
@@ -3715,7 +3719,10 @@ impl AppState {
                             return self.picker_edit(picker::FieldEdit::Click(offset));
                         }
                         if let Control::TabsRow(row) = capture.control {
-                            return self.tabs_click(row, mouse.row);
+                            return self.tabs_click(row, &mouse);
+                        }
+                        if let Control::TabsButton(button) = capture.control {
+                            self.tabs_button_click(button, &mouse);
                         }
                         if capture.control == Control::PathField
                             && let Some(area) = layout.target_area(Control::PathField)

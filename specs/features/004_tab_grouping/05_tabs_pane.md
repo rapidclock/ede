@@ -328,8 +328,10 @@ themes; double-click timing.
 ### Pane
 
 - **Scrolling.** The list scrolls only as far as it must to show the current
-  row. A click therefore leaves the rows in place, and the second click of a
-  double-click lands on the same row in a scrolled list too.
+  row, so a click in a scrolled list leaves the rows in place.
+- **Double-clicks.** In a small pane the first click can wrap the buttons, or
+  shorten their labels, and so put something else under the pointer. The second
+  click still counts for the row or button that the first one was on.
 - **Nearest row.** When the current row is gone and one row on each side is as
   near, the later one becomes current. After Ungroup All and Unpin All that is
   the first of the freed tabs.
@@ -358,8 +360,11 @@ themes; double-click timing.
 ### Placement and renaming
 
 - **Reports.** Pin, Unpin, Ungroup, Ungroup All and Unpin All are reported in
-  the status row. After Unpin All, `Unpinned N tabs` counts the tabs that this
-  window showed as pinned. All pinned tabs of the session are unpinned.
+  the status row. So is a failure, also when the editor is too busy to take the
+  change, and the pane stays as it was. Until the change is on the screen,
+  pressing these buttons again does nothing.
+- **Unpin All.** `Unpinned N tabs` counts the tabs that this window showed as
+  pinned. All pinned tabs of the session are unpinned.
 - **Rename while the editor is busy.** The dialog stays open and says so under
   the field. A request that cannot be queued is answered like a refused one.
 
@@ -390,11 +395,11 @@ Tests are inline in the file they test. `tabs` below is `app::tabs`, `draw` is
 | C1 | `draw`: `the_pane_looks_as_specified`, `the_frame_fills_the_window`, `the_title_tells_how_to_choose`, `the_tab_count_needs_room`, `a_session_without_tabs_has_an_empty_pane`. |
 | C2 | `draw`: `the_pane_looks_as_specified`, `rows_show_pins_and_groups`, `rows_show_the_tabs_markers`, `rows_use_the_groups_colors`, `a_long_name_is_cut_before_its_notes`, `a_large_session_scrolls`. |
 | C3 | `tabs`: `one_row_is_highlighted_and_the_keys_move_it`, `paging_ends_on_a_row`. |
-| C4 | `tabs`: `enter_and_double_click_switch_only_to_a_tab`, `a_double_click_works_in_a_scrolled_list`; `placement`: `switching_from_the_pane_expands_the_group`. |
+| C4 | `tabs`: `enter_and_double_click_switch_only_to_a_tab`, `a_double_click_works_in_a_scrolled_list`, `a_double_click_stays_on_its_row`; `placement`: `switching_from_the_pane_expands_the_group`. |
 | C5 | `tabs`: `a_row_has_exactly_the_buttons_that_apply`; `draw`: `the_pane_looks_as_specified`. |
-| C6 | `tabs`: `a_button_acts_on_the_highlighted_tab`; `placement`: `the_pane_places_tabs`, `a_stopped_close_returns_to_the_pane`. |
+| C6 | `tabs`: `a_button_acts_on_the_highlighted_tab`, `a_change_is_asked_for_once`; `placement`: `the_pane_places_tabs`, `a_stopped_close_returns_to_the_pane`; `runtime`: `a_refused_pin_keeps_the_tabs_pane`. |
 | C7 | `tabs`: `a_heading_acts_on_its_section`; `placement`: `a_dissolved_section_includes_unseen_tabs`, `close_group_spares_a_later_tab`, `a_stopped_close_returns_to_the_pane`. |
-| C8 | `tabs`: `multi_select_toggles_boxes`; `draw`: `the_pane_looks_as_specified`. |
+| C8 | `tabs`: `multi_select_toggles_boxes`, `a_double_click_stays_on_its_row`; `draw`: `the_pane_looks_as_specified`. |
 | C9 | `tabs`: `a_heading_checks_its_tabs`. |
 | C10 | `tabs`: `a_selection_has_exactly_the_buttons_that_apply`, `a_mixed_selection_is_not_moved`. |
 | C11 | `tabs`: `a_button_acts_on_the_checked_tabs`; `placement`: `the_pane_places_tabs`. |
@@ -417,6 +422,9 @@ Mutation checks, each on an isolated copy. The named test fails:
 | Pin is offered when any checked tab is ungrouped | C10, `a_selection_has_exactly_the_buttons_that_apply` |
 | Enter on a heading switches to its first tab | C4, `enter_and_double_click_switch_only_to_a_tab` |
 | A clicked row is scrolled to the middle | C4, `a_double_click_works_in_a_scrolled_list` |
+| The second click is on what the pointer is over | C4 and C8, `a_double_click_stays_on_its_row` |
+| A change can be asked for again while it is made | C6, `a_change_is_asked_for_once` |
+| The pane does not wait for an answer | C6, `a_refused_pin_keeps_the_tabs_pane` |
 | A close that stops highlights the tab, not the section | C7, `a_heading_acts_on_its_section` |
 | Close Group closes tabs that left the group | C7, `close_group_spares_a_later_tab` |
 | Space does nothing while Multi Select is off | C12, `checks_last_as_long_as_multi_select` |

@@ -293,18 +293,23 @@ impl AppState {
         };
     }
 
-    /// The editor answered a request that a dialog waits for: the status row
-    /// reports what was done, or the dialog stays open and shows why not.
+    /// The editor answered a request that a dialog or the Tabs pane waits for.
+    /// The status row reports what was done. When it was not done, the dialog
+    /// stays open and shows why, and for the pane the status row does.
     pub(super) fn placement_reply(
         &mut self,
         gate: &Arc<RequestGate>,
         result: Result<(), NotPlaced>,
     ) {
+        self.placing &= result.is_ok();
         if matches!(self.modal, Some(Modal::RenameGroup(_))) {
             self.rename_reply(gate, result);
             return;
         }
         let Some(Modal::GroupChooser(dialog)) = &mut self.modal else {
+            if let Err(error) = result {
+                self.tab_notice(error.to_string());
+            }
             return;
         };
         if !dialog
@@ -599,8 +604,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn click(app: &mut AppState, x: u16, y: u16) -> Option<Intent> {
+        click_in(app, AREA, x, y)
+    }
+
+    pub(crate) fn click_in(app: &mut AppState, area: Rect, x: u16, y: u16) -> Option<Intent> {
         let mut intent = None;
-        let layout = layout(app, AREA);
+        let layout = layout(app, area);
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),

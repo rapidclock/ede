@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 /// A change to pins or groups that the user asked for. The status row reports
-/// what was done or why it was refused.
+/// what was done or why it was refused. A `gate` is set by a pane or dialog that
+/// waits for [`Event::Placed`].
 #[derive(Clone, Debug)]
 pub(crate) enum PlacementRequest {
     /// Pin the tab, or unpin it when it is pinned.
@@ -34,18 +35,20 @@ pub(crate) enum PlacementRequest {
         session: Id,
         tabs: Vec<(TabId, Placement)>,
         to: PlaceTo,
-        /// Set by a dialog that waits for [`Event::Placed`].
         gate: Option<Arc<RequestGate>>,
     },
     /// Unpin or ungroup every tab of a section.
-    Dissolve { session: Id, section: Section },
+    Dissolve {
+        session: Id,
+        section: Section,
+        gate: Option<Arc<RequestGate>>,
+    },
     RenameGroup {
         session: Id,
         id: Id,
         /// The name the user started from.
         expected_name: String,
         name: String,
-        /// Set by a dialog that waits for [`Event::Placed`].
         gate: Option<Arc<RequestGate>>,
     },
 }
@@ -70,17 +73,19 @@ impl PlacementRequest {
         }
     }
 
-    /// The gate of the dialog that waits for the answer, if there is one.
+    /// The gate of the pane or dialog that waits for the answer, if any does.
     pub(crate) fn gate(&self) -> Option<&Arc<RequestGate>> {
         match self {
-            Self::Place { gate, .. } | Self::RenameGroup { gate, .. } => gate.as_ref(),
-            Self::TogglePin(_) | Self::Dissolve { .. } => None,
+            Self::Place { gate, .. }
+            | Self::Dissolve { gate, .. }
+            | Self::RenameGroup { gate, .. } => gate.as_ref(),
+            Self::TogglePin(_) => None,
         }
     }
 }
 
-/// Why the change that a dialog asked for was not made. The dialog stays open
-/// and shows the text.
+/// Why the change that a pane or dialog waits for was not made. It stays open,
+/// and the text is shown.
 #[derive(Clone, Debug)]
 pub(crate) enum NotPlaced {
     /// Another group or name can still be chosen.
@@ -185,8 +190,8 @@ type Standing = Vec<(TabId, Option<Placement>)>;
 
 impl Coordinator {
     /// Change pins or groups for the user, and report the outcome in the
-    /// status row or in the dialog that asked. Without a dialog, a storage
-    /// failure is an error.
+    /// status row or to the pane or dialog that waits for it. When none does, a
+    /// storage failure is an error.
     pub(in crate::editor) fn change_placement(
         &mut self,
         request: PlacementRequest,
@@ -266,7 +271,9 @@ impl Coordinator {
                 current(session)?;
                 self.place_change(viewed, &tabs, to)
             }
-            PlacementRequest::Dissolve { session, section } => {
+            PlacementRequest::Dissolve {
+                session, section, ..
+            } => {
                 current(session)?;
                 let report = match section {
                     Section::Pinned => {
@@ -1104,11 +1111,19 @@ pub(in crate::editor::shared) mod tests {
             "*d *e Text:a Text:b c",
         );
         let section = Section::Pinned;
-        let request = PlacementRequest::Dissolve { session, section };
+        let request = PlacementRequest::Dissolve {
+            session,
+            section,
+            gate: None,
+        };
         let tabs = "Text:a Text:b d e c";
         send(&mut local, request, "Unpinned 2 tabs", tabs);
         let section = Section::Group(docs);
-        let request = PlacementRequest::Dissolve { session, section };
+        let request = PlacementRequest::Dissolve {
+            session,
+            section,
+            gate: None,
+        };
         send(&mut local, request.clone(), "Ungrouped Text", "a b d e c");
         assert!(local.tab.screen.groups.is_empty());
         let gone = "That group no longer exists.";
@@ -1117,6 +1132,7 @@ pub(in crate::editor::shared) mod tests {
         let request = PlacementRequest::Dissolve {
             session: Id::fresh().unwrap(),
             section: Section::Pinned,
+            gate: None,
         };
         let stale = "Tabs changed in another window. Try again.";
         send(&mut local, request, stale, "a b d e c");
@@ -1230,7 +1246,11 @@ pub(in crate::editor::shared) mod tests {
             (Section::Group(docs), format!("*d a c b {version}")),
             (Section::Pinned, format!("d a c b {version}")),
         ] {
-            let request = PlacementRequest::Dissolve { session, section };
+            let request = PlacementRequest::Dissolve {
+                session,
+                section,
+                gate: None,
+            };
             peer.action(Action::Placement(request)).unwrap();
             follow(&mut peer, expected);
         }
@@ -1702,6 +1722,14 @@ pub(in crate::editor::shared) mod tests {
         let error = answer.unwrap_err();
         assert!(error.contains("injected publish failure"), "{error}");
         assert_eq!(message, "");
+        let gate = Arc::<RequestGate>::default();
+        let request = PlacementRequest::Dissolve {
+            session: local.session_scope().unwrap(),
+            section: Section::Pinned,
+            gate: Some(gate.clone()),
+        };
+        local.action(Action::Placement(request)).unwrap();
+        assert_eq!(answers(&inbox, &gate), [Err(error)]);
         fail.0.store(false, Ordering::Release);
 
         let gate = Arc::<RequestGate>::default();
@@ -2399,7 +2427,11 @@ pub(in crate::editor::shared) mod tests {
         window.press("Mine", Button::RenameGroup, |_, _| {});
         ask(&mut window, "Late", &mut || {
             let section = Section::Group(docs);
-            let request = PlacementRequest::Dissolve { session, section };
+            let request = PlacementRequest::Dissolve {
+                session,
+                section,
+                gate: None,
+            };
             peer.action(Action::Placement(request)).unwrap();
         });
         assert!(matches!(window.app.modal, Some(Modal::Tabs(_))));

@@ -786,7 +786,11 @@ mod tests {
         let ungroup: Change = |local, build, _| {
             let session = local.session_scope().unwrap();
             let section = Section::Group(build);
-            let request = PlacementRequest::Dissolve { session, section };
+            let request = PlacementRequest::Dissolve {
+                session,
+                section,
+                gate: None,
+            };
             local.action(Action::Placement(request)).unwrap();
         };
         let remove: Change = |local, _, _| place(local, "b", PlaceTo::Ungrouped);
