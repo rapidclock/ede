@@ -460,6 +460,9 @@ pub(crate) struct AppState {
     quit_target: Option<(TabId, Arc<str>)>,
     guard_busy: bool,
     pub switching: Option<u64>,
+    /// The chip that the last input expanded from the keyboard. It keeps the
+    /// focus when its group's first tab is shown.
+    chip_used: Option<crate::recovery::Id>,
     guarded_path: Option<After>,
     discarding: bool,
     guard_after: Option<After>,
@@ -550,6 +553,7 @@ impl AppState {
             quit_target: None,
             guard_busy: false,
             switching: None,
+            chip_used: None,
             guarded_path: None,
             discarding: false,
             guard_after: None,
@@ -1048,17 +1052,21 @@ impl AppState {
         }
         // The first tab of an empty session takes the focus, unless the
         // search window holds it: choosing an unopened file's result opens
-        // that tab, and the keys must keep moving through the results.
+        // that tab, and the keys must keep moving through the results. A chip
+        // that was just expanded from the keyboard keeps it too.
         let searching = self.search.open
             && matches!(
                 self.focus,
                 Some(Control::Search(_) | Control::SearchList | Control::SearchResult(_))
             );
+        let chip_used =
+            matches!(self.focus, Some(Control::TabGroup(id)) if self.chip_used == Some(id));
         if self.screen.tab.is_none()
             && screen.tab.is_some()
             && self.modal.is_none()
             && !self.help
             && !searching
+            && !chip_used
         {
             self.focus = Some(Control::Content);
         }
@@ -1924,6 +1932,7 @@ impl AppState {
             _ => false,
         } {
             self.folder_drop_deferred_menu();
+            self.chip_used = None;
         }
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
@@ -3205,6 +3214,9 @@ impl AppState {
                         let intent = self.toggle_group(id, layout);
                         // Like an arrow, the chip keeps the focus.
                         self.focus = Some(Control::TabGroup(id));
+                        let mut groups = self.screen.groups.iter();
+                        let expands = groups.any(|group| group.id == id && group.collapsed);
+                        self.chip_used = expands.then_some(id);
                         intent
                     }
                     Some(Control::TabStripPrev) => {

@@ -383,7 +383,8 @@ be built as written, stop and ask.
 Points 1 to 12 were approved by the user before the specification was
 written. Points 13 to 32 were added while writing and reviewing it, to close
 gaps, and the user approved them on 2026-12-21, together with keeping the
-limit at 150 tabs. Point 33 is the user's own rule of the same day.
+limit at 150 tabs. Point 33 is the user's own rule of the same day. Point 34
+came up in stage 04.
 
 1. `0.3.x` binaries refuse a profile in which a session has a pinned tab or
    a group. They report the catalog as invalid and leave the data in place.
@@ -471,6 +472,10 @@ limit at 150 tabs. Point 33 is the user's own rule of the same day.
     tab; several pinned tabs are closed with Multi Select or Close Pinned in
     the Tabs pane. The commands in the Actions menu follow the same rule as
     the context menus.
+34. In a strip too narrow for a chip, its first heading and both arrows side
+    by side, the arrows stay and the chip and the heading scroll one after the
+    other ([stage 04](04_tab_strip.md#very-narrow-strips)). Chosen by the user
+    on 2026-12-22.
 
 ## Amendments
 

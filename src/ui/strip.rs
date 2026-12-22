@@ -983,7 +983,9 @@ mod tests {
         editor::{Action, After, shared::SessionRow},
         input::Input,
     };
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 
     /// The tabs of the specification's examples.
@@ -1979,6 +1981,36 @@ mod tests {
             app.focus = Some(Control::TabPins);
             assert!(app.input(input, &layout).is_none());
             assert!(matches!(app.modal, Some(Modal::Tabs(_))));
+        }
+    }
+
+    /// A chip expanded from the keyboard keeps the focus when that shows the
+    /// first tab of a window that showed none. A tab that appears for another
+    /// reason takes the focus, even when a chip has it.
+    #[test]
+    fn a_chip_keeps_the_focus_when_it_shows_a_tab() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let new = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        for (groups, keys, keeps) in [
+            ("Docs-:a Docs-:b", vec![enter], true),
+            ("Docs-:a Docs-:b", vec![enter, new], false),
+            // Collapsing it, after which another window opens a tab.
+            ("Docs:a Docs:b", vec![enter], false),
+        ] {
+            let mut app = session("Session 1", groups, "");
+            let docs = Control::TabGroup(group(&app, "Docs").id);
+            for key in keys {
+                let (layout, _) = draw(&mut app, 100);
+                app.focus = Some(docs);
+                assert!(app.input(Input::Key(key), &layout).is_some());
+            }
+            app.focus = Some(docs);
+            let mut screen = app.screen.clone();
+            collapse(&mut screen, 2..=2);
+            screen.tab = Some(tab(&app, "a"));
+            app.update(screen, false);
+            let expected = if keeps { docs } else { Control::Content };
+            assert_eq!(app.focus, Some(expected), "{groups}");
         }
     }
 

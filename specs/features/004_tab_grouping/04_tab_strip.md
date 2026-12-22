@@ -228,7 +228,8 @@ In two cases the approved rules cannot all hold, and one gives way:
   can still be reached: `║  ‹2│ … ▸ │7›│`, then `║  ‹2│Ca… ×│6›│`. When only
   the chip of a shown tab is out of view, the left arrow is a bare `‹`, as no
   tab is hidden. Without arrows, under 9 cells (10 with no pinned tabs), they
-  are shown in turn too.
+  are shown in turn too. The user chose to show the two in turn on 2026-12-22
+  ([overview decision 34](overview.md#decisions)).
 - **100 or more pinned tabs in a strip of 11 cells.** `│▪150║` is one cell over
   the half, so the area drops its leading `│`.
 
@@ -306,7 +307,7 @@ is `editor::shared::shown` and `groups` is `app::groups`.
 | C10 | `shown`: `no_tab_is_shown_while_every_group_is_collapsed`, `the_first_tab_to_become_visible_is_shown`, `a_report_goes_to_the_tab_that_is_shown`. |
 | C11 | `shown`: `a_file_or_scratch_can_be_opened_with_no_tab_shown`; `strip`: `the_specified_rows_are_drawn`. |
 | C12 | `shown`: `each_window_shows_its_own_tabs`. |
-| C13 | `strip`: `every_target_can_be_clicked`, `chips_and_the_slot_work_from_the_keyboard`; `groups`: `a_chip_waits_for_an_open_question`. |
+| C13 | `strip`: `every_target_can_be_clicked`, `chips_and_the_slot_work_from_the_keyboard`, `a_chip_keeps_the_focus_when_it_shows_a_tab`; `groups`: `a_chip_waits_for_an_open_question`. |
 | C14 | `groups`: `the_commands_run_from_the_menu_and_a_user_binding`, `commands_for_a_tab_do_nothing_when_none_is_shown`. |
 | C15 | `tests/terminal.rs`: `a_chip_collapses_its_group_and_a_relaunch_keeps_it`. |
 | Regression | `tests/terminal.rs`: `a_full_session_with_ten_groups_keeps_foreground_budget`, beside the test of stage 01. |
@@ -338,6 +339,7 @@ Mutation checks, each on an isolated copy. The named test fails:
 | A chip never does | C5, `a_chip_brings_the_tab_shown_instead_into_view` |
 | A chip works while a question is open | C13, `a_chip_waits_for_an_open_question` |
 | A chip used from the keyboard loses the focus | C13, `chips_and_the_slot_work_from_the_keyboard` |
+| It loses the focus when no tab was shown before, or keeps it when another tab appears | C13, `a_chip_keeps_the_focus_when_it_shows_a_tab` |
 
 Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
@@ -351,6 +353,8 @@ without groups keeps them, that a chip used from the keyboard lost the focus,
 and that three behaviors had no test. A second pass over the fixes found that
 no arrow led back to a chip that was alone out of view, and that the tests for
 a moved tab passed when the fallback considered collapsed tabs. A third pass
-over the last commit found one wrong number in the notes above. All are fixed.
+over the last commit found one wrong number in the notes above. The automated
+review of the pull request found that a chip still lost the focus when no tab
+was shown before. All are fixed.
 
 Pending for stage 08: the live checks listed under *Acceptance and checks*.
