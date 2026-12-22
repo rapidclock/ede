@@ -44,28 +44,17 @@ impl Dialog {
 /// Keep the original selection until success, even if a peer removes a row.
 #[derive(Clone, Debug)]
 pub(crate) struct Selection {
-    highlight: TabId,
-    tabs: Vec<TabId>,
+    pub(super) tabs: Vec<TabId>,
+    /// The Tabs pane to return to when the move is cancelled.
+    pane: tabs::Pane,
 }
 
 impl AppState {
-    pub(super) fn open_move(&mut self, highlight: TabId) -> Option<Intent> {
+    /// Choose the session to move `tabs` to, over the Tabs pane.
+    pub(super) fn open_move(&mut self, pane: tabs::Pane, tabs: Vec<TabId>) -> Option<Intent> {
         self.screen.session.as_ref()?;
-        let tabs = self
-            .screen
-            .tabs
-            .iter()
-            .map(|t| t.id)
-            .filter(|id| {
-                if self.marked_tabs.is_empty() {
-                    *id == highlight
-                } else {
-                    self.marked_tabs.contains(id)
-                }
-            })
-            .collect();
         self.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection { highlight, tabs }),
+            moving: Some(Selection { tabs, pane }),
             loading: true,
             ..Default::default()
         })));
@@ -82,18 +71,8 @@ impl AppState {
         if d.pending.as_ref().is_some_and(|gate| !gate.dismiss()) {
             return None;
         }
-        let id = d.moving.as_ref()?.highlight;
-        let highlight = self
-            .screen
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .or_else(|| self.screen.tabs.first())
-            .map(|t| t.id);
-        self.modal = Some(Modal::Tabs(highlight));
-        self.focus = Some(Control::TabList);
-        self.capture = None;
-        self.dirty = true;
+        let pane = d.moving.as_ref()?.pane.clone();
+        self.show_tabs(pane, Control::TabList);
         Some(Intent::Editor(Action::DismissSessions))
     }
 
@@ -114,7 +93,6 @@ impl AppState {
         } else {
             self.modal = None;
             self.opener = None;
-            self.marked_tabs.clear();
             self.focus = Some(Control::Content);
         }
     }
@@ -646,8 +624,8 @@ mod tests {
         app.screen.session = Some(source.clone());
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
             moving: Some(Selection {
-                highlight: tab,
                 tabs: vec![tab],
+                pane: tabs::Pane::new(&app.screen),
             }),
             loading: true,
             ..Default::default()
@@ -686,8 +664,8 @@ mod tests {
         app.screen.session = Some(source.clone());
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
             moving: Some(Selection {
-                highlight: tab,
                 tabs: vec![tab],
+                pane: tabs::Pane::new(&app.screen),
             }),
             rows: vec![target].into(),
             ..Default::default()
@@ -760,8 +738,8 @@ mod tests {
         let tab = TabId(7);
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
             moving: Some(Selection {
-                highlight: tab,
                 tabs: vec![tab],
+                pane: tabs::Pane::new(&app.screen),
             }),
             rows: vec![old.clone()].into(),
             ..Default::default()
@@ -793,8 +771,8 @@ mod tests {
         let mut app = AppState::new();
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
             moving: Some(Selection {
-                highlight: tab,
                 tabs: vec![tab],
+                pane: tabs::Pane::new(&app.screen),
             }),
             pending: Some(gate.clone()),
             rows: vec![session_row("Target", false)].into(),

@@ -1,0 +1,1007 @@
+//! Geometry and drawing of the Tabs pane.
+//!
+//! From top to bottom, between the borders: the buttons that choose tabs with
+//! the tab count beside them, the list, and **Back** with the action buttons.
+//! A pane of [`MIN_AIRY_HEIGHT`] rows or more has a blank row above and below
+//! the list. The bottom border says what the action buttons act on.
+
+use super::{
+    ACCENT_BLUE, ACCENT_ORANGE, BUTTON_GAP, Control, FOCUS_STYLE, HIGHLIGHT_STYLE, LayoutSnapshot,
+    button, dialog_buttons, fit_cells,
+    groups::{DIM, chip_style, group_color, tab_count},
+    render_button, tab_text,
+};
+use crate::{
+    app::{
+        AppState,
+        tabs::{Button, Mark, Pane, Row, lines},
+    },
+    command::Command,
+    editor::Screen,
+    recovery::catalog::Placement,
+    settings::Context,
+    text::safe,
+};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+};
+use unicode_width::UnicodeWidthStr;
+
+/// The shortest pane, borders included, with blank rows around the list.
+const MIN_AIRY_HEIGHT: u16 = 12;
+/// Fewest blank cells between the buttons above the list and the tab count.
+const COUNT_GAP: u16 = 2;
+/// The dim note after the active tab's name.
+const ACTIVE: &str = " · active";
+
+/// Everything that decides where the pane's targets are. A press is dropped
+/// when this changes before its release.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Key {
+    lines: Vec<Option<Row>>,
+    current: Option<Row>,
+    buttons: Vec<String>,
+}
+
+impl Key {
+    pub(super) fn new(screen: &Screen, pane: &Pane) -> Self {
+        let buttons = pane.tools().into_iter().chain(pane.actions(screen));
+        Self {
+            // The blank lines follow from the rows.
+            lines: lines(screen, 0),
+            current: pane.current(),
+            buttons: buttons.map(|button| label(button, pane)).collect(),
+        }
+    }
+}
+
+/// A button's text in a row with room for the full labels.
+fn label(button: Button, pane: &Pane) -> String {
+    match button {
+        Button::MultiSelect => format!("Multi Select: {}", on_off(pane)),
+        Button::SelectAll => "Select All".into(),
+        Button::ClearSelection => "Clear Selection".into(),
+        Button::Details => "Details".into(),
+        Button::Pin => "Pin".into(),
+        Button::Unpin => "Unpin".into(),
+        Button::AddToGroup => "Add to Group".into(),
+        Button::Ungroup => "Ungroup".into(),
+        Button::Move => "Move to Session".into(),
+        Button::Close if pane.multi_select() => format!("Close {}", pane.checked_count()),
+        Button::Close => "Close".into(),
+        Button::RenameGroup => "Rename Group".into(),
+        Button::UngroupAll => "Ungroup All".into(),
+        Button::CloseGroup => "Close Group".into(),
+        Button::UnpinAll => "Unpin All".into(),
+        Button::ClosePinned => "Close Pinned".into(),
+    }
+}
+
+/// A button's text in a row that is too narrow for the full labels.
+fn short_label(button: Button, pane: &Pane) -> String {
+    let short = match button {
+        Button::MultiSelect => return format!("Multi: {}", on_off(pane)),
+        Button::SelectAll => "All",
+        Button::ClearSelection => "Clear",
+        Button::AddToGroup => "Group",
+        Button::Move => "Move",
+        Button::RenameGroup => "Rename",
+        Button::UngroupAll => "Ungroup",
+        Button::UnpinAll => "Unpin",
+        Button::CloseGroup | Button::ClosePinned => "Close",
+        Button::Details | Button::Pin | Button::Unpin | Button::Ungroup | Button::Close => {
+            return label(button, pane);
+        }
+    };
+    short.into()
+}
+
+fn on_off(pane: &Pane) -> &'static str {
+    if pane.multi_select() { "On" } else { "Off" }
+}
+
+fn color(button: Button, pane: &Pane) -> Option<Color> {
+    match button {
+        Button::MultiSelect if pane.multi_select() => Some(Color::Green),
+        Button::Move => Some(ACCENT_ORANGE),
+        Button::Close | Button::CloseGroup | Button::ClosePinned => Some(Color::Red),
+        _ => None,
+    }
+}
+
+/// The buttons with their widths: with full labels when they fit in `cells`,
+/// and otherwise with short ones.
+fn sized(buttons: &[Button], pane: &Pane, cells: u16) -> Vec<(Control, u16)> {
+    let with = |label: fn(Button, &Pane) -> String| -> Vec<_> {
+        let width = |button| label(button, pane).width() as u16 + 2;
+        buttons
+            .iter()
+            .map(|&button| (Control::TabsButton(button), width(button)))
+            .collect()
+    };
+    let full = with(label);
+    if span(&full) <= cells {
+        full
+    } else {
+        with(short_label)
+    }
+}
+
+/// The cells that buttons take side by side.
+fn span(buttons: &[(Control, u16)]) -> u16 {
+    let widths = buttons.iter().map(|(_, width)| width + BUTTON_GAP);
+    widths.sum::<u16>().saturating_sub(BUTTON_GAP)
+}
+
+impl LayoutSnapshot {
+    /// Up to 72 cells wide, and as tall as the window less a row above and
+    /// below.
+    pub(super) fn tabs_rect(&self) -> Rect {
+        self.overlay_rect(76, u16::MAX)
+    }
+
+    pub(super) fn add_tabs_pane(&mut self, overlay: Rect, app: &AppState, pane: &Pane) {
+        let inner = Rect::new(
+            overlay.x + 1,
+            overlay.y + 1,
+            overlay.width - 2,
+            overlay.height - 2,
+        );
+        let mut x = inner.x;
+        for (control, width) in sized(&pane.tools(), pane, inner.width) {
+            self.add(control, Rect::new(x, inner.y, width, 1));
+            x += width + BUTTON_GAP;
+        }
+        let back = button(Control::TabListBack);
+        let beside = inner.width - back.1 - BUTTON_GAP;
+        let actions = sized(&pane.actions(&app.screen), pane, beside);
+        let (buttons, button_rows) =
+            dialog_buttons(inner, inner.bottom() - 1, Some(back), &actions);
+        let air = u16::from(overlay.height >= MIN_AIRY_HEIGHT);
+        let list = Rect::new(
+            inner.x,
+            inner.y + 1 + air,
+            inner.width,
+            inner.height.saturating_sub(1 + button_rows + 2 * air),
+        );
+        self.list_rows = list.height;
+        self.add(Control::TabList, list);
+        let lines = lines(&app.screen, list.height);
+        let shown = lines
+            .iter()
+            .skip(pane.start(&lines, list.height))
+            .take(usize::from(list.height));
+        for (y, row) in (list.y..).zip(shown) {
+            if let Some(row) = *row {
+                self.add(Control::TabsRow(row), Rect::new(list.x, y, list.width, 1));
+            }
+        }
+        for (control, area) in buttons {
+            self.add(control, area);
+        }
+        self.dialog_button_rows = button_rows;
+    }
+}
+
+/// Draw the pane over a cleared `overlay`.
+pub(super) fn render(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    overlay: Rect,
+    pane: &Pane,
+) {
+    let block = Block::default()
+        .title(title(app, pane, overlay.width - 2))
+        .title_bottom(format!(
+            " {} ",
+            target_line(&app.screen, pane, overlay.width - 4)
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(ACCENT_BLUE));
+    frame.render_widget(block, overlay);
+
+    let mut tools_end = overlay.x + 1;
+    for target in &layout.targets {
+        let focused = app.focus == Some(target.control);
+        match target.control {
+            Control::TabsRow(row) => render_row(frame, &app.screen, pane, row, target.area),
+            Control::TabsButton(button) => {
+                let mut text = label(button, pane);
+                if text.width() + 2 > usize::from(target.area.width) {
+                    text = short_label(button, pane);
+                }
+                render_button(frame, &text, color(button, pane), focused, target.area);
+                if target.area.y == overlay.y + 1 {
+                    tools_end = target.area.right();
+                }
+            }
+            Control::TabListBack => {
+                render_button(frame, target.control.label(), None, focused, target.area);
+            }
+            _ => {}
+        }
+    }
+    let count = tab_count(app.screen.tabs.len());
+    let x = (overlay.right() - 1).saturating_sub(count.width() as u16);
+    if x >= tools_end + COUNT_GAP {
+        let area = Rect::new(x, overlay.y + 1, count.width() as u16, 1);
+        frame.render_widget(Paragraph::new(count).style(DIM), area);
+    }
+}
+
+/// What the keys and the mouse do in the list, when it fits in `cells`.
+fn title(app: &AppState, pane: &Pane, cells: u16) -> String {
+    let title = if pane.multi_select() {
+        " Tabs — Space or click checks a tab ".to_owned()
+    } else {
+        let map = &app.settings.applied.map;
+        let enter = map.portable_hint(Context::Dialog, Command::Activate);
+        let or = if enter.is_empty() { "" } else { " or " };
+        format!(" Tabs — {enter}{or}double-click switches ")
+    };
+    if title.width() <= usize::from(cells) {
+        title
+    } else {
+        " Tabs ".to_owned()
+    }
+}
+
+/// What the action buttons act on, in at most `cells` cells. A long name is
+/// cut before the tab count after it.
+fn target_line(screen: &Screen, pane: &Pane, cells: u16) -> String {
+    let named = |before: &str, name: &str, after: &str| {
+        let around = (before.width() + after.width()) as u16;
+        let name = fit_cells(&safe(name), cells.saturating_sub(around).max(1));
+        format!("{before}{name}{after}")
+    };
+    let line = match (pane.highlighted(), pane.checked_count()) {
+        _ if screen.tabs.is_empty() => "No tabs".into(),
+        (Some(Row::Tab(id)), _) => {
+            let tab = screen.tabs.iter().find(|tab| tab.id == id);
+            named("Selected: ", tab.map_or("", |tab| &tab.label), "")
+        }
+        (Some(row @ Row::Group(id)), _) => {
+            let group = screen.groups.iter().find(|group| group.id == id);
+            let count = format!(" · {}", tab_count(row.tabs(screen).count()));
+            named(
+                "Selected: group ",
+                group.map_or("", |group| &group.name),
+                &count,
+            )
+        }
+        (Some(row @ Row::Pinned), _) => {
+            format!("Selected: Pinned · {}", tab_count(row.tabs(screen).count()))
+        }
+        (None, 0) => "Nothing selected".into(),
+        (None, checked) => format!("Selected: {}", tab_count(checked)),
+    };
+    fit_cells(&line, cells)
+}
+
+/// One row: its box with Multi Select on, the tree line that joins it to its
+/// section, its name, and dim notes. Only the name is cut when it is too long.
+fn render_row(frame: &mut Frame<'_>, screen: &Screen, pane: &Pane, row: Row, area: Rect) {
+    let highlighted = pane.highlighted() == Some(row);
+    let (bar, dim) = if highlighted {
+        (HIGHLIGHT_STYLE, HIGHLIGHT_STYLE)
+    } else {
+        (Style::new(), DIM)
+    };
+    let styled = |style: Style| if highlighted { bar } else { style };
+    let mut spans = Vec::new();
+    if pane.multi_select() {
+        let (mark, style) = match pane.mark(row, screen) {
+            Mark::None => ("[ ]", DIM),
+            Mark::Some => ("[-]", Style::new().add_modifier(Modifier::BOLD)),
+            Mark::All => ("[x]", Style::new().add_modifier(Modifier::BOLD)),
+        };
+        let style = if pane.current() == Some(row) {
+            FOCUS_STYLE
+        } else {
+            style
+        };
+        spans.extend([Span::styled(mark, style), Span::raw(" ")]);
+    }
+    let count = || format!(" · {}", tab_count(row.tabs(screen).count()));
+    let (name, style, note) = match row {
+        Row::Pinned => {
+            let style = Style::new().fg(ACCENT_BLUE).add_modifier(Modifier::BOLD);
+            (" ▪ Pinned".to_owned(), styled(style), count())
+        }
+        Row::Group(id) => {
+            let Some(group) = screen.groups.iter().find(|group| group.id == id) else {
+                return;
+            };
+            let collapsed = if group.collapsed { " · collapsed" } else { "" };
+            spans.push(Span::styled(" ", bar));
+            (
+                format!(" {} ", safe(&group.name)),
+                chip_style(group.color),
+                count() + collapsed,
+            )
+        }
+        Row::Tab(id) => {
+            let Some(at) = screen.tabs.iter().position(|tab| tab.id == id) else {
+                return;
+            };
+            let tab = &screen.tabs[at];
+            if tab.placement != Placement::Ungrouped {
+                let next = screen.tabs.get(at + 1);
+                let last = next.is_none_or(|next| next.placement != tab.placement);
+                let glyph = if last { "   └─" } else { "   ├─" };
+                let groups = &mut screen.groups.iter();
+                let group = groups.find(|group| tab.placement == Placement::Group(group.id));
+                let color = group.map(|group| group_color(group.color));
+                spans.push(Span::styled(
+                    glyph,
+                    styled(color.map_or(Style::new(), |color| Style::new().fg(color))),
+                ));
+            }
+            let active = screen.tab == Some(id);
+            let note = if active { ACTIVE } else { "" };
+            (format!(" {}", tab_text(tab)), bar, note.to_owned())
+        }
+    };
+    let before: usize = spans.iter().map(Span::width).sum();
+    let cells = usize::from(area.width).saturating_sub(before + note.width());
+    spans.push(Span::styled(fit_cells(&name, cells as u16), style));
+    spans.push(Span::styled(note, dim));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        groups::tests::{dialog_rows, draw, follow, id, layout, session, update},
+        tabs::tests::{check, open_at, row},
+    };
+
+    /// The tabs of the spec's pictures.
+    const TABS: &str = "*main.rs *lib.rs Docs:README.md Docs:notes.txt app.rs ui.rs";
+    /// A window whose pane is as wide as it gets and `height` rows tall.
+    fn window(height: u16) -> Rect {
+        Rect::new(0, 0, 76, height + 2)
+    }
+
+    fn check_tabs(app: &mut AppState, names: &str) {
+        let tabs: Vec<_> = names.split_whitespace().map(|name| id(app, name)).collect();
+        check(app, &tabs);
+    }
+
+    fn collapse(app: &mut AppState, name: &str) {
+        let mut groups = app.screen.groups.to_vec();
+        let mut found = groups.iter_mut();
+        found.find(|group| &*group.name == name).unwrap().collapsed = true;
+        app.screen.groups = groups.into();
+    }
+
+    /// C1, C2, C5, C8: the spec's pictures, in windows that just fit them.
+    #[test]
+    fn the_pane_looks_as_specified() {
+        let mut app = session(TABS, "main.rs");
+        open_at(&mut app, "app.rs");
+        assert_eq!(
+            dialog_rows(&mut app, window(16)),
+            [
+                "┌ Tabs — Enter or double-click switches ───────────────────────────────┐",
+                "│[Multi Select: Off]                                             6 tabs│",
+                "│                                                                      │",
+                "│ ▪ Pinned · 2 tabs                                                    │",
+                "│   ├─ main.rs · active                                                │",
+                "│   └─ lib.rs                                                          │",
+                "│                                                                      │",
+                "│  Docs  · 2 tabs                                                      │",
+                "│   ├─ README.md                                                       │",
+                "│   └─ notes.txt                                                       │",
+                "│                                                                      │",
+                "│ app.rs                                                               │",
+                "│ ui.rs                                                                │",
+                "│                                                                      │",
+                "│[Back]        [Details] [Pin] [Add to Group] [Move to Session] [Close]│",
+                "└ Selected: app.rs ────────────────────────────────────────────────────┘",
+            ]
+        );
+        check_tabs(&mut app, "README.md app.rs");
+        assert_eq!(
+            dialog_rows(&mut app, window(16)),
+            [
+                "┌ Tabs — Space or click checks a tab ──────────────────────────────────┐",
+                "│[Multi Select: On] [Select All] [Clear Selection]               6 tabs│",
+                "│                                                                      │",
+                "│[ ]  ▪ Pinned · 2 tabs                                                │",
+                "│[ ]    ├─ main.rs · active                                            │",
+                "│[ ]    └─ lib.rs                                                      │",
+                "│                                                                      │",
+                "│[-]   Docs  · 2 tabs                                                  │",
+                "│[x]    ├─ README.md                                                   │",
+                "│[ ]    └─ notes.txt                                                   │",
+                "│                                                                      │",
+                "│[x]  app.rs                                                           │",
+                "│[ ]  ui.rs                                                            │",
+                "│                                                                      │",
+                "│[Back]                      [Add to Group] [Move to Session] [Close 2]│",
+                "└ Selected: 2 tabs ────────────────────────────────────────────────────┘",
+            ]
+        );
+        let mut app = session("Docs:README.md Docs:notes.txt a b c d", "a");
+        open_at(&mut app, "notes.txt");
+        check_tabs(&mut app, "README.md notes.txt");
+        assert_eq!(
+            dialog_rows(&mut app, Rect::new(0, 0, 40, 8)),
+            [
+                "┌ Tabs ────────────────────────────┐",
+                "│[Multi: On] [All] [Clear]   6 tabs│",
+                "│[x]    ├─ README.md               │",
+                "│[x]    └─ notes.txt               │",
+                "│[Back] [Group] [Ungroup] [Close 2]│",
+                "└ Selected: 2 tabs ────────────────┘",
+            ]
+        );
+    }
+
+    /// C1: the pane is as tall as the window allows. Blank rows separate the
+    /// list from the buttons in a pane of 12 rows or more.
+    #[test]
+    fn the_frame_fills_the_window() {
+        let tabs: Vec<_> = (0..70).map(|n| format!("t{n}")).collect();
+        let mut app = session(&tabs.join(" "), "t0");
+        app.open_tabs();
+        for (width, height) in [(80, 24), (80, 40), (200, 60), (76, 14), (76, 13), (60, 8)] {
+            let layout = layout(&mut app, Rect::new(0, 0, width, height));
+            let overlay = layout.overlay.unwrap();
+            let expected = (width.min(76) - 4, height - 2);
+            assert_eq!((overlay.width, overlay.height), expected);
+            let list = layout.target_area(Control::TabList).unwrap();
+            let above = list.y - (overlay.y + 1);
+            let below = layout.target_area(Control::TabListBack).unwrap().y - list.bottom();
+            let airy = overlay.height >= 12;
+            assert_eq!((above, below), if airy { (2, 1) } else { (1, 0) });
+            assert_eq!(
+                layout.list_rows(),
+                overlay.height - if airy { 6 } else { 4 }
+            );
+        }
+    }
+
+    /// C1: the title says how to choose a tab, with the key that the user
+    /// chose for it, when it fits.
+    #[test]
+    fn the_title_tells_how_to_choose() {
+        let mut app = session("a b", "a");
+        app.open_tabs();
+        let title = |app: &mut AppState, width: u16| {
+            let title = dialog_rows(app, Rect::new(0, 0, width + 4, 24)).remove(0);
+            title.trim_matches(['┌', '─', '┐']).trim().to_owned()
+        };
+        let off = "Tabs — Enter or double-click switches";
+        assert_eq!(title(&mut app, 41), off);
+        assert_eq!(title(&mut app, 40), "Tabs");
+        check(&mut app, &[]);
+        assert_eq!(title(&mut app, 38), "Tabs — Space or click checks a tab");
+        assert_eq!(title(&mut app, 37), "Tabs");
+        app.open_tabs();
+        for (keys, expected) in [
+            (
+                vec!["F9".parse().unwrap()],
+                "Tabs — F9 or double-click switches",
+            ),
+            (vec![], "Tabs — double-click switches"),
+        ] {
+            let map = &mut app.settings.applied.map;
+            map.set_override(Context::Dialog, Command::Activate.id(), keys)
+                .unwrap();
+            assert_eq!(title(&mut app, 60), expected);
+        }
+    }
+
+    /// C1: the tab count goes when it would come within two cells of the
+    /// buttons.
+    #[test]
+    fn the_tab_count_needs_room() {
+        let mut app = session("a", "a");
+        app.open_tabs();
+        let top = |app: &mut AppState, width: u16| {
+            dialog_rows(app, Rect::new(0, 0, width + 4, 24)).remove(1)
+        };
+        assert!(top(&mut app, 60).ends_with(" 1 tab│"));
+        let (buffer, layout, _) = draw(&mut app, window(20));
+        let overlay = layout.overlay.unwrap();
+        assert_eq!(
+            buffer[(overlay.right() - 2, overlay.y + 1)].modifier,
+            Modifier::DIM
+        );
+        check_tabs(&mut app, "a");
+        // The three buttons take 49 cells and the count 5.
+        assert!(top(&mut app, 2 + 49 + 2 + 5).ends_with("[Clear Selection]  1 tab│"));
+        assert!(top(&mut app, 2 + 49 + 1 + 5).ends_with("[Clear Selection]      │"));
+        let tabs: Vec<_> = (0..100).map(|n| format!("t{n}")).collect();
+        let mut app = session(&tabs.join(" "), "t0");
+        app.open_tabs();
+        check_tabs(&mut app, "t0");
+        assert_eq!(top(&mut app, 36), "│[Multi: On] [All] [Clear]         │");
+        assert_eq!(top(&mut app, 37), "│[Multi: On] [All] [Clear]  100 tabs│");
+    }
+
+    /// C1: without tabs there is only the way back.
+    #[test]
+    fn a_session_without_tabs_has_an_empty_pane() {
+        let mut app = session("", "");
+        app.open_tabs();
+        for on in [false, true] {
+            if on {
+                check(&mut app, &[]);
+            }
+            let (_, layout, _) = draw(&mut app, window(14));
+            assert_eq!(app.focus, Some(Control::TabList));
+            let mut stops = vec![Control::TabList];
+            loop {
+                let next = layout.next(stops.last().copied(), false).unwrap();
+                if next == stops[0] {
+                    break;
+                }
+                stops.push(next);
+            }
+            let multi_select = Control::TabsButton(Button::MultiSelect);
+            let select_all = Control::TabsButton(Button::SelectAll);
+            assert_eq!(
+                stops[..3],
+                [Control::TabList, Control::TabListBack, multi_select]
+            );
+            assert_eq!(stops[3..], if on { vec![select_all] } else { vec![] });
+            let rows = dialog_rows(&mut app, window(14));
+            assert!(rows[1].ends_with(" 0 tabs│"), "{}", rows[1]);
+            for row in &rows[2..12] {
+                assert!(row.trim_matches('│').trim().is_empty(), "{row}");
+            }
+            assert_eq!(rows[12].trim_matches('│').trim(), "[Back]");
+            assert!(rows[13].starts_with("└ No tabs ─"), "{}", rows[13]);
+        }
+    }
+
+    /// The list as text, without the borders and the blank cells at the end.
+    fn list(app: &mut AppState, area: Rect) -> Vec<String> {
+        let height = usize::from(layout(app, area).list_rows());
+        let first = if area.height >= 14 { 3 } else { 2 };
+        let rows = dialog_rows(app, area).into_iter().skip(first).take(height);
+        rows.map(|row| row.trim_matches('│').trim_end().to_owned())
+            .collect()
+    }
+
+    /// C2: the rows for sessions with and without pins and groups.
+    #[test]
+    fn rows_show_pins_and_groups() {
+        for (tabs, expected) in [
+            ("a b", vec![" a · active", " b"]),
+            (
+                "*p a",
+                vec![" ▪ Pinned · 1 tab", "   └─ p", "", " a · active"],
+            ),
+            (
+                "Docs:a Docs:b Docs:c",
+                vec!["  Docs  · 3 tabs", "   ├─ a · active", "   ├─ b", "   └─ c"],
+            ),
+            (
+                "*p Docs:b Text:c Text:d a",
+                vec![
+                    " ▪ Pinned · 1 tab",
+                    "   └─ p",
+                    "",
+                    "  Docs  · 1 tab",
+                    "   └─ b",
+                    "",
+                    "  Text  · 2 tabs · collapsed",
+                    "   ├─ c",
+                    "   └─ d",
+                    "",
+                    " a · active",
+                ],
+            ),
+        ] {
+            let mut app = session(tabs, "a");
+            if tabs.contains("Text") {
+                collapse(&mut app, "Text");
+            }
+            app.open_tabs();
+            let height = expected.len() as u16;
+            // A list of fewer than six rows has no blank ones.
+            let area = window(6 + height.max(6));
+            let mut rows = list(&mut app, area);
+            rows.truncate(expected.len());
+            assert_eq!(rows, expected, "{tabs}");
+        }
+        let mut app = session("*p a", "a");
+        app.open_tabs();
+        assert_eq!(
+            list(&mut app, window(9)),
+            [" ▪ Pinned · 1 tab", "   └─ p", " a · active", "", ""]
+        );
+    }
+
+    /// C2: a tab shows the markers it has in the tab strip.
+    #[test]
+    fn rows_show_the_tabs_markers() {
+        let mut app = session("Docs:a b", "a");
+        let mut tabs = app.screen.tabs.to_vec();
+        tabs[0].modified = true;
+        tabs[0].attention = true;
+        tabs[1].scratch = true;
+        app.screen.tabs = tabs.into();
+        app.open_tabs();
+        let rows = list(&mut app, window(12));
+        assert_eq!(rows[1], "   └─ *! a · active");
+        assert_eq!(rows[3], " ~b");
+    }
+
+    /// C2: colors tell the sections apart, and the notes are dim.
+    #[test]
+    fn rows_use_the_groups_colors() {
+        let mut app = session("*p Docs:a Text:b x", "a");
+        open_at(&mut app, "x");
+        let (buffer, layout, _) = draw(&mut app, window(20));
+        let style = |name: &str, x: u16| {
+            let control = Control::TabsRow(row(&app, name));
+            let area = layout.target_area(control).unwrap();
+            let cell = &buffer[(area.x + x, area.y)];
+            (cell.fg, cell.bg, cell.modifier)
+        };
+        let plain = (Color::Reset, Color::Reset, Modifier::empty());
+        let dim = (Color::Reset, Color::Reset, Modifier::DIM);
+        assert_eq!(
+            style("Pinned", 1),
+            (ACCENT_BLUE, Color::Reset, Modifier::BOLD)
+        );
+        assert_eq!(style("Pinned", 9), dim);
+        assert_eq!((style("p", 3), style("p", 6)), (plain, plain));
+        for (group, tab) in [("Docs", "a"), ("Text", "b")] {
+            let color = app.screen.groups.iter().find(|entry| &*entry.name == group);
+            let color = group_color(color.unwrap().color);
+            let chip = (Color::Indexed(16), color, Modifier::BOLD);
+            assert_eq!(style(group, 0), plain);
+            assert_eq!((style(group, 1), style(group, 6)), (chip, chip), "{group}");
+            assert_eq!(style(group, 7), dim);
+            let glyph = (color, Color::Reset, Modifier::empty());
+            assert_eq!((style(tab, 3), style(tab, 4)), (glyph, glyph));
+            assert_eq!(style(tab, 6), plain);
+        }
+        assert_eq!(style("a", 8), dim, "the active tab's note");
+        // The bar covers its row to both ends.
+        let bar = (Color::Black, Color::Cyan, Modifier::BOLD);
+        assert_eq!(
+            (style("x", 0), style("x", 1), style("x", 69)),
+            (bar, bar, bar)
+        );
+        // On a group it leaves the chip as it is.
+        open_at(&mut app, "Docs");
+        let (buffer, layout, _) = draw(&mut app, window(20));
+        let area = layout
+            .target_area(Control::TabsRow(row(&app, "Docs")))
+            .unwrap();
+        let color = |x: u16| buffer[(area.x + x, area.y)].bg;
+        let chip = group_color(app.screen.groups[0].color);
+        assert_eq!(
+            [0, 1, 6, 7, 69].map(color),
+            [Color::Cyan, chip, chip, Color::Cyan, Color::Cyan]
+        );
+    }
+
+    /// C2: only the name is cut in a narrow pane, never the notes after it.
+    #[test]
+    fn a_long_name_is_cut_before_its_notes() {
+        let long = "a-name-that-is-much-longer-than-the-pane-is-wide.txt";
+        let mut app = session(&format!("Docs:{long} b"), long);
+        app.open_tabs();
+        let area = Rect::new(0, 0, 40, 24);
+        let rows = list(&mut app, area);
+        assert_eq!(rows[1], "   └─ a-name-that-is-muc… · active");
+        check(&mut app, &[]);
+        let rows = list(&mut app, area);
+        assert_eq!(rows[1], "[ ]    └─ a-name-that-is… · active");
+        let wide = "文書".repeat(20);
+        let mut app = session(&wide, &wide);
+        app.open_tabs();
+        assert_eq!(
+            list(&mut app, area)[0],
+            format!(" {}… · active", "文 書 ".repeat(5) + "文 ")
+        );
+    }
+
+    /// C2: 150 tabs in ten groups: every row is there, and the list scrolls to
+    /// it.
+    #[test]
+    fn a_large_session_scrolls() {
+        let tabs: Vec<_> = (0..150)
+            .map(|n| match n / 14 {
+                group @ 0..10 => format!("G{group}:t{n:03}"),
+                _ => format!("t{n:03}"),
+            })
+            .collect();
+        let mut app = session(&tabs.join(" "), "t000");
+        for (name, first, last) in [
+            ("G0", "  G0  · 14 tabs", "   ├─ t000 · active"),
+            ("t149", " t148", " t149"),
+        ] {
+            open_at_unseen(&mut app, name);
+            let rows = list(&mut app, window(24));
+            assert_eq!(rows.len(), 18);
+            let at = rows.iter().position(|row| row == first).unwrap();
+            assert_eq!(rows[at + 1], last);
+        }
+        let pane = crate::app::tabs::tests::pane(&app);
+        let all = lines(&app.screen, 18);
+        assert_eq!(all.iter().flatten().count(), 160);
+        assert_eq!(all.iter().filter(|line| line.is_none()).count(), 10);
+        assert_eq!(pane.start(&all, 18), 170 - 18);
+    }
+
+    /// Highlight a row that may be outside the list's window.
+    fn open_at_unseen(app: &mut AppState, name: &str) {
+        app.open_tabs();
+        crate::app::tabs::tests::highlight(app, row(app, name));
+    }
+
+    /// C13: the bottom border says what the buttons act on.
+    #[test]
+    fn the_border_names_the_target() {
+        let mut app = session("*p *q Docs:a Docs:b Text:c x", "x");
+        let border = |app: &mut AppState, width: u16| {
+            let row = dialog_rows(app, Rect::new(0, 0, width + 4, 24))
+                .pop()
+                .unwrap();
+            row.trim_matches(['└', '─', '┘']).trim().to_owned()
+        };
+        for (name, expected) in [
+            ("x", "Selected: x"),
+            ("p", "Selected: p"),
+            ("a", "Selected: a"),
+            ("Docs", "Selected: group Docs · 2 tabs"),
+            ("Text", "Selected: group Text · 1 tab"),
+            ("Pinned", "Selected: Pinned · 2 tabs"),
+        ] {
+            open_at(&mut app, name);
+            assert_eq!(border(&mut app, 72), expected);
+        }
+        for (names, expected) in [
+            ("", "Nothing selected"),
+            ("a", "Selected: 1 tab"),
+            ("a p x", "Selected: 3 tabs"),
+        ] {
+            check_tabs(&mut app, names);
+            assert_eq!(border(&mut app, 72), expected);
+        }
+        let long = "a-name-that-is-much-longer-than-the-pane-is-wide.txt";
+        let mut app = session(&format!("A-group-name-of-22-cell:a {long}"), long);
+        app.open_tabs();
+        assert_eq!(border(&mut app, 36), "Selected: a-name-that-is-much-l…");
+        open_at(&mut app, "A-group-name-of-22-cell");
+        assert_eq!(border(&mut app, 36), "Selected: group A-group… · 1 tab");
+    }
+
+    /// C16: a row that does not fit takes its short labels, and wraps when
+    /// those do not fit either. Each row decides for itself.
+    #[test]
+    fn narrow_panes_use_short_labels() {
+        const MIXED: &str = "*p Docs:a Text:b x y";
+        let rows = |app: &mut AppState, width: u16| {
+            let rows = dialog_rows(app, Rect::new(0, 0, width + 4, 24));
+            let end = rows.len() - 1;
+            let inner = |row: &String| row.trim_matches('│').to_owned();
+            let bottom = inner(&rows[end - 2]) + "/" + &inner(&rows[end - 1]);
+            let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (words(&inner(&rows[1])), words(&bottom))
+        };
+        for (width, name, checked, top, bottom) in [
+            (
+                60,
+                "x",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "/[Back] [Details] [Pin] [Group] [Move] [Close]",
+            ),
+            (
+                44,
+                "x",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "[Details] [Pin] [Group] [Move] [Close]/[Back]",
+            ),
+            (
+                36,
+                "x",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "[Details] [Pin]/[Back] [Group] [Move] [Close]",
+            ),
+            (
+                60,
+                "Docs",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "/[Back] [Rename Group] [Ungroup All] [Close Group]",
+            ),
+            (
+                44,
+                "Docs",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "/[Back] [Rename] [Ungroup] [Close]",
+            ),
+            (
+                36,
+                "Docs",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "/[Back] [Rename] [Ungroup] [Close]",
+            ),
+            (
+                36,
+                "Pinned",
+                None,
+                "[Multi Select: Off] 5 tabs",
+                "/[Back] [Unpin All] [Close Pinned]",
+            ),
+            (
+                60,
+                "x",
+                Some("x y"),
+                "[Multi Select: On] [Select All] [Clear Selection] 5 tabs",
+                "/[Back] [Pin] [Add to Group] [Move to Session] [Close 2]",
+            ),
+            (
+                44,
+                "x",
+                Some("x y"),
+                "[Multi: On] [All] [Clear] 5 tabs",
+                "/[Back] [Pin] [Group] [Move] [Close 2]",
+            ),
+            (
+                36,
+                "x",
+                Some("x y"),
+                "[Multi: On] [All] [Clear] 5 tabs",
+                "[Pin] [Group] [Move] [Close 2]/[Back]",
+            ),
+            (
+                36,
+                "x",
+                Some("a b"),
+                "[Multi: On] [All] [Clear] 5 tabs",
+                "/[Back] [Group] [Ungroup] [Close 2]",
+            ),
+        ] {
+            let mut app = session(MIXED, "x");
+            open_at(&mut app, name);
+            if let Some(names) = checked {
+                check_tabs(&mut app, names);
+            }
+            let expected = (top.to_owned(), bottom.to_owned());
+            assert_eq!(
+                rows(&mut app, width),
+                expected,
+                "{width} {name} {checked:?}"
+            );
+        }
+    }
+
+    /// C16: the smallest window keeps a list row for every target.
+    #[test]
+    fn the_smallest_window_shows_the_row() {
+        let area = Rect::new(0, 0, 40, 8);
+        for name in ["Pinned", "p", "Docs", "b", "x", "v"] {
+            for on in [false, true] {
+                let mut app = session("*p Docs:a Docs:b x ~v", "x");
+                open_at_unseen(&mut app, name);
+                if on {
+                    check_tabs(&mut app, "x");
+                }
+                let layout = layout(&mut app, area);
+                assert!(layout.list_rows() >= 1);
+                let control = Control::TabsRow(row(&app, name));
+                assert!(layout.contains(control), "{name} {on}");
+                assert!(layout.contains(Control::TabListBack));
+            }
+        }
+    }
+
+    /// The buttons' colors, and the order in which Tab visits the pane.
+    #[test]
+    fn buttons_have_role_colors_and_a_focus_order() {
+        let mut app = session("*p Docs:a x y", "x");
+        app.open_tabs();
+        let colors = |app: &mut AppState, buttons: &[(Button, Color)]| {
+            app.focus = Some(Control::TabList);
+            let (buffer, layout, _) = draw(app, window(20));
+            for (button, color) in buttons {
+                let area = layout.target_area(Control::TabsButton(*button)).unwrap();
+                assert_eq!(buffer[(area.x + 1, area.y)].fg, *color, "{button:?}");
+            }
+            let overlay = layout.overlay.unwrap();
+            assert_eq!(buffer[(overlay.x, overlay.y)].fg, ACCENT_BLUE);
+        };
+        let plain = Color::Reset;
+        let actions = [
+            (Button::Details, plain),
+            (Button::Pin, plain),
+            (Button::AddToGroup, plain),
+            (Button::Move, ACCENT_ORANGE),
+            (Button::Close, Color::Red),
+        ];
+        colors(&mut app, &[(Button::MultiSelect, plain)]);
+        colors(&mut app, &actions);
+        open_at(&mut app, "Docs");
+        colors(
+            &mut app,
+            &[
+                (Button::RenameGroup, plain),
+                (Button::UngroupAll, plain),
+                (Button::CloseGroup, Color::Red),
+            ],
+        );
+        open_at(&mut app, "Pinned");
+        colors(
+            &mut app,
+            &[(Button::UnpinAll, plain), (Button::ClosePinned, Color::Red)],
+        );
+        open_at(&mut app, "x");
+        check_tabs(&mut app, "x y");
+        colors(
+            &mut app,
+            &[
+                (Button::MultiSelect, Color::Green),
+                (Button::SelectAll, plain),
+                (Button::ClearSelection, plain),
+            ],
+        );
+        let order = [
+            Control::TabsButton(Button::MultiSelect),
+            Control::TabsButton(Button::SelectAll),
+            Control::TabsButton(Button::ClearSelection),
+            Control::TabList,
+            Control::TabListBack,
+            Control::TabsButton(Button::Pin),
+            Control::TabsButton(Button::AddToGroup),
+            Control::TabsButton(Button::Move),
+            Control::TabsButton(Button::Close),
+        ];
+        for area in [window(20), Rect::new(0, 0, 40, 8)] {
+            let layout = layout(&mut app, area);
+            let mut focus = order[0];
+            for next in order[1..].iter().chain(&order[..1]) {
+                let from = Some(focus);
+                focus = layout.next(from, false).unwrap();
+                assert_eq!(focus, *next);
+                assert_eq!(layout.next(Some(focus), true), from);
+            }
+        }
+    }
+
+    /// A press on a button is dropped when the buttons or the rows change
+    /// before the release, and kept when only a tab's state does.
+    #[test]
+    fn a_new_target_drops_a_press() {
+        let mut app = session("*p Docs:a x y", "x");
+        app.open_tabs();
+        let before = LayoutSnapshot::signature(&app);
+        let mut screen = follow(&app, "*p Docs:a x y");
+        let mut tabs = screen.tabs.to_vec();
+        tabs[2].modified = true;
+        screen.tabs = tabs.into();
+        app.update(screen, false);
+        assert!(LayoutSnapshot::signature(&app) == before);
+        for tabs in ["*p *x Docs:a y", "*p Docs:a y"] {
+            let mut app = session("*p Docs:a x y", "x");
+            app.open_tabs();
+            let before = LayoutSnapshot::signature(&app);
+            update(&mut app, tabs);
+            assert!(LayoutSnapshot::signature(&app) != before, "{tabs}");
+        }
+        let before = LayoutSnapshot::signature(&app);
+        check(&mut app, &[]);
+        assert!(LayoutSnapshot::signature(&app) != before);
+    }
+}

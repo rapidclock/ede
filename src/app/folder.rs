@@ -6673,7 +6673,7 @@ mod tests {
         app.screen.tabs = vec![TabSummary::sample(TabId(1), "real.txt"), link].into();
         app.screen.tab = Some(TabId(1));
         app.screen.path = Some(root.join("real.txt"));
-        app.open_tab_details(Some(TabId(2)), true);
+        app.open_tab_details(Some(TabId(2)), None);
         let details = app.tab_details();
         assert!(
             details.starts_with(&format!(

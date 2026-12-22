@@ -162,7 +162,7 @@ pass it as an argument; arguments starting with `http://` or `https://` are
 URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
 local files once settings have loaded.
 
-A remote tab is marked `@` in the tab strip and the Tabs list. Its text is
+A remote tab is marked `@` in the tab strip and the Tabs pane. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
 response Content-Type when the name is not recognized. The status bar shows
 `Remote | Downloaded · N bytes · read-only` when the download ends. Tab
@@ -289,11 +289,9 @@ open; when the system's hard limit is too low for another tab, that tab reports
 `Too many open files` and the others keep working.
 
 New and Open add tabs, and switching restores each tab's caret, selection,
-scrolling, and undo history. Use the Tabs button or **Menu → Tabs → Tabs** to
-switch to or close a tab outside the strip. In the Tabs pane, `>` marks the active
-tab and a highlighted bar follows the selected row. **Details** inspects the
-selected tab and **Switch** opens it. **Back** dismisses the pane. **Menu → Tabs →
-Tab details** opens details for the active tab. Dividers separate tabs in the strip, where reverse
+scrolling, and undo history. The Tabs button or **Menu → Tabs → Tabs** opens the
+Tabs pane, described below, which lists every tab. **Menu → Tabs → Tab details**
+opens details for the active tab. Dividers separate tabs in the strip, where reverse
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
@@ -332,7 +330,8 @@ collapses groups for itself, and a relaunch restores them.
 **Close Tabs to the Left** and **Close Tabs to the Right** close the tabs on one
 side of the active tab, but only in its own part of the strip: from a grouped
 tab, tabs of the same group, and otherwise ungrouped tabs. Pinned tabs are never
-closed this way. Unsaved tabs ask first, as they do for **Close Tab(s)** below.
+closed this way. Unsaved tabs ask first, as they do when you close tabs from the
+Tabs pane.
 
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
@@ -343,21 +342,36 @@ pinned tabs. Click an arrow, or turn the mouse wheel over the strip, to scroll
 it one tab or collapsed group at a time without switching tabs. Switching tabs
 brings the active tab back into view.
 
-In **Tabs**, press Space or click the checkbox at the start of a row to mark a
-tab. **Select All** and **Clear Selection** include rows outside the visible
-list. Enter or a double-click on a label opens that tab. **Move to another
-Session** and **Close Tab(s)** act on the marked tabs, or just the highlighted
-tab if none are marked. Narrow windows label them **Move** and **Close**.
+The **Tabs pane** lists the pinned tabs, each group with its tabs, and then the
+ungrouped tabs. ` · active` follows the name of the active tab. Move the
+highlight with the arrow keys, Page Up, Page Down, Home and End, or with a
+click. Enter or a double-click on a tab switches to it. Escape or **Back**
+closes the pane.
 
-**Close Tab(s)** closes its tabs in order with the normal close checks. An
+The bottom border names what the buttons act on, and only the buttons that
+apply are shown:
+
+- On a tab: **Details**, **Pin** or **Unpin**, **Add to Group**, **Ungroup**,
+  **Move to Session** and **Close**.
+- On a group: **Rename Group**, **Ungroup All** and **Close Group**.
+- On **Pinned**: **Unpin All** and **Close Pinned**.
+
+To act on several tabs at once, turn on **Multi Select**, or press Space on a
+row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
+a group or **Pinned** all its tabs. **Select All** and **Clear Selection** include
+rows outside the visible list. The buttons act on the checked tabs only, and
+nothing switches tabs until you turn **Multi Select** off, which clears the
+checks. Narrow windows shorten the button labels.
+
+Closing several tabs goes through them in order with the normal close checks. An
 unsaved tab asks Save / Discard / Cancel and shows progress such as
-`Close 2 of 3`. Cancel stops there: that tab and the later ones stay open and
-marked. If a save fails, dismissing the error returns to **Tabs** with the
-marks intact.
+`Close 2 of 3`. Cancel stops there: that tab and the later ones stay open, and
+you are back in the pane with them still checked. If a save fails, dismissing the
+error returns there too.
 
-**Move to another Session** transfers its tabs. Choose another session and
-press Enter, double-click its name, or click **Move Here**. Escape, **Back**, and an outside click return
-to the list with your marks intact.
+**Move to Session** transfers tabs. Choose another session and press Enter,
+double-click its name, or click **Move Here**. Escape, **Back**, and an outside
+click return to the pane as it was.
 
 Moved tabs appear at the end of the destination in their original order. Pinned
 and grouped tabs do not move; when the selection has any, nothing moves and the

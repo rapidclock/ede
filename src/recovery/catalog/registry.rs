@@ -21,7 +21,7 @@ pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
 mod deletion;
 mod maintenance;
 mod movement;
-pub(crate) use movement::{MoveBatch, MoveItem};
+pub(crate) use movement::{MoveBatch, MoveItem, blocked_move};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;

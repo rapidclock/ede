@@ -679,10 +679,7 @@ fn effect(
                     _ => None,
                 };
                 let place_gate = match &action {
-                    Action::Placement(crate::editor::shared::PlacementRequest::Place {
-                        gate,
-                        ..
-                    }) => gate.clone(),
+                    Action::Placement(request) => request.gate().cloned(),
                     _ => None,
                 };
                 let folder_entry = match &action {
@@ -728,7 +725,8 @@ fn effect(
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
                     } else if let Some(gate) = place_gate {
-                        app.event(crate::editor::Event::Placed(gate, Err(message.into())));
+                        let failed = crate::editor::shared::NotPlaced::Failed(message.into());
+                        app.event(crate::editor::Event::Placed(gate, Err(failed)));
                     } else if let Some(id) = folder_entry {
                         // The side panel waits for the answer to its create
                         // or rename: without one it would refuse every

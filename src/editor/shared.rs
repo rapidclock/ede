@@ -27,7 +27,7 @@ pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveRequest, RequestGate};
 mod placement;
-pub(crate) use placement::{NEEDS_SESSION, PlacementRequest};
+pub(crate) use placement::{NEEDS_SESSION, NotPlaced, PlacementRequest};
 mod refresh_scratch;
 pub(super) mod remote_cache;
 mod retained;

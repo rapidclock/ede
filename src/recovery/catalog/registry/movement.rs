@@ -24,6 +24,13 @@ pub(crate) struct MoveItem {
     pub(crate) checkpoint: Option<(ScratchCheckpoint, View)>,
 }
 
+/// Why `placed` pinned or grouped tabs cannot move to another session. The
+/// terminal gives the same reason before it asks for a destination.
+pub(crate) fn blocked_move(placed: usize) -> String {
+    let tabs = if placed == 1 { "tab" } else { "tabs" };
+    format!("Unpin or ungroup {placed} {tabs} to move")
+}
+
 impl Registry {
     /// No object becomes reachable until all rows and both session records pass admission.
     pub(super) fn prepare_move(
@@ -78,10 +85,7 @@ impl Registry {
             }
         }
         if placed > 0 {
-            return Err(io::Error::other(format!(
-                "Unpin or ungroup {placed} {} to move",
-                if placed == 1 { "tab" } else { "tabs" }
-            )));
+            return Err(io::Error::other(blocked_move(placed)));
         }
         if present.len() + batch.items.len() > crate::TAB_LIMIT {
             return Err(io::Error::other(format!(

@@ -38,20 +38,15 @@ pub(crate) enum PlacementRequest {
         gate: Option<Arc<RequestGate>>,
     },
     /// Unpin or ungroup every tab of a section.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tabs pane is the first to send it")
-    )]
     Dissolve { session: Id, section: Section },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tabs pane is the first to send it")
-    )]
     RenameGroup {
         session: Id,
         id: Id,
+        /// The name the user started from.
         expected_name: String,
         name: String,
+        /// Set by a dialog that waits for [`Event::Placed`].
+        gate: Option<Arc<RequestGate>>,
     },
 }
 
@@ -74,16 +69,49 @@ impl PlacementRequest {
             Self::TogglePin(_) | Self::Dissolve { .. } => 0,
         }
     }
+
+    /// The gate of the dialog that waits for the answer, if there is one.
+    pub(crate) fn gate(&self) -> Option<&Arc<RequestGate>> {
+        match self {
+            Self::Place { gate, .. } | Self::RenameGroup { gate, .. } => gate.as_ref(),
+            Self::TogglePin(_) | Self::Dissolve { .. } => None,
+        }
+    }
 }
 
-/// Whether a dialog that asked for the change can still be answered with
-/// another group or name, or by trying again after a failure. Any other refusal
-/// means that the tabs are not where the dialog shows them.
-fn stays_open(error: &io::Error) -> bool {
-    matches!(
-        PlacementError::of(error),
-        None | Some(PlacementError::TargetGone | PlacementError::Name(_))
-    )
+/// Why the change that a dialog asked for was not made. The dialog stays open
+/// and shows the text.
+#[derive(Clone, Debug)]
+pub(crate) enum NotPlaced {
+    /// Another group or name can still be chosen.
+    Refused(PlacementError),
+    /// A failure, after which the user can try again.
+    Failed(String),
+}
+
+impl NotPlaced {
+    /// The answer for a dialog, or `None` for a refusal that closes it because
+    /// the tabs or the group are not where the dialog shows them.
+    fn new(error: &io::Error) -> Option<Self> {
+        match PlacementError::of(error) {
+            None => Some(Self::Failed(error.to_string())),
+            Some(
+                refusal @ (PlacementError::TargetGone
+                | PlacementError::Renamed
+                | PlacementError::Name(_)),
+            ) => Some(Self::Refused(refusal.clone())),
+            Some(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for NotPlaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Failed(text) => f.write_str(text),
+        }
+    }
 }
 
 /// The groups of one session as this window shows them, kept for as long as
@@ -163,10 +191,7 @@ impl Coordinator {
         &mut self,
         request: PlacementRequest,
     ) -> Result<(), Error> {
-        let gate = match &request {
-            PlacementRequest::Place { gate, .. } => gate.clone(),
-            _ => None,
-        };
+        let gate = request.gate().cloned();
         if gate.as_ref().is_some_and(|gate| !gate.admit()) {
             return Ok(());
         }
@@ -199,8 +224,9 @@ impl Coordinator {
             // The refusal may be news to this window: catch up now.
             shared.refresh_after_publication();
         }
-        if gate.is_some() && stays_open(&error) {
-            answer(self, Err(error.to_string()));
+        let reason = NotPlaced::new(&error).filter(|_| gate.is_some());
+        if let Some(reason) = reason {
+            answer(self, Err(reason));
         } else if refused {
             self.tab.screen.message = error.to_string();
             answer(self, Ok(()));
@@ -262,6 +288,7 @@ impl Coordinator {
                 id,
                 expected_name,
                 name,
+                ..
             } => {
                 current(session)?;
                 let report = Report::Renamed(expected_name.clone(), id);
@@ -743,7 +770,13 @@ fn put_first(
 pub(in crate::editor::shared) mod tests {
     use super::*;
     use crate::{
-        app::{AppState, Intent, Modal},
+        app::{
+            AppState, Intent, Modal,
+            tabs::{
+                self, Button, Row,
+                tests::{check, current, open_at, row},
+            },
+        },
         command::Command,
         document::{FaultInjector, IoPoint},
         editor::{
@@ -1065,6 +1098,7 @@ pub(in crate::editor::shared) mod tests {
                 id: docs,
                 expected_name: "Docs".into(),
                 name: "Text ".into(),
+                gate: None,
             },
             "Renamed Docs to Text",
             "*d *e Text:a Text:b c",
@@ -1188,6 +1222,7 @@ pub(in crate::editor::shared) mod tests {
             id: docs,
             expected_name: "Docs".into(),
             name: "Text".into(),
+            gate: None,
         };
         peer.action(Action::Placement(request)).unwrap();
         follow(&mut peer, format!("*d Text:a Text:c b {version}"));
@@ -1428,6 +1463,7 @@ pub(in crate::editor::shared) mod tests {
             id: docs,
             expected_name: "Docs".into(),
             name: "Text".into(),
+            gate: None,
         };
         local.action(Action::Placement(request)).unwrap();
         assert_eq!(local.tab.screen.message, "Renamed Docs to Text");
@@ -1598,7 +1634,9 @@ pub(in crate::editor::shared) mod tests {
     /// The answers a dialog got, in order.
     fn answers(inbox: &Receiver<Event>, gate: &Arc<RequestGate>) -> Vec<Result<(), String>> {
         let events = inbox.try_iter().filter_map(|event| match event {
-            Event::Placed(of, result) if Arc::ptr_eq(&of, gate) => Some(result),
+            Event::Placed(of, result) if Arc::ptr_eq(&of, gate) => {
+                Some(result.map_err(|error| error.to_string()))
+            }
             _ => None,
         });
         events.collect()
@@ -1775,6 +1813,18 @@ pub(in crate::editor::shared) mod tests {
                     intents.extend(self.app.event(event));
                 }
             }
+        }
+
+        /// Highlight a row of the Tabs pane and press one of its buttons.
+        fn press(
+            &mut self,
+            row: &str,
+            button: Button,
+            before: impl FnMut(&mut Coordinator, &Action),
+        ) {
+            open_at(&mut self.app, row);
+            self.app.focus = Some(Control::TabsButton(button));
+            self.command(Command::Activate, before);
         }
 
         fn show(&mut self) {
@@ -2093,5 +2143,270 @@ pub(in crate::editor::shared) mod tests {
         window.app.focus = Some(Control::ConfirmDiscard);
         window.command(Command::Activate, |_, _| {});
         assert_eq!(shown(&mut window.local), "a");
+    }
+
+    /// C7: **Ungroup All** and **Unpin All** take every tab the section has in
+    /// the catalog, also one that this window has not seen there yet. The pane
+    /// goes on with the first of them highlighted.
+    #[test]
+    fn a_dissolved_section_includes_unseen_tabs() {
+        for (heading, button, expected, first) in [
+            ("Docs", Button::UngroupAll, "*a b c e d", "b"),
+            ("Pinned", Button::UnpinAll, "Docs:b Docs:c a e d", "a"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, "abcde");
+            pin(&mut local, "a");
+            let docs = new_group(&mut local, "bc", "Docs");
+            let mut peer = window(&options);
+            settle(&mut peer, loaded);
+            let mut window = Window::new(local, "d");
+            window.press(heading, button, |_, action| {
+                assert!(matches!(action, Action::Placement(_)));
+                if heading == "Docs" {
+                    place(&mut peer, "e", PlaceTo::Group(docs));
+                } else {
+                    pin(&mut peer, "e");
+                }
+            });
+            assert_eq!(shown(&mut window.local), expected);
+            assert_eq!(current(&window.app), Some(row(&window.app, first)));
+        }
+    }
+
+    /// C7: **Close Group** closes the tabs the group had when it was pressed.
+    /// One that another window adds meanwhile stays, and the group with it.
+    #[test]
+    fn close_group_spares_a_later_tab() {
+        for late in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, "abcd");
+            let docs = new_group(&mut local, "ab", "Docs");
+            let mut peer = window(&options);
+            settle(&mut peer, loaded);
+            let mut window = Window::new(local, "c");
+            let mut first = true;
+            window.press("Docs", Button::CloseGroup, |_, action| {
+                assert!(!matches!(action, Action::Guard(_)));
+                if late && std::mem::take(&mut first) {
+                    place(&mut peer, "d", PlaceTo::Group(docs));
+                }
+            });
+            // A finished close leaves the pane and reports nothing.
+            assert!(window.app.modal.is_none() && window.app.tab_close.is_none());
+            let d = tab(&window.local, "d");
+            let (expected, placement) = if late {
+                ("Docs:d c", Placement::Group(docs))
+            } else {
+                ("c d", Placement::Ungrouped)
+            };
+            settle(&mut window.local, |local| {
+                local.row_placement(d) == Some(placement)
+                    && local.viewed_groups().len() == usize::from(late)
+            });
+            assert_eq!(shown(&mut window.local), expected);
+        }
+    }
+
+    /// C6, C7, C12: a close that the user stops returns to the pane as it was,
+    /// with the tabs that are left. One that goes on ends in the editor.
+    #[test]
+    fn a_stopped_close_returns_to_the_pane() {
+        for checked in [false, true] {
+            for cancel in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let mut local = window(&options(&root));
+                open(&mut local, &root, "abcde");
+                new_group(&mut local, "abc", "Docs");
+                local.switch_tab(tab(&local, "b")).unwrap();
+                local.action(Action::Insert("mine ".into())).unwrap();
+                let mut window = Window::new(local, "e");
+                let (heading, button) = if checked {
+                    ("Docs", Button::Close)
+                } else {
+                    ("Docs", Button::CloseGroup)
+                };
+                open_at(&mut window.app, heading);
+                if checked {
+                    let tabs = ["a", "b", "d"].map(|label| tab(&window.local, label));
+                    check(&mut window.app, &tabs);
+                }
+                window.app.focus = Some(Control::TabsButton(button));
+                window.command(Command::Activate, |_, _| {});
+                assert_eq!(window.progress(), Some((2, 3)));
+                assert_eq!(shown(&mut window.local), "Docs:b Docs:c d e");
+                if !cancel {
+                    window.app.focus = Some(Control::ConfirmDiscard);
+                    window.command(Command::Activate, |_, _| {});
+                    let left = if checked { "Docs:c e" } else { "d e" };
+                    assert_eq!(shown(&mut window.local), left);
+                    assert!(window.app.modal.is_none() && window.app.tab_close.is_none());
+                    continue;
+                }
+                window.command(Command::Cancel, |_, _| {});
+                assert_eq!(shown(&mut window.local), "Docs:b Docs:c d e");
+                assert!(window.app.tab_close.is_none());
+                let [b, d] = ["b", "d"].map(|label| tab(&window.local, label));
+                let app = &window.app;
+                if checked {
+                    assert_eq!(current(app), Some(Row::Tab(b)));
+                    assert_eq!(tabs::tests::checked(app), [b, d]);
+                } else {
+                    assert_eq!(current(app), Some(row(app, "Docs")));
+                    assert_eq!(tabs::tests::checked(app), []);
+                }
+            }
+        }
+    }
+
+    /// C4: the pane switches to a tab in a collapsed group, which expands it.
+    #[test]
+    fn switching_from_the_pane_expands_the_group() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abc");
+        let docs = new_group(&mut local, "ab", "Docs");
+        let mut window = Window::new(local, "c");
+        collapse(&mut window.local, docs, true);
+        window.show();
+        assert_eq!(collapsed(&window.local), [true]);
+        open_at(&mut window.app, "b");
+        window.command(Command::Activate, |_, _| {});
+        assert!(window.app.modal.is_none());
+        assert_eq!(collapsed(&window.local), [false]);
+        let b = tab(&window.local, "b");
+        assert_eq!(window.local.tab.screen.tab, Some(b));
+    }
+
+    /// C6, C11: placement changes made from the pane, for the highlighted tab
+    /// and for checked ones, keep the pane open and are reported.
+    #[test]
+    fn the_pane_places_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abcd");
+        let mut window = Window::new(local, "d");
+        for (highlighted, checked, button, message, expected) in [
+            ("b", "", Button::Pin, "Pinned b", "*b a c d"),
+            ("d", "ac", Button::Pin, "Pinned 2 tabs", "*b *a *c d"),
+            ("a", "", Button::Unpin, "Unpinned a", "*b *c a d"),
+            ("a", "bc", Button::Unpin, "Unpinned 2 tabs", "b c a d"),
+            (
+                "a",
+                "bc",
+                Button::AddToGroup,
+                "Created Docs with 2 tabs",
+                "Docs:b Docs:c a d",
+            ),
+            (
+                "c",
+                "",
+                Button::Ungroup,
+                "Removed c from Docs",
+                "Docs:b c a d",
+            ),
+            (
+                "a",
+                "",
+                Button::AddToGroup,
+                "Added a to Docs",
+                "Docs:b Docs:a c d",
+            ),
+            ("d", "ab", Button::Ungroup, "Ungrouped 2 tabs", "b a c d"),
+        ] {
+            open_at(&mut window.app, highlighted);
+            let tabs = checked
+                .chars()
+                .map(|label| tab(&window.local, &label.to_string()));
+            let mut tabs: Vec<_> = tabs.collect();
+            if !tabs.is_empty() {
+                check(&mut window.app, &tabs);
+            }
+            window.app.focus = Some(Control::TabsButton(button));
+            window.command(Command::Activate, |_, _| {});
+            if button == Button::AddToGroup {
+                if message.starts_with("Created") {
+                    let layout = window.layout();
+                    window.app.input(Input::Text("Docs".into()), &layout);
+                }
+                window.command(Command::Activate, |_, _| {});
+            }
+            assert_eq!(window.app.status.text(), message);
+            assert_eq!(shown(&mut window.local), expected);
+            assert_eq!(current(&window.app), Some(row(&window.app, highlighted)));
+            tabs.sort_unstable_by_key(|id| id.0);
+            assert_eq!(tabs::tests::checked(&window.app), tabs);
+        }
+    }
+
+    /// C14: a group is renamed from its row. Another window's name comes first,
+    /// and a group that another window dissolved closes the dialog.
+    #[test]
+    fn a_group_is_renamed_from_the_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abc");
+        let docs = new_group(&mut local, "a", "Docs");
+        let mut peer = window(&options);
+        settle(&mut peer, loaded);
+        let session = local.session_scope().unwrap();
+        let peer_renames = |peer: &mut Coordinator, from: &str, to: &str| {
+            let request = PlacementRequest::RenameGroup {
+                session,
+                id: docs,
+                expected_name: from.into(),
+                name: to.into(),
+                gate: None,
+            };
+            peer.action(Action::Placement(request)).unwrap();
+        };
+        let mut window = Window::new(local, "c");
+        let ask = |window: &mut Window, name: &str, before: &mut dyn FnMut()| {
+            let layout = window.layout();
+            window.app.input(Input::Text(name.into()), &layout);
+            window.command(Command::Activate, |_, _| before());
+        };
+        for (from, to) in [("Docs", "Text"), ("Text", "TEXT")] {
+            window.press(from, Button::RenameGroup, |_, _| {});
+            ask(&mut window, to, &mut || {});
+            assert_eq!(window.app.status.text(), format!("Renamed {from} to {to}"));
+            assert_eq!(current(&window.app), Some(row(&window.app, to)));
+        }
+
+        window.press("TEXT", Button::RenameGroup, |_, _| {});
+        ask(&mut window, "Mine", &mut || {
+            peer_renames(&mut peer, "TEXT", "Theirs")
+        });
+        assert!(matches!(window.app.modal, Some(Modal::RenameGroup(_))));
+        assert_eq!(
+            window.app.field_error.as_deref(),
+            Some("Group was renamed in another window.")
+        );
+        // With the name that the group has now, it goes through.
+        settle(&mut window.local, |local| {
+            local.viewed_groups()[0].name == "Theirs"
+        });
+        window.show();
+        ask(&mut window, "Mine", &mut || {});
+        assert_eq!(window.app.status.text(), "Renamed Theirs to Mine");
+        assert_eq!(shown(&mut window.local), "Mine:a b c");
+
+        window.press("Mine", Button::RenameGroup, |_, _| {});
+        ask(&mut window, "Late", &mut || {
+            let section = Section::Group(docs);
+            let request = PlacementRequest::Dissolve { session, section };
+            peer.action(Action::Placement(request)).unwrap();
+        });
+        assert!(matches!(window.app.modal, Some(Modal::Tabs(_))));
+        assert_eq!(window.app.status.text(), "That group no longer exists.");
+        settle(&mut window.local, |local| local.viewed_groups().is_empty());
+        window.show();
+        assert_eq!(shown(&mut window.local), "a b c");
+        assert_eq!(current(&window.app), Some(row(&window.app, "a")));
     }
 }
