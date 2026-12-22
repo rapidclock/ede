@@ -90,6 +90,8 @@ pub(crate) struct GroupSummary {
     pub color: u8,
     /// How many of the screen's tabs are in it; at least one.
     pub tabs: usize,
+    /// This window shows only the group's chip, not its tabs.
+    pub collapsed: bool,
 }
 
 #[cfg(test)]
@@ -174,6 +176,9 @@ pub(super) struct TabState {
     /// "Ready": the report of what replaced the tab, such as a remote
     /// tab's saved local copy, which can arrive before its load ends.
     pub(super) loaded_message: Option<String>,
+    /// While no tab is shown, the status text that says so. Any other message
+    /// reports something else and stays.
+    pub(super) idle: String,
 }
 
 impl TabState {
@@ -357,16 +362,15 @@ impl Coordinator {
             tab.startup = true;
         }
         if self.tab.screen.tab.is_none()
-            && let Some(first) = self.tabs.first()
+            && let Some(first) = self.first_visible()
         {
-            self.activate(first.id);
+            self.activate(first);
         }
         if let Err(error) = self.restore_startup() {
             self.event(Event::OpenFailed(format!("Scratch recovery: {error}")));
         }
         if self.tab.screen.tab.is_none() {
-            self.tab.screen.loading = false;
-            self.tab.screen.message = "No open tabs".into();
+            self.tab = self.nothing_shown();
         }
     }
 
@@ -876,12 +880,12 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Previous or Next tab: walk the visible tabs in display order and wrap.
     pub(super) fn cycle_tab(&mut self, backwards: bool) -> Result<(), Error> {
-        let scope = self.session_scope();
         let tabs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| tab.scope == scope)
+            .filter(|tab| self.visible(tab))
             .map(|tab| tab.id)
             .collect();
         if let Some(index) = tabs.iter().position(|id| Some(*id) == self.tab.screen.tab) {
@@ -924,17 +928,10 @@ impl Coordinator {
                 .current
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = None;
-            self.tab = TabState::default();
-            self.tab.screen.loading = false;
-            self.tab.screen.message = "No open tabs".into();
+            self.tab = self.nothing_shown();
             self.cache = Checkpoints::default();
-            let scope = self.session_scope();
-            if let Some(next) = self.tabs[index..]
-                .iter()
-                .find(|tab| tab.scope == scope)
-                .or_else(|| self.tabs[..index].iter().rfind(|tab| tab.scope == scope))
-            {
-                self.switch_tab(next.id)?;
+            if let Some(next) = self.visible_beside(index) {
+                self.switch_tab(next)?;
             }
         }
         Ok(())

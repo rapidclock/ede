@@ -182,12 +182,21 @@ impl Coordinator {
         }
         self.tabs.sort_by_key(|t| request.tabs.contains(&t.id));
         self.search.invalidate_documents();
-        self.park_departing(&local, &request.tabs);
+        let visible = self.tabs.iter().filter(|tab| self.visible(tab));
+        let visible: Vec<_> = visible.map(|tab| tab.id).collect();
+        self.park_departing(&local, &request.tabs, &visible);
         Ok(())
     }
 
-    /// Prefer the next tab on a tie, counting only rows of this session.
-    pub(super) fn park_departing(&mut self, local: &[TabId], departing: &[TabId]) {
+    /// Show the nearest `visible` tab when the active one is `departing`, and
+    /// none without one. Prefer the next tab on a tie, counting only rows of
+    /// this session.
+    pub(super) fn park_departing(
+        &mut self,
+        local: &[TabId],
+        departing: &[TabId],
+        visible: &[TabId],
+    ) {
         let active = self
             .tab
             .screen
@@ -197,17 +206,14 @@ impl Coordinator {
             let fallback = local
                 .iter()
                 .enumerate()
-                .filter(|(_, id)| !departing.contains(id))
+                .filter(|(_, id)| !departing.contains(id) && visible.contains(id))
                 .min_by_key(|(i, _)| (i.abs_diff(index), *i < index));
             if let Some((_, &next)) = fallback {
                 if let Err(error) = self.switch_tab(next) {
                     self.tab.screen.message = error.to_string();
                 }
             } else {
-                let mut empty = TabState::default();
-                empty.screen.loading = false;
-                empty.screen.message = "No open tabs".into();
-                self.set_active(empty);
+                self.show_nothing();
             }
         }
     }

@@ -655,6 +655,7 @@ fn effect(
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
+                        | Action::CollapseGroup { .. }
                         | Action::CancelOpen(_)
                         | Action::CancelActiveOpen(_)
                 ) || matches!(action, Action::RemoveTab(tab) if Some(tab) == app.screen.tab);
@@ -690,7 +691,10 @@ fn effect(
                 };
                 let tab_switch = matches!(
                     action,
-                    Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
+                    Action::Switch(_)
+                        | Action::CycleTab(_)
+                        | Action::CollapseGroup { .. }
+                        | Action::FocusConflictTab(_)
                 );
                 if editor.submit(action) {
                     if tab_switch {
@@ -1113,7 +1117,8 @@ mod tests {
         let mut screen = app.screen.clone();
         screen.acknowledged = editor.sequence() - 1;
         app.update(screen, true);
-        assert_eq!(app.strip_first(), Some(TabId(2)));
+        let first = app.strip_first().map(|start| start.first);
+        assert_eq!(first, Some(crate::ui::StripAnchor::Tab(TabId(2))));
         // Any other switch request forgets it.
         let cycle = Intent::Editor(Action::CycleTab(true));
         assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());

@@ -279,6 +279,7 @@ impl Default for Keymap {
             C::TogglePinTab,
             C::AddTabToGroup,
             C::RemoveTabFromGroup,
+            C::CollapseTabGroup,
             C::CloseTabsToLeft,
             C::CloseTabsToRight,
             C::About,

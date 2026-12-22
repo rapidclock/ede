@@ -14,7 +14,7 @@ use crate::{
     settings::{self, ClipboardMode, Context},
     status::{Severity, StatusMessage},
     syntax::Choice,
-    ui::{Control, LayoutSnapshot},
+    ui::{self, Control, LayoutSnapshot, StripStart},
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -183,7 +183,8 @@ impl TabCloseBatch {
 /// active tab, and switching back does not restore it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TabStrip {
-    /// The active tab the position belongs to.
+    /// The active tab the position belongs to. While `toggled` it is whatever
+    /// tab the editor shows once it has handled `switch`.
     active: Option<TabId>,
     /// The active tab when a heading was clicked, until the switch lands.
     from: Option<TabId>,
@@ -192,8 +193,10 @@ pub(crate) struct TabStrip {
     /// A heading's switch was requested and not yet submitted, so the next
     /// submitted switch is the strip's own.
     requested: bool,
-    /// The first visible tab.
-    first: TabId,
+    /// The switch is a chip's: collapsing or expanding a group.
+    toggled: bool,
+    /// Where the strip starts.
+    start: StripStart,
 }
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
@@ -457,6 +460,9 @@ pub(crate) struct AppState {
     quit_target: Option<(TabId, Arc<str>)>,
     guard_busy: bool,
     pub switching: Option<u64>,
+    /// The chip that the last input expanded from the keyboard. It keeps the
+    /// focus when its group's first tab is shown.
+    chip_used: Option<crate::recovery::Id>,
     guarded_path: Option<After>,
     discarding: bool,
     guard_after: Option<After>,
@@ -547,6 +553,7 @@ impl AppState {
             quit_target: None,
             guard_busy: false,
             switching: None,
+            chip_used: None,
             guarded_path: None,
             discarding: false,
             guard_after: None,
@@ -1045,17 +1052,21 @@ impl AppState {
         }
         // The first tab of an empty session takes the focus, unless the
         // search window holds it: choosing an unopened file's result opens
-        // that tab, and the keys must keep moving through the results.
+        // that tab, and the keys must keep moving through the results. A chip
+        // that was just expanded from the keyboard keeps it too.
         let searching = self.search.open
             && matches!(
                 self.focus,
                 Some(Control::Search(_) | Control::SearchList | Control::SearchResult(_))
             );
+        let chip_used =
+            matches!(self.focus, Some(Control::TabGroup(id)) if self.chip_used == Some(id));
         if self.screen.tab.is_none()
             && screen.tab.is_some()
             && self.modal.is_none()
             && !self.help
             && !searching
+            && !chip_used
         {
             self.focus = Some(Control::Content);
         }
@@ -1519,13 +1530,13 @@ impl AppState {
         self.focus = self.guard_focus.take().or(self.focus);
     }
 
-    /// The first tab of a scrolled strip, while that scroll still applies:
-    /// the active tab is unchanged and the first tab is still open.
-    pub(crate) fn strip_first(&self) -> Option<TabId> {
+    /// Where a scrolled strip starts, while that scroll still applies: the
+    /// active tab is unchanged and the strip still has the unit it starts at.
+    pub(crate) fn strip_first(&self) -> Option<StripStart> {
         self.tab_strip
             .filter(|strip| self.screen.tab == strip.active || self.screen.tab == strip.from)
-            .map(|strip| strip.first)
-            .filter(|first| self.screen.tabs.iter().any(|tab| tab.id == *first))
+            .map(|strip| strip.start)
+            .filter(|start| ui::has_anchor(&self.screen, start.first))
     }
 
     /// Forget a strip position whose tab is no longer active, and finish a
@@ -1541,7 +1552,20 @@ impl AppState {
             // one still requested then was refused.
             Some(strip) if strip.requested && acknowledged.is_none() => {}
             Some(strip) if strip.requested => self.tab_strip = None,
-            Some(strip) if strip.active == active => {
+            Some(strip)
+                if strip.toggled
+                    && strip.switch.is_some_and(|switch| {
+                        acknowledged.is_some_and(|acknowledged| acknowledged >= switch)
+                    }) =>
+            {
+                strip.toggled = false;
+                // Only a tab that was not shown before has to come into view.
+                strip.start.reveal = strip.from != active;
+                strip.active = active;
+                strip.from = active;
+                strip.switch = None;
+            }
+            Some(strip) if strip.active == active && !strip.toggled => {
                 strip.from = active;
                 strip.switch = None;
             }
@@ -1564,7 +1588,11 @@ impl AppState {
             from: Some(from),
             switch: None,
             requested: true,
-            first: to,
+            toggled: false,
+            start: StripStart {
+                first: ui::StripAnchor::Tab(to),
+                reveal: false,
+            },
         });
     }
 
@@ -1582,10 +1610,10 @@ impl AppState {
         }
     }
 
-    /// Shift the tab strip by `step` tabs, within the window the layout allows.
+    /// Shift the tab strip by `step` units, within the window the layout allows.
     ///
     /// A focused arrow that disappears at either end hands focus to the
-    /// heading beside it, so keyboard users stay in the strip.
+    /// heading or chip beside it, so keyboard users stay in the strip.
     fn scroll_tab_strip(&mut self, step: isize, layout: &LayoutSnapshot) {
         let Some(scroll) = layout.tab_scroll else {
             return;
@@ -1597,26 +1625,32 @@ impl AppState {
             .start
             .saturating_add_signed(step)
             .min(scroll.last_start);
-        self.pin_tab_strip(start, self.screen.tab);
+        self.pin_tab_strip(&scroll, start, self.screen.tab);
         let edge = match self.focus {
-            Some(Control::TabStripPrev) if start == 0 => self.screen.tabs.first(),
-            Some(Control::TabStripNext) if start == scroll.last_start => self.screen.tabs.last(),
+            Some(Control::TabStripPrev) if start == 0 => ui::edge(&self.screen, false),
+            Some(Control::TabStripNext) if start == scroll.last_start => {
+                ui::edge(&self.screen, true)
+            }
             _ => None,
         };
-        if let Some(tab) = edge {
-            self.focus = Some(Control::Tab(tab.id));
+        if edge.is_some() {
+            self.focus = edge;
         }
     }
 
-    /// Keep the strip starting at tab index `start` while `active` is active.
-    fn pin_tab_strip(&mut self, start: usize, active: Option<TabId>) {
-        if let Some(tab) = self.screen.tabs.get(start) {
+    /// Keep the strip starting at the unit `start` while `active` is active.
+    fn pin_tab_strip(&mut self, scroll: &ui::TabScroll, start: usize, active: Option<TabId>) {
+        if let Some(first) = ui::anchor_at(&self.screen, scroll, start) {
             self.tab_strip = Some(TabStrip {
                 active,
                 from: self.screen.tab,
                 switch: None,
                 requested: false,
-                first: tab.id,
+                toggled: false,
+                start: StripStart {
+                    first,
+                    reveal: false,
+                },
             });
             self.dirty = true;
         }
@@ -1624,20 +1658,29 @@ impl AppState {
 
     /// Switch to a heading chosen in the strip without moving the strip.
     ///
-    /// Nothing is pinned when every tab fits, so a later, narrower window
-    /// still follows the active tab. The switch is always sent, even to the
-    /// tab shown as active, because an earlier switch may still be pending;
-    /// it is marked as the strip's own so it keeps the position.
+    /// The switch is always sent, even to the tab shown as active, because an
+    /// earlier switch may still be pending.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
+        self.hold_strip(layout, Some(tab));
+        self.tab_change(Action::Switch(tab))
+    }
+
+    /// Hold the strip where it is through the switch requested next, to `tab`
+    /// or, for a chip, to the tab that the editor shows then.
+    ///
+    /// Nothing is held when every tab fits, so a later, narrower window still
+    /// follows the active tab. The switch is marked as the strip's own so it
+    /// keeps the position.
+    fn hold_strip(&mut self, layout: &LayoutSnapshot, tab: Option<TabId>) {
         if let Some(scroll) = layout.tab_scroll
             && (scroll.start > 0 || scroll.end < scroll.total)
         {
-            self.pin_tab_strip(scroll.start, Some(tab));
+            self.pin_tab_strip(&scroll, scroll.start, tab.or(self.screen.tab));
             if let Some(strip) = &mut self.tab_strip {
                 strip.requested = true;
+                strip.toggled = tab.is_none();
             }
         }
-        self.tab_change(Action::Switch(tab))
     }
 
     /// Remember the Tabs pane a close started from, before an error that
@@ -1889,6 +1932,7 @@ impl AppState {
             _ => false,
         } {
             self.folder_drop_deferred_menu();
+            self.chip_used = None;
         }
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
@@ -1958,6 +2002,8 @@ impl AppState {
                                 | Control::Quit
                                 | Control::TabStripPrev
                                 | Control::TabStripNext
+                                | Control::TabPins
+                                | Control::TabGroup(_)
                                 | Control::Tab(_)
                                 | Control::TabClose(_)
                                 | Control::WelcomeOpen
@@ -3000,6 +3046,7 @@ impl AppState {
                 None
             }
             Command::RemoveTabFromGroup => self.remove_tab_from_group(),
+            Command::CollapseTabGroup => self.collapse_tab_group(),
             Command::CloseTabsToLeft => self.close_tabs_beside(true),
             Command::CloseTabsToRight => self.close_tabs_beside(false),
             Command::About => {
@@ -3163,6 +3210,15 @@ impl AppState {
             {
                 match self.focus {
                     Some(Control::Tab(tab)) => self.strip_switch(tab, layout),
+                    Some(Control::TabGroup(id)) => {
+                        let intent = self.toggle_group(id, layout);
+                        // Like an arrow, the chip keeps the focus.
+                        self.focus = Some(Control::TabGroup(id));
+                        let mut groups = self.screen.groups.iter();
+                        let expands = groups.any(|group| group.id == id && group.collapsed);
+                        self.chip_used = expands.then_some(id);
+                        intent
+                    }
                     Some(Control::TabStripPrev) => {
                         self.scroll_tab_strip(-1, layout);
                         None
@@ -3260,7 +3316,7 @@ impl AppState {
         } else {
             layout
                 .hit(mouse.column, mouse.row)
-                .filter(|control| *control != Control::TabDivider)
+                .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
         };
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             let left = matches!(
@@ -3704,6 +3760,10 @@ impl AppState {
                         } else if let Control::Tab(tab) = capture.control {
                             if self.guard_request.is_none() {
                                 return self.strip_switch(tab, layout);
+                            }
+                        } else if let Control::TabGroup(id) = capture.control {
+                            if self.guard_request.is_none() {
+                                return self.toggle_group(id, layout);
                             }
                         } else if matches!(
                             capture.control,

@@ -53,16 +53,6 @@ pub(crate) enum PlacementRequest {
         expected_name: String,
         name: String,
     },
-    /// Collapse or expand a group in this window.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tab strip is the first to send it")
-    )]
-    Collapse {
-        session: Id,
-        id: Id,
-        collapsed: bool,
-    },
 }
 
 impl PlacementRequest {
@@ -81,7 +71,7 @@ impl PlacementRequest {
                 name,
                 ..
             } => expected_name.capacity() + name.capacity(),
-            Self::TogglePin(_) | Self::Dissolve { .. } | Self::Collapse { .. } => 0,
+            Self::TogglePin(_) | Self::Dissolve { .. } => 0,
         }
     }
 }
@@ -129,11 +119,26 @@ impl SessionGroups {
         }
     }
 
-    fn collapse(&mut self, id: Id, collapsed: bool) {
-        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+    /// Collapse or expand a group. Returns whether the session has it.
+    pub(super) fn collapse(&mut self, id: Id, collapsed: bool) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        if group.collapsed != collapsed {
             group.collapsed = collapsed;
             self.due = Some(Instant::now() + SAVE_DELAY);
         }
+        true
+    }
+
+    /// Whether a group is collapsed in this window, once it is known here.
+    pub(super) fn collapsed(&self, id: Id) -> Option<bool> {
+        let group = self.groups.iter().find(|group| group.id == id)?;
+        Some(group.collapsed)
+    }
+
+    pub(super) fn is_collapsed(&self, id: Id) -> bool {
+        self.collapsed(id) == Some(true)
     }
 
     /// Every group's collapsed flag, when any is not saved.
@@ -158,21 +163,6 @@ impl Coordinator {
         &mut self,
         request: PlacementRequest,
     ) -> Result<(), Error> {
-        if let PlacementRequest::Collapse {
-            session,
-            id,
-            collapsed,
-        } = request
-        {
-            if let Some(groups) = self
-                .shared
-                .as_mut()
-                .and_then(|shared| shared.groups.get_mut(&session))
-            {
-                groups.collapse(id, collapsed);
-            }
-            return Ok(());
-        }
         let gate = match &request {
             PlacementRequest::Place { gate, .. } => gate.clone(),
             _ => None,
@@ -283,7 +273,6 @@ impl Coordinator {
                 };
                 Ok((change, report))
             }
-            PlacementRequest::Collapse { .. } => unreachable!("handled without the catalog"),
         }
     }
 
@@ -341,7 +330,7 @@ impl Coordinator {
         Ok(&attached.row)
     }
 
-    fn group_name(&self, session: Id, id: Id) -> String {
+    pub(super) fn group_name(&self, session: Id, id: Id) -> String {
         self.shared
             .as_ref()
             .and_then(|shared| shared.groups.get(&session))
@@ -534,6 +523,7 @@ impl Coordinator {
                     name: group.name.as_str().into(),
                     color: group.color,
                     tabs,
+                    collapsed: group.collapsed,
                 })
             })
             .collect()
@@ -750,7 +740,7 @@ fn put_first(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor::shared) mod tests {
     use super::*;
     use crate::{
         app::{AppState, Intent, Modal},
@@ -774,7 +764,7 @@ mod tests {
         },
     };
 
-    fn options(root: &tempfile::TempDir) -> Options {
+    pub(in crate::editor::shared) fn options(root: &tempfile::TempDir) -> Options {
         Options {
             root: root.path().join("state"),
             ..Default::default()
@@ -782,7 +772,11 @@ mod tests {
     }
 
     /// Open a file for each letter and wait until all are loaded.
-    fn open(local: &mut Coordinator, root: &tempfile::TempDir, names: &str) {
+    pub(in crate::editor::shared) fn open(
+        local: &mut Coordinator,
+        root: &tempfile::TempDir,
+        names: &str,
+    ) {
         for name in names.chars().map(String::from) {
             let path = root.path().join(&name);
             fs::write(&path, format!("{name}\n")).unwrap();
@@ -803,14 +797,14 @@ mod tests {
             })
     }
 
-    fn tab(local: &Coordinator, label: &str) -> TabId {
+    pub(in crate::editor::shared) fn tab(local: &Coordinator, label: &str) -> TabId {
         let scope = local.session_scope();
         let mut tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
         tabs.find(|tab| &*tab.label == label).unwrap().id
     }
 
     /// The screen's tabs in order: `*a` is pinned, `Docs:b` is in a group.
-    fn shown(local: &mut Coordinator) -> String {
+    pub(in crate::editor::shared) fn shown(local: &mut Coordinator) -> String {
         local.summarize();
         let screen = &local.tab.screen;
         let tabs = screen.tabs.iter().map(|tab| match tab.placement {
@@ -824,7 +818,7 @@ mod tests {
         tabs.collect::<Vec<_>>().join(" ")
     }
 
-    fn group(local: &mut Coordinator, name: &str) -> GroupSummary {
+    pub(in crate::editor::shared) fn group(local: &mut Coordinator, name: &str) -> GroupSummary {
         local.summarize();
         let groups = &local.tab.screen.groups;
         groups
@@ -834,12 +828,12 @@ mod tests {
             .clone()
     }
 
-    fn pin(local: &mut Coordinator, label: &str) {
+    pub(in crate::editor::shared) fn pin(local: &mut Coordinator, label: &str) {
         let request = PlacementRequest::TogglePin(tab(local, label));
         local.action(Action::Placement(request)).unwrap();
     }
 
-    fn place(local: &mut Coordinator, labels: &str, to: PlaceTo) {
+    pub(in crate::editor::shared) fn place(local: &mut Coordinator, labels: &str, to: PlaceTo) {
         place_from(local, labels, to, None);
     }
 
@@ -865,7 +859,11 @@ mod tests {
         local.action(Action::Placement(request)).unwrap();
     }
 
-    fn new_group(local: &mut Coordinator, labels: &str, name: &str) -> Id {
+    pub(in crate::editor::shared) fn new_group(
+        local: &mut Coordinator,
+        labels: &str,
+        name: &str,
+    ) -> Id {
         let to = PlaceTo::NewGroup {
             name: name.into(),
             color: 0,
@@ -874,17 +872,19 @@ mod tests {
         group(local, name.trim()).id
     }
 
-    fn collapse(local: &mut Coordinator, id: Id, collapsed: bool) {
-        let request = PlacementRequest::Collapse {
-            session: local.session_scope().unwrap(),
-            id,
-            collapsed,
-        };
-        local.action(Action::Placement(request)).unwrap();
+    pub(in crate::editor::shared) fn collapse(local: &mut Coordinator, id: Id, collapsed: bool) {
+        let session = local.session_scope().unwrap();
+        local
+            .action(Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            })
+            .unwrap();
     }
 
     /// This window's collapsed flags of the viewed session.
-    fn collapsed(local: &Coordinator) -> Vec<bool> {
+    pub(in crate::editor::shared) fn collapsed(local: &Coordinator) -> Vec<bool> {
         let groups = local.viewed_groups().iter();
         groups.map(|group| group.collapsed).collect()
     }
@@ -915,7 +915,7 @@ mod tests {
         local.poll_shared().unwrap();
     }
 
-    fn quit(mut local: Coordinator) {
+    pub(in crate::editor::shared) fn quit(mut local: Coordinator) {
         local.action(Action::FinishQuit).unwrap();
         settle(&mut local, |local| local.quit_ready);
     }
@@ -1267,9 +1267,10 @@ mod tests {
         pin(&mut local, "e");
         let order = shown(&mut local);
         assert_eq!(order, "*e Docs:b Docs:d Two:a c");
-        let groups = local.tab.screen.groups.clone();
         // Still inside the delay when the window quits.
         collapse(&mut local, two, true);
+        local.summarize();
+        let groups = local.tab.screen.groups.clone();
         quit(local);
 
         let mut local = window(&options);
@@ -1285,7 +1286,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
         let mut local = window(&options);
-        open(&mut local, &root, "ab");
+        // Every window shows c, so attaching expands neither group.
+        open(&mut local, &root, "abc");
         let one = new_group(&mut local, "a", "One");
         let two = new_group(&mut local, "b", "Two");
         let mut peer = window(&options);

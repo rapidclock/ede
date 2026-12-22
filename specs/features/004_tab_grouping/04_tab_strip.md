@@ -216,8 +216,145 @@ with mouse reporting on.
 
 ## Implementation notes and amendments
 
-None yet.
+### Very narrow strips
+
+In two cases the approved rules cannot all hold, and one gives way:
+
+- **A chip and its first heading beside the arrows.** *Scroll units* keeps the
+  two together, and arrows are drawn at the same widths as today. A scrolling
+  area of 11 to 17 cells (13 to 18 with counts of three digits) holds arrows
+  but not both items beside them. The strip of the example session has 13 at
+  60 columns. There the two scroll one after the other, so every tab and chip
+  can still be reached: `║  ‹2│ … ▸ │7›│`, then `║  ‹2│Ca… ×│6›│`. When only
+  the chip of a shown tab is out of view, the left arrow is a bare `‹`, as no
+  tab is hidden. Without arrows, under 9 cells (10 with no pinned tabs), they
+  are shown in turn too. The user chose to show the two in turn on 2026-12-22
+  ([overview decision 34](overview.md#decisions)).
+- **100 or more pinned tabs in a strip of 11 cells.** `│▪150║` is one cell over
+  the half, so the area drops its leading `│`.
+
+A strip has 11 cells, one fewer than *Layout* says, at 40 columns with a long
+session name, as before this stage.
+
+### Strip
+
+- **Arrow beside pinned tabs.** `‹3` stands against its divider, as in the
+  example row. Without pinned tabs it keeps to the strip's edge, as before.
+- **When arrows are drawn.** As before this stage: when the scrolling area
+  holds two arrows and a heading of three cells. The arrows are measured for
+  the widest count that the session's tabs can reach, at least two digits, so
+  that a strip without pins or groups stays as it was.
+- **Narrow chips.** Below the size of ` … ▸ ` the blanks around a chip go
+  first, then its marks, its name, and its count.
+- **Markers on a chip.** `!` and `*` stand together before the name and are
+  followed by a space, as in ` !* Build 2 ▾ `.
+- **Rule.** The colored part ends under the divider after the last shown item,
+  also when that is the divider before the header buttons.
+- **Keyboard.** Chips and the slot take the focus like headings, and Enter or
+  Space activates them. So a group can also be expanded from the keyboard at
+  its chip, which keeps the focus.
+
+### Which tab is shown
+
+- **One place expands groups.** `settle_shown` in `editor::shared::shown` runs
+  after every action and every poll. It expands the active tab's group, or
+  shows the first visible tab when none is shown. An explicit request only has
+  to activate its tab. The mutation check that drops the expansion
+  therefore breaks every explicit path at once.
+- **Changes that arrive together.** When another window closes the active tab
+  and regroups its neighbor in one step, the fallback looks at the groups as
+  they will be.
+- **Status row.** With no tab shown it says why: `Build collapsed · 3 tabs`, or
+  `N tabs in collapsed groups` for several groups. A report of the change that
+  makes a tab visible, such as `Removed b from Build`, stays on that tab.
+- **Scrolled strip.** A click on a chip leaves the strip where it is, unless
+  another tab is shown afterwards and would be out of view.
+
+### For later stages
+
+- `Action::CollapseGroup` collapses or expands a group and switches tabs as
+  described above. It replaces the `Collapse` placement request.
+- `GroupSummary::collapsed` is this window's flag, for the note in the Tabs
+  pane.
+- Activating a tab from the pane needs nothing more than `Action::Switch`.
+- The strip's targets are `Control::TabGroup`, `Control::TabPins` and, for
+  pinned tabs too, `Control::Tab`. Stage 07 opens its menus on them.
+- Showing the target of Close Tabs to the Left or Right when the active tab was
+  closed is still left to stage 07, which adds other targets.
+- Still without a sender, each with an `expect(dead_code)`: `Dissolve`,
+  `RenameGroup` and `Section`.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tab_strip` at `0.4.0-dev.4` (`ede --version`
+reports `ede 0.4.0-dev.4`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `strip` below is `ui::strip`, `shown`
+is `editor::shared::shown` and `groups` is `app::groups`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `strip`: `strips_at_each_width`, `the_specified_rows_are_drawn`, `every_strip_follows_the_rules`, `a_window_shows_as_many_units_as_fit`, `a_narrow_strip_shows_a_chip_and_its_heading_in_turn`. Without pins or groups, the rows and targets of 11,988 layouts (3 to 150 tabs, 40 to 150 columns, at several scroll positions) are the same bytes as those of stage 03. |
+| C2 | `strip`: `every_strip_follows_the_rules`, `the_active_pin_is_reversed`. |
+| C3 | `strip`: `pinned_headings_shrink_and_keep_their_markers`. |
+| C4 | `strip`: `chips_show_name_count_marks_and_color`, `sections_tell_width_changes_from_others`. |
+| C5 | `strip`: `every_strip_follows_the_rules`, `the_strip_follows_the_active_tab`, `a_chip_keeps_the_strip_in_place`, `a_chip_does_not_bring_an_unchanged_active_tab_into_view`, `a_chip_brings_the_tab_shown_instead_into_view`. |
+| C6 | `strip`: `every_strip_follows_the_rules`, `the_specified_rows_are_drawn`. |
+| C7 | `shown`: `collapsing_the_active_group_shows_the_nearest_visible_tab`, `a_collapsed_tab_keeps_its_state`. |
+| C8 | `shown`: `a_collapsed_tab_keeps_its_state`. |
+| C9, explicit | `shown`: `switching_and_opening_expand_the_group`, `a_search_result_expands_the_group`, `conflict_routes_expand_the_group`, `save_individually_expands_the_group`, `attaching_shows_the_focus_tab_or_the_first_visible_one`, `grouping_the_active_tab_expands_the_group`. |
+| C9, others | `shown`: `a_close_prompt_expands_nothing`, `previous_and_next_skip_collapsed_groups`, `fallbacks_show_visible_tabs_only`, `a_fallback_follows_the_changes_that_came_with_it`, `the_first_tab_to_become_visible_is_shown`. |
+| C10 | `shown`: `no_tab_is_shown_while_every_group_is_collapsed`, `the_first_tab_to_become_visible_is_shown`, `a_report_goes_to_the_tab_that_is_shown`. |
+| C11 | `shown`: `a_file_or_scratch_can_be_opened_with_no_tab_shown`; `strip`: `the_specified_rows_are_drawn`. |
+| C12 | `shown`: `each_window_shows_its_own_tabs`. |
+| C13 | `strip`: `every_target_can_be_clicked`, `chips_and_the_slot_work_from_the_keyboard`, `a_chip_keeps_the_focus_when_it_shows_a_tab`; `groups`: `a_chip_waits_for_an_open_question`. |
+| C14 | `groups`: `the_commands_run_from_the_menu_and_a_user_binding`, `commands_for_a_tab_do_nothing_when_none_is_shown`. |
+| C15 | `tests/terminal.rs`: `a_chip_collapses_its_group_and_a_relaunch_keeps_it`. |
+| Regression | `tests/terminal.rs`: `a_full_session_with_ten_groups_keeps_foreground_budget`, beside the test of stage 01. |
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| The close fallback considers collapsed tabs | C9, `fallbacks_show_visible_tabs_only`, and C7 |
+| The active tab's group is not expanded | C9, all six explicit tests |
+| Nothing is settled after an action | C9, `switching_and_opening_expand_the_group` |
+| Nothing is settled after a poll | C9, `a_search_result_expands_the_group` |
+| F7 and F8 stop at collapsed tabs | C9, `previous_and_next_skip_collapsed_groups` |
+| The fallback for a tab that left considers collapsed tabs | C9, `fallbacks_show_visible_tabs_only` |
+| That fallback uses the places before the change | C9, `a_fallback_follows_the_changes_that_came_with_it` |
+| A failed open shows a collapsed tab | C9, `fallbacks_show_visible_tabs_only` |
+| The first tab counts as the first visible one | C10, `no_tab_is_shown_while_every_group_is_collapsed` |
+| Expanding from the chip keeps the active tab | C8, `a_collapsed_tab_keeps_its_state` |
+| Pinned headings take the whole strip | C2, `every_strip_follows_the_rules` |
+| The active pinned tab is not kept | C2, `every_strip_follows_the_rules` |
+| A hidden collapsed chip counts one tab | C5, `every_strip_follows_the_rules` |
+| A chip always scrolls apart from its first heading | C5, `every_strip_follows_the_rules` |
+| They never do, however narrow the strip | C1, `strips_at_each_width` |
+| Arrows need room for a chip | C1, `strips_at_each_width` |
+| No arrow leads back to a chip that is alone out of view | C1, `a_narrow_strip_shows_a_chip_and_its_heading_in_turn` |
+| The scroll position ignores that a chip is on its own | C13, `every_target_can_be_clicked` |
+| The rule stops before the last divider | C6, `every_strip_follows_the_rules` |
+| A chip always brings the active tab into view | C5, `a_chip_does_not_bring_an_unchanged_active_tab_into_view` |
+| A chip never does | C5, `a_chip_brings_the_tab_shown_instead_into_view` |
+| A chip works while a question is open | C13, `a_chip_waits_for_an_open_question` |
+| A chip used from the keyboard loses the focus | C13, `chips_and_the_slot_work_from_the_keyboard` |
+| It loses the focus when no tab was shown before, or keeps it when another tab appears | C13, `a_chip_keeps_the_focus_when_it_shows_a_tab` |
+
+Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
+--workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
+--locked` with `ulimit -Sn 256` pass.
+
+### Review
+
+One independent review pass per `REVIEW.md` found no defect that puts data at
+risk. It found that a strip with groups gave up its arrows at widths where one
+without groups keeps them, that a chip used from the keyboard lost the focus,
+and that three behaviors had no test. A second pass over the fixes found that
+no arrow led back to a chip that was alone out of view, and that the tests for
+a moved tab passed when the fallback considered collapsed tabs. A third pass
+over the last commit found one wrong number in the notes above. The automated
+review of the pull request found that a chip still lost the focus when no tab
+was shown before. All are fixed.
+
+Pending for stage 08: the live checks listed under *Acceptance and checks*.

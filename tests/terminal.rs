@@ -5118,17 +5118,20 @@ fn a_tab_pinned_from_the_menu_stays_first_after_relaunch() {
     second.assert_restored();
 }
 
+/// Choose `command` in **Menu → Tabs**.
+#[track_caller]
+fn choose(process: &mut PtyChild, command: &str) {
+    process.send(b"\x1bOQ");
+    process.click_label(" Tabs", 1);
+    process.click_label(command, 1);
+}
+
 /// Tab grouping stage 03, C12: two of four tabs are put in a new group through
 /// the chooser and come first in the strip. **Close Tabs to the Right** from
 /// the first of them closes only the other one. After a relaunch the group is
 /// back with its tab, and so are both ungrouped tabs.
 #[test]
 fn a_group_made_from_the_menu_is_closed_beside_and_restored() {
-    fn choose(process: &mut PtyChild, command: &str) {
-        process.send(b"\x1bOQ");
-        process.click_label(" Tabs", 1);
-        process.click_label(command, 1);
-    }
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
@@ -5188,6 +5191,89 @@ fn a_group_made_from_the_menu_is_closed_beside_and_restored() {
     second.expect("1 tab");
     second.send(b"\x1b");
     second.expect_absent("Add a.txt to a group");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 04, C15: a pinned heading stays while the wheel scrolls
+/// the strip. A click on a group's chip collapses it and shows the next visible
+/// tab, another one expands it and shows its first tab, and a group that was
+/// left collapsed still is after a relaunch.
+#[test]
+fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let names = [
+        "pin.txt", "a.txt", "b.txt", "c1.txt", "c2.txt", "c3.txt", "c4.txt",
+    ];
+    let paths = names.map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let strip = |process: &PtyChild| {
+        let screen = process.parser.screen();
+        screen.rows(0, ALL_COLUMNS).next().unwrap()
+    };
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of pin.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Pin / Unpin Tab");
+    first.expect_status("Pinned pin.txt");
+    first.expect("│▪pin.txt║");
+    for (name, keys, status) in [
+        ("a.txt", "Docs\r", "Created Docs with a.txt"),
+        ("b.txt", "\r", "Added b.txt to Docs"),
+    ] {
+        first.send(b"\x1b[19~");
+        first.expect_active_tab(name);
+        first.expect_status("Ready");
+        choose(&mut first, "Add Tab to Group");
+        first.expect(&format!("Add {name} to a group"));
+        first.send(keys.as_bytes());
+        first.expect_status(status);
+    }
+    first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
+
+    first.click_label(" Docs ▸ ", 1);
+    first.expect(" Docs 2 ▾ │c1.txt ×│");
+    first.expect_active_tab("c1.txt");
+    first.expect_body("body of c1.txt", support::timeout());
+    first.click_label(" Docs 2 ▾ ", 1);
+    first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
+    first.expect_active_tab("a.txt");
+    first.expect_body("body of a.txt", support::timeout());
+
+    // One notch hides the chip with its first tab, the next one the other tab.
+    for (hidden, shown) in [("‹1│", "│b.txt ×│"), ("‹2│", "│c1.txt ×│")] {
+        first.send(b"\x1b[<65;3;1M");
+        first.expect(hidden);
+        first.expect(shown);
+        let strip = strip(&first);
+        assert!(strip.starts_with("│▪pin.txt║"), "{strip}");
+        assert!(!strip.contains("Docs"), "{strip}");
+    }
+    first.expect_body("body of a.txt", support::timeout());
+    for _ in 0..2 {
+        first.send(b"\x1b[<64;3;1M");
+    }
+    first.click_label(" Docs ▸ ", 1);
+    first.expect(" Docs 2 ▾ │");
+    first.expect_active_tab("c1.txt");
+    first.expect_status("Ready");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of c1.txt");
+    second.expect("│▪pin.txt║");
+    second.expect(" Docs 2 ▾ │c1.txt ×│");
+    second.expect_active_tab("c1.txt");
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();
@@ -8762,8 +8848,27 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
 fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
+    full_session_keeps_budget(0);
+}
+
+/// Tab grouping stage 04: the same with ten groups of ten tabs in the strip.
+#[test]
+fn a_full_session_with_ten_groups_keeps_foreground_budget() {
+    full_session_keeps_budget(10);
+}
+
+/// Open a full session of Markdown files, put ten tabs in each of `groups`
+/// groups, and walk over every tab: each must show and highlight in time.
+fn full_session_keeps_budget(groups: usize) {
     let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config.path().join("ede")).unwrap();
+    std::fs::write(
+        config.path().join("ede/config.toml"),
+        "[keybindings.global]\nadd_tab_to_group = [\"F9\"]\n",
+    )
+    .unwrap();
     let paths: Vec<_> = (0..ede::TAB_LIMIT)
         .map(|index| {
             let path = directory.path().join(format!("s{index:03}.md"));
@@ -8775,9 +8880,33 @@ fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
         Some("xterm-256color"),
         &paths,
         None,
-        None,
+        Some(config.path()),
         Some(DescriptorLimit::Soft(256)),
     );
+    // Groups made from the front keep the tabs in their order.
+    for index in 0..groups * 10 {
+        process.expect_body(&format!("# Heading {index:03}"), support::timeout());
+        process.expect_status("Ready");
+        process.send(b"\x1b[20~");
+        process.expect(&format!("Add s{index:03}.md to a group"));
+        let group = index / 10;
+        // Down to the last group listed, or past it to a new one.
+        process.send("\x1b[B".repeat(group).as_bytes());
+        if index % 10 == 0 {
+            process.send(format!("Group {group}\r").as_bytes());
+            process.expect_status(&format!("Created Group {group} with s{index:03}.md"));
+        } else {
+            process.send(b"\r");
+            process.expect_status(&format!("Added s{index:03}.md to Group {group}"));
+        }
+        process.send(b"\x1b[19~");
+    }
+    if groups > 0 {
+        for index in groups * 10..ede::TAB_LIMIT {
+            process.expect_body(&format!("# Heading {index:03}"), support::timeout());
+            process.send(b"\x1b[19~");
+        }
+    }
     for index in 0..ede::TAB_LIMIT {
         process.expect_body(&format!("# Heading {index:03}"), support::timeout());
         let deadline = support::deadline();

@@ -6,6 +6,7 @@ use crate::{
     command::Command,
     editor::{After, LineEndingStatus, TabId, TabSummary},
     picker::{self, Mode},
+    recovery::Id,
     settings::{ClipboardUnit, Context},
     syntax::{Choice, Foreground, Status as SyntaxStatus, ViewKey},
     text::safe,
@@ -25,6 +26,11 @@ mod folder;
 pub(crate) use folder::FolderLayout;
 mod groups;
 mod search;
+mod strip;
+#[cfg(test)]
+pub(crate) use strip::StripAnchor;
+use strip::tab_label_width;
+pub(crate) use strip::{StripStart, TabScroll, anchor_at, edge, has_anchor};
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;
@@ -49,19 +55,6 @@ const WORKSPACE_BUTTONS: [Control; 4] = [
 ];
 /// Leave room for a heading and close target before using normal button spacing.
 const MIN_TAB_STRIP_WIDTH: u16 = 12;
-/// Widest tab heading label, including its markers and trailing space.
-const MAX_TAB_LABEL: u16 = 30;
-/// Narrowest a heading label shrinks before tabs are hidden behind arrows.
-const MIN_TAB_LABEL: u16 = 16;
-/// Cells reserved at the strip's left edge while tabs are hidden: `‹`, three
-/// digits (see [`crate::TAB_LIMIT`]) and the first heading's left divider. With
-/// at most 100 tabs the narrowest strips drop the cell for the third digit.
-const LEFT_ARROW_SLOT: u16 = 5;
-const _: () = assert!(crate::TAB_LIMIT <= 1000, "arrow counts have three digits");
-/// Fewest heading cells (label and `×`) worth keeping arrows for.
-const MIN_ARROWED_HEADING: u16 = 3;
-/// Cells between the strip and the header buttons: `│` and a blank.
-const STRIP_DIVIDER: u16 = 2;
 /// Rules, the folder divider and the status row use the terminal's own
 /// foreground and background, so they read on light and dark themes alike.
 /// Blue for folders and for switching (Tabs, Switch): a fixed shade from
@@ -134,9 +127,15 @@ pub(crate) enum Control {
     Tab(TabId),
     TabClose(TabId),
     TabDivider,
-    /// `‹N`: shift the tab strip one tab toward the start.
+    /// `║`: ends the pinned tabs' area. Not interactive, like `TabDivider`.
+    PinDivider,
+    /// The slot for the pinned tabs that the strip has no room for.
+    TabPins,
+    /// A group's chip in the tab strip: collapses or expands the group.
+    TabGroup(Id),
+    /// `‹N`: shift the tab strip one unit toward the start.
     TabStripPrev,
-    /// `N›`: shift the tab strip one tab toward the end.
+    /// `N›`: shift the tab strip one unit toward the end.
     TabStripNext,
     TabList,
     TabListRow(TabId),
@@ -264,6 +263,8 @@ impl Control {
             | Self::SearchSurface
             | Self::TabClose(_)
             | Self::TabDivider
+            | Self::PinDivider
+            | Self::TabGroup(_)
             | Self::TabStripPrev
             | Self::TabStripNext
             | Self::FolderAction(_)
@@ -297,6 +298,7 @@ impl Control {
             Self::TogglePoll | Self::DetailsPoll => Some(Command::TogglePoll),
             Self::RefreshRemote | Self::DetailsRefresh => Some(Command::RefreshRemote),
             Self::Menu => Some(Command::Menu),
+            Self::TabPins => Some(Command::Tabs),
             Self::SaveErrorAs => Some(Command::SaveAs),
             Self::KeepEditing => Some(Command::Cancel),
             Self::Tabs => Some(Command::Tabs),
@@ -376,6 +378,9 @@ impl Control {
             Self::SessionPrevious => "Prev",
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
+            Self::PinDivider => "║",
+            Self::TabPins => "▪",
+            Self::TabGroup(_) => "▸",
             Self::TabStripPrev => "‹",
             Self::TabStripNext => "›",
             Self::PaneOutside => "",
@@ -459,8 +464,10 @@ pub(crate) struct Signature {
     settings_save_state: Option<crate::settings::SaveState>,
     /// The session button's width follows the active session's name.
     session: Option<String>,
-    /// First tab of a scrolled tab strip; `None` follows the active tab.
-    strip_first: Option<TabId>,
+    /// Where the tab strip was scrolled to; `None` follows the active tab.
+    strip_first: Option<StripStart>,
+    /// The strip's pinned tabs and chips; empty under help or a dialog.
+    strip_sections: strip::Sections,
     /// The side panel's session, chosen width, collapsed flag, action row,
     /// tree revision and first row: everything that moves its targets or
     /// the document.
@@ -476,20 +483,6 @@ impl Signature {
     }
 }
 
-/// The tab strip's visible window, kept for scrolling and arrow labels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TabScroll {
-    /// The strip's cells; the wheel scrolls it anywhere inside.
-    pub(crate) area: Rect,
-    /// Index of the first visible tab; this many are hidden on the left.
-    pub(crate) start: usize,
-    /// One past the last visible tab.
-    pub(crate) end: usize,
-    /// Tab count; `total - end` are hidden on the right.
-    pub(crate) total: usize,
-    /// The largest useful `start`: the one that just shows the last tab.
-    pub(crate) last_start: usize,
-}
 /// Immutable frame geometry; hidden surfaces have no hit targets.
 #[derive(Clone, Debug)]
 pub(crate) struct LayoutSnapshot {
@@ -515,6 +508,8 @@ pub(crate) struct LayoutSnapshot {
     picker_rule: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
+    /// The cells of the rule under the strip that show a group's color.
+    group_rules: Vec<strip::GroupRule>,
     /// The folder side panel, when a folder session shows one.
     pub(crate) folder: Option<FolderLayout>,
 }
@@ -559,11 +554,18 @@ impl LayoutSnapshot {
                 .tabs
                 .iter()
                 .map(|(id, _)| id))
+            || !self
+                .signature
+                .strip_sections
+                .only_widths_differ(&next.signature.strip_sections)
         {
             return false;
         }
         let mut before = self.signature.clone();
         before.tabs.clone_from(&next.signature.tabs);
+        before
+            .strip_sections
+            .clone_from(&next.signature.strip_sections);
         before == next.signature
     }
 
@@ -659,6 +661,7 @@ impl LayoutSnapshot {
             dialog_button_rows: 1,
             picker_rule: None,
             tab_scroll: None,
+            group_rules: Vec::new(),
             folder: None,
         };
         if area.width < 40 || area.height < 8 {
@@ -799,6 +802,11 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
+            strip_sections: if app.help || app.modal.is_some() {
+                strip::Sections::default()
+            } else {
+                strip::Sections::new(&app.screen)
+            },
             folder: app.folder.as_ref().map(|panel| {
                 (
                     panel.session,
@@ -1920,99 +1928,6 @@ impl LayoutSnapshot {
         rows
     }
 
-    /// Lay out the first-row tab strip left of the header buttons.
-    ///
-    /// Headings get their label (at most [`MAX_TAB_LABEL`] cells), a `×`
-    /// close target and, between tabs, a divider. When they do not all fit,
-    /// labels shrink toward [`MIN_TAB_LABEL`] cells first; then a window of
-    /// tabs is shown with a counted arrow (`‹N`, `N›`) on each side that hides
-    /// tabs. The window starts at [`AppState::strip_first`] when the strip was
-    /// scrolled, and otherwise ends with the active tab. Spare cells go back
-    /// to shrunk labels evenly.
-    fn add_tab_strip(&mut self, app: &AppState) {
-        let tabs = &app.screen.tabs;
-        let strip_right = self
-            .target_area(Control::Sessions)
-            .or_else(|| self.target_area(Control::Tabs))
-            .expect("workspace button geometry")
-            .x;
-        if tabs.is_empty() {
-            return;
-        }
-        // A divider and a blank cell separate the strip from the header
-        // buttons. The last heading's right divider may share the divider.
-        let area = Rect::new(
-            self.area.x,
-            self.area.y,
-            (strip_right - self.area.x).saturating_sub(STRIP_DIVIDER),
-            1,
-        );
-        self.add(Control::TabDivider, Rect::new(area.right(), area.y, 1, 1));
-        let total = tabs.len();
-        let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
-        // While any tab is hidden, the left arrow keeps a fixed slot. Whether
-        // the arrows fit is decided once, for the widest count this many tabs
-        // can reach (at least two digits), so the headings never jump as a
-        // count gains a digit.
-        let widest = arrow_width(total - 1).max(3);
-        let room = area.width.saturating_sub(1 + widest + MIN_ARROWED_HEADING);
-        let overflow = strip_window(area.width, &natural, 0, Arrows::Plain).end < total;
-        let arrows = if !overflow {
-            Arrows::Plain
-        } else if room > widest {
-            Arrows::Slot(room.min(LEFT_ARROW_SLOT))
-        } else {
-            Arrows::None
-        };
-        let fit = |start: usize| strip_window(area.width, &natural, start, arrows);
-        let active = tabs
-            .iter()
-            .position(|t| Some(t.id) == app.screen.tab)
-            .unwrap_or_default();
-        let last_start = (0..total).find(|&s| fit(s).end == total).unwrap_or(0);
-        let start = app
-            .strip_first()
-            .and_then(|first| tabs.iter().position(|t| t.id == first))
-            .map(|first| first.min(last_start))
-            .unwrap_or_else(|| {
-                (0..=active)
-                    .find(|&s| fit(s).end > active)
-                    .unwrap_or(active)
-            });
-        let window = fit(start);
-        self.tab_scroll = Some(TabScroll {
-            area,
-            start,
-            end: window.end,
-            total,
-            last_start,
-        });
-        if window.prev > 0 {
-            self.add(
-                Control::TabStripPrev,
-                Rect::new(area.x, area.y, window.prev, 1),
-            );
-        }
-        // The first heading's left divider ends the arrow slot.
-        let mut x = area.x + window.left;
-        self.add(Control::TabDivider, Rect::new(x - 1, area.y, 1, 1));
-        for (tab, label) in tabs[start..window.end].iter().zip(window.labels) {
-            self.add(Control::Tab(tab.id), Rect::new(x, area.y, label, 1));
-            x += label;
-            self.add(Control::TabClose(tab.id), Rect::new(x, area.y, 1, 1));
-            x += 1;
-            // A right divider beside or on the header divider would double it.
-            if x + 1 < area.right() {
-                self.add(Control::TabDivider, Rect::new(x, area.y, 1, 1));
-            }
-            x += 1;
-        }
-        if window.next > 0 {
-            let x = area.right() - window.next;
-            self.add(Control::TabStripNext, Rect::new(x, area.y, window.next, 1));
-        }
-    }
-
     pub fn list_rows(&self) -> u16 {
         self.list_rows
     }
@@ -2108,6 +2023,7 @@ impl LayoutSnapshot {
                     )
                     | Control::SearchResult(_)
                     | Control::TabDivider
+                    | Control::PinDivider
                     | Control::FolderOptions
                     | Control::FolderCollapse
                     | Control::FolderExpand
@@ -2514,138 +2430,6 @@ fn tab_text(tab: &TabSummary, active: bool) -> String {
     )
 }
 
-fn strip_label(tab: &TabSummary) -> String {
-    format!("{} ", tab_text(tab, false).trim_start())
-}
-
-/// A heading label's natural width: markers, name and trailing space, capped
-/// at [`MAX_TAB_LABEL`] cells.
-fn tab_label_width(tab: &TabSummary) -> u16 {
-    strip_label(tab).width().min(usize::from(MAX_TAB_LABEL)) as u16
-}
-
-/// A heading label fitted to `cells`: truncated with `…` and still followed
-/// by the space before its `×`.
-fn strip_text(tab: &TabSummary, cells: u16) -> String {
-    let label = strip_label(tab);
-    if label.width() <= usize::from(cells) {
-        return label;
-    }
-    format!(
-        "{} ",
-        fit_cells(label.trim_end(), cells.saturating_sub(1).max(1))
-    )
-}
-
-/// How a tab strip marks hidden tabs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Arrows {
-    /// Every tab fits, or is measured as if it might: arrows only for
-    /// hidden sides, no slot.
-    Plain,
-    /// Tabs are hidden and the arrows fit at any count: a fixed left slot of
-    /// this many cells, normally [`LEFT_ARROW_SLOT`].
-    Slot(u16),
-    /// Tabs are hidden but the strip is too narrow for arrows.
-    None,
-}
-
-/// The headings a tab strip shows from one start, and their label widths.
-#[derive(Debug, Default)]
-struct StripWindow {
-    /// One past the last visible tab.
-    end: usize,
-    /// Label cells of each visible tab, from `start` to `end`.
-    labels: Vec<u16>,
-    /// Column of the first heading, after the left arrow or its slot.
-    left: u16,
-    /// Width of the `‹N` arrow, or 0 when there is none.
-    prev: u16,
-    /// Width of the `N›` arrow, or 0 when there is none.
-    next: u16,
-}
-
-/// Cells a counted arrow uses.
-fn arrow_width(hidden: usize) -> u16 {
-    if hidden == 0 {
-        0
-    } else {
-        hidden.to_string().len() as u16 + 1
-    }
-}
-
-/// Fit as many headings from `start` as their shrunk labels allow in
-/// `width` cells, keeping room for the arrows of hidden tabs.
-///
-/// The strip is `width` cells followed by the header divider. Headings start
-/// after a left divider: at the left edge, or with [`Arrows::Slot`] after the
-/// fixed slot that holds the left arrow whether or not it is shown,
-/// so the headings keep their column while scrolling. Each heading is its
-/// label, its `×` and a right divider; the last right divider may fall on
-/// the header divider. The right arrow sits directly before the header
-/// divider. At least one heading is always shown.
-fn strip_window(width: u16, natural: &[u16], start: usize, arrows: Arrows) -> StripWindow {
-    let total = natural.len();
-    let least = |index: usize| natural[index].min(MIN_TAB_LABEL);
-    // Cells outside the headings' labels and close targets.
-    let frame = |left: u16, next: u16, count: usize| {
-        // Right dividers, less the last one when it can share the header divider.
-        left + count as u16 + next - u16::from(next == 0)
-    };
-    let arrows = |end: usize| {
-        let (prev, next) = if arrows == Arrows::None {
-            (0, 0)
-        } else {
-            (arrow_width(start), arrow_width(total - end))
-        };
-        let left = match arrows {
-            Arrows::Slot(cells) => cells,
-            Arrows::Plain | Arrows::None => 1,
-        };
-        (prev, next, left, frame(left, next, end - start))
-    };
-    // Add headings until even their own cells no longer fit. The last end that
-    // fits wins: showing the last tab drops the right arrow, so it can fit
-    // where the tab before it does not.
-    let mut end = start + 1;
-    let mut cells = 0u16;
-    for next in start + 1..=total {
-        cells += least(next - 1) + 1;
-        if cells > width {
-            break;
-        }
-        if cells + arrows(next).3 <= width {
-            end = next;
-        }
-    }
-    let count = end - start;
-    let (prev, next, left, reserved) = arrows(end);
-    // Labels and close targets share what the dividers and arrows leave.
-    let mut free = width.saturating_sub(reserved).saturating_sub(count as u16);
-    let mut labels: Vec<u16> = (start..end).map(|index| least(index).min(free)).collect();
-    free -= labels.iter().sum::<u16>().min(free);
-    while free > 0 {
-        let mut grew = false;
-        for (offset, label) in labels.iter_mut().enumerate() {
-            if free > 0 && *label < natural[start + offset] {
-                *label += 1;
-                free -= 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    StripWindow {
-        end,
-        labels,
-        left,
-        prev,
-        next,
-    }
-}
-
 /// One numbered row of the line-number gutter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GutterRow {
@@ -2732,6 +2516,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             row,
         );
     }
+    strip::render_rules(frame, layout);
     // The live-tab buttons are drawn over the rule, which shows between them.
     if app.screen.tabs.is_empty()
         && let Some(button) = layout
@@ -3228,6 +3013,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     "Click outside a pane to dismiss it. Confirmations need a choice.".into(),
                     "Selection modifiers vary; tmux: copy mode.".into(),
                     "Tab × closes that tab. Tabs lists hidden entries.".into(),
+                    "In the header, ▪ marks a pinned tab. Click a group's name to collapse or expand it."
+                        .into(),
                     "In Tabs, > marks the active tab. Details inspects the selected tab.".into(),
                     "In the header, reverse video marks the active tab. * modified, ! attention."
                         .into(),
@@ -3335,47 +3122,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         {
             continue;
         }
-        if target.control == Control::TabDivider {
-            frame.render_widget(Paragraph::new("│"), target.area);
+        if strip::render(frame, app, layout, target.control, target.area) {
             continue;
         }
         if AppState::folder_control(target.control) {
             // Drawn by `folder::render`.
-            continue;
-        }
-        if let (Control::TabStripPrev | Control::TabStripNext, Some(scroll)) =
-            (target.control, layout.tab_scroll)
-        {
-            let label = if target.control == Control::TabStripPrev {
-                format!("‹{}", scroll.start)
-            } else {
-                format!("{}›", scroll.total - scroll.end)
-            };
-            let mut style = Style::default().add_modifier(Modifier::BOLD);
-            if app.focus == Some(target.control) {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            frame.render_widget(Paragraph::new(label).style(style), target.area);
-            continue;
-        }
-        if let Control::Tab(id) | Control::TabClose(id) = target.control {
-            if let Some(tab) = app.screen.tabs.iter().find(|tab| tab.id == id) {
-                let active = app.screen.tab == Some(id);
-                let label = if target.control == Control::TabClose(id) {
-                    "×".to_owned()
-                } else {
-                    strip_text(tab, target.area.width)
-                };
-                let mut style = if active {
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                if app.focus == Some(target.control) {
-                    style = style.add_modifier(Modifier::UNDERLINED);
-                }
-                frame.render_widget(Paragraph::new(label).style(style), target.area);
-            }
             continue;
         }
         if matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew) {
@@ -5276,40 +5027,6 @@ mod tests {
                     strip >= narrowest,
                     "{count} tabs in {strip} cells"
                 );
-            }
-        }
-    }
-
-    /// The window from every start is the longest one whose shrunk headings,
-    /// dividers and arrows fit the strip.
-    #[test]
-    fn strip_window_shows_as_many_headings_as_fit() {
-        for total in [1, 2, 9, 11, 40, 101, 150] {
-            let natural: Vec<u16> = (0..total).map(|n| 3 + (n * 7 % 28) as u16).collect();
-            for width in (10..=200).step_by(3) {
-                for arrows in [Arrows::Plain, Arrows::Slot(5), Arrows::None] {
-                    for start in (0..total).step_by(1 + total / 12) {
-                        let least = |i: usize| natural[i].min(MIN_TAB_LABEL) + 1;
-                        let fits = |end: usize| {
-                            let next = match arrows {
-                                Arrows::None => 0,
-                                _ => arrow_width(total - end),
-                            };
-                            let left = match arrows {
-                                Arrows::Slot(cells) => cells,
-                                _ => 1,
-                            };
-                            let dividers = (end - start) as u16 + left - u16::from(next == 0);
-                            (start..end).map(least).sum::<u16>() + dividers + next <= width
-                        };
-                        let end = (start + 1..=total).rev().find(|&end| fits(end));
-                        assert_eq!(
-                            strip_window(width, &natural, start, arrows).end,
-                            end.unwrap_or(start + 1),
-                            "{total} tabs, {width} cells, from {start}, {arrows:?}"
-                        );
-                    }
-                }
             }
         }
     }

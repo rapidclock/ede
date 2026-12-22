@@ -31,12 +31,16 @@ const FIELD_LEFT: u16 = 7;
 const COLOR_LABEL: &str = "Gets a random color: ";
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
-/// A group's name on its color, as the chooser shows it.
-fn chip_style(color: u8) -> Style {
-    let shade = GROUP_COLORS[usize::from(color) % GROUP_COLORS.len()];
+/// The shade of a group color, given by its index.
+pub(super) fn group_color(color: u8) -> Color {
+    Color::Indexed(GROUP_COLORS[usize::from(color) % GROUP_COLORS.len()])
+}
+
+/// A group's name on its color, as the chooser and the tab strip show it.
+pub(super) fn chip_style(color: u8) -> Style {
     Style::new()
         .fg(Color::Indexed(16))
-        .bg(Color::Indexed(shade))
+        .bg(group_color(color))
         .add_modifier(Modifier::BOLD)
 }
 
