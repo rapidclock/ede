@@ -48,6 +48,8 @@ const LEFT_ARROW_SLOT: u16 = 5;
 const _: () = assert!(crate::TAB_LIMIT <= 1000, "arrow counts have three digits");
 /// Fewest heading cells (label and `×`) worth keeping arrows for.
 const MIN_ARROWED_HEADING: u16 = 3;
+/// Fewest cells of a chip beside its first heading: ` … ▸ ` and a divider.
+const MIN_EXPANDED_CHIP: u16 = 6;
 /// Cells between the strip and the header buttons: `│` and a blank.
 const STRIP_DIVIDER: u16 = 2;
 
@@ -67,6 +69,9 @@ pub(crate) struct TabScroll {
     pub(crate) last_start: usize,
     /// How many tabs are hidden on the left and on the right.
     pub(crate) hidden: (usize, usize),
+    /// A chip and its first heading are too wide for the area together, so
+    /// each is a unit of its own.
+    split: bool,
 }
 
 /// A scroll unit, by what it begins with. It names the unit across changes to
@@ -102,7 +107,8 @@ struct Chip<'a> {
 
 impl Chip<'_> {
     /// The chip in `cells`: ` Docs ▸ `, or ` Build 3 ▾ ` when collapsed. The
-    /// name is cut first, then the blanks around the chip go.
+    /// name is cut first, down to one cell. In a very narrow strip the blanks
+    /// around the chip go next, then its marks, and last the name.
     fn text(&self, cells: u16) -> String {
         let (before, after) = self.around();
         let around = (before.width() + after.width()) as u16;
@@ -110,8 +116,17 @@ impl Chip<'_> {
             let name = fit_cells(&self.name, cells - around);
             return format!("{before}{name}{after}");
         }
-        let text = format!("{before}{}{after}", fit_cells(&self.name, 1));
-        fit_cells(text.trim(), cells)
+        let name = fit_cells(&self.name, 1);
+        let after = after.trim_end();
+        let shorter = [
+            format!("{before}{name}{after}").trim().to_owned(),
+            format!("{name}{after}"),
+        ];
+        let fits = |text: &String| text.width() <= usize::from(cells);
+        shorter
+            .into_iter()
+            .find(fits)
+            .unwrap_or_else(|| fit_cells(after.trim(), cells))
     }
 
     /// What stands before and after the name.
@@ -191,8 +206,8 @@ fn hidden(units: &[Unit], start: usize, end: usize) -> (usize, usize) {
     (units[start].before, total - shown)
 }
 
-/// What scrolls as one: an expanded group's chip with its first heading, a
-/// collapsed chip, or any other heading.
+/// What scrolls as one: an expanded group's chip with its first heading (see
+/// [`Scrolling::split`]), a collapsed chip, or any other heading.
 #[derive(Clone, Copy, Debug)]
 struct Unit {
     /// Its items, from the first to one past the last.
@@ -253,6 +268,25 @@ impl<'a> Scrolling<'a> {
         Self { items, units }
     }
 
+    /// Make each expanded chip a unit of its own, for a strip that is too
+    /// narrow to show it with its first heading. It then hides no tab itself.
+    fn split(&mut self) {
+        let split = |unit: &Unit| {
+            let heading = unit.end - 1;
+            let chip = (unit.first < heading).then_some(Unit {
+                end: heading,
+                tabs: 0,
+                ..*unit
+            });
+            let rest = Unit {
+                first: heading,
+                ..*unit
+            };
+            chip.into_iter().chain([rest])
+        };
+        self.units = self.units.iter().flat_map(split).collect();
+    }
+
     /// The unit that shows the tab, or its collapsed group's chip.
     fn unit_of(&self, anchor: StripAnchor, screen: &Screen) -> Option<usize> {
         let group = match anchor {
@@ -304,9 +338,13 @@ fn chip<'a>(screen: &Screen, group: &'a GroupSummary) -> Chip<'a> {
     }
 }
 
-/// The unit at `index`, to keep the strip there while it changes.
-pub(crate) fn anchor_at(screen: &Screen, index: usize) -> Option<StripAnchor> {
-    Scrolling::new(screen).anchor(index)
+/// The unit at `index` of `scroll`, to keep the strip there while it changes.
+pub(crate) fn anchor_at(screen: &Screen, scroll: &TabScroll, index: usize) -> Option<StripAnchor> {
+    let mut strip = Scrolling::new(screen);
+    if scroll.split {
+        strip.split();
+    }
+    strip.anchor(index)
 }
 
 /// Whether the strip still has a unit for `anchor`.
@@ -524,7 +562,28 @@ struct Shown {
     next: u16,
 }
 
-impl Fitting<'_> {
+impl<'a> Fitting<'a> {
+    /// Measure `units`, with arrows if they overflow and there is room for a
+    /// short heading beside two arrows of `widest` cells.
+    fn new(width: u16, sizes: &'a [Size], units: &'a [Unit], edge: u16, widest: u16) -> Self {
+        let mut fitting = Self {
+            width,
+            sizes,
+            units,
+            arrows: Arrows::Plain,
+            edge,
+        };
+        if fitting.end(0) < units.len() {
+            let room = width.saturating_sub(1 + widest + MIN_ARROWED_HEADING);
+            fitting.arrows = if room > widest {
+                Arrows::Slot(room.min(LEFT_ARROW_SLOT))
+            } else {
+                Arrows::None
+            };
+        }
+        fitting
+    }
+
     /// The cells before the first item, and of the arrows for these units.
     fn around(&self, start: usize, end: usize) -> (u16, u16, u16) {
         let (prev, next) = if self.arrows == Arrows::None {
@@ -570,35 +629,26 @@ impl Fitting<'_> {
         end
     }
 
-    /// Lay out the units from `start` to `end`. When one unit alone is too
-    /// wide for its chip and its heading, the `active` heading is shown, or
-    /// else the chip.
-    fn show(&self, start: usize, end: usize, active: Option<usize>) -> Shown {
+    /// Whether a chip has room beside its first heading, and beside the arrows
+    /// at their `widest`, wherever the window starts.
+    fn chip_fits(&self, widest: u16) -> bool {
+        let pair = MIN_EXPANDED_CHIP + MIN_ARROWED_HEADING;
+        let around = match self.arrows {
+            // The divider after the heading, and the right arrow.
+            Arrows::Slot(cells) => cells + 1 + widest,
+            Arrows::Plain | Arrows::None => self.edge,
+        };
+        around + pair <= self.width
+    }
+
+    /// Lay out the units from `start` to `end`.
+    fn show(&self, start: usize, end: usize) -> Shown {
         let (left, prev, next) = self.around(start, end);
-        let mut items = self.units[start].first..self.units[end - 1].end;
-        let reserved = |items: &std::ops::Range<usize>| {
-            let close: u16 = self.sizes[items.clone()]
-                .iter()
-                .map(|size| size.close)
-                .sum();
-            left + next + items.len() as u16 + close - u16::from(next == 0)
-        };
-        let floor = |items: &std::ops::Range<usize>| -> u16 {
-            self.sizes[items.clone()]
-                .iter()
-                .map(|size| size.floor)
-                .sum()
-        };
-        if end == start + 1 && items.len() > 1 && reserved(&items) + floor(&items) > self.width {
-            let heading = items.end - 1;
-            items = if active == Some(heading) {
-                heading..heading + 1
-            } else {
-                items.start..items.start + 1
-            };
-        }
+        let items = self.units[start].first..self.units[end - 1].end;
         let sizes = &self.sizes[items.clone()];
-        let mut free = self.width.saturating_sub(reserved(&items));
+        let close: u16 = sizes.iter().map(|size| size.close).sum();
+        let dividers = sizes.len() as u16 - u16::from(next == 0);
+        let mut free = self.width.saturating_sub(left + next + close + dividers);
         let mut labels = Vec::with_capacity(sizes.len());
         for size in sizes {
             let label = size.floor.min(free);
@@ -712,51 +762,31 @@ impl LayoutSnapshot {
     /// Lay out the chips and the headings that are not pinned in `area`.
     fn add_scrolling(&mut self, app: &AppState, area: Rect, pinned: bool) -> TabScroll {
         let screen = &app.screen;
-        let strip = Scrolling::new(screen);
+        let mut strip = Scrolling::new(screen);
         let sizes: Vec<Size> = strip.items.iter().map(Item::size).collect();
-        let total = strip.units.len();
-        if total == 0 {
+        let Some(last) = strip.units.last() else {
             return TabScroll {
                 area,
                 start: 0,
                 end: 0,
-                total,
+                total: 0,
                 last_start: 0,
                 hidden: (0, 0),
+                split: false,
             };
-        }
-        let mut fitting = Fitting {
-            width: area.width,
-            sizes: &sizes,
-            units: &strip.units,
-            arrows: Arrows::Plain,
-            edge: u16::from(!pinned),
         };
-        if fitting.end(0) < total {
-            // While any tab is hidden, the left arrow keeps a fixed slot.
-            // Whether the arrows fit is decided once, for the widest count this
-            // many tabs can reach (at least two digits) and the widest unit, so
-            // the headings never jump as a count gains a digit.
-            let widest = arrow_width(hidden(&strip.units, 0, 1).1 + strip.units[0].tabs - 1).max(3);
-            let least = strip.units.iter().map(|unit| {
-                let items = &sizes[unit.first..unit.end];
-                // A chip at its narrowest, a divider and a heading's cells.
-                let chips = items.iter().filter(|size| size.chip);
-                let chips: u16 = chips.map(|size| size.floor).sum();
-                match (chips, items.last().is_some_and(|size| size.chip)) {
-                    (0, _) => MIN_ARROWED_HEADING,
-                    (chip, true) => chip,
-                    (chip, false) => chip + 1 + MIN_ARROWED_HEADING,
-                }
-            });
-            let least = least.max().unwrap_or(MIN_ARROWED_HEADING);
-            let room = area.width.saturating_sub(1 + widest + least);
-            fitting.arrows = if room > widest {
-                Arrows::Slot(room.min(LEFT_ARROW_SLOT))
-            } else {
-                Arrows::None
-            };
+        // Whether the arrows fit is decided once, for the widest count this
+        // many tabs can reach (at least two digits), so the headings never jump
+        // as a count gains a digit.
+        let widest = arrow_width(last.before + last.tabs - 1).max(3);
+        let edge = u16::from(!pinned);
+        let mut fitting = Fitting::new(area.width, &sizes, &strip.units, edge, widest);
+        let split = !fitting.chip_fits(widest);
+        if split {
+            strip.split();
+            fitting = Fitting::new(area.width, &sizes, &strip.units, edge, widest);
         }
+        let total = strip.units.len();
         let last_start = (0..total)
             .find(|&start| fitting.end(start) == total)
             .unwrap_or(0);
@@ -780,9 +810,7 @@ impl LayoutSnapshot {
             (None, None) => 0,
         };
         let end = fitting.end(start);
-        let heading =
-            |item: &Item| matches!(item, Item::Heading(tab) if Some(tab.id) == screen.tab);
-        let shown = fitting.show(start, end, strip.items.iter().position(heading));
+        let shown = fitting.show(start, end);
         if shown.prev > 0 {
             // Without pinned tabs the arrow keeps to the strip's edge.
             let gap = if pinned {
@@ -840,6 +868,7 @@ impl LayoutSnapshot {
             total,
             last_start,
             hidden: hidden(&strip.units, start, end),
+            split,
         }
     }
 }
@@ -1256,7 +1285,7 @@ mod tests {
                 EXAMPLE,
                 "notes.txt",
                 60,
-                "│▪mai…│▪lib…║notes.txt ×│ │",
+                "│▪mai…│▪lib…║  ‹1│no… ×│7›│",
             ),
             ("Session 1", EXAMPLE, "notes.txt", 40, "│▪2║not… ×│"),
             (long, EXAMPLE, "notes.txt", 40, "│▪2║not… ×│"),
@@ -1286,7 +1315,7 @@ mod tests {
                 EIGHT_PINS,
                 "b.rs",
                 60,
-                "│▪b.rs│▪+7║   │ D… 2 ▾ │1›│",
+                "│▪b.rs│▪+7║    │ … 2 ▾ │1›│",
             ),
             ("Session 1", EIGHT_PINS, "b.rs", 40, "│▪8║… 2 ▾ │"),
             (long, EIGHT_PINS, "b.rs", 40, "│▪8║… 2 ▾ │"),
@@ -1346,7 +1375,7 @@ mod tests {
                 &full,
                 "file100.rs",
                 60,
-                "│▪pin1.…│▪+9║file100.rs × │",
+                "│▪pin1.…│▪+9║ ‹89│f… ×│50›│",
             ),
             ("Session 1", &full, "file100.rs", 40, "│▪10║fi… ×│"),
             (long, &full, "file100.rs", 40, "│▪10║fi… ×│"),
@@ -1376,7 +1405,7 @@ mod tests {
                 &full,
                 "pin10.rs",
                 60,
-                "│▪pin10…│▪+9║ G1 ▸ │fil… ×│",
+                "│▪pin10…│▪+9║    │… ▸│140›│",
             ),
             ("Session 1", &full, "pin10.rs", 40, "│▪10║ … ▸ │"),
             (long, &full, "pin10.rs", 40, "│▪10║ … ▸ │"),
@@ -1446,6 +1475,14 @@ mod tests {
             })
         });
         let hidden = hidden.count();
+        if hidden > 0 {
+            // As without groups: two arrows, a heading of three cells and its
+            // dividers fit.
+            let unpinned = screen.tabs.iter().filter(|tab| !pinned(tab)).count();
+            let arrow = arrow_width(unpinned - 1).max(3);
+            let cells = scroll.area.right() - end;
+            assert_eq!(arrows, cells >= 2 * arrow + 5, "{context}");
+        }
         if arrows {
             assert_eq!(scroll.hidden.0 + scroll.hidden.1, hidden, "{context}");
             for (control, count) in [
@@ -1455,8 +1492,10 @@ mod tests {
                 let width = layout.target_area(control).map_or(0, |area| area.width);
                 assert_eq!(width, arrow_width(count), "{context}");
             }
-            // An expanded chip never stands apart from its first heading.
-            for group in screen.groups.iter().filter(|group| !group.collapsed) {
+            // An expanded chip never stands apart from its first heading, unless
+            // they are too wide for the area together.
+            let expanded = screen.groups.iter().filter(|group| !group.collapsed);
+            for group in expanded.filter(|_| !scroll.split) {
                 let inside = |tab: &&TabSummary| tab.placement == Placement::Group(group.id);
                 let first = screen.tabs.iter().find(inside).unwrap();
                 let chip = layout.contains(Control::TabGroup(group.id));
@@ -1510,7 +1549,7 @@ mod tests {
         for (tabs, active) in scenes {
             for name in ["Session 1", "a-very-long-session-name"] {
                 for active in active {
-                    for width in (40..=160).step_by(if tabs.len() > 500 { 19 } else { 5 }) {
+                    for width in (40..=160).step_by(if tabs.len() > 500 { 29 } else { 7 }) {
                         let mut app = session(name, tabs, active);
                         let (layout, buffer) = draw(&mut app, width);
                         check(&app, &layout, &buffer);
@@ -1893,6 +1932,7 @@ mod tests {
                     ..
                 }))
             ));
+            assert_eq!(app.focus, Some(docs), "the chip can be used again");
             app.focus = Some(Control::TabPins);
             assert!(app.input(input, &layout).is_none());
             assert!(matches!(app.modal, Some(Modal::Tabs(_))));
@@ -1945,6 +1985,62 @@ mod tests {
         // A switch made elsewhere forgets the position.
         app.tab_switch_submitted(7);
         assert!(app.strip_first().is_none());
+    }
+
+    /// The groups with their numbers in `numbers` collapsed, the others not.
+    fn collapse(screen: &mut Screen, numbers: std::ops::RangeInclusive<usize>) {
+        let mut groups = screen.groups.to_vec();
+        for (index, group) in groups.iter_mut().enumerate() {
+            group.collapsed = numbers.contains(&(index + 1));
+        }
+        screen.groups = groups.into();
+    }
+
+    /// A chip that leaves the active tab as it is moves nothing, even when
+    /// that tab is out of view.
+    #[test]
+    fn a_chip_does_not_bring_an_unchanged_active_tab_into_view() {
+        let mut app = session("Session 1", &twelve_groups(), "t1.rs");
+        for _ in 0..6 {
+            wheel(&mut app, 100, true);
+        }
+        let (layout, _) = draw(&mut app, 100);
+        let start = layout.tab_scroll.unwrap().start;
+        let first = Control::Tab(tab(&app, "t1.rs"));
+        assert!(start > 0 && !layout.contains(first));
+        let chip = Control::TabGroup(group(&app, "Group5").id);
+        assert!(click_on(&mut app, &layout, chip).is_some());
+        app.tab_switch_submitted(5);
+        let mut screen = app.screen.clone();
+        collapse(&mut screen, 5..=5);
+        screen.acknowledged = 5;
+        app.update(screen, false);
+        let (layout, _) = draw(&mut app, 100);
+        assert_eq!(layout.tab_scroll.unwrap().start, start);
+        assert!(layout.contains(chip) && !layout.contains(first));
+    }
+
+    /// A chip that hides the active tab brings the tab shown instead into view,
+    /// however far away it is, and a resize keeps it there.
+    #[test]
+    fn a_chip_brings_the_tab_shown_instead_into_view() {
+        let mut app = session("Session 1", &twelve_groups(), "u5.rs");
+        collapse(&mut app.screen, 6..=11);
+        let chip = Control::TabGroup(group(&app, "Group5").id);
+        wheel(&mut app, 60, false);
+        let (layout, _) = draw(&mut app, 60);
+        assert!(click_on(&mut app, &layout, chip).is_some());
+        app.tab_switch_submitted(5);
+        let mut screen = app.screen.clone();
+        collapse(&mut screen, 5..=11);
+        screen.acknowledged = 5;
+        screen.tab = Some(tab(&app, "t12.rs"));
+        app.update(screen, false);
+        let shown = Control::Tab(tab(&app, "t12.rs"));
+        for width in [60, 50, 90, 60] {
+            let (layout, _) = draw(&mut app, width);
+            assert!(layout.contains(shown), "{width} columns");
+        }
     }
 
     /// A chip whose marks change keeps a press on Find's buttons, and any

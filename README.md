@@ -300,10 +300,11 @@ video marks the active tab. The strip also marks modified (`*`), waiting (`…`)
 **Menu → Tabs → Pin / Unpin Tab** pins the active tab: pinned tabs come first in
 the strip and in the Tabs pane, in the order you pinned them. Choose it again to
 unpin the tab, which puts it first among the unpinned tabs. A pinned tab has a
-short heading that starts with `▪` and has no `×`. The pinned headings stay in place
-while the rest of the strip scrolls, and take at most half of it: when they do not all
-fit, `▪+3` stands for the three that are not shown. Click it to open the Tabs pane.
-Pins belong to the session, so every window showing it follows, and they are restored on relaunch.
+short heading that starts with `▪` and has no `×`. The pinned headings stay in
+place while the rest of the strip scrolls, and take at most half of it: when
+they do not all fit, `▪+3` stands for the three that are not shown. Click it to
+open the Tabs pane. Pins belong to the session, so every window showing it
+follows, and they are restored on relaunch.
 Unpin a tab before you move it to another session. A saved-version comparison
 is private to its window and cannot be pinned or grouped.
 
@@ -316,16 +317,17 @@ side by side, and belong to the session as pins do. **Remove Tab from Group**
 takes the active tab out and puts it first among the ungrouped tabs. A group
 disappears with its last tab.
 
-In the strip, each group's tabs follow a chip with the group's name on its color,
-such as ` Docs ▸ `, and the line under them has the same color. Click the chip to
-collapse the group: the chip then stands for its tabs, as in ` Docs 3 ▾ `, with `!` or
-`*` when one of them needs attention or is modified. Click it again to expand the
-group and show its first tab. **Menu → Tabs → Collapse Tab Group** collapses the
-active tab's group. When that hides the active tab, the next visible tab is shown.
-Previous and Next Tab (F7 and F8) skip collapsed groups; opening one of their tabs
-from the Tabs pane, or its file, expands the group. When every tab is in a collapsed
-group, the window offers **Open File** and **New Scratch** as an empty session does.
-Each window collapses groups for itself, and a relaunch restores them.
+In the strip, each group's tabs follow a chip with the group's name on its
+color, such as ` Docs ▸ `, and the line under them has the same color. Click the
+chip to collapse the group: the chip then stands for its tabs, as in
+` Docs 3 ▾ `, with `!` or `*` when one of them needs attention or is modified.
+Click it again to expand the group and show its first tab.
+**Menu → Tabs → Collapse Tab Group** collapses the active tab's group. When that
+hides the active tab, the next visible tab is shown. Previous and Next Tab (F7
+and F8) skip collapsed groups; opening one of their tabs from the Tabs pane, or
+its file, expands the group. When every tab is in a collapsed group, the window
+offers **Open File** and **New Scratch** as an empty session does. Each window
+collapses groups for itself, and a relaunch restores them.
 
 **Close Tabs to the Left** and **Close Tabs to the Right** close the tabs on one
 side of the active tab, but only in its own part of the strip: from a grouped
@@ -335,12 +337,11 @@ closed this way. Unsaved tabs ask first, as they do for **Close Tab(s)** below.
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
 counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
-The tabs of a hidden collapsed group count too.
-Dividers mark both sides of every tab heading and separate the strip from
-the header buttons; `║` ends the pinned tabs.
-Click an arrow, or turn the mouse wheel over the strip, to scroll it one tab
-or collapsed group at a time without switching tabs. Switching tabs brings the active tab back
-into view.
+The tabs of a hidden collapsed group count too. Dividers mark both sides of
+every tab heading and separate the strip from the header buttons; `║` ends the
+pinned tabs. Click an arrow, or turn the mouse wheel over the strip, to scroll
+it one tab or collapsed group at a time without switching tabs. Switching tabs
+brings the active tab back into view.
 
 In **Tabs**, press Space or click the checkbox at the start of a row to mark a
 tab. **Select All** and **Clear Selection** include rows outside the visible

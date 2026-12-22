@@ -133,9 +133,9 @@ pub(crate) enum Control {
     TabPins,
     /// A group's chip in the tab strip: collapses or expands the group.
     TabGroup(Id),
-    /// `‹N`: shift the tab strip one tab toward the start.
+    /// `‹N`: shift the tab strip one unit toward the start.
     TabStripPrev,
-    /// `N›`: shift the tab strip one tab toward the end.
+    /// `N›`: shift the tab strip one unit toward the end.
     TabStripNext,
     TabList,
     TabListRow(TabId),

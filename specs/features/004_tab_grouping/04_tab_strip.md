@@ -216,8 +216,66 @@ with mouse reporting on.
 
 ## Implementation notes and amendments
 
-None yet.
+No requirement changed.
+
+### Strip
+
+- **Smallest strip.** The name of a long session leaves the strip 11 cells at
+  40 columns, one fewer than *Layout* says, as before this stage. All
+  rules hold there. With 100 or more pinned tabs, `│▪150║` is one cell over
+  the half, so the area drops its leading `│`.
+- **Arrow beside pinned tabs.** `‹3` stands against its divider, as in the
+  example row. Without pinned tabs it keeps to the strip's edge, as before.
+- **When arrows are drawn.** As before this stage: when the scrolling area
+  holds two arrows and a heading of three cells. The arrows are measured for
+  the widest count that the session's tabs can reach, at least two digits, so
+  that a strip without pins or groups stays as it was.
+- **A chip and heading that do not fit together.** A scrolling area of 11 to
+  17 cells (13 to 18 with counts of three digits) holds arrows, but not beside
+  a chip and its first heading. *Fitting* and *Scroll units* do not say what
+  gives way there. The arrows stay and the two scroll one after the other, so
+  everything can still be reached: `║  ‹2│ B… ▸ │`, then `║  ‹2│Car… ×│5›│`.
+  Under 9 cells, without arrows, they are shown one at a time too. The chip's
+  name is cut to one cell, then the blanks around the chip go, then its marks,
+  and last the name.
+- **Markers on a chip.** `!` and `*` stand together before the name and are
+  followed by a space, as in ` !* Build 2 ▾ `.
+- **Rule.** The colored part ends under the divider after the last shown item,
+  also when that is the divider before the header buttons.
+- **Keyboard.** Chips and the slot take the focus like headings, and Enter or
+  Space activates them. So a group can also be expanded from the keyboard at
+  its chip, which keeps the focus.
+
+### Which tab is shown
+
+- **One place expands groups.** `settle_shown` in `editor::shared::shown` runs
+  after every action and every poll. It expands the active tab's group, or
+  shows the first visible tab when none is shown. An explicit request only has
+  to activate its tab. The mutation check that drops the expansion
+  therefore breaks every explicit path at once.
+- **Changes that arrive together.** When another window closes the active tab
+  and regroups its neighbor in one step, the fallback looks at the groups as
+  they will be.
+- **Status row.** With no tab shown it says why: `Build collapsed · 3 tabs`, or
+  `N tabs in collapsed groups` for several groups. A report of the change that
+  makes a tab visible, such as `Removed b from Build`, stays on that tab.
+- **Scrolled strip.** A click on a chip leaves the strip where it is, unless
+  another tab is shown afterwards and would be out of view.
+
+### For later stages
+
+- `Action::CollapseGroup` collapses or expands a group and switches tabs as
+  described above. It replaces the `Collapse` placement request.
+- `GroupSummary::collapsed` is this window's flag, for the note in the Tabs
+  pane.
+- Activating a tab from the pane needs nothing more than `Action::Switch`.
+- The strip's targets are `Control::TabGroup`, `Control::TabPins` and, for
+  pinned tabs too, `Control::Tab`. Stage 07 opens its menus on them.
+- Showing the target of Close Tabs to the Left or Right when the active tab was
+  closed is still left to stage 07, which adds other targets.
+- Still without a sender, each with an `expect(dead_code)`: `Dissolve`,
+  `RenameGroup` and `Section`.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Pending.

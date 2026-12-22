@@ -597,6 +597,36 @@ mod tests {
         assert_eq!(collapsed(&local), [true, true]);
     }
 
+    /// Move the tab from the viewed session to a new one, through the window
+    /// `local`, which ungroups it first.
+    fn move_away(local: &mut Coordinator, label: &str) {
+        let home = local.session_scope().unwrap();
+        place(local, label, PlaceTo::Ungrouped);
+        switch(local, label);
+        local.action(Action::NewSession("Other".into())).unwrap();
+        local.action(Action::SelectSession(home)).unwrap();
+        assert_eq!(active(local), label);
+        settle(local, |local| {
+            local.tab.info.is_some() && !local.tab.screen.loading
+        });
+        let profile = &local.shared.as_ref().unwrap().profile;
+        let sessions = profile.call(|registry| registry.page(None)).unwrap();
+        let of = |home_session: bool| {
+            let mut sessions = sessions.iter();
+            let session = sessions.find(|session| (session.id == home) == home_session);
+            session
+                .map(|session| (session.id, session.membership))
+                .unwrap()
+        };
+        let request = MoveRequest {
+            source: of(true),
+            destination: of(false),
+            tabs: vec![tab(local, label)],
+            gate: Arc::default(),
+        };
+        local.action(Action::MoveTabs(request)).unwrap();
+    }
+
     /// C9: when the active tab is closed or moved away, here or elsewhere, or
     /// cannot be opened, a visible tab is shown and no group expands.
     #[test]
@@ -617,34 +647,24 @@ mod tests {
             close(&mut peer, "b");
             settle(local, |local| count(local) == 4);
         };
-        let moved: fn(&mut Coordinator, &tempfile::TempDir) = |local, _| {
-            let home = local.session_scope().unwrap();
+        let several: fn(&mut Coordinator, &tempfile::TempDir) = |local, _| {
+            for label in ["b", "d", "e"] {
+                close(local, label);
+            }
+        };
+        let moved: fn(&mut Coordinator, &tempfile::TempDir) = |local, _| move_away(local, "b");
+        let moved_elsewhere: fn(&mut Coordinator, &tempfile::TempDir) = |local, root| {
             place(local, "b", PlaceTo::Ungrouped);
-            switch(local, "b");
-            local.action(Action::NewSession("Other".into())).unwrap();
-            local.action(Action::SelectSession(home)).unwrap();
-            assert_eq!(active(local), "b");
-            let profile = &local.shared.as_ref().unwrap().profile;
-            let sessions = profile.call(|registry| registry.page(None)).unwrap();
-            let of = |home_session: bool| {
-                let mut sessions = sessions.iter();
-                let session = sessions.find(|session| (session.id == home) == home_session);
-                session
-                    .map(|session| (session.id, session.membership))
-                    .unwrap()
-            };
-            let request = MoveRequest {
-                source: of(true),
-                destination: of(false),
-                tabs: vec![tab(local, "b")],
-                gate: Arc::default(),
-            };
-            local.action(Action::MoveTabs(request)).unwrap();
+            let mut peer = window(&options(root));
+            move_away(&mut peer, "b");
+            settle(local, |local| count(local) == 4);
         };
         for (route, change, expected) in [
             ("closed", closed, "d"),
             ("closed elsewhere", elsewhere, "a"),
+            ("several closed", several, "a"),
             ("moved", moved, "d"),
+            ("moved elsewhere", moved_elsewhere, "d"),
         ] {
             let (root, mut local, _) = start();
             switch(&mut local, "b");

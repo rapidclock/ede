@@ -1617,7 +1617,7 @@ impl AppState {
             .start
             .saturating_add_signed(step)
             .min(scroll.last_start);
-        self.pin_tab_strip(start, self.screen.tab);
+        self.pin_tab_strip(&scroll, start, self.screen.tab);
         let edge = match self.focus {
             Some(Control::TabStripPrev) if start == 0 => ui::edge(&self.screen, false),
             Some(Control::TabStripNext) if start == scroll.last_start => {
@@ -1631,8 +1631,8 @@ impl AppState {
     }
 
     /// Keep the strip starting at the unit `start` while `active` is active.
-    fn pin_tab_strip(&mut self, start: usize, active: Option<TabId>) {
-        if let Some(first) = ui::anchor_at(&self.screen, start) {
+    fn pin_tab_strip(&mut self, scroll: &ui::TabScroll, start: usize, active: Option<TabId>) {
+        if let Some(first) = ui::anchor_at(&self.screen, scroll, start) {
             self.tab_strip = Some(TabStrip {
                 active,
                 from: self.screen.tab,
@@ -1667,7 +1667,7 @@ impl AppState {
         if let Some(scroll) = layout.tab_scroll
             && (scroll.start > 0 || scroll.end < scroll.total)
         {
-            self.pin_tab_strip(scroll.start, tab.or(self.screen.tab));
+            self.pin_tab_strip(&scroll, scroll.start, tab.or(self.screen.tab));
             if let Some(strip) = &mut self.tab_strip {
                 strip.requested = true;
                 strip.toggled = tab.is_none();
@@ -3201,7 +3201,12 @@ impl AppState {
             {
                 match self.focus {
                     Some(Control::Tab(tab)) => self.strip_switch(tab, layout),
-                    Some(Control::TabGroup(id)) => self.toggle_group(id, layout),
+                    Some(Control::TabGroup(id)) => {
+                        let intent = self.toggle_group(id, layout);
+                        // Like an arrow, the chip keeps the focus.
+                        self.focus = Some(Control::TabGroup(id));
+                        intent
+                    }
                     Some(Control::TabStripPrev) => {
                         self.scroll_tab_strip(-1, layout);
                         None

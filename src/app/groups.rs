@@ -647,6 +647,17 @@ mod tests {
         key(app, KeyCode::Enter)
     }
 
+    /// While a close waits for its answer, a chip does nothing.
+    #[test]
+    fn a_chip_waits_for_an_open_question() {
+        let mut app = session("Docs:a Docs:b c", "c");
+        let chip = Control::TabGroup(group(&app, "Docs"));
+        app.guard_request = Some(10);
+        assert!(click_on(&mut app, chip).is_none());
+        app.guard_request = None;
+        assert!(click_on(&mut app, chip).is_some());
+    }
+
     /// C10: a window whose tabs are all in collapsed groups has no tab to
     /// close, pin or group, and its chip and **Tabs** button still work.
     #[test]
