@@ -297,6 +297,13 @@ Tab details** opens details for the active tab. Dividers separate tabs in the st
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
+**Menu → Tabs → Pin / Unpin Tab** pins the active tab: pinned tabs come first in
+the strip and in the Tabs pane, in the order you pinned them. Choose it again to
+unpin the tab, which puts it first among the unpinned tabs. Pins belong to the
+session, so every window showing it follows, and they are restored on relaunch.
+Unpin a tab before you move it to another session. A saved-version comparison
+is private to its window and cannot be pinned.
+
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
 counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
@@ -322,7 +329,9 @@ marks intact.
 press Enter, double-click its name, or click **Move Here**. Escape, **Back**, and an outside click return
 to the list with your marks intact.
 
-Moved tabs appear at the end of the destination in their original order.
+Moved tabs appear at the end of the destination in their original order. A
+pinned tab does not move; when the selection has any, nothing moves and the
+status row says how many to unpin.
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
@@ -672,7 +681,7 @@ writes your edits to a new file. Editing can continue during saving; a save of
 older content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in creation order. Canceling a later prompt cancels Quit.
+modified named tabs in tab order. Canceling a later prompt cancels Quit.
 An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal
@@ -695,9 +704,10 @@ checkpoint status and unresolved error visible.
 
 When you upgrade, quit the windows of older versions first. ede 0.3.x cannot open a
 profile in which any session has more than 64 tabs: it reports the catalog as
-invalid and leaves the data in place. A 0.3.x window that is still running when a
-65th tab is added stops saving changes to its session until you restart it with
-the new version.
+invalid and leaves the data in place. The same applies to a profile with a pinned
+tab. A 0.3.x window that is still running when a 65th tab is added or a tab is
+pinned stops saving changes to its session until you restart it with the new
+version.
 
 Clean named tabs refresh automatically after external saves, including inactive
 tabs and rename saves. Local edits and paste reception prevent replacement;
@@ -897,6 +907,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `toggle_folder_panel` | Ctrl+B |
 | `global` | `toggle_follow` | — |
 | `global` | `toggle_line_numbers` | — |
+| `global` | `toggle_pin_tab` | — |
 | `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
 | `editor` | `cancel` | Escape |

@@ -1,8 +1,8 @@
 //! Bounded framing for the session catalog. All fields use little-endian encoding.
 
 use super::{
-    Binding, Folder, FolderPanel, NamedVersion, Receipt, Record, RemoteCache, RemoteDetails,
-    RemoteRow, SavedView, Session, StreamSource, Tab, TabKind,
+    Binding, Folder, FolderPanel, Group, NamedVersion, Placement, Receipt, Record, RemoteCache,
+    RemoteDetails, RemoteRow, SavedView, Session, StreamSource, Tab, TabKind,
 };
 use crate::document::{Format, Newline};
 use crate::recovery::{Id, View, invalid, private_open};
@@ -21,6 +21,11 @@ const MAX_RECORD_BYTES: usize = 64 << 10;
 /// Layout 1 (`0.3.0-stage1`) holds the root only. Layout 2 adds the side
 /// panel state after it. Both are read; layout 2 is written.
 const FOLDER_LAYOUT: u8 = 2;
+/// Layout of a group record (kind 5) and of a placed tab record (kind 6),
+/// both introduced in 0.4.0. Older versions refuse a catalog that has either,
+/// so they are written only for a session that uses pins or groups.
+const GROUP_LAYOUT: u8 = 1;
+const PLACED_LAYOUT: u8 = 1;
 
 /// The error for a catalog that ends before its header or a record does, or
 /// whose record length runs past its end (damage to the length looks the same).
@@ -144,78 +149,32 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
             }
         }
         Record::Tab(tab) => {
-            bytes.byte(2);
-            bytes.id(tab.id);
-            bytes.id(tab.session);
-            bytes.word(tab.order);
-            bytes.word(tab.membership);
-            match tab.kind {
-                TabKind::Named { path, diagnostic } => {
+            match tab.placement {
+                // The record 0.3.x writes and reads.
+                Placement::Ungrouped => bytes.byte(2),
+                Placement::Pinned => {
+                    bytes.byte(6);
+                    bytes.byte(PLACED_LAYOUT);
                     bytes.byte(1);
-                    bytes.bytes(path.as_os_str().as_bytes())?;
-                    bytes.string(diagnostic)?;
                 }
-                TabKind::Scratch {
-                    content,
-                    creator,
-                    object,
-                    len,
-                    format,
-                    recovery,
-                    diagnostic,
-                } => {
+                Placement::Group(group) => {
+                    bytes.byte(6);
+                    bytes.byte(PLACED_LAYOUT);
                     bytes.byte(2);
-                    bytes.word(content);
-                    bytes.id(creator);
-                    bytes.id(object);
-                    bytes.word(len);
-                    bytes.flag(format.bom);
-                    bytes.flag(format.newline == Newline::CrLf);
-                    bytes.flag(recovery);
-                    bytes.string(diagnostic)?;
-                }
-                TabKind::Stream {
-                    owner,
-                    label,
-                    remote: Some(remote),
-                    ..
-                } => {
-                    // Introduced in 0.2.5; 0.2.4 remote rows use kind 3.
-                    bytes.byte(4);
-                    bytes.id(owner);
-                    bytes.string(label)?;
-                    let RemoteRow { url, cache } = *remote;
-                    bytes.string(url)?;
-                    bytes.optional(cache, |bytes, cache| {
-                        bytes.id(cache.creator);
-                        bytes.id(cache.object);
-                        bytes.word(cache.len);
-                        let details = cache.details;
-                        bytes.word(details.saved);
-                        bytes.string(details.final_url)?;
-                        for text in [details.content_type, details.etag, details.last_modified] {
-                            bytes.optional(text, Encoder::string)?;
-                        }
-                        Ok(())
-                    })?;
-                }
-                TabKind::Stream {
-                    owner,
-                    source,
-                    label,
-                    remote: None,
-                } => {
-                    bytes.byte(3);
-                    bytes.id(owner);
-                    bytes.byte(match source {
-                        StreamSource::Stdin => 1,
-                        StreamSource::Follow => 2,
-                        StreamSource::Remote => 3,
-                    });
-                    bytes.string(label)?;
+                    bytes.id(group);
                 }
             }
-            bytes.optional(tab.view, Encoder::view)?;
+            bytes.tab(tab)?;
+        }
+        Record::Group(group) => {
+            bytes.byte(5);
+            bytes.byte(GROUP_LAYOUT);
+            bytes.id(group.id);
+            bytes.id(group.session);
+            bytes.word(group.created);
+            bytes.string(group.name)?;
+            bytes.byte(group.color);
+            bytes.flag(group.collapsed);
         }
         Record::Receipt(receipt) => {
             bytes.byte(3);
@@ -261,87 +220,115 @@ fn decode(mut data: &[u8]) -> io::Result<Record> {
             }
             Record::Session(session)
         }
-        2 => {
-            let id = data.id()?;
-            let session = data.id()?;
-            let order = data.word()?;
-            let membership = data.word()?;
-            let kind = match data.byte()? {
-                1 => TabKind::Named {
-                    path: std::ffi::OsString::from_vec(data.field()?.to_vec()).into(),
-                    diagnostic: data.string()?,
-                },
-                2 => TabKind::Scratch {
-                    content: data.word()?,
-                    creator: data.id()?,
-                    object: data.id()?,
-                    len: data.word()?,
-                    format: Format {
-                        bom: data.flag()?,
-                        newline: if data.flag()? {
-                            Newline::CrLf
-                        } else {
-                            Newline::Lf
-                        },
-                    },
-                    recovery: data.flag()?,
-                    diagnostic: data.string()?,
-                },
-                3 => TabKind::Stream {
-                    owner: data.id()?,
-                    source: match data.byte()? {
-                        1 => StreamSource::Stdin,
-                        2 => StreamSource::Follow,
-                        3 => StreamSource::Remote,
-                        _ => return Err(invalid("Unknown session stream source")),
-                    },
-                    label: data.string()?,
-                    remote: None,
-                },
-                4 => TabKind::Stream {
-                    owner: data.id()?,
-                    source: StreamSource::Remote,
-                    label: data.string()?,
-                    remote: Some(Box::new(RemoteRow {
-                        url: data.string()?,
-                        cache: data.optional(|data| {
-                            Ok(RemoteCache {
-                                creator: data.id()?,
-                                object: data.id()?,
-                                len: data.word()?,
-                                details: RemoteDetails {
-                                    saved: data.word()?,
-                                    final_url: data.string()?,
-                                    content_type: data.optional(Decoder::string)?,
-                                    etag: data.optional(Decoder::string)?,
-                                    last_modified: data.optional(Decoder::string)?,
-                                },
-                            })
-                        })?,
-                    })),
-                },
-                _ => return Err(invalid("Unknown session tab kind")),
-            };
-            Record::Tab(Tab {
-                id,
-                session,
-                order,
-                membership,
-                kind,
-                view: data.optional(Decoder::view)?,
-            })
-        }
+        2 => Record::Tab(decode_tab(&mut data, Placement::Ungrouped)?),
         3 => Record::Receipt(Receipt {
             instance: data.id()?,
             request: data.id()?,
             generation: data.word()?,
         }),
+        5 => {
+            if data.byte()? != GROUP_LAYOUT {
+                return Err(invalid("Unknown tab group layout"));
+            }
+            Record::Group(Group {
+                id: data.id()?,
+                session: data.id()?,
+                created: data.word()?,
+                name: data.string()?,
+                color: data.byte()?,
+                collapsed: data.flag()?,
+            })
+        }
+        6 => {
+            if data.byte()? != PLACED_LAYOUT {
+                return Err(invalid("Unknown placed tab layout"));
+            }
+            let placement = match data.byte()? {
+                1 => Placement::Pinned,
+                2 => Placement::Group(data.id()?),
+                _ => return Err(invalid("Unknown tab placement")),
+            };
+            Record::Tab(decode_tab(&mut data, placement)?)
+        }
         _ => return Err(invalid("Unknown session record kind")),
     };
     if !data.is_empty() {
         return Err(invalid("Trailing bytes in session record"));
     }
     Ok(record)
+}
+
+/// Read the fields of a tab record that follow its kind and placement.
+fn decode_tab(data: &mut &[u8], placement: Placement) -> io::Result<Tab> {
+    let id = data.id()?;
+    let session = data.id()?;
+    let order = data.word()?;
+    let membership = data.word()?;
+    let kind = match data.byte()? {
+        1 => TabKind::Named {
+            path: std::ffi::OsString::from_vec(data.field()?.to_vec()).into(),
+            diagnostic: data.string()?,
+        },
+        2 => TabKind::Scratch {
+            content: data.word()?,
+            creator: data.id()?,
+            object: data.id()?,
+            len: data.word()?,
+            format: Format {
+                bom: data.flag()?,
+                newline: if data.flag()? {
+                    Newline::CrLf
+                } else {
+                    Newline::Lf
+                },
+            },
+            recovery: data.flag()?,
+            diagnostic: data.string()?,
+        },
+        3 => TabKind::Stream {
+            owner: data.id()?,
+            source: match data.byte()? {
+                1 => StreamSource::Stdin,
+                2 => StreamSource::Follow,
+                3 => StreamSource::Remote,
+                _ => return Err(invalid("Unknown session stream source")),
+            },
+            label: data.string()?,
+            remote: None,
+        },
+        4 => TabKind::Stream {
+            owner: data.id()?,
+            source: StreamSource::Remote,
+            label: data.string()?,
+            remote: Some(Box::new(RemoteRow {
+                url: data.string()?,
+                cache: data.optional(|data| {
+                    Ok(RemoteCache {
+                        creator: data.id()?,
+                        object: data.id()?,
+                        len: data.word()?,
+                        details: RemoteDetails {
+                            saved: data.word()?,
+                            final_url: data.string()?,
+                            content_type: data.optional(Decoder::string)?,
+                            etag: data.optional(Decoder::string)?,
+                            last_modified: data.optional(Decoder::string)?,
+                        },
+                    })
+                })?,
+            })),
+        },
+        _ => return Err(invalid("Unknown session tab kind")),
+    };
+    Ok(Tab {
+        id,
+        session,
+        order,
+        membership,
+        placement,
+        kind,
+        view: data.optional(Decoder::view)?,
+    })
 }
 
 fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
@@ -392,6 +379,82 @@ impl Encoder {
         if let Some(value) = value {
             write(self, value)?;
         }
+        Ok(())
+    }
+
+    /// Every field of a tab record after its kind and placement.
+    fn tab(&mut self, tab: Tab) -> io::Result<()> {
+        self.id(tab.id);
+        self.id(tab.session);
+        self.word(tab.order);
+        self.word(tab.membership);
+        match tab.kind {
+            TabKind::Named { path, diagnostic } => {
+                self.byte(1);
+                self.bytes(path.as_os_str().as_bytes())?;
+                self.string(diagnostic)?;
+            }
+            TabKind::Scratch {
+                content,
+                creator,
+                object,
+                len,
+                format,
+                recovery,
+                diagnostic,
+            } => {
+                self.byte(2);
+                self.word(content);
+                self.id(creator);
+                self.id(object);
+                self.word(len);
+                self.flag(format.bom);
+                self.flag(format.newline == Newline::CrLf);
+                self.flag(recovery);
+                self.string(diagnostic)?;
+            }
+            TabKind::Stream {
+                owner,
+                label,
+                remote: Some(remote),
+                ..
+            } => {
+                // Introduced in 0.2.5; 0.2.4 remote rows use kind 3.
+                self.byte(4);
+                self.id(owner);
+                self.string(label)?;
+                let RemoteRow { url, cache } = *remote;
+                self.string(url)?;
+                self.optional(cache, |bytes, cache| {
+                    bytes.id(cache.creator);
+                    bytes.id(cache.object);
+                    bytes.word(cache.len);
+                    let details = cache.details;
+                    bytes.word(details.saved);
+                    bytes.string(details.final_url)?;
+                    for text in [details.content_type, details.etag, details.last_modified] {
+                        bytes.optional(text, Encoder::string)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            TabKind::Stream {
+                owner,
+                source,
+                label,
+                remote: None,
+            } => {
+                self.byte(3);
+                self.id(owner);
+                self.byte(match source {
+                    StreamSource::Stdin => 1,
+                    StreamSource::Follow => 2,
+                    StreamSource::Remote => 3,
+                });
+                self.string(label)?;
+            }
+        }
+        self.optional(tab.view, Encoder::view)?;
         Ok(())
     }
 
@@ -574,6 +637,7 @@ mod tests {
             session: Id(2),
             order: 3,
             membership: 4,
+            placement: Placement::Ungrouped,
             kind,
             view: None,
         };
@@ -780,5 +844,279 @@ mod tests {
         let last = absolute.len() - 1;
         absolute[last] = b'/';
         assert!(decode(&absolute[4..]).is_err());
+    }
+
+    /// Every kind of record and tab a catalog without pins or groups can hold,
+    /// with fixed identities, as generation 2 of a profile.
+    fn plain_records() -> Vec<Record> {
+        let session = |id, ordinal, name: Option<&str>, focus, folder| {
+            Record::Session(Session {
+                id: Id(id),
+                ordinal,
+                created: 1,
+                name: name.map(Into::into),
+                membership: 2,
+                focus,
+                folder,
+            })
+        };
+        let folder = Folder {
+            root: "/tmp/project".into(),
+            panel: FolderPanel {
+                width: 30,
+                expanded: vec!["src".into()],
+                ..FolderPanel::default()
+            },
+        };
+        let tab = |id: u128, session: u128, order: u64, kind: TabKind, view: Option<SavedView>| {
+            Record::Tab(Tab {
+                id: Id(id),
+                session: Id(session),
+                order,
+                membership: 2,
+                placement: Placement::Ungrouped,
+                kind,
+                view,
+            })
+        };
+        let named = |path: &str| TabKind::Named {
+            path: path.into(),
+            diagnostic: String::new(),
+        };
+        let scratch = |object: u128, recovery: bool, diagnostic: &str| TabKind::Scratch {
+            content: 2,
+            creator: Id(0x71),
+            object: Id(object),
+            len: 4,
+            format: Format::default(),
+            recovery,
+            diagnostic: diagnostic.into(),
+        };
+        let stream = |source, label: &str, remote| TabKind::Stream {
+            owner: Id(0x73),
+            source,
+            label: label.into(),
+            remote,
+        };
+        let page = RemoteRow {
+            url: "https://example.com/".into(),
+            cache: Some(RemoteCache {
+                creator: Id(0x74),
+                object: Id(0x75),
+                len: 9,
+                details: RemoteDetails {
+                    saved: 1,
+                    final_url: "https://example.com/".into(),
+                    content_type: Some("text/plain".into()),
+                    etag: Some("\"e\"".into()),
+                    last_modified: None,
+                },
+            }),
+        };
+        let saved = View {
+            caret: 9,
+            anchor: 3,
+            top: 1,
+            left: 2,
+            preferred: Some(5),
+            ..View::default()
+        };
+        vec![
+            session(0x50, 0, None, Some(Id(0x62)), None),
+            session(0x51, 1, Some("project"), None, Some(folder)),
+            session(0x52, 2, Some("Notes"), None, None),
+            tab(
+                0x61,
+                0x50,
+                0,
+                named("/tmp/file.txt"),
+                Some(SavedView {
+                    binding: Binding::Named(NamedVersion {
+                        device: 1,
+                        inode: 2,
+                        len: 3,
+                        modified: (4, 5),
+                        changed: (6, 7),
+                    }),
+                    view: saved,
+                }),
+            ),
+            tab(
+                0x62,
+                0x50,
+                1,
+                scratch(0x72, false, ""),
+                Some(SavedView {
+                    binding: Binding::Scratch(2),
+                    view: View::default(),
+                }),
+            ),
+            tab(
+                0x63,
+                0x50,
+                2,
+                stream(StreamSource::Remote, "example.com", Some(Box::new(page))),
+                None,
+            ),
+            tab(
+                0x64,
+                0x50,
+                3,
+                scratch(0x76, true, "Scratch object is missing"),
+                None,
+            ),
+            tab(0x65, 0x51, 0, named("/tmp/project/a.rs"), None),
+            tab(
+                0x66,
+                0x51,
+                1,
+                stream(StreamSource::Stdin, "Stdin", None),
+                None,
+            ),
+            tab(
+                0x67,
+                0x51,
+                7,
+                stream(StreamSource::Follow, "app.log", None),
+                None,
+            ),
+            Record::Receipt(Receipt {
+                instance: Id(0x81),
+                request: Id(0x82),
+                generation: 2,
+            }),
+        ]
+    }
+
+    /// C1: a catalog without pins or groups is byte for byte what 0.3.2
+    /// writes. The fixture was written by the encoder of that release from
+    /// these records, before placements existed.
+    #[test]
+    fn a_catalog_without_placements_is_the_one_0_3_2_writes() {
+        let fixture = include_bytes!("fixtures/catalog_0_3_2");
+        let records = plain_records();
+        let mut written = Vec::new();
+        write_header(&mut written, 2).unwrap();
+        // Publication fills in the count once every record is written.
+        written[16..24].copy_from_slice(&(records.len() as u64).to_le_bytes());
+        for record in records.clone() {
+            write_record(&mut written, record).unwrap();
+        }
+        assert_eq!(written, fixture);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog");
+        private_open(&path, true)
+            .unwrap()
+            .write_all(fixture)
+            .unwrap();
+        let read: Vec<_> = Reader::open(&path)
+            .unwrap()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert_eq!(read, records);
+    }
+
+    /// C1: the documented bytes of a group record and of placed tab records.
+    #[test]
+    fn groups_and_placed_tabs_round_trip_with_their_layout() {
+        let encode = |record: Record| {
+            let mut output = Vec::new();
+            write_record(&mut output, record).unwrap();
+            output.split_off(4)
+        };
+        for collapsed in [false, true] {
+            let group = Record::Group(Group {
+                id: Id(0x0a),
+                session: Id(0x0b),
+                created: 0x0c,
+                name: "\u{6f22} ok".into(),
+                color: 7,
+                collapsed,
+            });
+            let mut expected = vec![5, 1];
+            expected.extend(0x0au128.to_le_bytes());
+            expected.extend(0x0bu128.to_le_bytes());
+            expected.extend(0x0cu64.to_le_bytes());
+            expected.extend(6u32.to_le_bytes());
+            expected.extend("\u{6f22} ok".as_bytes());
+            expected.extend([7, u8::from(collapsed)]);
+            let bytes = encode(group.clone());
+            assert_eq!(bytes, expected);
+            assert_eq!(decode(&bytes).unwrap(), group);
+        }
+
+        for record in plain_records() {
+            let Record::Tab(tab) = record else { continue };
+            let plain = encode(Record::Tab(tab.clone()));
+            assert_eq!(plain[0], 2);
+            let mut grouped = vec![6, 1, 2];
+            grouped.extend(0x0au128.to_le_bytes());
+            for (placement, mut expected) in [
+                (Placement::Pinned, vec![6, 1, 1]),
+                (Placement::Group(Id(0x0a)), grouped),
+            ] {
+                expected.extend(&plain[1..]);
+                let placed = Record::Tab(Tab {
+                    placement,
+                    ..tab.clone()
+                });
+                let bytes = encode(placed.clone());
+                assert_eq!(bytes, expected);
+                assert_eq!(decode(&bytes).unwrap(), placed);
+            }
+        }
+    }
+
+    /// C1: a layout, placement or flag byte this version does not know, a
+    /// missing group ID, and trailing bytes are refused.
+    #[test]
+    fn unknown_group_and_placement_bytes_are_refused() {
+        let encode = |record: Record| {
+            let mut output = Vec::new();
+            write_record(&mut output, record).unwrap();
+            output.split_off(4)
+        };
+        let group = encode(Record::Group(Group {
+            id: Id(1),
+            session: Id(2),
+            created: 3,
+            name: "Docs".into(),
+            color: 0,
+            collapsed: false,
+        }));
+        let Some(Record::Tab(tab)) = plain_records().into_iter().nth(3) else {
+            panic!("a tab record");
+        };
+        let placed = |placement| {
+            encode(Record::Tab(Tab {
+                placement,
+                ..tab.clone()
+            }))
+        };
+        let pinned = placed(Placement::Pinned);
+        let grouped = placed(Placement::Group(Id(1)));
+        let refused = |bytes: &[u8], at: usize, value: u8| {
+            let mut changed = bytes.to_vec();
+            changed[at] = value;
+            decode(&changed).unwrap_err().to_string()
+        };
+        for layout in [0, 2] {
+            assert_eq!(refused(&group, 1, layout), "Unknown tab group layout");
+            assert_eq!(refused(&pinned, 1, layout), "Unknown placed tab layout");
+        }
+        for placement in [0, 3] {
+            assert_eq!(refused(&pinned, 2, placement), "Unknown tab placement");
+        }
+        let flag = group.len() - 1;
+        assert_eq!(refused(&group, flag, 2), "Invalid session metadata flag");
+        for (bytes, id) in [(&group, 2), (&group, 18), (&grouped, 3)] {
+            assert_eq!(refused(bytes, id, 0), "Missing session metadata identity");
+        }
+        for mut bytes in [group, pinned, grouped] {
+            bytes.push(0);
+            let error = decode(&bytes).unwrap_err().to_string();
+            assert_eq!(error, "Trailing bytes in session record");
+        }
     }
 }

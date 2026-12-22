@@ -8,6 +8,7 @@ use super::{
 use crate::document::Cancellation;
 use crate::document::{Format, IoPoint};
 use codec::{MAGIC, Reader, truncated};
+pub(crate) use groups::{Group, Placement};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
@@ -18,6 +19,7 @@ use unicase::UniCase;
 mod audit;
 mod codec;
 pub(crate) mod folder;
+pub(crate) mod groups;
 pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
@@ -121,6 +123,9 @@ pub(crate) struct Tab {
     pub(crate) session: Id,
     pub(crate) order: u64,
     pub(crate) membership: u64,
+    /// Pinned, in a group, or neither. A retained Recovery scratch is always
+    /// ungrouped. Changing it leaves `membership` alone.
+    pub(crate) placement: Placement,
     pub(crate) kind: TabKind,
     pub(crate) view: Option<SavedView>,
 }
@@ -149,6 +154,14 @@ pub(crate) enum TabKind {
         /// Stdin and Follow, and for remote rows written by ede 0.2.4.
         remote: Option<Box<RemoteRow>>,
     },
+}
+
+impl TabKind {
+    /// Whether this is a Recovery scratch the legacy upgrade kept aside. It is
+    /// not shown as a tab until the user restores it.
+    pub(crate) fn is_retained(&self) -> bool {
+        matches!(self, Self::Scratch { recovery: true, .. })
+    }
 }
 
 /// The URL of a remote tab and its last good body, if one was saved.
@@ -230,6 +243,7 @@ struct Receipt {
 enum Record {
     Session(Session),
     Tab(Tab),
+    Group(Group),
     Receipt(Receipt),
 }
 
@@ -374,6 +388,7 @@ fn migrate(options: &Options, path: &Path) -> io::Result<()> {
             session: id,
             order,
             membership: generation,
+            placement: Placement::Ungrouped,
             kind: TabKind::Scratch {
                 content: generation,
                 creator: entry.creator,

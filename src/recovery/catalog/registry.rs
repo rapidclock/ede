@@ -1,12 +1,14 @@
 //! Serialized profile membership transactions and acknowledgement recovery.
 
 use super::{
-    Folder, FolderPanel, Id, Options, Publication, Reader, Receipt, Record, Session, Tab, audit,
-    folder, invalid, lock_file, next_generation, open_registry, private_directory, private_open,
-    publish, synchronize, try_lock, unlock, upgrade_locked, valid_custom_name,
+    Folder, FolderPanel, Group, Id, Options, Placement, Publication, Reader, Receipt, Record,
+    Session, Tab, audit, folder, invalid, lock_file, next_generation, open_registry,
+    private_directory, private_open, publish, synchronize, try_lock, unlock, upgrade_locked,
+    valid_custom_name,
 };
 use crate::{document::Cancellation, recovery::PAGE_ENTRIES};
 use std::{
+    collections::HashSet,
     fs::{self, DirBuilder, File},
     io,
     os::unix::fs::DirBuilderExt,
@@ -20,6 +22,8 @@ mod deletion;
 mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
+mod placement;
+pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section};
 mod retarget;
 pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
@@ -37,6 +41,8 @@ pub(crate) struct Registry {
     lease: File,
     uncertain: Option<Id>,
     published_tabs: Option<(Id, Vec<Tab>)>,
+    /// The group the last publication created, by request.
+    created_group: Option<(Id, Id)>,
     obsolete_objects: Vec<(Id, Id)>,
     protected_receipt: Option<Id>,
     state: work::State,
@@ -78,6 +84,27 @@ pub(crate) enum Change {
     Views(ViewBatch),
     Move(MoveBatch),
     Close(CloseBatch),
+    /// Pin, unpin, group or ungroup tabs of one session. Like every change
+    /// to pins and groups, it leaves all membership revisions alone, so work
+    /// that a window has admitted on those tabs stays valid.
+    Place(PlaceBatch),
+    /// Ungroup every tab the catalog has in a section: Unpin All, Ungroup All.
+    Dissolve {
+        session: Id,
+        section: Section,
+    },
+    RenameGroup {
+        session: Id,
+        id: Id,
+        expected_name: String,
+        name: String,
+    },
+    /// Save which groups a window shows collapsed. Groups that no longer
+    /// exist are skipped, and the last write wins.
+    GroupView {
+        session: Id,
+        collapsed: Vec<(Id, bool)>,
+    },
     /// A file or folder was renamed. `spellings` holds every absolute
     /// spelling of its old path that a tab uses, each with the path that
     /// replaces it (see [`Registry::check_retarget`]): every named tab at
@@ -139,6 +166,7 @@ impl Registry {
             lease,
             uncertain: None,
             published_tabs: None,
+            created_group: None,
             obsolete_objects: Vec::new(),
             protected_receipt: None,
             state: work::State::default(),
@@ -207,12 +235,26 @@ impl Registry {
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
             Change::RetargetPaths { spellings } => self.prepare_retarget(&path, &spellings)?,
+            Change::Place(batch) => placement::prepare_place(&path, generation, batch)?,
+            Change::Dissolve { session, section } => {
+                placement::prepare_dissolve(&path, session, section)?
+            }
+            Change::RenameGroup {
+                session,
+                id,
+                expected_name,
+                name,
+            } => placement::prepare_rename(&path, session, id, &expected_name, &name)?,
+            Change::GroupView { session, collapsed } => {
+                placement::prepare_group_view(&path, session, &collapsed)?
+            }
             change => Update {
                 sessions: vec![prepare_session(&path, generation, change)?],
-                tabs: vec![],
-                removed: None,
+                ..Update::default()
             },
         };
+        // Whatever took a group's last tab away also takes the group.
+        let occupied = update.occupied_groups(&path)?;
         let mut obsolete = Vec::new();
         if update.tabs.iter().any(|tab| tab.replaces.is_some()) {
             for row in Reader::open(&path)? {
@@ -248,6 +290,14 @@ impl Registry {
                     .map_or(old, |s| s.session.clone()),
             ))),
             Ok(Record::Tab(old)) if update.tabs.iter().any(|t| t.replaces == Some(old.id)) => None,
+            Ok(Record::Group(old)) if !occupied.contains(&old.id) => None,
+            Ok(Record::Group(old)) => Some(Ok(Record::Group(
+                update
+                    .groups
+                    .iter()
+                    .find(|group| group.id == old.id)
+                    .map_or(old, Group::clone),
+            ))),
             row => Some(row),
         });
         // Append replacements after their owning sessions, including moves to newer sessions.
@@ -263,10 +313,12 @@ impl Registry {
             .collect();
         let rows = rows
             .chain(created)
+            .chain(update.created_group.clone().map(|g| Ok(Record::Group(g))))
             .chain(published.iter().cloned().map(|t| Ok(Record::Tab(t))))
             .chain([Ok(Record::Receipt(receipt))]);
         let outcome = publish(&self.options, generation, rows)?;
         self.published_tabs = Some((request, published));
+        self.created_group = update.created_group.map(|group| (request, group.id));
         self.obsolete_objects = obsolete;
         match outcome {
             Publication::Confirmed => {
@@ -326,6 +378,14 @@ impl Registry {
             .ok_or_else(|| invalid("Missing acknowledged tab publication"))
     }
 
+    /// The group a [`PlaceTo::NewGroup`] publication created.
+    pub(crate) fn published_group(&self, request: Id) -> io::Result<Id> {
+        self.created_group
+            .filter(|(published, _)| *published == request)
+            .map(|(_, group)| group)
+            .ok_or_else(|| invalid("Missing acknowledged tab group"))
+    }
+
     fn verify(&self, path: &Path) -> io::Result<u64> {
         let generation = audit::validate(path)?;
         synchronize(&self.options)?;
@@ -368,11 +428,41 @@ struct SessionUpdate {
     replaces: Option<Id>,
 }
 
+/// What a change replaces, adds and removes. Rows it does not name are kept,
+/// except that a group left without tabs is always removed.
+#[derive(Default)]
 struct Update {
     sessions: Vec<SessionUpdate>,
     tabs: Vec<TabUpdate>,
+    /// Existing groups with new contents, matched by ID.
+    groups: Vec<Group>,
+    created_group: Option<Group>,
     /// A closed session whose record is omitted from the next generation.
     removed: Option<Id>,
+}
+
+impl Update {
+    /// The groups that still have a tab once this update is applied.
+    fn occupied_groups(&self, path: &Path) -> io::Result<HashSet<Id>> {
+        let mut occupied = HashSet::new();
+        let mut keep = |tab: &Tab| {
+            if let Placement::Group(group) = tab.placement {
+                occupied.insert(group);
+            }
+        };
+        for row in Reader::open(path)? {
+            if let Record::Tab(tab) = row?
+                && !self.tabs.iter().any(|t| t.replaces == Some(tab.id))
+            {
+                keep(&tab);
+            }
+        }
+        self.tabs
+            .iter()
+            .filter_map(|t| t.replacement.as_ref())
+            .for_each(keep);
+        Ok(occupied)
+    }
 }
 
 struct TabUpdate {
@@ -407,8 +497,12 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         | Change::Views(_)
         | Change::Move(_)
         | Change::Close(_)
+        | Change::Place(_)
+        | Change::Dissolve { .. }
+        | Change::RenameGroup { .. }
+        | Change::GroupView { .. }
         | Change::RetargetPaths { .. } => {
-            unreachable!("tab mutations have their own preparation")
+            unreachable!("tab and group mutations have their own preparation")
         }
     };
     let name = name.trim().to_owned();
@@ -466,7 +560,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         let ordinal = highest
             .checked_add(1)
             .ok_or_else(|| invalid("Session ordinal overflow"))?;
-        let id = fresh_session_id(path)?;
+        let id = fresh_id(path)?;
         let folder = folder.map(|root| {
             if root.is_absolute() {
                 Ok(Folder {
@@ -498,7 +592,8 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
     })
 }
 
-fn fresh_session_id(path: &Path) -> io::Result<Id> {
+/// An ID no session, tab or group of the catalog has.
+fn fresh_id(path: &Path) -> io::Result<Id> {
     loop {
         let candidate = Id::fresh()?;
         let mut collision = false;
@@ -506,6 +601,7 @@ fn fresh_session_id(path: &Path) -> io::Result<Id> {
             collision = match row? {
                 Record::Session(session) => session.id == candidate,
                 Record::Tab(tab) => tab.id == candidate,
+                Record::Group(group) => group.id == candidate,
                 Record::Receipt(_) => false,
             };
             if collision {

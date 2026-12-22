@@ -265,8 +265,65 @@ on an isolated copy with the intended assertion failing:
 
 ## Implementation notes and amendments
 
-None yet.
+No requirement changed.
+
+### Catalog
+
+- **Emptied groups.** No transaction deletes a group itself. `Registry::change`
+  keeps a group record only when a tab of the resulting catalog is in it, so
+  every route that takes a group's last tab away, present or future, deletes
+  the group in the same publication.
+- **What the audit does not repeat.** Invariant 2 has two halves: the group
+  has a tab, and its session exists. The audit checks the first in the
+  group's own session. That tab's session reference is checked already, so
+  the second follows.
+- **A name nobody can see.** A name that would be drawn with no cells, such
+  as a lone zero-width space, is refused with `Name the group.`
+- **Move and Close compare by identity.** A peer that pins, unpins or groups
+  a tab changes `order` values. Close, Close Session and Leave now compare
+  the tabs they surveyed by ID, so such a change between the question and the
+  answer does not refuse them.
+
+### Windows
+
+- **Order of work after a change.** A window that makes a change adopts the
+  rows, groups and order from a snapshot taken right after it, then lets its
+  next observation run in full. A publication whose acknowledgement arrives
+  late returns the row as it was then; the full observation keeps that row
+  from taking back a placement a peer has published since.
+- **Order in Quit and Close Session.** Quit asks about modified files in tab
+  order. Close Session asks about scratches in tab order, then about retained
+  ones.
+- **Collapsed sets.** A write that finds the registry busy is tried again a
+  second later. After another failure the status row says `Collapsed groups
+  were not saved: ERROR`, and the set is written with the next change, when
+  the window leaves the session, or at Quit.
+- **Search.** A search across tabs is invalidated when tabs that were already
+  there change their relative order. A tab that is merely added does not
+  invalidate it.
+
+### For later stages
+
+- The terminal asks for changes with `Action::Placement(PlacementRequest)`:
+  `TogglePin`, `Place`, `Dissolve`, `RenameGroup` and `Collapse`. `Place`
+  carries each tab with the placement the user saw. The last four, `Section`,
+  `PlaceTo::Group` and `PlaceTo::NewGroup` have no sender yet and carry an
+  `expect(dead_code)` each, which the compiler reports as soon as the stage
+  that uses them makes it wrong.
+- The status row confirms with `Pinned X`, `Unpinned X`, `Added X to GROUP`,
+  `Created GROUP with X`, `Removed NAME from GROUP` (one tab), `Ungrouped X`
+  (several tabs), `Ungrouped GROUP` (Dissolve) and `Renamed OLD to NEW`,
+  where `X` is a tab's name or `N tabs`.
+- The screen has `groups` (`GroupSummary`: ID, name, color, tab count) and
+  each `TabSummary` has its `placement`. A group none of whose tabs has
+  reached the window is left out, and its tabs count as ungrouped until it
+  has. The window's collapsed state is in `SessionGroups`; stage 04 has to
+  add it to the summary.
+- `check_name` and `pick_color` in `recovery::catalog::groups` are the ones
+  to use in dialogs. The registry decides the color again under its lock.
+- `display_sequence` in `editor::shared::placement` decides where tabs
+  without a row go.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+VALIDATION

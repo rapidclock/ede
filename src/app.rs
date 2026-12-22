@@ -6,6 +6,7 @@ use crate::{
     editor::{
         Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, LineEndingStatus,
         NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        shared::{NEEDS_SESSION, PlacementRequest},
     },
     input::{CLICK_INTERVAL, Input},
     picker,
@@ -2883,6 +2884,17 @@ impl AppState {
                 self.open_tab_details(self.screen.tab, false);
                 None
             }
+            Command::TogglePinTab => {
+                if self.switching.is_some() {
+                    return None;
+                }
+                if self.screen.session.is_none() {
+                    self.message(NEEDS_SESSION);
+                    return None;
+                }
+                let request = PlacementRequest::TogglePin(self.screen.tab?);
+                Some(Intent::Editor(Action::Placement(request)))
+            }
             Command::About => {
                 self.opener = self.focus;
                 self.open_about(None);
@@ -4365,6 +4377,77 @@ mod tests {
         assert_eq!(app.focus, Some(Control::Menu));
     }
 
+    /// C12: the pin command has no key of its own. It asks the editor to toggle
+    /// the active tab, from the Actions menu and from a key the user gave it,
+    /// and says so when there is no session to pin a tab in.
+    #[test]
+    fn the_pin_command_runs_from_the_menu_and_a_user_binding() {
+        let area = Rect::new(0, 0, 100, 26);
+        let mut app = AppState::new();
+        app.screen.loading = false;
+        app.screen.tab = Some(TabId(7));
+        app.screen.session = Some(crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: "default".into(),
+            name: None,
+            default: true,
+            folder: None,
+            folder_error: None,
+            panel: None,
+        });
+        let toggles = |intent: Option<Intent>| {
+            matches!(
+                intent,
+                Some(Intent::Editor(Action::Placement(
+                    PlacementRequest::TogglePin(TabId(7))
+                )))
+            )
+        };
+
+        let mut menu = menu::Menu::default();
+        menu.select(
+            menu::GROUPS
+                .iter()
+                .position(|(name, _)| *name == "Tabs")
+                .unwrap(),
+        );
+        let commands = menu.commands();
+        let details = commands
+            .iter()
+            .position(|command| *command == Command::TabDetails)
+            .unwrap();
+        assert_eq!(commands[details + 1], Command::TogglePinTab);
+        menu.row = details + 1;
+        menu.commands_focused = true;
+        app.modal = Some(Modal::Menu(menu));
+        let layout = LayoutSnapshot::for_app(area, &app, 1);
+        assert!(toggles(app.command(Command::Activate, &layout)));
+        assert!(app.modal.is_none(), "the menu closes");
+        assert_eq!(app.focus, Some(Control::Content));
+
+        let map = &mut app.settings.applied.map;
+        assert_eq!(map.shortcuts(Context::Global, Command::TogglePinTab), "");
+        map.set_override(
+            Context::Global,
+            "toggle_pin_tab",
+            vec!["F9".parse().unwrap()],
+        )
+        .unwrap();
+        map.revalidate().unwrap();
+        let layout = LayoutSnapshot::for_app(area, &app, 2);
+        let key = || Input::Key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
+        assert!(toggles(app.input(key(), &layout)));
+
+        // Another tab is on its way to the front.
+        app.switching = Some(1);
+        assert!(app.input(key(), &layout).is_none());
+        app.switching = None;
+        app.screen.session = None;
+        assert!(app.input(key(), &layout).is_none());
+        assert_eq!(app.status.text(), "Pins and groups need a session.");
+    }
+
     /// Tab Details uses the committed, native filename even when its stem is not UTF-8.
     #[test]
     fn tab_details_reports_auto_language_from_stored_name() {
@@ -4781,25 +4864,8 @@ mod tests {
         app.screen.tab = Some(TabId(1));
         let selected = TabId(5);
         app.screen.tabs = Arc::from([crate::editor::TabSummary {
-            id: selected,
-            label: Arc::from("selected"),
-            path_hint: None,
-            path: None,
-            modified: false,
-            waiting: false,
-            loading: false,
-            saving: false,
-            queued_save: false,
-            attention: false,
             scratch: true,
-            retention: "",
-            warning: None,
-            language: None,
-            language_auto: true,
-            line_ending: crate::editor::LineEndingStatus::Hidden,
-            counts: None,
-            stream: None,
-            parked_cursor: None,
+            ..crate::editor::TabSummary::sample(selected, "selected")
         }]);
         app.modal = Some(Modal::Tabs(Some(selected)));
         let area = Rect::new(0, 0, 80, 24);

@@ -420,28 +420,25 @@ impl Coordinator {
         self.commit_close(plan)
     }
 
-    /// The first scratch in session order, restoring a retained one when needed.
+    /// The first scratch the session shows, or else a retained one, which is
+    /// restored as its last tab.
     fn next_close_scratch(&mut self, target: Id) -> Result<Option<TabId>, Error> {
         let open = self
             .tabs
             .iter()
             .filter(|tab| tab.scope == Some(target))
-            .filter_map(|tab| {
-                let shared = tab.shared.as_ref().filter(|shared| shared.is_scratch())?;
-                Some((shared.row.order, tab.id))
-            })
-            .min_by_key(|(order, _)| *order);
+            .find(|tab| tab.shared.as_ref().is_some_and(AttachedTab::is_scratch));
+        if let Some(tab) = open {
+            return Ok(Some(tab.id));
+        }
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
         let retained = shared
             .profile
             .call(move |registry| registry.recovery_page(target, None, false))?
             .into_iter()
             .min_by_key(|row| row.order);
-        let row = match (open, retained) {
-            (Some((order, tab)), Some(row)) if order < row.order => return Ok(Some(tab)),
-            (Some((_, tab)), None) => return Ok(Some(tab)),
-            (_, Some(row)) => row,
-            (None, None) => return Ok(None),
+        let Some(row) = retained else {
+            return Ok(None);
         };
         let at = TabAuthority::from(&row);
         let label = format!("Scratch {}", row.order.saturating_add(1));
@@ -596,7 +593,9 @@ impl Coordinator {
             )
             .into());
         }
-        let scratches = |rows: &[CatalogTab]| -> Vec<(Id, Option<u64>)> {
+        // Pinning or grouping a tab reorders the rows, which changes nothing
+        // the user approved.
+        let scratches = |rows: &[CatalogTab]| -> HashMap<Id, Option<u64>> {
             rows.iter()
                 .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
                 .map(|row| (row.id, content_of(row)))
@@ -784,6 +783,7 @@ impl Coordinator {
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
+        shared.groups.remove(&target);
         let mut viewing = self.session_scope() == Some(target);
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
@@ -880,6 +880,7 @@ impl Coordinator {
         };
         shared.closing = None;
         shared.focus.remove(&closed.id);
+        shared.groups.remove(&closed.id);
         shared.sessions_page = None;
         let label = closed.label();
         // A claim blocks every close under the registry lock, so a claimed view

@@ -276,6 +276,7 @@ impl Default for Keymap {
             C::Sessions,
             C::Tabs,
             C::TabDetails,
+            C::TogglePinTab,
             C::About,
             C::Language,
             C::SyntaxTheme,

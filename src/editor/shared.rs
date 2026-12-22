@@ -26,6 +26,8 @@ mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
 pub(crate) use movement::{MoveGate, MoveRequest};
+mod placement;
+pub(crate) use placement::{NEEDS_SESSION, PlacementRequest};
 mod refresh_scratch;
 pub(super) mod remote_cache;
 mod retained;
@@ -109,6 +111,15 @@ impl AttachedTab {
         }
     }
 
+    /// Take over where the catalog has the tab, and nothing else. Content,
+    /// claims and pending loads do not depend on it.
+    fn adopt_placement(&mut self, row: &CatalogTab) {
+        if self.row.membership == row.membership {
+            self.row.order = row.order;
+            self.row.placement = row.placement;
+        }
+    }
+
     fn authority(&self) -> LoadAuthority {
         LoadAuthority(TabAuthority::from(&self.row), self.content())
     }
@@ -157,6 +168,8 @@ pub(super) struct Shared {
     selected: Option<Session>,
     generation: Option<u64>,
     focus: HashMap<Id, Option<TabId>>,
+    /// Groups of each visited session, with this window's collapsed state.
+    groups: HashMap<Id, placement::SessionGroups>,
     observation: Option<Receiver<io::Result<Observation>>>,
     due: Instant,
     failures: u8,
@@ -203,6 +216,7 @@ impl Shared {
             selected: None,
             generation: None,
             focus: HashMap::new(),
+            groups: HashMap::new(),
             observation: None,
             due: Instant::now(),
             failures: 0,
@@ -236,8 +250,12 @@ impl Shared {
         self.profile.shutdown();
     }
 
+    /// Observe the catalog again soon, and follow all of it even if its
+    /// generation was seen before: the row a publication returned is as old as
+    /// that publication, and a peer may have placed the tab elsewhere since.
     fn refresh_after_publication(&mut self) {
         self.observation = None;
+        self.generation = None;
         self.due = Instant::now();
     }
 }
@@ -507,6 +525,7 @@ impl Coordinator {
         let previous_tab = self.tab.screen.tab;
         if let Some(previous) = previous.filter(|previous| target != Some(*previous)) {
             self.publish_session_view(previous, previous_tab)?;
+            self.save_collapsed(previous);
         }
         let shared = self.shared.as_mut().ok_or(Error::InvalidRange)?;
         let view = shared.profile.call(move |registry| {
@@ -582,7 +601,7 @@ impl Coordinator {
             self.set_active(empty);
             self.search.invalidate_documents();
         }
-        self.reconcile_shared(view)?;
+        self.reconcile_shared(view, &staged)?;
         if previous != Some(id) {
             let mut tabs = self.tabs.iter().filter(|tab| tab.scope == Some(id));
             let fallback = tabs
@@ -1184,12 +1203,15 @@ impl Coordinator {
     /// Private comparisons use local memory, but never exclude a shared member.
     fn make_room_for_shared(&mut self, view: &CatalogView) -> Result<(), Error> {
         let room = crate::TAB_LIMIT.saturating_sub(view.tabs.len());
-        let comparisons: Vec<_> = self
+        let mut comparisons: Vec<_> = self
             .tabs
             .iter()
             .filter(|t| t.scope == Some(view.session.id) && t.comparison_of.is_some())
             .map(|t| t.id)
             .collect();
+        // They follow the tabs around them, so their positions say nothing
+        // about their age; IDs are handed out in sequence.
+        comparisons.sort_unstable_by_key(|id| id.0);
         for id in comparisons
             .iter()
             .take(comparisons.len().saturating_sub(room))
@@ -1201,7 +1223,9 @@ impl Coordinator {
         Ok(())
     }
 
-    fn reconcile_shared(&mut self, view: CatalogView) -> Result<(), Error> {
+    /// Follow the catalog's rows, groups and display order. `staged` are the
+    /// tabs an attach has just admitted for rows of this view.
+    fn reconcile_shared(&mut self, view: CatalogView, staged: &[TabId]) -> Result<(), Error> {
         #[cfg(test)]
         if let Some(kind) = self
             .shared
@@ -1213,6 +1237,7 @@ impl Coordinator {
         let session = view.session.id;
         self.reconcile_departures(&view)?;
         self.make_room_for_shared(&view)?;
+        let standing = self.standing(session, staged);
         for row in view.tabs {
             let existing = self
                 .tabs
@@ -1230,20 +1255,10 @@ impl Coordinator {
             let id = self.admit_tab(path)?;
             self.configure_shared_row(id, row, true)?;
         }
-        // Arrival order can differ from catalog order when a peer moves a parked tab.
-        let positions: Vec<_> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| (t.scope == Some(session) && t.shared.is_some()).then_some(i))
-            .collect();
-        for (n, &i) in positions.iter().enumerate() {
-            let first = *positions[n..]
-                .iter()
-                .min_by_key(|&&j| self.tabs[j].shared.as_ref().unwrap().row.order)
-                .unwrap();
-            self.tabs.swap(i, first);
-        }
+        // Arrival order can differ from catalog order when a peer moves a parked
+        // tab, and a peer may have pinned or grouped any of them.
+        self.adopt_groups(session, &view.groups);
+        self.arrange(session, &standing);
         if let Some(shared) = &mut self.shared {
             shared.generation = Some(view.generation);
             shared.selected = Some(view.session);
@@ -1277,6 +1292,7 @@ impl Coordinator {
             .find(|t| t.id == id)
             .ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
+        current.adopt_placement(&row);
         // Another window renamed this tab's file or a folder containing it:
         // the row keeps its membership and only its path changes. Follow it
         // in place, keeping unsaved edits, even while this window has a claim.
@@ -1400,7 +1416,7 @@ impl Coordinator {
                         && Some(view.session.id) == self.session_scope()
                     {
                         let session = view.session.id;
-                        match self.reconcile_shared(view) {
+                        match self.reconcile_shared(view, &[]) {
                             Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                                 self.shared
                                     .as_mut()
@@ -1454,6 +1470,7 @@ impl Coordinator {
             self.fall_back_to_default()?;
             changed = true;
         }
+        self.poll_collapsed();
         let scope = self.session_scope();
         let has_streams = self.tabs.iter().any(|tab| {
             tab.scope == scope
@@ -1557,6 +1574,7 @@ impl Coordinator {
         let gone =
             |scope: Option<Id>| scope.is_some_and(|id| Some(id) != current && absent.contains(&id));
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        shared.groups.retain(|id, _| !gone(Some(*id)));
         let before = shared.focus.len();
         shared.focus.retain(|id, _| !gone(Some(*id)));
         let mut changed = shared.focus.len() != before;

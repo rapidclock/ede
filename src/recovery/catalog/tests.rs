@@ -244,6 +244,7 @@ fn catalog_round_trips_native_path_and_view_binding() {
         session: default.id,
         order: 0,
         membership: 2,
+        placement: Placement::Ungrouped,
         kind: TabKind::Named {
             path: std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into(),
             diagnostic: String::new(),
@@ -295,6 +296,7 @@ fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
                 session: default.id,
                 order: order as u64,
                 membership: 1,
+                placement: Placement::Ungrouped,
                 kind: if order < ordinary {
                     TabKind::Named {
                         path: format!("/tmp/file-{order}").into(),
@@ -1187,6 +1189,11 @@ fn every_kind(options: &Options) -> Vec<u8> {
             session: default.id,
             order,
             membership: 2,
+            placement: match id {
+                0x64 => Placement::Pinned,
+                0x65 => Placement::Group(Id(0x91)),
+                _ => Placement::Ungrouped,
+            },
             kind,
             view,
         })
@@ -1254,6 +1261,34 @@ fn every_kind(options: &Options) -> Vec<u8> {
             },
             None,
         ),
+        tab(
+            0x64,
+            3,
+            TabKind::Named {
+                path: "/tmp/pinned.txt".into(),
+                diagnostic: String::new(),
+            },
+            None,
+        ),
+        tab(
+            0x65,
+            4,
+            TabKind::Stream {
+                owner: Id(0x73),
+                source: StreamSource::Follow,
+                label: "grouped.log".into(),
+                remote: None,
+            },
+            None,
+        ),
+        Record::Group(Group {
+            id: Id(0x91),
+            session: default.id,
+            created: 2,
+            name: "Docs".into(),
+            color: 3,
+            collapsed: true,
+        }),
         Record::Receipt(Receipt {
             instance: Id(0x81),
             request: Id(0x82),
