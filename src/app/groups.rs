@@ -1400,7 +1400,7 @@ mod tests {
         from_menu(&mut app, Command::CloseTabsToRight);
         app.expect_guard_for(1, After::Close(TabId(2)));
         app.event(Event::Guard(1, After::Close(TabId(2)), false));
-        app.event(Event::RemoveSkipped(TabId(2)));
+        app.event(Event::RemoveSkipped(TabId(2), true));
         assert!(app.tab_close.is_none());
         assert_eq!(app.status.text(), TABS_CHANGED);
 

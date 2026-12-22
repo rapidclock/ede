@@ -415,6 +415,8 @@ impl Coordinator {
             let view = shared
                 .profile
                 .call(move |registry| registry.snapshot(Some(session), None))?;
+            // An observation already under way may be older than this one.
+            shared.refresh_after_publication();
             if let Some(view) = view {
                 self.follow_placement(session, &view);
                 let now = view.tabs.iter().find(|tab| tab.id == row);
@@ -756,7 +758,7 @@ mod tests {
         document::{FaultInjector, IoPoint},
         editor::{
             shared::tests::{settle, window},
-            tests::{contents, saved},
+            tests::{contents, saved, stream},
         },
         input::Input,
         recovery::catalog::groups::COLORS,
@@ -1942,6 +1944,36 @@ mod tests {
         }
     }
 
+    /// C11: a stream tab asks its own question and is gone as soon as that is
+    /// answered. It is counted like the others.
+    #[test]
+    fn a_stream_tab_in_a_batch_is_counted() {
+        // `~` is the stream.
+        for (tabs, message) in [
+            ("~ba", "Closed 2 tabs"),
+            ("b~a", "Closed 2 tabs"),
+            ("~a", "Closed 1 tab"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            let mut writers = Vec::new();
+            for name in tabs.chars() {
+                if name == '~' {
+                    writers.push(stream(&mut local));
+                } else {
+                    open(&mut local, &root, &name.to_string());
+                }
+            }
+            let mut window = Window::new(local, "a");
+            window.command(Command::CloseTabsToLeft, |_| {});
+            assert!(window.progress().is_some(), "{tabs}");
+            window.app.focus = Some(Control::ConfirmDiscard);
+            window.command(Command::Activate, |_| {});
+            assert_eq!(shown(&mut window.local), "a");
+            assert_eq!(window.app.status.text(), message, "{tabs}");
+        }
+    }
+
     /// C11, controlled ordering: after the batch began and before their turns
     /// another window pins one tab of the range and puts one into another
     /// group. Both stay open, and so does a tab that joined the section.
@@ -1951,6 +1983,9 @@ mod tests {
         let options = options(&root);
         let mut local = window(&options);
         open(&mut local, &root, "abcdefg");
+        // A skipped tab does not ask about its edits.
+        local.switch_tab(tab(&local, "c")).unwrap();
+        local.action(Action::Insert("mine ".into())).unwrap();
         new_group(&mut local, "abcde", "Docs");
         new_group(&mut local, "f", "Text");
         let all = "Docs:a Docs:b Docs:c Docs:d Docs:e Text:f g";
@@ -1976,6 +2011,7 @@ mod tests {
             }
         });
         assert_eq!(turns.len(), 4, "the range was fixed at the start");
+        assert!(window.app.modal.is_none(), "{:?}", window.app.modal);
         let expected = "*c Docs:a Docs:g Text:f Text:d";
         assert_eq!(shown(&mut window.local), expected);
         assert_eq!(window.app.status.text(), "Closed 2 tabs");

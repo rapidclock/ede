@@ -565,7 +565,8 @@ pub(crate) enum Event {
     Saved(TabId, SaveResult, String),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
-    RemoveSkipped(TabId),
+    /// An approved removal was not made. `true`: the tab is still open.
+    RemoveSkipped(TabId, bool),
     Failure(String),
     OpenFailed(String),
     /// A tab that stays open, marked `!`, failed to load: the message and
@@ -2515,7 +2516,10 @@ impl Coordinator {
                 self.retire_shared_tab(tab)?;
                 self.remove_tab(tab)?;
             }
-            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
+            Action::RemoveTab(id) => {
+                let open = self.tabs.iter().any(|tab| tab.id == id);
+                self.event(Event::RemoveSkipped(id, open));
+            }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
@@ -2860,6 +2864,29 @@ mod tests {
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         coordinator_with_profile(options, None)
+    }
+
+    /// Start a standard-input stream in the active session and wait for its first bytes.
+    pub(super) fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
+        use std::io::Write;
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = std::fs::File::from(write);
+        local
+            .add_stream(crate::stream::Source::Stdin(read.into()), true)
+            .unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        writer.write_all(b"live").unwrap();
+        let deadline = crate::test_support::deadline();
+        while local
+            .state(tab)
+            .and_then(|state| state.info.as_ref())
+            .is_none_or(|info| info.len != 4)
+        {
+            assert!(Instant::now() < deadline, "stream bytes did not arrive");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        (tab, writer)
     }
 
     /// A coordinator whose saves publish under `profile`'s file-save lock,

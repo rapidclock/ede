@@ -1204,9 +1204,10 @@ impl AppState {
                 }
                 return self.event(Event::Failure(message));
             }
-            Event::RemoveSkipped(tab) => {
+            Event::RemoveSkipped(tab, open) => {
                 if let Some(batch) = &mut self.tab_close {
-                    batch.closed = batch.closed.saturating_sub(1);
+                    // A stream tab is gone as soon as its prompt is answered.
+                    batch.closed = batch.closed.saturating_sub(open.into());
                     if batch.removing == Some(tab) {
                         self.finish_tab_close();
                     }
@@ -6090,13 +6091,13 @@ mod coverage_tests {
         let mut app = two_tabs();
         app.tab_close = Some(batch());
         app.guard_return = Some(Modal::Tabs(Some(TabId(2))));
-        assert!(app.event(Event::RemoveSkipped(TabId(1))).is_none());
+        assert!(app.event(Event::RemoveSkipped(TabId(1), true)).is_none());
         assert!(
             app.tab_close.is_some(),
             "another tab's skip changes nothing"
         );
         assert!(app.guard_return.is_some());
-        app.event(Event::RemoveSkipped(TabId(2)));
+        app.event(Event::RemoveSkipped(TabId(2), true));
         assert!(app.tab_close.is_none());
         assert!(app.guard_return.is_none());
     }

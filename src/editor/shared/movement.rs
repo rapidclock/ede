@@ -511,7 +511,7 @@ mod tests {
             .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap(), &[])
             .unwrap();
         local.action(Action::SaveGuard(after, Some(path))).unwrap();
-        assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab)) if tab == id));
+        assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab, _)) if tab == id));
         assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, target)) if target == id));
         assert!(local.saving.is_none());
     }
