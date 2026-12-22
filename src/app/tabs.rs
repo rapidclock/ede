@@ -1169,12 +1169,14 @@ pub(crate) mod tests {
                 };
                 let (mut app, x, y) = start();
                 let shown = dialog_rows(&mut app, area);
+                age_button_click(&mut app, std::time::Duration::ZERO);
                 for _ in 0..4 {
-                    // Together they take longer than a double-click may.
-                    age_button_click(&mut app, CLICK_INTERVAL / 2);
+                    // Each one comes in time after the one before it, but not
+                    // after the first.
+                    app.button_click.as_mut().unwrap().at -= CLICK_INTERVAL / 2;
                     assert!(!press_at(&mut app, area, x, y), "{button:?} {area}");
-                    assert_eq!(dialog_rows(&mut app, area), shown);
                 }
+                assert_eq!(dialog_rows(&mut app, area), shown);
                 age_button_click(&mut app, later);
                 // What is there now takes it, a blank part of the frame aside.
                 let there = layout(&mut app, area);
