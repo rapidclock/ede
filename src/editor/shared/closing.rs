@@ -2541,6 +2541,7 @@ pub(in crate::editor) mod tests {
             source: (source.id, source.membership),
             destination: (default.id, default.membership),
             tabs: vec![moving],
+            group: None,
             gate: Arc::default(),
         })
         .unwrap();
@@ -2728,6 +2729,7 @@ pub(in crate::editor) mod tests {
             source: (source.id, source.membership),
             destination: (default.id, default.membership),
             tabs: vec![moving],
+            group: None,
             gate: Arc::default(),
         })
         .unwrap();

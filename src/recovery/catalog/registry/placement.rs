@@ -12,7 +12,9 @@ use super::{
 };
 use crate::recovery::{
     Id,
-    catalog::groups::{self, COLORS, DisplayOrder, NameError, check_name, pick_color},
+    catalog::groups::{
+        self, COLORS, DisplayOrder, NameError, arriving_name, check_name, pick_color,
+    },
 };
 use std::{collections::HashMap, error, fmt, io, path::Path};
 
@@ -67,6 +69,8 @@ pub(crate) enum PlacementError {
     TargetGone,
     /// The group to change is gone.
     GroupGone,
+    /// The group to move does not have exactly the tabs the window saw in it.
+    GroupChanged,
     /// The group no longer has the name the user started from.
     Renamed,
     /// Pinned tabs, by name when there is one, cannot join a group.
@@ -98,6 +102,7 @@ impl fmt::Display for PlacementError {
             Self::Changed => f.write_str("Tabs changed in another window. Try again."),
             Self::TargetGone => f.write_str("That group no longer exists. Choose again."),
             Self::GroupGone => f.write_str("That group no longer exists."),
+            Self::GroupChanged => f.write_str("Group changed in another window. Try again."),
             Self::Renamed => f.write_str("Group was renamed in another window."),
             Self::Pinned(Tabs::One(name)) => {
                 write!(f, "Unpin {name} before adding it to a group.")
@@ -272,6 +277,45 @@ pub(super) fn prepare_group_view(
         groups,
         ..Update::default()
     })
+}
+
+/// The group `id` as it is now, and as it arrives in another session together
+/// with the `named` tabs, which must be exactly its tabs in their order.
+///
+/// It keeps its ID. In the destination it counts as created by this
+/// publication, so it comes after the groups that are there and starts out
+/// expanded. Its name and color change only if one of those groups has them.
+pub(super) fn prepare_group_move(
+    path: &Path,
+    generation: u64,
+    (source, destination): (Id, Id),
+    id: Id,
+    named: impl Iterator<Item = TabAuthority>,
+) -> io::Result<(Group, Group)> {
+    let rows = Rows::read(path, source)?;
+    let group = rows.group(id)?.clone();
+    let tabs = rows.tabs.iter();
+    let tabs = tabs.filter(|tab| tab.placement == Placement::Group(id));
+    if !tabs.map(TabAuthority::from).eq(named) {
+        return Err(PlacementError::GroupChanged.into());
+    }
+    let others = session_groups(path, destination)?;
+    let names: Vec<_> = others.iter().map(|other| other.name.as_str()).collect();
+    let used = others.iter().map(|other| other.color);
+    let color = if used.clone().any(|used| used == group.color) {
+        pick_color(used, groups::random()?)
+    } else {
+        group.color
+    };
+    let arriving = Group {
+        id,
+        session: destination,
+        created: generation,
+        name: arriving_name(&group.name, &names),
+        color,
+        collapsed: false,
+    };
+    Ok((group, arriving))
 }
 
 /// The groups of a session, in no particular order.

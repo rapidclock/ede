@@ -5260,12 +5260,84 @@ fn the_tabs_pane_pins_groups_renames_and_closes() {
     second.expect_status("No open tabs");
     second.choose_session("Session 1");
     second.expect("body of d.txt");
+    // A tab that finishes loading changes the strip, which drops a click.
+    second.expect("│▪b.txt║d.txt ×│");
+    second.expect_status("Ready");
     second.click_label("[Tabs]", 1);
     second.expect(" 2 tabs│");
     second.expect("   └─ b.txt ");
     second.expect(" d.txt · active ");
     second.send(b"\x1b");
     second.expect_absent("┌ Tabs ");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 06, C11: a group of two files moves from its row in the
+/// Tabs pane to another session. That session has its chip and both tabs, now
+/// and after a relaunch.
+#[test]
+fn a_group_moves_to_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let strip = " Docs ▸ │a.txt ×│b.txt ×│";
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of a.txt");
+    first.expect_status("Ready");
+    // The other files load in the background and can still change the pane.
+    first.expect("│c.txt ×│");
+    first.expect_absent("…");
+    first.click_label("[Tabs]", 1);
+    first.click_label("[Multi Select: Off]", 1);
+    first.expect(" Nothing selected ");
+    first.click_row("[ ]  a.txt");
+    first.expect("[x]  a.txt · active ");
+    first.click_row("[ ]  b.txt");
+    first.expect(" Selected: 2 tabs ");
+    first.click_label("[Add to Group]", 1);
+    first.expect("Add 2 tabs to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with 2 tabs");
+    first.click_label("[Multi Select: On]", 1);
+    first.click_row(" Docs ");
+    first.expect(" Selected: group Docs · 2 tabs ");
+
+    // Escape returns to the group's row.
+    first.click_label("[Move to Session]", 1);
+    first.expect("┌ Move group Docs · 2 tabs to session ─");
+    first.expect("[Move Here]");
+    first.send(b"\x1b");
+    first.expect(" Selected: group Docs · 2 tabs ");
+    first.click_label("[Move to Session]", 1);
+    first.click_label("[Move Here]", 1);
+    first.expect_status("Moved group Docs to default");
+    first.expect_active_tab("c.txt");
+    first.expect_body("body of c.txt", support::timeout());
+    first.expect_absent("Docs ▸");
+    first.expect_absent("a.txt");
+
+    first.choose_session("default");
+    first.expect(strip);
+    first.click_label("b.txt", 1);
+    first.expect_active_tab("b.txt");
+    first.expect_body("body of b.txt", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect(strip);
+    second.expect_body("body of ", support::timeout());
+    second.choose_session("Session 1");
+    second.expect_active_tab("c.txt");
+    second.expect_absent("Docs ▸");
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();

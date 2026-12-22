@@ -1099,6 +1099,58 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
+    /// A group move the busy editor refuses is answered to the list of
+    /// sessions, which stays open with its choice.
+    #[test]
+    fn a_refused_group_move_keeps_the_session_list() {
+        use crate::app::{Modal, tabs::Button};
+        use crate::recovery::catalog::groups::Placement;
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
+        let group = crate::editor::GroupSummary {
+            id: crate::recovery::Id::fresh().unwrap(),
+            name: "Docs".into(),
+            color: 0,
+            tabs: 1,
+            collapsed: false,
+        };
+        let mut tab = app.screen.tabs[0].clone();
+        tab.placement = Placement::Group(group.id);
+        app.screen.tabs = [tab].into();
+        app.screen.groups = [group].into();
+        app.open_tabs();
+        let up = Command::Move(crate::command::Movement::Up, false);
+        input(&mut app, Input::Command(up));
+        app.focus = Some(Control::TabsButton(Button::Move));
+        input(&mut app, Input::Command(Command::Activate)).expect("a list of sessions");
+        let mut target = app.screen.session.clone().unwrap();
+        target.id = crate::recovery::Id::fresh().unwrap();
+        app.event(crate::editor::Event::Sessions([target].into(), None));
+
+        for busy in [true, false] {
+            app.focus = Some(Control::MoveHere);
+            let request = input(&mut app, Input::Command(Command::Activate));
+            let request = request.expect("a move");
+            assert!(matches!(
+                &request,
+                Intent::Editor(Action::MoveTabs(request)) if request.group.is_some()
+            ));
+            editor.set_queue_full(busy);
+            assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("{:?}", app.modal);
+            };
+            let message = "Busy: input rejected; retry when ready";
+            assert_eq!(dialog.error.as_deref(), busy.then_some(message));
+            assert_eq!(dialog.pending.is_some(), !busy);
+        }
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
     /// An Add the busy editor refuses is answered to the group chooser, which
     /// stays open with its choice instead of waiting forever.
     #[test]

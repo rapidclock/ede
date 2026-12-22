@@ -136,14 +136,16 @@ pub(super) struct SessionGroups {
 
 impl SessionGroups {
     /// Follow the catalog. A group seen for the first time starts out as it
-    /// was saved, and a deleted one is forgotten.
+    /// was saved, and a deleted one is forgotten. A group that left the session
+    /// and came back counts as created again, so it is not the one seen before.
     fn adopt(&mut self, groups: &[Group]) {
         let own = std::mem::take(&mut self.groups);
         self.saved
             .retain(|id, _| groups.iter().any(|group| group.id == *id));
         self.groups = groups.to_vec();
         for group in &mut self.groups {
-            match own.iter().find(|own| own.id == group.id) {
+            let same = |own: &&Group| (own.id, own.created) == (group.id, group.created);
+            match own.iter().find(same) {
                 Some(own) => group.collapsed = own.collapsed,
                 None => {
                     self.saved.insert(group.id, group.collapsed);
@@ -799,7 +801,7 @@ pub(in crate::editor::shared) mod tests {
         fs,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc::{Receiver, sync_channel},
         },
     };
@@ -825,7 +827,7 @@ pub(in crate::editor::shared) mod tests {
         settle(local, loaded);
     }
 
-    fn loaded(local: &Coordinator) -> bool {
+    pub(in crate::editor::shared) fn loaded(local: &Coordinator) -> bool {
         let scope = local.session_scope();
         local
             .tabs
@@ -960,20 +962,26 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.quit_ready);
     }
 
-    /// Fails the directory sync of the next publication after it is armed, so
-    /// the publication has to be resolved by its receipt.
+    /// Fails the directory sync of the next publication after it is armed, and
+    /// `more` syncs after that one, so the publication has to be resolved by
+    /// its receipt.
     #[derive(Debug, Default)]
-    struct FailSync {
-        armed: AtomicBool,
-        renamed: AtomicBool,
+    pub(in crate::editor::shared) struct FailSync {
+        pub(in crate::editor::shared) armed: AtomicBool,
+        pub(in crate::editor::shared) more: AtomicUsize,
+        /// The syncs that are still to fail.
+        pub(in crate::editor::shared) left: AtomicUsize,
     }
 
     impl FaultInjector for FailSync {
         fn check(&self, point: IoPoint) -> io::Result<()> {
             if point == IoPoint::Publish && self.armed.swap(false, Ordering::AcqRel) {
-                self.renamed.store(true, Ordering::Release);
+                let more = self.more.load(Ordering::Acquire);
+                self.left.store(1 + more, Ordering::Release);
             }
-            if point == IoPoint::DirectorySync && self.renamed.swap(false, Ordering::AcqRel) {
+            let left = self.left.load(Ordering::Acquire);
+            if point == IoPoint::DirectorySync && left > 0 {
+                self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
             Ok(())
@@ -1774,15 +1782,15 @@ pub(in crate::editor::shared) mod tests {
     }
 
     /// A window's terminal side and editor, stepped by hand.
-    struct Window {
-        app: AppState,
-        local: Coordinator,
+    pub(in crate::editor::shared) struct Window {
+        pub(in crate::editor::shared) app: AppState,
+        pub(in crate::editor::shared) local: Coordinator,
         inbox: Receiver<Event>,
         sequence: u64,
     }
 
     impl Window {
-        fn new(mut local: Coordinator, active: &str) -> Self {
+        pub(in crate::editor::shared) fn new(mut local: Coordinator, active: &str) -> Self {
             let (events, inbox) = sync_channel(256);
             local.events = events;
             local.switch_tab(tab(&local, active)).unwrap();
@@ -1808,7 +1816,11 @@ pub(in crate::editor::shared) mod tests {
 
         /// Run a command and everything that follows from it, until the window
         /// waits for the user. `before` runs ahead of each action.
-        fn command(&mut self, command: Command, mut before: impl FnMut(&mut Coordinator, &Action)) {
+        pub(in crate::editor::shared) fn command(
+            &mut self,
+            command: Command,
+            mut before: impl FnMut(&mut Coordinator, &Action),
+        ) {
             let layout = self.layout();
             let intent = self.app.input(Input::Command(command), &layout);
             let mut intents = VecDeque::from_iter(intent);
@@ -1844,7 +1856,7 @@ pub(in crate::editor::shared) mod tests {
         }
 
         /// Highlight a row of the Tabs pane and press one of its buttons.
-        fn press(
+        pub(in crate::editor::shared) fn press(
             &mut self,
             row: &str,
             button: Button,
@@ -1855,7 +1867,7 @@ pub(in crate::editor::shared) mod tests {
             self.command(Command::Activate, before);
         }
 
-        fn show(&mut self) {
+        pub(in crate::editor::shared) fn show(&mut self) {
             self.local.summarize();
             self.local.tab.screen.session = self.local.session_row();
             self.app.update(self.local.tab.screen.clone(), false);

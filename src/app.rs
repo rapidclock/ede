@@ -470,6 +470,9 @@ pub(crate) struct AppState {
     tab_notice: Option<String>,
     /// A placement change sent from the Tabs pane is not on the screen yet.
     placing: bool,
+    /// The last click on a button of the Tabs pane, which may have opened
+    /// something else.
+    button_click: Option<tabs::Click>,
     /// The scrolled tab strip position, if any.
     tab_strip: Option<TabStrip>,
     /// Counts editor actions refused as busy, so a sequence can stop at one.
@@ -566,6 +569,7 @@ impl AppState {
             tab_close: None,
             tab_notice: None,
             placing: false,
+            button_click: None,
             tab_strip: None,
             editor_rejections: 0,
             quit_remaining: None,
@@ -1122,7 +1126,10 @@ impl AppState {
         let status = self.screen_status(&screen);
         self.notify(status);
         self.sync_search_selection(&screen.search.rows);
-        let tabs = |screen: &Screen| screen.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let tabs = |screen: &Screen| {
+            let tabs = screen.tabs.iter().map(|tab| (tab.id, tab.placement));
+            tabs.collect::<Vec<_>>()
+        };
         if let Some(Modal::Sessions(dialog)) = &mut self.modal
             && dialog.moving.is_some()
             && tabs(&self.screen) != tabs(&screen)
@@ -1143,6 +1150,7 @@ impl AppState {
         self.follow_tabs();
         self.follow_groups();
         self.follow_rename();
+        self.follow_move();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
@@ -3335,6 +3343,9 @@ impl AppState {
         if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
             self.caret_press = None;
         }
+        if self.repeats_tabs_button(&mouse) {
+            return None;
+        }
         let hit = if matches!(
             mouse.kind,
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -3736,6 +3747,12 @@ impl AppState {
                         }
                         if let Control::SessionRow(id) = capture.control {
                             return self.session_click(id, mouse.row);
+                        }
+                        if capture.control == Control::SessionList {
+                            // Below the last row there is no session to choose.
+                            self.focus = Some(Control::SessionList);
+                            self.dirty = true;
+                            return None;
                         }
                         if let control @ (Control::GroupRow(_)
                         | Control::GroupNew

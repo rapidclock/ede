@@ -622,6 +622,7 @@ mod tests {
             source: of(true),
             destination: of(false),
             tabs: vec![tab(local, label)],
+            group: None,
             gate: Arc::default(),
         };
         local.action(Action::MoveTabs(request)).unwrap();

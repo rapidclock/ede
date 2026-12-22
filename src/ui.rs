@@ -495,6 +495,8 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) dialog_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
+    /// Rows used by the notice above the session list, if there is one.
+    notice_rows: u16,
     /// The file picker's separator row between its list and Path field, when
     /// the picker is tall enough to draw one.
     picker_rule: Option<u16>,
@@ -651,6 +653,7 @@ impl LayoutSnapshot {
             search_details_scroll_limit: 0,
             dialog_scroll_limit: 0,
             dialog_button_rows: 1,
+            notice_rows: 0,
             picker_rule: None,
             tab_scroll: None,
             group_rules: Vec::new(),
@@ -728,7 +731,8 @@ impl LayoutSnapshot {
                     ^ ((dialog.highlight as u64) << 32)
                     ^ (u64::from(dialog.busy()) << 62)
                     ^ (u64::from(dialog.closing.is_some()) << 61)
-                    ^ (u64::from(dialog.error.is_some()) << 63),
+                    // The length of the notice decides where the rows are.
+                    ^ (dialog.error.as_ref().map_or(0, |e| e.len().min(4095) as u64 + 1) << 48),
             ),
             Some(Modal::GroupChooser(dialog)) => {
                 (27, dialog.revision ^ ((dialog.highlight as u64) << 32))
@@ -1251,12 +1255,23 @@ impl LayoutSnapshot {
                         .map(|(control, width)| (control, compact_width(control, width)))
                         .collect()
                 };
-                let notice = u16::from(dialog.error.is_some() || dialog.busy());
                 // Paging controls take their own row above the buttons.
                 let paging = u16::from(dialog.next.is_some() || !dialog.previous.is_empty());
                 // Lay out the buttons first so the list knows how many rows remain.
+                let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
+                // A notice wraps when the window has the rows for it, and is cut otherwise.
+                let notice = if dialog.error.is_some() || dialog.busy() {
+                    let lines = wrapped_rows(&sessions_notice(dialog), inner.width);
+                    let room = overlay
+                        .height
+                        .saturating_sub(3 + with_dismiss.1 + paging)
+                        .max(1);
+                    lines.min(usize::from(room)) as u16
+                } else {
+                    0
+                };
+                result.notice_rows = notice;
                 let (buttons, button_rows) = if ready {
-                    let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
                     // Back gives way rather than leave the list without a row;
                     // Escape and an outside click still dismiss the pane.
                     if overlay.height < 3 + with_dismiss.1 + notice + paging {
@@ -1281,7 +1296,12 @@ impl LayoutSnapshot {
                 result.list_rows = rows;
                 result.add(
                     Control::SessionList,
-                    Rect::new(overlay.x + 1, overlay.y + 1, overlay.width - 2, rows),
+                    Rect::new(
+                        overlay.x + 1,
+                        overlay.y + 1 + notice,
+                        overlay.width - 2,
+                        rows,
+                    ),
                 );
                 for (line, row) in dialog
                     .rows
@@ -2300,6 +2320,25 @@ fn render_session_folder(
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
 }
 
+/// How many rows `text` takes when it wraps in `cells` cells.
+fn wrapped_rows(text: &str, cells: u16) -> usize {
+    let text = Paragraph::new(text).wrap(Wrap { trim: false });
+    text.line_count(cells)
+}
+
+/// Fit `text`, wrapped in `cells` cells, into `rows` rows, replacing its tail
+/// with `…` when it needs more.
+fn fit_rows(text: &str, cells: u16, rows: u16) -> String {
+    let fits = |text: &str| wrapped_rows(text, cells) <= usize::from(rows);
+    if fits(text) {
+        return text.to_owned();
+    }
+    let cut = |end: usize| format!("{}…", &text[..end]);
+    let ends: Vec<_> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+    let fitting = ends.partition_point(|end| fits(&cut(*end)));
+    cut(fitting.checked_sub(1).map_or(0, |last| ends[last]))
+}
+
 /// Open mode's folder button label, then its compact forms for narrow dialogs.
 const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
 const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
@@ -2721,6 +2760,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
             _ => String::new(),
         };
+        let move_title = match &app.modal {
+            Some(Modal::Sessions(dialog)) => move_title(dialog, overlay.width - 2),
+            _ => String::new(),
+        };
         let title = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
@@ -2737,7 +2780,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
                 Mode::SaveRemote => " Save As (new path) ",
             },
-            Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
+            Some(Modal::Sessions(d)) if d.moving.is_some() => &move_title,
             Some(Modal::Sessions(d)) if d.closing.is_some() => " Move scratches to ",
             Some(Modal::CloseSession(d))
                 if d.stage == crate::app::closing::Stage::ConfirmDiscard =>
@@ -2811,6 +2854,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             if layout.dialog_button_rows > 1),
                 ),
         );
+        // The rows of the session list come right after its notice.
+        let inner = match layout.notice_rows {
+            0 => inner,
+            rows => Rect::new(inner.x, inner.y, inner.width, rows),
+        };
         let text = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
@@ -2830,18 +2878,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::FolderMenu(_),
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
-                if dialog.loading {
-                    "Loading sessions…".into()
-                } else if let Some(error) = &dialog.error {
-                    safe(error)
-                } else if dialog.pending.is_some() {
-                    "Moving tabs…".into()
-                } else if dialog.close_busy {
-                    "Moving scratches and closing…".into()
-                } else if dialog.choosing() && dialog.rows.is_empty() {
-                    "No destination. Create a session.".into()
-                } else {
-                    String::new()
+                let notice = sessions_notice(dialog);
+                match layout.notice_rows {
+                    0 => notice,
+                    rows => fit_rows(&notice, inner.width, rows),
                 }
             }
             Some(Modal::CloseSession(dialog)) => dialog.text(),
@@ -4362,6 +4402,41 @@ fn paint_syntax(
         }
     }
 }
+/// What the session list says above its rows.
+fn sessions_notice(dialog: &crate::app::sessions::Dialog) -> String {
+    if dialog.loading {
+        "Loading sessions…".into()
+    } else if let Some(error) = &dialog.error {
+        safe(error)
+    } else if dialog.pending.is_some() {
+        "Moving tabs…".into()
+    } else if dialog.close_busy {
+        "Moving scratches and closing…".into()
+    } else if dialog.choosing() && dialog.rows.is_empty() {
+        "No destination. Create a session.".into()
+    } else {
+        String::new()
+    }
+}
+
+/// The title of the session list while it chooses a destination, in `cells`
+/// cells. For a group it names what moves, and a long name is cut before the
+/// tab count after it.
+fn move_title(dialog: &crate::app::sessions::Dialog, cells: u16) -> String {
+    let moving = dialog.moving.as_ref();
+    let Some((name, tabs)) = moving.and_then(|selection| selection.group()) else {
+        return " Move to session ".into();
+    };
+    let (name, count) = (safe(name), groups::tab_count(tabs));
+    let full = format!(" Move group {name} · {count} to session ");
+    if full.width() <= usize::from(cells) {
+        return full;
+    }
+    let around = format!(" Move group  · {count} ").width() as u16;
+    let name = fit_cells(&name, cells.saturating_sub(around).max(1));
+    format!(" Move group {name} · {count} ")
+}
+
 /// Body of the Replace All confirmation, shared by drawing and the scroll limit.
 fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     format!(

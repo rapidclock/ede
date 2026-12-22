@@ -21,7 +21,7 @@ pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
 mod deletion;
 mod maintenance;
 mod movement;
-pub(crate) use movement::{MoveBatch, MoveItem, blocked_move};
+pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;
@@ -43,6 +43,8 @@ pub(crate) struct Registry {
     published_tabs: Option<(Id, Vec<Tab>)>,
     /// The group the last publication created, by request.
     created_group: Option<(Id, Id)>,
+    /// What the last publication did to the group it moved, by request.
+    moved_group: Option<(Id, MovedGroup)>,
     obsolete_objects: Vec<(Id, Id)>,
     protected_receipt: Option<Id>,
     state: work::State,
@@ -167,6 +169,7 @@ impl Registry {
             uncertain: None,
             published_tabs: None,
             created_group: None,
+            moved_group: None,
             obsolete_objects: Vec::new(),
             protected_receipt: None,
             state: work::State::default(),
@@ -290,17 +293,15 @@ impl Registry {
                     .map_or(old, |s| s.session.clone()),
             ))),
             Ok(Record::Tab(old)) if update.tabs.iter().any(|t| t.replaces == Some(old.id)) => None,
-            Ok(Record::Group(old)) if !occupied.contains(&old.id) => None,
-            Ok(Record::Group(old)) => Some(Ok(Record::Group(
-                update
-                    .groups
-                    .iter()
-                    .find(|group| group.id == old.id)
-                    .map_or(old, Group::clone),
-            ))),
+            Ok(Record::Group(old))
+                if !occupied.contains(&old.id) || update.groups.iter().any(|g| g.id == old.id) =>
+            {
+                None
+            }
             row => Some(row),
         });
         // Append replacements after their owning sessions, including moves to newer sessions.
+        // A reader that looks for one session's rows starts at its record.
         let created = update
             .sessions
             .iter()
@@ -311,14 +312,17 @@ impl Registry {
             .iter()
             .filter_map(|t| t.replacement.clone())
             .collect();
+        let groups = update.groups.iter().chain(&update.created_group);
+        let groups = groups.filter(|group| occupied.contains(&group.id));
         let rows = rows
             .chain(created)
-            .chain(update.created_group.clone().map(|g| Ok(Record::Group(g))))
+            .chain(groups.map(|g| Ok(Record::Group(g.clone()))))
             .chain(published.iter().cloned().map(|t| Ok(Record::Tab(t))))
             .chain([Ok(Record::Receipt(receipt))]);
         let outcome = publish(&self.options, generation, rows)?;
         self.published_tabs = Some((request, published));
         self.created_group = update.created_group.map(|group| (request, group.id));
+        self.moved_group = update.moved_group.map(|group| (request, group));
         self.obsolete_objects = obsolete;
         match outcome {
             Publication::Confirmed => {
@@ -386,6 +390,12 @@ impl Registry {
             .ok_or_else(|| invalid("Missing acknowledged tab group"))
     }
 
+    /// What became of the group that this publication moved, if it moved one.
+    pub(crate) fn moved_group(&self, request: Id) -> Option<&MovedGroup> {
+        let (published, group) = self.moved_group.as_ref()?;
+        (*published == request).then_some(group)
+    }
+
     fn verify(&self, path: &Path) -> io::Result<u64> {
         let generation = audit::validate(path)?;
         synchronize(&self.options)?;
@@ -437,6 +447,8 @@ struct Update {
     /// Existing groups with new contents, matched by ID.
     groups: Vec<Group>,
     created_group: Option<Group>,
+    /// How to report the group that a move takes to another session.
+    moved_group: Option<MovedGroup>,
     /// A closed session whose record is omitted from the next generation.
     removed: Option<Id>,
 }
