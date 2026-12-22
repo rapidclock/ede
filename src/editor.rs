@@ -153,6 +153,7 @@ impl ViewControl {
             Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
                 after.target().or(current)
             }
+            Action::GuardInSection(tab, _) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
             | Action::SetLanguage(..)
@@ -341,6 +342,9 @@ pub(crate) enum Action {
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
+    /// Guard the close of a tab that a batch closes because of where it sits.
+    /// The tab is skipped when another window has put it elsewhere.
+    GuardInSection(TabId, crate::recovery::catalog::Placement),
     Discard(After, Option<JobId>),
     Size {
         width: u16,
@@ -403,6 +407,7 @@ impl Action {
                         Self::Search(_)
                             | Self::SearchPage(search::results::PageRequest { jump: Some(_), .. })
                             | Self::Guard(_)
+                            | Self::GuardInSection(..)
                             | Self::RemoveTab(_)
                             | Self::New
                             | Self::Open(_)
@@ -534,8 +539,11 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 /// UI-facing asynchronous control event, kept separate from the replaceable screen slot.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
-    MoveWaiting(Arc<shared::MoveGate>, String),
-    Moved(Arc<shared::MoveGate>, Result<(), String>),
+    MoveWaiting(Arc<shared::RequestGate>, String),
+    Moved(Arc<shared::RequestGate>, Result<(), String>),
+    /// The answer to a [`shared::PlacementRequest`] that a dialog waits for:
+    /// done, with the outcome in the status row, or why the dialog stays open.
+    Placed(Arc<shared::RequestGate>, Result<(), String>),
     CloseSurvey(Arc<shared::CloseSummary>),
     /// Open the guarded Save As picker for a scratch of the closing session.
     CloseSaveAs(u64, TabId, String),
@@ -998,6 +1006,7 @@ impl Editor {
             Action::Size { .. }
                 | Action::Scroll(..)
                 | Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
                 | Action::RemoveTab(_)
@@ -1006,7 +1015,7 @@ impl Editor {
         } else {
             self.view_cancel.layout.load(Ordering::Acquire)
         };
-        let navigation_epoch = if matches!(inner, Action::Guard(_)) {
+        let navigation_epoch = if matches!(inner, Action::Guard(_) | Action::GuardInSection(..)) {
             self.view_cancel.navigation.fetch_add(1, Ordering::AcqRel) + 1
         } else {
             self.view_cancel.navigation.load(Ordering::Acquire)
@@ -2186,7 +2195,11 @@ impl Coordinator {
         };
         let restore_view = matches!(
             inner,
-            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+            Action::Guard(_)
+                | Action::GuardInSection(..)
+                | Action::Switch(_)
+                | Action::CycleTab(_)
+                | Action::RemoveTab(_)
         );
         self.dispatch(action)?;
         if restore_view
@@ -2258,6 +2271,10 @@ impl Coordinator {
                     export.defer(action, self.active_sequence);
                     return Ok(());
                 }
+                Action::GuardInSection(tab, _) if *tab == export.tab => {
+                    export.defer(action, self.active_sequence);
+                    return Ok(());
+                }
                 Action::CancelGuard => export.cancel_deferred(),
                 _ => {}
             }
@@ -2293,6 +2310,7 @@ impl Coordinator {
         if !matches!(
             action,
             Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Discard(..)
                 | Action::Save(_)
                 | Action::SaveGuard(..)
@@ -2525,6 +2543,7 @@ impl Coordinator {
                 }
             }
             Action::Guard(after) => self.guard(after)?,
+            Action::GuardInSection(tab, section) => self.guard_in_section(tab, section)?,
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,

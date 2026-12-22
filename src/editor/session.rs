@@ -76,6 +76,9 @@ pub(crate) struct TabSummary {
     pub parked_cursor: Option<(u64, u64)>,
     /// Pinned, in one of the screen's groups, or neither.
     pub placement: Placement,
+    /// Other windows of the session show the tab too, so it can be pinned and
+    /// grouped. A saved-version comparison stays in this window.
+    pub shared: bool,
 }
 
 /// A group of the session as the terminal shows it.
@@ -114,6 +117,7 @@ impl TabSummary {
             stream: None,
             parked_cursor: None,
             placement: Placement::Ungrouped,
+            shared: true,
         }
     }
 }
@@ -541,6 +545,7 @@ impl Coordinator {
                     stream: state.screen.stream.clone(),
                     parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
                     placement: self.shown_placement(tab),
+                    shared: tab.shared.is_some(),
                 }
             });
         if !summaries.clone().eq(self.summaries.iter().cloned()) {

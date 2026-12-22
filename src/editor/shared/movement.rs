@@ -6,14 +6,15 @@ use crate::recovery::{
     profile::transact_request,
 };
 
-/// Cancellation and the worker's final admission compete for one decision.
+/// Decides between a dialog's Cancel and the worker's final admission of the
+/// request the dialog sent.
 #[derive(Debug, Default)]
-pub(crate) struct MoveGate {
+pub(crate) struct RequestGate {
     decided: AtomicBool,
     cancel: Cancellation,
 }
 
-impl MoveGate {
+impl RequestGate {
     /// Once publication starts the user must wait for the receipt.
     pub(crate) fn dismiss(&self) -> bool {
         if self.decided.swap(true, Ordering::AcqRel) {
@@ -21,6 +22,11 @@ impl MoveGate {
         }
         self.cancel.cancel();
         true
+    }
+
+    /// Whether the worker may go on. Afterwards the user can only wait.
+    pub(crate) fn admit(&self) -> bool {
+        !self.decided.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -30,7 +36,7 @@ pub(crate) struct MoveRequest {
     pub(crate) source: (Id, u64),
     pub(crate) destination: (Id, u64),
     pub(crate) tabs: Vec<TabId>,
-    pub(crate) gate: Arc<MoveGate>,
+    pub(crate) gate: Arc<RequestGate>,
 }
 
 impl Coordinator {
@@ -112,7 +118,7 @@ impl Coordinator {
                 batch.items.push(item);
             }
             let request = Id::fresh()?;
-            if gate.decided.swap(true, Ordering::AcqRel) || stop.load(Ordering::Acquire) {
+            if !gate.admit() || stop.load(Ordering::Acquire) {
                 return Err(io::Error::other("Move canceled"));
             }
             // Never replay a possibly published batch. Keep the old claims until the

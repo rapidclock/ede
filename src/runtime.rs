@@ -641,6 +641,7 @@ fn effect(
                     Action::Guard(after)
                     | Action::Discard(after, _)
                     | Action::SaveGuard(after, _) => Some(after),
+                    Action::GuardInSection(tab, _) => Some(After::Close(tab)),
                     _ => None,
                 };
                 let switching = matches!(
@@ -674,6 +675,13 @@ fn effect(
                 );
                 let move_gate = match &action {
                     Action::MoveTabs(request) => Some(request.gate.clone()),
+                    _ => None,
+                };
+                let place_gate = match &action {
+                    Action::Placement(crate::editor::shared::PlacementRequest::Place {
+                        gate,
+                        ..
+                    }) => gate.clone(),
                     _ => None,
                 };
                 let folder_entry = match &action {
@@ -715,6 +723,8 @@ fn effect(
                     // replaces the status row with its next ordinary completion.
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else if let Some(gate) = place_gate {
+                        app.event(crate::editor::Event::Placed(gate, Err(message.into())));
                     } else if let Some(id) = folder_entry {
                         // The side panel waits for the answer to its create
                         // or rename: without one it would refuse every
@@ -943,23 +953,16 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
-    /// A create or rename the busy editor refuses is answered to the panel
-    /// as a failed request. Without an answer the panel would wait for one
-    /// forever: the name field frozen, Escape ignored in it, and every
-    /// later New, Rename, Delete and context menu refused.
-    #[test]
-    fn a_refused_folder_entry_request_is_answered_to_the_panel() {
-        use crossterm::event::{KeyCode, KeyEvent};
-        crate::provide_descriptor_headroom();
-        let root = tempfile::tempdir().unwrap();
+    /// An editor without files, whose recovery state is under `root`.
+    fn empty_editor(root: &std::path::Path) -> Editor {
         let store = crate::recovery::Store::open(crate::recovery::Options {
-            root: root.path().join("state"),
+            root: root.join("state"),
             reserve_bytes: 0,
             ..Default::default()
         })
         .unwrap();
-        let mut editor = Editor::new(
-            root.path().to_owned(),
+        Editor::new(
+            root.to_owned(),
             crate::stream::Startup {
                 folder: None,
                 urls: Vec::new(),
@@ -970,7 +973,19 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A create or rename the busy editor refuses is answered to the panel
+    /// as a failed request. Without an answer the panel would wait for one
+    /// forever: the name field frozen, Escape ignored in it, and every
+    /// later New, Rename, Delete and context menu refused.
+    #[test]
+    fn a_refused_folder_entry_request_is_answered_to_the_panel() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
         let mut host = Fake::new(Vec::new());
         let folder = root.path().join("project");
         std::fs::create_dir(&folder).unwrap();
@@ -1018,6 +1033,65 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
+    /// An Add the busy editor refuses is answered to the group chooser, which
+    /// stays open with its choice instead of waiting forever.
+    #[test]
+    fn a_refused_group_change_is_answered_to_the_chooser() {
+        use crate::app::Modal;
+        use crate::editor::shared::PlacementRequest;
+        use crate::editor::{TabId, TabSummary};
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        app.screen.session = Some(crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: "project".into(),
+            name: Some("project".into()),
+            default: false,
+            folder: None,
+            folder_error: None,
+            panel: None,
+        });
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = [TabSummary {
+            shared: true,
+            ..TabSummary::sample(TabId(1), "t.txt")
+        }]
+        .into();
+        let input = |app: &mut AppState, input| {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
+            app.sync_layout(&layout);
+            app.input(input, &layout)
+        };
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        input(&mut app, Input::Command(Command::AddTabToGroup));
+        input(&mut app, Input::Text("Docs".into()));
+        let request = input(&mut app, enter()).expect("a placement request");
+
+        editor.set_queue_full(true);
+        assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1);
+        assert!(matches!(app.modal, Some(Modal::GroupChooser(_))));
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Busy: input rejected; retry when ready")
+        );
+        // The choice is still there: Enter asks once more.
+        editor.set_queue_full(false);
+        assert!(matches!(
+            input(&mut app, enter()),
+            Some(Intent::Editor(Action::Placement(PlacementRequest::Place {
+                gate: Some(_),
+                ..
+            })))
+        ));
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
     /// The strip's heading switch is tied to the sequence the editor
     /// accepted, so its position survives screens sent before the editor
     /// handles it; any other switch forgets the position.
@@ -1026,25 +1100,7 @@ mod tests {
         use crate::editor::TabId;
         crate::provide_descriptor_headroom();
         let root = tempfile::tempdir().unwrap();
-        let store = crate::recovery::Store::open(crate::recovery::Options {
-            root: root.path().join("state"),
-            reserve_bytes: 0,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut editor = Editor::new(
-            root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
-            store,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut editor = empty_editor(root.path());
         let mut host = Fake::new(Vec::new());
         let mut app = AppState::new();
         app.screen.tabs = [1, 2]

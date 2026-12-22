@@ -23,6 +23,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod folder;
 pub(crate) use folder::FolderLayout;
+mod groups;
 mod search;
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
@@ -144,6 +145,14 @@ pub(crate) enum Control {
     TabClear,
     TabMove,
     MoveHere,
+    /// The group chooser's list, with the name field of a new group.
+    GroupList,
+    GroupRow(crate::recovery::Id),
+    /// **+ New Group**, the last row of the list.
+    GroupNew,
+    /// The new group's name. It takes clicks; the list has its focus.
+    GroupName,
+    GroupAdd,
     TabListClose,
     TabListBack,
     TabListSwitch,
@@ -275,6 +284,10 @@ impl Control {
             | Self::TabMark(_)
             | Self::TabListRow(_)
             | Self::SessionRow(_)
+            | Self::GroupList
+            | Self::GroupRow(_)
+            | Self::GroupNew
+            | Self::GroupName
             | Self::PickerRow(_) => None,
             Self::RecoveryRow(_) | Self::RecoveryList => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
@@ -370,6 +383,8 @@ impl Control {
             Self::TabClear => "Clear Selection",
             Self::TabMove => "Move to another Session",
             Self::MoveHere => "Move Here",
+            Self::GroupList | Self::GroupRow(_) | Self::GroupNew | Self::GroupName => "",
+            Self::GroupAdd => "Add Here",
             Self::TabListClose => "Close Tab(s)",
             Self::TabListBack => "Back",
             Self::TabListSwitch => "Switch",
@@ -722,6 +737,9 @@ impl LayoutSnapshot {
                     ^ (u64::from(dialog.closing.is_some()) << 61)
                     ^ (u64::from(dialog.error.is_some()) << 63),
             ),
+            Some(Modal::GroupChooser(dialog)) => {
+                (27, dialog.revision ^ ((dialog.highlight as u64) << 32))
+            }
             Some(Modal::SessionName { .. }) => (21, 0),
             Some(Modal::CloseSession(dialog)) => (
                 23,
@@ -908,6 +926,8 @@ impl LayoutSnapshot {
             result.go_to_rect(app.active_line_count())
         } else if matches!(app.modal, Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
+        } else if let Some(Modal::GroupChooser(dialog)) = &app.modal {
+            result.group_chooser_rect(dialog)
         } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
@@ -1163,6 +1183,7 @@ impl LayoutSnapshot {
                     Rect::new(right - GO_TO_CANCEL.width() as u16, overlay.y, 3, 1),
                 );
             }
+            Some(Modal::GroupChooser(dialog)) => result.add_group_chooser(overlay, dialog),
             Some(Modal::SessionName { .. }) => {
                 result.add(
                     Control::PathField,
@@ -2075,6 +2096,9 @@ impl LayoutSnapshot {
                     | Control::TabListRow(_)
                     | Control::TabMark(_)
                     | Control::SessionRow(_)
+                    | Control::GroupRow(_)
+                    | Control::GroupNew
+                    | Control::GroupName
                     | Control::RecoveryRow(_)
                     | Control::SearchSurface
                     | Control::Search(
@@ -2958,6 +2982,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             render_go_to(frame, app, layout, overlay, field);
             return;
         }
+        if let Some(Modal::GroupChooser(dialog)) = &app.modal {
+            groups::render(frame, app, layout, overlay, dialog);
+            return;
+        }
         let activate = app
             .settings
             .applied
@@ -3002,7 +3030,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::SessionName { session: None, .. }) => " New session ",
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
-            Some(Modal::GoTo(_)) => unreachable!("Go To draws its own box"),
+            Some(Modal::GoTo(_) | Modal::GroupChooser(_)) => {
+                unreachable!("draws its own box")
+            }
             Some(Modal::OpenUrl(_)) => " Open Remote File ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
@@ -3074,6 +3104,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::SyntaxTheme { .. }
                 | Modal::SearchDetails(_)
                 | Modal::GoTo(_)
+                | Modal::GroupChooser(_)
                 | Modal::OpenUrl(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
@@ -3899,7 +3930,7 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::CloseConfirm
         | Control::FolderDeleteConfirm
         | Control::FolderDeleteAnyway => Color::Red,
-        Control::SessionNew | Control::MoveHere => Color::Green,
+        Control::SessionNew | Control::MoveHere | Control::GroupAdd => Color::Green,
         Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
         Control::SessionRename | Control::TabMove => ACCENT_ORANGE,
         _ => return None,
