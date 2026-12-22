@@ -687,7 +687,7 @@ mod tests {
             app.search.open = true;
             app.search.replace = true;
             app.field_error = Some(
-                "Too many files: 70 need tabs, 64 free. Close tabs or narrow the search. \
+                "Too many files: 170 need tabs, 150 free. Close tabs or narrow the search. \
                  Padding that can never fit in one footer row of any window."
                     .into(),
             );

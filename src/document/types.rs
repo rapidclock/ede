@@ -297,6 +297,10 @@ pub struct StorageLimits {
     pub node_cache_bytes: usize,
     /// Aggregate owned window, queued payload, and worker staging allowance.
     pub buffer_bytes: usize,
+    /// Aggregate editor state kept for open tabs. It is separate from
+    /// `buffer_bytes`, so many open tabs leave document work its whole
+    /// allowance. The storage API itself does not use it.
+    pub tab_bytes: usize,
     /// Text/index block width; must be at least four bytes.
     pub text_page_bytes: usize,
     /// Fixed tree page width; defaults to 16 KiB.
@@ -319,6 +323,7 @@ impl Default for StorageLimits {
             text_cache_bytes: 64 << 20,
             node_cache_bytes: 32 << 20,
             buffer_bytes: 32 << 20,
+            tab_bytes: 48 << 20,
             text_page_bytes: 64 << 10,
             node_page_bytes: 16 << 10,
             undo_transactions: 1000,
@@ -350,6 +355,7 @@ impl StorageLimits {
         self.text_cache_bytes
             .checked_add(self.node_cache_bytes)
             .and_then(|n| n.checked_add(self.buffer_bytes))
+            .and_then(|n| n.checked_add(self.tab_bytes))
             .ok_or(Error::ResourceLimit("memory budget overflow"))?;
         Ok(())
     }

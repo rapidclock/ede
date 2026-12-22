@@ -52,11 +52,11 @@ const MIN_TAB_STRIP_WIDTH: u16 = 12;
 const MAX_TAB_LABEL: u16 = 30;
 /// Narrowest a heading label shrinks before tabs are hidden behind arrows.
 const MIN_TAB_LABEL: u16 = 16;
-/// Cells reserved at the strip's left edge while tabs are hidden: `‹`, two
-/// digits (the tab limit is 64) and the first heading's left divider.
-const LEFT_ARROW_SLOT: u16 = 4;
-/// Widest right arrow: two digits and `›`.
-const MAX_ARROW: u16 = 3;
+/// Cells reserved at the strip's left edge while tabs are hidden: `‹`, three
+/// digits (see [`crate::TAB_LIMIT`]) and the first heading's left divider. With
+/// at most 100 tabs the narrowest strips drop the cell for the third digit.
+const LEFT_ARROW_SLOT: u16 = 5;
+const _: () = assert!(crate::TAB_LIMIT <= 1000, "arrow counts have three digits");
 /// Fewest heading cells (label and `×`) worth keeping arrows for.
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Cells between the strip and the header buttons: `│` and a blank.
@@ -1930,13 +1930,16 @@ impl LayoutSnapshot {
         let total = tabs.len();
         let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
         // While any tab is hidden, the left arrow keeps a fixed slot. Whether
-        // the arrows fit is decided once, for two-digit counts on both sides,
-        // so the headings never jump as a count gains a digit.
+        // the arrows fit is decided once, for the widest count this many tabs
+        // can reach (at least two digits), so the headings never jump as a
+        // count gains a digit.
+        let widest = arrow_width(total - 1).max(3);
+        let room = area.width.saturating_sub(1 + widest + MIN_ARROWED_HEADING);
         let overflow = strip_window(area.width, &natural, 0, Arrows::Plain).end < total;
         let arrows = if !overflow {
             Arrows::Plain
-        } else if area.width >= LEFT_ARROW_SLOT + 1 + MAX_ARROW + MIN_ARROWED_HEADING {
-            Arrows::Slot
+        } else if room > widest {
+            Arrows::Slot(room.min(LEFT_ARROW_SLOT))
         } else {
             Arrows::None
         };
@@ -2516,8 +2519,9 @@ enum Arrows {
     /// Every tab fits, or is measured as if it might: arrows only for
     /// hidden sides, no slot.
     Plain,
-    /// Tabs are hidden and the arrows fit at any count: a fixed left slot.
-    Slot,
+    /// Tabs are hidden and the arrows fit at any count: a fixed left slot of
+    /// this many cells, normally [`LEFT_ARROW_SLOT`].
+    Slot(u16),
     /// Tabs are hidden but the strip is too narrow for arrows.
     None,
 }
@@ -2550,8 +2554,8 @@ fn arrow_width(hidden: usize) -> u16 {
 /// `width` cells, keeping room for the arrows of hidden tabs.
 ///
 /// The strip is `width` cells followed by the header divider. Headings start
-/// after a left divider: at the left edge, or with `slot` after the fixed
-/// [`LEFT_ARROW_SLOT`] that holds the left arrow whether or not it is shown,
+/// after a left divider: at the left edge, or with [`Arrows::Slot`] after the
+/// fixed slot that holds the left arrow whether or not it is shown,
 /// so the headings keep their column while scrolling. Each heading is its
 /// label, its `×` and a right divider; the last right divider may fall on
 /// the header divider. The right arrow sits directly before the header
@@ -2570,20 +2574,26 @@ fn strip_window(width: u16, natural: &[u16], start: usize, arrows: Arrows) -> St
         } else {
             (arrow_width(start), arrow_width(total - end))
         };
-        let left = if arrows == Arrows::Slot {
-            LEFT_ARROW_SLOT
-        } else {
-            1
+        let left = match arrows {
+            Arrows::Slot(cells) => cells,
+            Arrows::Plain | Arrows::None => 1,
         };
         (prev, next, left, frame(left, next, end - start))
     };
-    let needed = |end: usize| -> u16 {
-        (start..end).map(|index| least(index) + 1).sum::<u16>() + arrows(end).3
-    };
-    let end = (start + 1..=total)
-        .rev()
-        .find(|&end| needed(end) <= width)
-        .unwrap_or(start + 1);
+    // Add headings until even their own cells no longer fit. The last end that
+    // fits wins: showing the last tab drops the right arrow, so it can fit
+    // where the tab before it does not.
+    let mut end = start + 1;
+    let mut cells = 0u16;
+    for next in start + 1..=total {
+        cells += least(next - 1) + 1;
+        if cells > width {
+            break;
+        }
+        if cells + arrows(next).3 <= width {
+            end = next;
+        }
+    }
     let count = end - start;
     let (prev, next, left, reserved) = arrows(end);
     // Labels and close targets share what the dividers and arrows leave.
@@ -4977,7 +4987,7 @@ mod tests {
         let mut app = long_tabs();
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹4 │quarterly-"), "{header}");
+        assert!(header.starts_with("‹4  │quarterly-"), "{header}");
         assert!(!header.contains('›'), "{header}");
         for id in [5, 6] {
             let area = layout.target_area(Control::Tab(TabId(id))).unwrap();
@@ -5018,7 +5028,7 @@ mod tests {
         click(&mut app, &layout, Control::TabStripPrev);
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹3 │quarterly-"), "{header}");
+        assert!(header.starts_with("‹3  │quarterly-"), "{header}");
         assert!(header.contains("1›│ [Work]"), "{header}");
         assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
         assert_eq!(
@@ -5033,7 +5043,11 @@ mod tests {
             pointer(&mut app, &layout, kind, 20);
         }
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹1 │"), "{}", line(&buffer, 0));
+        assert!(
+            line(&buffer, 0).starts_with("‹1  │"),
+            "{}",
+            line(&buffer, 0)
+        );
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(!line(&buffer, 0).contains('‹'), "{}", line(&buffer, 0));
@@ -5049,7 +5063,7 @@ mod tests {
         }
         let (_, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹4 │"),
+            line(&buffer, 0).starts_with("‹4  │"),
             "stops at the last tab"
         );
         // The stored position is the clamped one, so a narrower window keeps it.
@@ -5059,7 +5073,11 @@ mod tests {
         // Scrolling past the end is not remembered: one notch back moves.
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹3 │"), "{}", line(&buffer, 0));
+        assert!(
+            line(&buffer, 0).starts_with("‹3  │"),
+            "{}",
+            line(&buffer, 0)
+        );
         pointer(&mut app, &layout, MouseEventKind::ScrollDown, 20);
         let (layout, _) = draw(&mut app, WIDE);
 
@@ -5120,7 +5138,7 @@ mod tests {
             }
             pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         }
-        assert!(columns.iter().all(|&x| x == 4), "{columns:?}");
+        assert!(columns.iter().all(|&x| x == 5), "{columns:?}");
 
         // The last heading's divider and the header divider never double up,
         // and the right arrow sits directly before the header divider.
@@ -5173,11 +5191,96 @@ mod tests {
         app.screen.tab = Some(TabId(20));
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹18│quarterly-"),
+            line(&buffer, 0).starts_with("‹18 │quarterly-"),
             "{}",
             line(&buffer, 0)
         );
-        assert_eq!(layout.target_area(Control::Tab(TabId(19))).unwrap().x, 4);
+        assert_eq!(layout.target_area(Control::Tab(TabId(19))).unwrap().x, 5);
+    }
+
+    /// C6. With 150 tabs both arrows show three-digit counts whole, the
+    /// headings keep their column. Arrows need a strip of 11 cells with up to
+    /// 100 tabs and 13 beyond; a narrower one has none.
+    #[test]
+    fn tab_strip_shows_three_digit_counts_at_the_tab_limit() {
+        let labels: Vec<String> = (1..=crate::TAB_LIMIT)
+            .map(|n| format!("quarterly-release-planning-{n}.txt"))
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let last = TabId(crate::TAB_LIMIT as u64);
+        // Strips of 13 cells, the narrowest with arrows at this many tabs.
+        let narrow = Rect::new(0, 0, 42, 8);
+        let mut app = workspace("Work", &labels);
+        for (active, area, prev, next) in [
+            (TabId(1), WIDE, 0, 148),
+            (last, WIDE, 148, 0),
+            (TabId(1), narrow, 0, 149),
+            (last, narrow, 149, 0),
+            (TabId(125), narrow, 124, 25),
+            (TabId(26), narrow, 25, 124),
+        ] {
+            app.screen.tab = Some(active);
+            let (layout, buffer) = draw(&mut app, area);
+            let header = line(&buffer, 0);
+            let scroll = layout.tab_scroll.unwrap();
+            assert_eq!((scroll.start, scroll.total - scroll.end), (prev, next));
+            if prev > 0 {
+                assert!(header.starts_with(&format!("{:<4}│", format!("‹{prev}"))));
+            }
+            if next > 0 {
+                assert!(header.contains(&format!("{next}›│")), "{header}");
+            }
+            let first = app.screen.tabs[scroll.start].id;
+            assert_eq!(layout.target_area(Control::Tab(first)).unwrap().x, 5);
+        }
+        for (count, narrowest) in [(2, 11), (11, 11), (100, 11), (101, 13), (150, 13)] {
+            let mut app = workspace("Work", &labels[..count]);
+            app.screen.tab = Some(TabId(1));
+            for width in 40..=43 {
+                let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 8));
+                let strip = layout.tab_scroll.unwrap().area.width;
+                assert_eq!(strip, width - 29);
+                assert_eq!(
+                    layout.contains(Control::TabStripNext),
+                    strip >= narrowest,
+                    "{count} tabs in {strip} cells"
+                );
+            }
+        }
+    }
+
+    /// The window from every start is the longest one whose shrunk headings,
+    /// dividers and arrows fit the strip.
+    #[test]
+    fn strip_window_shows_as_many_headings_as_fit() {
+        for total in [1, 2, 9, 11, 40, 101, 150] {
+            let natural: Vec<u16> = (0..total).map(|n| 3 + (n * 7 % 28) as u16).collect();
+            for width in (10..=200).step_by(3) {
+                for arrows in [Arrows::Plain, Arrows::Slot(5), Arrows::None] {
+                    for start in (0..total).step_by(1 + total / 12) {
+                        let least = |i: usize| natural[i].min(MIN_TAB_LABEL) + 1;
+                        let fits = |end: usize| {
+                            let next = match arrows {
+                                Arrows::None => 0,
+                                _ => arrow_width(total - end),
+                            };
+                            let left = match arrows {
+                                Arrows::Slot(cells) => cells,
+                                _ => 1,
+                            };
+                            let dividers = (end - start) as u16 + left - u16::from(next == 0);
+                            (start..end).map(least).sum::<u16>() + dividers + next <= width
+                        };
+                        let end = (start + 1..=total).rev().find(|&end| fits(end));
+                        assert_eq!(
+                            strip_window(width, &natural, start, arrows).end,
+                            end.unwrap_or(start + 1),
+                            "{total} tabs, {width} cells, from {start}, {arrows:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// U6. A scroll position does not return after switching away and back,

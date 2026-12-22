@@ -284,6 +284,10 @@ columns, Up/Down to navigate, and Enter to activate. The wheel scrolls the
 column under the pointer. Suspend is under **Menu → Help** and in the Help pane.
 Resume with the shell's `fg` command.
 
+A session holds up to 150 tabs. Each tab uses four of the files a process may have
+open; when the system's hard limit is too low for another tab, that tab reports
+`Too many open files` and the others keep working.
+
 New and Open add tabs, and switching restores each tab's caret, selection,
 scrolling, and undo history. Use the Tabs button or **Menu → Tabs → Tabs** to
 switch to or close a tab outside the strip. In the Tabs pane, `>` marks the active
@@ -448,7 +452,7 @@ per-tab and per-file counts, outcomes, and how many files were skipped and why.
 Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
-until you save. If the files would not fit in the session's 64 tabs, nothing is
+until you save. If the files would not fit in the session's 150 tabs, nothing is
 changed. When the search stopped at its 100,000-file limit, the confirmation
 says so: files past the limit are not changed.
 
@@ -688,6 +692,12 @@ directory; the existing data is left untouched. Failed objects remain listed wit
 location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
+
+When you upgrade, quit the windows of older versions first. ede 0.3.x cannot open a
+profile in which any session has more than 64 tabs: it reports the catalog as
+invalid and leaves the data in place. A 0.3.x window that is still running when a
+65th tab is added stops saving changes to its session until you restart it with
+the new version.
 
 Clean named tabs refresh automatically after external saves, including inactive
 tabs and rename saves. Local edits and paste reception prevent replacement;

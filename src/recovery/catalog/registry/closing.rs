@@ -647,7 +647,7 @@ mod tests {
         named(&mut owner, source.id, &file);
         let retained = scratch(&mut owner, source.id, "three");
         retain(&options, retained.id, "Cannot open scratch object: test");
-        for n in 0..62 {
+        for n in 0..crate::TAB_LIMIT - 2 {
             named(
                 &mut owner,
                 destination.id,

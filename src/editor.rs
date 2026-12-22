@@ -2062,11 +2062,9 @@ impl Coordinator {
         let edit = self.tab.pending_edit.take().expect("committed edit");
         let (after, _) = Selections::normalized(&carets, edit.primary);
         self.tab.set_selections(after.clone());
-        self.tab.redo_views.clear();
-        self.tab.undo_views.push_back((edit.before, after));
-        for _ in 0..edit.history_pruned.min(self.tab.undo_views.len() as u64) {
-            self.tab.undo_views.pop_front();
-        }
+        self.tab
+            .undo_views
+            .record(edit.before, after, edit.history_pruned);
         self.tab.preferred = None;
         self.tab.preferred_all.clear();
         Ok(())
@@ -2781,14 +2779,14 @@ impl Coordinator {
                         // Without a recorded view the carets cannot describe
                         // the restored text: keep the primary alone.
                         self.tab.single();
-                        if command == Command::Undo {
-                            if let Some(entry) = self.tab.undo_views.pop_back() {
-                                self.tab.set_selections(entry.0.clone());
-                                self.tab.redo_views.push(entry);
-                            }
-                        } else if let Some(entry) = self.tab.redo_views.pop() {
-                            self.tab.set_selections(entry.1.clone());
-                            self.tab.undo_views.push_back(entry);
+                        let views = &mut self.tab.undo_views;
+                        let selections = if command == Command::Undo {
+                            views.undo()
+                        } else {
+                            views.redo()
+                        };
+                        if let Some(selections) = selections {
+                            self.tab.set_selections(selections);
                         }
                         self.tab.whole_word = false;
                     }
@@ -3241,7 +3239,7 @@ mod tests {
         worker.action(Action::Command(Command::Copy)).unwrap();
         worker.action(Action::Insert("two".into())).unwrap();
         worker.action(Action::Insert("three".into())).unwrap();
-        assert_eq!(worker.tab.undo_views.len(), 2);
+        assert_eq!(worker.tab.undo_views.undoable(), 2);
         worker.action(Action::Command(Command::Undo)).unwrap();
         let before = contents(&mut worker);
         let position = worker.tab.screen.position;
@@ -4693,7 +4691,7 @@ mod tests {
                 .is_err()
         );
         assert!(worker.tab.pending_edit.is_some());
-        assert_eq!(worker.tab.undo_views.len(), 1);
+        assert_eq!(worker.tab.undo_views.undoable(), 1);
         let mut settings = crate::settings::Values::default();
         settings.set(crate::settings::Scalar::Timeout, Some(20));
         worker
@@ -4712,7 +4710,7 @@ mod tests {
         worker.action(Action::Command(Command::Redo)).unwrap();
         assert_eq!(contents(&mut worker), "Xab");
         assert_eq!(worker.tab.screen.position.caret, 1);
-        assert_eq!(worker.tab.undo_views.len(), 2);
+        assert_eq!(worker.tab.undo_views.undoable(), 2);
     }
     /// Document-start movement does not scan a long offscreen prefix just to compute its old column.
     #[test]
@@ -5078,7 +5076,7 @@ mod ordering_tests {
             Err(Error::Cancelled)
         ));
         assert_eq!(worker.snapshot().unwrap().len(), 0);
-        assert!(worker.tab.undo_views.is_empty());
+        assert_eq!(worker.tab.undo_views.undoable(), 0);
     }
     /// Cancel reaches Open before execution; a later admitted replacement remains usable.
     #[test]
@@ -6217,9 +6215,9 @@ mod search_tests {
 
     /// Maximum session membership retains bounded reports and survives repeated cancellation.
     #[test]
-    fn sixty_four_tabs_and_repeated_cancellation_stay_within_shared_budget() {
+    fn a_full_session_and_repeated_cancellation_stay_within_shared_budget() {
         let mut worker = super::tests::coordinator(OpenOptions::default());
-        for index in 0..64 {
+        for index in 0..crate::TAB_LIMIT {
             if index != 0 {
                 worker.add_new().unwrap();
             }
@@ -6230,10 +6228,10 @@ mod search_tests {
         request.browse = true;
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.processed, 64);
-        assert_eq!(worker.search.status.changed, 64);
-        assert_eq!(worker.search.status.outcomes.len(), 64);
-        assert_eq!(worker.search.status.rows.count, 64);
+        assert_eq!(worker.search.status.processed, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.changed, crate::TAB_LIMIT);
+        assert_eq!(worker.search.status.outcomes.len(), crate::TAB_LIMIT);
+        assert_eq!(worker.search.status.rows.count, crate::TAB_LIMIT as u64);
         assert!(!worker.search.status.rows.feedback_incomplete);
         worker.summarize();
         let active = worker.tab.screen.tab.unwrap();
@@ -6251,12 +6249,12 @@ mod search_tests {
             worker.action(Action::CancelSearch).unwrap();
             settle(&mut worker);
             assert!(!worker.search.status.busy);
-            assert!(worker.search.status.outcomes.len() <= 64);
+            assert!(worker.search.status.outcomes.len() <= crate::TAB_LIMIT);
         }
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.total(), 64);
-        assert_eq!(worker.search.status.rows.live, 64);
+        assert_eq!(worker.search.status.total(), crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.rows.live, crate::TAB_LIMIT as u64);
         let document = worker.document().unwrap();
         let Response::Stats { usage, .. } = worker.call(Request::Stats(document)).unwrap() else {
             panic!("expected storage usage");

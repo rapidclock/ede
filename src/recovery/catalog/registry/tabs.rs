@@ -16,6 +16,7 @@ use crate::{
     },
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -134,14 +135,6 @@ pub(crate) enum TabChange {
         object: Option<ScratchCheckpoint>,
         view: View,
     },
-    Focus {
-        session: Id,
-        tab: Option<Id>,
-    },
-    View {
-        at: TabAuthority,
-        view: SavedView,
-    },
     RestoreRetained(TabAuthority),
     /// Take over a remote row whose owner has exited, to restore its cache.
     Adopt(TabAuthority, Id),
@@ -152,6 +145,14 @@ pub(crate) enum TabChange {
         object: ScratchCheckpoint,
         details: RemoteDetails,
     },
+}
+
+/// What a window leaves behind in a session it stops viewing: the tab it
+/// showed and where it stood in the others.
+pub(crate) struct ViewBatch {
+    pub(crate) session: Id,
+    pub(crate) focus: Option<Id>,
+    pub(crate) views: Vec<(TabAuthority, SavedView)>,
 }
 
 /// A stream row whose owner has exited, and whether it can be restored.
@@ -369,6 +370,53 @@ impl Registry {
         Ok(page)
     }
 
+    /// Save the views of a session's tabs and its focus in one publication, so
+    /// leaving a full session costs one catalog write instead of one per tab.
+    ///
+    /// The focus and views are hints: a row that has moved, closed or changed
+    /// content since the window saw it keeps what the catalog has.
+    pub(super) fn prepare_views(path: &Path, batch: ViewBatch) -> io::Result<Update> {
+        let mut session = require_session(path, batch.session)?;
+        session.focus = None;
+        let mut views: HashMap<_, _> = batch
+            .views
+            .into_iter()
+            .map(|(at, view)| (at.id, (at, view)))
+            .collect();
+        let mut tabs = Vec::with_capacity(views.len());
+        for row in Reader::open(path)? {
+            let Record::Tab(mut tab) = row? else { continue };
+            if batch.focus == Some(tab.id) && tab.session == session.id {
+                session.focus = batch.focus;
+            }
+            let Some((at, view)) = views.remove(&tab.id) else {
+                continue;
+            };
+            let current = match (&tab.kind, view.binding) {
+                (TabKind::Scratch { content, .. }, Binding::Scratch(expected)) => {
+                    *content == expected
+                }
+                (TabKind::Named { .. }, Binding::Named(_)) => true,
+                _ => false,
+            };
+            if current && TabAuthority::from(&tab) == at {
+                tab.view = Some(view);
+                tabs.push(TabUpdate {
+                    replaces: Some(tab.id),
+                    replacement: Some(tab),
+                });
+            }
+        }
+        Ok(Update {
+            sessions: vec![SessionUpdate {
+                replaces: Some(session.id),
+                session,
+            }],
+            tabs,
+            removed: None,
+        })
+    }
+
     pub(super) fn prepare_tab(
         &self,
         path: &Path,
@@ -476,35 +524,6 @@ impl Registry {
                         view,
                     })
                 };
-                (
-                    None,
-                    Some(TabUpdate {
-                        replaces: Some(at.id),
-                        replacement: Some(tab),
-                    }),
-                )
-            }
-            TabChange::Focus { session, tab } => {
-                let mut session = require_session(path, session)?;
-                session.focus = tab.filter(|id| {
-                    find_tab(path, *id)
-                        .is_ok_and(|row| row.is_some_and(|row| row.session == session.id))
-                });
-                (Some(session), None)
-            }
-            TabChange::View { at, view } => {
-                let mut tab = require_tab(path, at)?;
-                let valid = match (&tab.kind, view.binding) {
-                    (TabKind::Scratch { content, .. }, Binding::Scratch(expected)) => {
-                        *content == expected
-                    }
-                    (TabKind::Named { .. }, Binding::Named(_)) => true,
-                    _ => false,
-                };
-                if !valid {
-                    return Err(stale_content());
-                }
-                tab.view = Some(view);
                 (
                     None,
                     Some(TabUpdate {
@@ -735,7 +754,7 @@ fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64>
         }
     }
     if ordinary == crate::TAB_LIMIT {
-        return Err(io::Error::other("64 open tabs"));
+        return Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()));
     }
     if let NewTab::Named(destination) = kind {
         check_path_duplicate(path, session, id, destination)?;
@@ -754,7 +773,7 @@ fn check_capacity(path: &Path, session: Id) -> io::Result<()> {
         }
     }
     if ordinary >= crate::TAB_LIMIT {
-        Err(io::Error::other("64 open tabs"))
+        Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()))
     } else {
         Ok(())
     }

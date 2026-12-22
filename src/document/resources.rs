@@ -34,6 +34,11 @@ impl Budget {
             bytes,
         })
     }
+    /// Bytes that can still be reserved.
+    #[cfg(test)]
+    pub fn available(&self) -> usize {
+        self.limit - self.used.load(Ordering::Acquire)
+    }
     /// Highest admitted aggregate buffer charge, including active and queued jobs.
     pub fn high_water(&self) -> usize {
         self.peak.load(Ordering::Acquire)
@@ -66,6 +71,7 @@ pub(super) struct Resources {
     pub text: Arc<Mutex<Cache>>,
     pub nodes: Arc<Mutex<Cache>>,
     pub buffers: Arc<Budget>,
+    pub tabs: Arc<Budget>,
 }
 impl Resources {
     /// Validate all limits before exposing a resource pool.
@@ -82,6 +88,7 @@ impl Resources {
             text: Arc::new(Mutex::new(Cache::new(limits.text_cache_bytes))),
             nodes: Arc::new(Mutex::new(Cache::new(limits.node_cache_bytes))),
             buffers,
+            tabs: Budget::new(limits.tab_bytes),
             cleanup,
         }))
     }

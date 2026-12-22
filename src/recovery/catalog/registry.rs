@@ -25,7 +25,7 @@ pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
-    CatalogView, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange,
+    CatalogView, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange, ViewBatch,
 };
 pub(crate) use work::Work;
 
@@ -74,6 +74,8 @@ pub(crate) enum Change {
         panel: FolderPanel,
     },
     Tab(TabChange),
+    /// The focus and tab views of a session a window is leaving.
+    Views(ViewBatch),
     Move(MoveBatch),
     Close(CloseBatch),
     /// A file or folder was renamed. `spellings` holds every absolute
@@ -201,6 +203,7 @@ impl Registry {
         let generation = next_generation(generation)?;
         let update = match change {
             Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
+            Change::Views(batch) => Self::prepare_views(&path, batch)?,
             Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
             Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
             Change::RetargetPaths { spellings } => self.prepare_retarget(&path, &spellings)?,
@@ -211,12 +214,15 @@ impl Registry {
             },
         };
         let mut obsolete = Vec::new();
-        for tab in &update.tabs {
-            if let Some(id) = tab.replaces
-                && let Some(object) = maintenance::object_for(&path, id)?
-                && tab.replacement.as_ref().and_then(maintenance::object_of) != Some(object)
-            {
-                obsolete.push(object);
+        if update.tabs.iter().any(|tab| tab.replaces.is_some()) {
+            for row in Reader::open(&path)? {
+                if let Record::Tab(old) = row?
+                    && let Some(object) = maintenance::object_of(&old)
+                    && let Some(tab) = update.tabs.iter().find(|t| t.replaces == Some(old.id))
+                    && tab.replacement.as_ref().and_then(maintenance::object_of) != Some(object)
+                {
+                    obsolete.push(object);
+                }
             }
         }
         let receipt = Receipt {
@@ -397,7 +403,11 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             name,
         } => (Some(id), expected_name, name, None),
         Change::FolderPanel { .. } => unreachable!("handled above"),
-        Change::Tab(_) | Change::Move(_) | Change::Close(_) | Change::RetargetPaths { .. } => {
+        Change::Tab(_)
+        | Change::Views(_)
+        | Change::Move(_)
+        | Change::Close(_)
+        | Change::RetargetPaths { .. } => {
             unreachable!("tab mutations have their own preparation")
         }
     };

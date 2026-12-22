@@ -4,7 +4,20 @@ use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
 use crate::recovery::catalog::registry::TabAuthority;
 mod conflicts;
+mod undo_views;
 use conflicts::Reopen;
+use undo_views::UndoViews;
+
+/// What one open tab reserves from [`document::StorageLimits::tab_bytes`],
+/// whether it is active or parked.
+///
+/// It bounds what the editor keeps for the tab itself: the queue of undo
+/// views at its largest (1,024 steps of 80 bytes), and 16 KiB for the tab's
+/// state, its strings and their allocation overhead. The test
+/// `tab_charge_covers_a_full_undo_history` checks the sum. Not included are
+/// the path copies ([`Coordinator::reserve_path`]), the document's own
+/// buffers, and the extra selections of multi-caret edits.
+pub(super) const TAB_CHARGE: usize = 96 << 10;
 
 /// Stable session identity, allocated before a document has finished loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -106,9 +119,8 @@ pub(super) struct TabState {
     pub info: Option<DocumentInfo>,
     line_ending: Option<(DocumentId, document::Revision, LineEndingStatus)>,
     pub uncertain: Option<JobId>,
-    /// The selection sets before and after each undoable edit, oldest first.
-    pub undo_views: VecDeque<(Selections, Selections)>,
-    pub redo_views: Vec<(Selections, Selections)>,
+    /// The selection sets before and after each retained edit.
+    pub(super) undo_views: UndoViews,
     pub pending_edit: Option<CommittedEdit>,
     pub top: u64,
     pub left: u64,
@@ -570,10 +582,9 @@ impl Coordinator {
             return Err(Error::Busy);
         }
         if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
-            return Err(Error::ResourceLimit("64 open tabs"));
+            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
         }
-        // Charge both 1,000-entry history stacks, Vec growth, and tab metadata.
-        let metadata = self.service.reserve_interaction(128 << 10)?;
+        let metadata = self.service.reserve_tab(TAB_CHARGE)?;
         let path_charge = path.as_ref().map(|p| self.reserve_path(p)).transpose()?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
@@ -967,7 +978,7 @@ impl Coordinator {
                     .clone()
                     .map(|path| (t.id, path, None, Some(reopen), None));
             }
-            if let Some(shared) = self.pending_shared_load(t.id) {
+            if let Some(shared) = self.pending_shared_load(t) {
                 return Some((
                     t.id,
                     state.screen.path.clone().unwrap_or_default(),
@@ -2340,6 +2351,27 @@ mod tests {
         worker.add_new().unwrap();
         assert_eq!(worker.tabs.len(), crate::TAB_LIMIT);
         assert!(worker.tab.screen.document.is_some());
+    }
+
+    /// C9: a full undo history and the tab's own state fit its charge.
+    #[test]
+    fn tab_charge_covers_a_full_undo_history() {
+        let mut views = UndoViews::default();
+        let limit = document::StorageLimits::default().undo_transactions;
+        for step in 0..limit * 3 {
+            views.record(
+                Selections::default(),
+                Selections::default(),
+                u64::from(step >= limit),
+            );
+        }
+        assert_eq!(views.undoable() as u64, limit);
+        while views.undo().is_some() {}
+        while views.redo().is_some() {}
+        let state = size_of::<Tab>() + size_of::<TabSummary>();
+        assert!(state <= 4 << 10, "{state}");
+        // Everything but the queue has 16 KiB, four times its measured size.
+        assert!(views.heap_bytes() + (16 << 10) <= TAB_CHARGE);
     }
 
     /// Escape accepted against an opening tab still wins if Ready arrives before dispatch.
