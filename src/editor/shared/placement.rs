@@ -488,9 +488,10 @@ impl Coordinator {
     /// Save which groups of the session are collapsed, if this window has
     /// changed any.
     ///
-    /// A failure never holds up what the user is doing. A busy worker is asked
-    /// again after the delay; after another failure the state stays unsaved
-    /// until the next change, or until the window leaves the session or quits.
+    /// A failure never holds up what the user is doing. While the registry is
+    /// busy it is asked again after each delay. Any other failure is reported,
+    /// and the state stays unsaved until the next change, or until the window
+    /// leaves the session or quits.
     pub(super) fn save_collapsed(&mut self, session: Id) {
         let Some(shared) = &mut self.shared else {
             return;
@@ -614,16 +615,19 @@ fn display_sequence(
         .iter()
         .filter(|(id, row)| row.is_none() && !was.contains_key(id));
 
-    // The tabs the change put first: everything up to the last arrival from
-    // another section that no staying tab precedes. A tab that is merely new
-    // to this window was added at the end.
-    let arrivals = ungrouped
-        .iter()
-        .take_while(|(id, ..)| !staying.contains(id))
-        .enumerate()
-        .filter(|(_, (id, ..))| was.get(id).is_some_and(Option::is_some))
-        .last()
-        .map_or(0, |(index, _)| index + 1);
+    // The tabs the change put first: everything before the tab that was the
+    // first of the staying ones, because tabs are otherwise only added at the
+    // end. With no staying tab, everything up to the last arrival from another
+    // section; what follows it is new to this window and was added.
+    let first_staying = before.iter().find(|(id, _)| staying.contains(id));
+    let arrivals = match first_staying {
+        Some((first, _)) => ungrouped.iter().position(|(id, ..)| id == first),
+        None => ungrouped
+            .iter()
+            .rposition(|(id, ..)| was.get(id).is_some_and(Option::is_some))
+            .map(|last| last + 1),
+    }
+    .unwrap_or(0);
     let (arrived, rest) = ungrouped.split_at(arrivals);
 
     let mut sequence: Vec<TabId> = placed.iter().chain(arrived).map(|(id, ..)| *id).collect();
@@ -1364,6 +1368,20 @@ mod tests {
             (4, Some((U, 8))),
         ];
         check(&before, &now, &[1, 2, 10, 3, 4]);
+        // Between two polls a peer added 5 and pinned and unpinned it, so this
+        // window never saw it in another section.
+        let before = [(1, Some(P)), (10, None), (3, Some(U))];
+        let now = [
+            (1, Some((P, 1))),
+            (10, None),
+            (3, Some((U, 7))),
+            (5, Some((U, 6))),
+        ];
+        check(&before, &now, &[1, 5, 10, 3]);
+        // The same with a tab that was ungrouped before.
+        let before = [(10, None), (3, Some(U)), (4, Some(U))];
+        let now = [(10, None), (3, Some((U, 7))), (4, Some((U, 6)))];
+        check(&before, &now, &[4, 10, 3]);
         // With no tab left to stay, it still comes after those put first and
         // before one that was added.
         let before = [(1, Some(P)), (10, None)];

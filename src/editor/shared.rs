@@ -113,6 +113,9 @@ impl AttachedTab {
 
     /// Take over where the catalog has the tab, and nothing else. Content,
     /// claims and pending loads do not depend on it.
+    ///
+    /// A row with another membership is left to reconcile, which replaces the
+    /// whole row.
     fn adopt_placement(&mut self, row: &CatalogTab) {
         if self.row.membership == row.membership {
             self.row.order = row.order;

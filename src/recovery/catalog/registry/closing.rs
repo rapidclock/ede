@@ -372,7 +372,8 @@ impl Registry {
     }
 }
 
-/// Every row of one session, sorted by its stable order.
+/// Every row of one session, sorted by its catalog order, which changes when
+/// tabs are pinned or grouped.
 fn session_rows(path: &Path, session: Id) -> io::Result<Vec<Tab>> {
     let mut rows = Vec::new();
     for row in Reader::open(path)? {
@@ -758,9 +759,16 @@ pub(super) mod tests {
                 name: "Docs".into(),
                 color: 1,
             };
+            let order = |work: &Fixture| {
+                let rows = session_rows(&work.registry.path(), source).unwrap();
+                rows.iter().map(|row| row.id).collect::<Vec<_>>()
+            };
             let survey = work.registry.close_survey(source).unwrap();
             place(&mut work, &rows[2], docs);
-            place(&mut work, &rows[3], PlaceTo::Pinned);
+            place(&mut work, &rows[0], PlaceTo::Pinned);
+            // The first row is the named tab.
+            let scratches = [1, 3, 2, 0].map(|row: usize| rows[row].id);
+            assert_eq!(order(&work)[1..], scratches);
 
             work.session = create(&mut work.registry, "Target").id;
             for name in target_tabs.chars() {
@@ -772,15 +780,15 @@ pub(super) mod tests {
             }
             let target = tabs::require_session(&work.registry.path(), work.session).unwrap();
             assert_eq!(target.focus, None);
-            // The survey was taken before the tabs were placed, which changes
-            // nothing the user approved.
+            // The survey was taken before the tabs were placed. That reorders
+            // the rows but changes nothing the user approved.
             work.change(batch(&survey, Some(&target))).unwrap();
             let view = work.registry.snapshot(Some(target.id), None).unwrap();
             let view = view.unwrap();
             let moved = &view.tabs[target_tabs.len()..];
             assert_eq!(
                 moved.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-                [3, 2, 0, 1].map(|row: usize| rows[row].id)
+                [0, 2, 1, 3].map(|row: usize| rows[row].id)
             );
             assert!(
                 moved

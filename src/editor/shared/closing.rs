@@ -1312,6 +1312,10 @@ pub(in crate::editor) mod tests {
         local.action(Action::Insert("second".into())).unwrap();
         let default = sessions(&local)[0].clone();
         let summary = survey(&mut local, &inbox, target);
+        // A pin made since the survey reorders the rows. That is no reason to
+        // review Close again.
+        let pin = PlacementRequest::TogglePin(first);
+        local.action(Action::Placement(pin)).unwrap();
         local.close_command(CloseCommand::Choose(
             summary.plan,
             CloseChoice::MoveAll(default.id, default.membership),
