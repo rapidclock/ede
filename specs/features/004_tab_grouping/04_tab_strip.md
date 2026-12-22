@@ -216,28 +216,35 @@ with mouse reporting on.
 
 ## Implementation notes and amendments
 
-No requirement changed.
+### Very narrow strips
+
+In two cases the approved rules cannot all hold, and one gives way:
+
+- **A chip and its first heading beside the arrows.** *Scroll units* keeps the
+  two together, and arrows are drawn at the same widths as today. A scrolling
+  area of 11 to 17 cells (13 to 18 with counts of three digits) holds arrows
+  but not both items beside them. The strip of the example session has 14 at
+  60 columns. There the two scroll one after the other, so every tab and chip
+  can still be reached: `║  ‹2│ … ▸ │7›│`, then `║  ‹2│Ca… ×│6›│`. When only
+  the chip of a shown tab is out of view, the left arrow is a bare `‹`, as no
+  tab is hidden. Without arrows, under 9 cells (10 with no pinned tabs), they
+  are shown in turn too.
+- **100 or more pinned tabs in a strip of 11 cells.** `│▪150║` is one cell over
+  the half, so the area drops its leading `│`.
+
+A strip has 11 cells, one fewer than *Layout* says, at 40 columns with a long
+session name, as before this stage.
 
 ### Strip
 
-- **Smallest strip.** The name of a long session leaves the strip 11 cells at
-  40 columns, one fewer than *Layout* says, as before this stage. All
-  rules hold there. With 100 or more pinned tabs, `│▪150║` is one cell over
-  the half, so the area drops its leading `│`.
 - **Arrow beside pinned tabs.** `‹3` stands against its divider, as in the
   example row. Without pinned tabs it keeps to the strip's edge, as before.
 - **When arrows are drawn.** As before this stage: when the scrolling area
   holds two arrows and a heading of three cells. The arrows are measured for
   the widest count that the session's tabs can reach, at least two digits, so
   that a strip without pins or groups stays as it was.
-- **A chip and heading that do not fit together.** A scrolling area of 11 to
-  17 cells (13 to 18 with counts of three digits) holds arrows, but not beside
-  a chip and its first heading. *Fitting* and *Scroll units* do not say what
-  gives way there. The arrows stay and the two scroll one after the other, so
-  everything can still be reached: `║  ‹2│ B… ▸ │`, then `║  ‹2│Car… ×│5›│`.
-  Under 9 cells, without arrows, they are shown one at a time too. The chip's
-  name is cut to one cell, then the blanks around the chip go, then its marks,
-  and last the name.
+- **Narrow chips.** Below the size of ` … ▸ ` the blanks around a chip go
+  first, then its marks, its name, and its count.
 - **Markers on a chip.** `!` and `*` stand together before the name and are
   followed by a space, as in ` !* Build 2 ▾ `.
 - **Rule.** The colored part ends under the divider after the last shown item,

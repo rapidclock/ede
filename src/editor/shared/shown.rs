@@ -674,7 +674,12 @@ mod tests {
         }
 
         // With nothing visible left, no tab is shown.
-        for (route, change) in [("closed", closed), ("closed elsewhere", elsewhere)] {
+        for (route, change) in [
+            ("closed", closed),
+            ("closed elsewhere", elsewhere),
+            ("moved", moved),
+            ("moved elsewhere", moved_elsewhere),
+        ] {
             let (root, mut local, one) = start();
             place(&mut local, "b", PlaceTo::Ungrouped);
             collapse(&mut local, one, true);

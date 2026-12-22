@@ -108,7 +108,7 @@ struct Chip<'a> {
 impl Chip<'_> {
     /// The chip in `cells`: ` Docs ▸ `, or ` Build 3 ▾ ` when collapsed. The
     /// name is cut first, down to one cell. In a very narrow strip the blanks
-    /// around the chip go next, then its marks, and last the name.
+    /// around the chip go next, then its marks, its name, and its count.
     fn text(&self, cells: u16) -> String {
         let (before, after) = self.around();
         let around = (before.width() + after.width()) as u16;
@@ -118,15 +118,18 @@ impl Chip<'_> {
         }
         let name = fit_cells(&self.name, 1);
         let after = after.trim_end();
+        let arrow = after.split(' ').next_back().unwrap_or_default();
         let shorter = [
             format!("{before}{name}{after}").trim().to_owned(),
             format!("{name}{after}"),
+            after.trim().to_owned(),
+            after.replace(' ', ""),
         ];
         let fits = |text: &String| text.width() <= usize::from(cells);
         shorter
             .into_iter()
             .find(fits)
-            .unwrap_or_else(|| fit_cells(after.trim(), cells))
+            .unwrap_or_else(|| arrow.to_owned())
     }
 
     /// What stands before and after the name.
@@ -180,7 +183,7 @@ impl Item<'_> {
                     chip: false,
                     natural,
                     least: natural.min(MIN_TAB_LABEL),
-                    floor: 1,
+                    floor: natural.min(MIN_ARROWED_HEADING - 1),
                     close: 1,
                 }
             }
@@ -556,7 +559,8 @@ struct Shown {
     labels: Vec<u16>,
     /// Column of the first item, after the left arrow or its slot.
     left: u16,
-    /// Width of the `‹N` arrow, or 0 when there is none.
+    /// Width of the `‹N` arrow, or 0 when there is none. It is a bare `‹` when
+    /// only a chip, and none of its tabs, is out of view.
     prev: u16,
     /// Width of the `N›` arrow, or 0 when there is none.
     next: u16,
@@ -590,7 +594,9 @@ impl<'a> Fitting<'a> {
             (0, 0)
         } else {
             let (before, after) = hidden(self.units, start, end);
-            (arrow_width(before), arrow_width(after))
+            // A chip on its own hides no tab, but the arrow still leads to it.
+            let least = u16::from(start > 0);
+            (arrow_width(before).max(least), arrow_width(after))
         };
         let left = match self.arrows {
             Arrows::Slot(cells) => cells,
@@ -900,10 +906,10 @@ pub(super) fn render(
             let Some(TabScroll { hidden, .. }) = layout.tab_scroll else {
                 return true;
             };
-            let label = if control == Control::TabStripPrev {
-                format!("‹{}", hidden.0)
-            } else {
-                format!("{}›", hidden.1)
+            let label = match (control, hidden) {
+                (Control::TabStripNext, (_, after)) => format!("{after}›"),
+                (_, (0, _)) => "‹".into(),
+                (_, (before, _)) => format!("‹{before}"),
             };
             (Line::from(label), bold)
         }
@@ -1485,12 +1491,17 @@ mod tests {
         }
         if arrows {
             assert_eq!(scroll.hidden.0 + scroll.hidden.1, hidden, "{context}");
-            for (control, count) in [
-                (Control::TabStripPrev, scroll.hidden.0),
-                (Control::TabStripNext, scroll.hidden.1),
+            // On the left it may also stand for a chip whose tabs are all shown.
+            let bare = u16::from(scroll.start > 0);
+            for (control, cells) in [
+                (
+                    Control::TabStripPrev,
+                    arrow_width(scroll.hidden.0).max(bare),
+                ),
+                (Control::TabStripNext, arrow_width(scroll.hidden.1)),
             ] {
                 let width = layout.target_area(control).map_or(0, |area| area.width);
-                assert_eq!(width, arrow_width(count), "{context}");
+                assert_eq!(width, cells, "{context}");
             }
             // An expanded chip never stands apart from its first heading, unless
             // they are too wide for the area together.
@@ -1549,7 +1560,7 @@ mod tests {
         for (tabs, active) in scenes {
             for name in ["Session 1", "a-very-long-session-name"] {
                 for active in active {
-                    for width in (40..=160).step_by(if tabs.len() > 500 { 29 } else { 7 }) {
+                    for width in (40..=160).step_by(if tabs.len() > 500 { 19 } else { 5 }) {
                         let mut app = session(name, tabs, active);
                         let (layout, buffer) = draw(&mut app, width);
                         check(&app, &layout, &buffer);
@@ -1797,6 +1808,38 @@ mod tests {
         assert_eq!(narrow("Docs-:a", 9), " Do… 1 ▾ ");
         assert_eq!(narrow("Docs-:a", 7), " … 1 ▾ ");
         assert_eq!(narrow("Docs-:a", 5), "… 1 ▾");
+        assert_eq!(narrow("Docs-:a", 4), "1 ▾");
+        assert_eq!(narrow("Docs-:a", 2), "1▾");
+        assert_eq!(narrow("Docs-:a", 1), "▾");
+        assert_eq!(narrow("文档:a", 4), "… ▸");
+        assert_eq!(narrow("文档:a", 2), "▸");
+        let mut app = session("Session 1", "Docs-:a", "");
+        edit(&mut app, "a", |tab| tab.modified = true);
+        let marked = |cells| chip(&app.screen, &app.screen.groups[0]).text(cells);
+        assert_eq!(marked(7), "* … 1 ▾");
+        assert_eq!(marked(6), "… 1 ▾");
+    }
+
+    /// A strip that cannot hold a chip and its first heading beside the arrows
+    /// shows them in turn, and the left arrow leads back to the chip even when
+    /// no tab is hidden there.
+    #[test]
+    fn a_narrow_strip_shows_a_chip_and_its_heading_in_turn() {
+        let mut app = session("Session 1", EXAMPLE, "README.md");
+        let expected = "│▪mai…│▪lib…║   ‹│RE… ×│8›│";
+        assert_eq!(rows(&mut app, 60)[0], expected);
+        let (layout, _) = draw(&mut app, 60);
+        assert!(click_on(&mut app, &layout, Control::TabStripPrev).is_none());
+        assert_eq!(rows(&mut app, 60)[0], "│▪mai…│▪lib…║    │ … ▸ │9›│");
+        for _ in 0..3 {
+            wheel(&mut app, 60, true);
+        }
+        assert_eq!(rows(&mut app, 60)[0], "│▪mai…│▪lib…║  ‹2│ … ▸ │7›│");
+        wheel(&mut app, 60, true);
+        assert_eq!(rows(&mut app, 60)[0], "│▪mai…│▪lib…║  ‹2│Ca… ×│6›│");
+        // Without arrows there is room for both again.
+        let mut app = session("Session 1", EXAMPLE, "README.md");
+        assert_eq!(rows(&mut app, 47)[0], "│▪2║ … ▸ │… ×│");
     }
 
     /// C5: switching tabs brings the active heading into view, with its chip

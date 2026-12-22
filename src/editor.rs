@@ -2194,8 +2194,9 @@ impl Coordinator {
     /// Handle one ordered user intention, leaving state intact on a failed edit.
     ///
     /// Admitting `Guard`, `Switch`, `CycleTab`, `CollapseGroup` or `RemoveTab`
-    /// advances the layout epoch (see [`Editor::submit`]), which cancels a layout still
-    /// queued for the active tab, such as the resize after a pane closes.
+    /// advances the layout epoch (see [`Editor::submit`]), which cancels a
+    /// layout still queued for the active tab, such as the resize after a pane
+    /// closes.
     /// These actions lay the active tab out only when they change it, so
     /// afterwards a loaded active tab without a view is laid out again rather
     /// than left blank until the next input.
