@@ -388,7 +388,7 @@ fn plural(count: usize) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::recovery::{
         Options,
@@ -400,7 +400,7 @@ mod tests {
     };
     use std::fs;
 
-    fn options(directory: &Path) -> Options {
+    pub(in super::super) fn options(directory: &Path) -> Options {
         Options {
             root: directory.join("state"),
             reserve_bytes: 0,
@@ -408,7 +408,7 @@ mod tests {
         }
     }
 
-    fn create(registry: &mut Registry, name: &str) -> Session {
+    pub(in super::super) fn create(registry: &mut Registry, name: &str) -> Session {
         let generation = transact(
             registry,
             Change::Create {
@@ -421,7 +421,7 @@ mod tests {
         tabs::require_session(&registry.path(), id).unwrap()
     }
 
-    fn scratch(registry: &mut Registry, session: Id, text: &str) -> Tab {
+    pub(in super::super) fn scratch(registry: &mut Registry, session: Id, text: &str) -> Tab {
         use crate::document::{Document, Edit, OpenOptions, TextRange};
         let mut document = Document::new(OpenOptions::default()).unwrap();
         let cancel = Cancellation::default();
@@ -450,7 +450,7 @@ mod tests {
         .unwrap()
     }
 
-    fn named(registry: &mut Registry, session: Id, path: &Path) -> Tab {
+    pub(in super::super) fn named(registry: &mut Registry, session: Id, path: &Path) -> Tab {
         transact_tab(
             registry,
             TabChange::Add {
@@ -512,84 +512,6 @@ mod tests {
             panic!("expected a scratch")
         };
         options.object_path(creator, object)
-    }
-
-    /// Leaving a session saves the views of rows that are still as the window
-    /// saw them. A row that moved, closed or changed content keeps what the
-    /// catalog has, and a focus outside the session is dropped.
-    #[test]
-    fn leaving_saves_views_only_on_unchanged_rows() {
-        use crate::recovery::catalog::{
-            Binding, NamedVersion, SavedView, registry::tabs::ViewBatch,
-        };
-        let fixture = tempfile::tempdir().unwrap();
-        let mut owner = Registry::open(options(fixture.path())).unwrap();
-        let session = create(&mut owner, "Left").id;
-        let elsewhere = create(&mut owner, "Other").id;
-        let file = named(&mut owner, session, &fixture.path().join("file"));
-        let same = scratch(&mut owner, session, "same");
-        let edited = scratch(&mut owner, session, "edited");
-        let moved = scratch(&mut owner, session, "moved");
-        let closed = named(&mut owner, session, &fixture.path().join("closed"));
-        let other = named(&mut owner, elsewhere, &fixture.path().join("other"));
-        transact(
-            &mut owner,
-            Change::Tab(TabChange::Remove {
-                at: TabAuthority::from(&closed),
-                content: None,
-            }),
-        )
-        .unwrap();
-        let view = View {
-            caret: 3,
-            ..View::default()
-        };
-        let version = NamedVersion {
-            device: 1,
-            inode: 2,
-            len: 3,
-            modified: (4, 5),
-            changed: (6, 7),
-        };
-        let saved = |tab: &Tab, stale: u64| {
-            let binding = match scratch_content(tab) {
-                Some(content) => Binding::Scratch(content + stale),
-                None => Binding::Named(version),
-            };
-            (TabAuthority::from(tab), SavedView { binding, view })
-        };
-        let mut left = saved(&moved, 0);
-        left.0.membership += 1;
-        let batch = |focus| ViewBatch {
-            session,
-            focus,
-            views: vec![
-                saved(&file, 0),
-                saved(&same, 0),
-                saved(&edited, 1),
-                left,
-                saved(&closed, 0),
-            ],
-        };
-        for (focus, kept) in [(same.id, Some(same.id)), (other.id, None)] {
-            transact(&mut owner, Change::Views(batch(Some(focus)))).unwrap();
-            let after = owner.snapshot(Some(session), None).unwrap().unwrap();
-            assert_eq!(after.session.focus, kept);
-            let views: Vec<_> = after.tabs.iter().map(|tab| (tab.id, tab.view)).collect();
-            assert_eq!(
-                views,
-                [
-                    (file.id, Some(saved(&file, 0).1)),
-                    (same.id, Some(saved(&same, 0).1)),
-                    (edited.id, edited.view),
-                    (moved.id, moved.view),
-                ]
-            );
-        }
-        let mut gone = batch(None);
-        gone.session = Id::fresh().unwrap();
-        let error = transact(&mut owner, Change::Views(gone)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     /// Q1, Q2. Discard All removes rows and objects; the ordinal returns with a new ID.
