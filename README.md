@@ -365,16 +365,18 @@ apply are shown:
   **Close Group**.
 - On **Pinned**: **Unpin All** and **Close Pinned**.
 
-A right-click on a row, or Shift+F10 for the highlighted one, opens these actions
-as a menu; for a tab, it can also close the tabs to its left or right.
+A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
+menu. It has these actions, but for a tab neither **Details** nor **Move to
+Session**. Instead it can also close the tabs to the left or right of the tab.
 
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
 row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
 a group or **Pinned** all its tabs. **Select All** and **Clear Selection** include
 rows outside the visible list. The buttons act on the checked tabs only, and
 nothing switches tabs until you turn **Multi Select** off, which clears the
-checks. A right-click on a checked tab, or Shift+F10, opens the same actions as a
-menu for all the checked tabs. Narrow windows shorten the button labels.
+checks. A right-click on a checked tab, or Shift+F10 in the list, opens the same
+actions as a menu for all the checked tabs. Narrow windows shorten the button
+labels.
 
 Closing several tabs goes through them in order with the normal close checks. An
 unsaved tab asks Save / Discard / Cancel and shows progress such as

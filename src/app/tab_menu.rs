@@ -23,7 +23,9 @@ pub(crate) enum Item {
     Toggle,
     /// What the button of the Tabs pane does.
     Button(Button),
+    /// **Close Tabs to the Left** of the menu's tab, in its section.
     CloseToLeft,
+    /// **Close Tabs to the Right** of the menu's tab, in its section.
     CloseToRight,
 }
 
@@ -46,6 +48,7 @@ enum Source {
     Pane(Box<Modal>),
 }
 
+/// An open context menu.
 #[derive(Clone, Debug)]
 pub(crate) struct Menu {
     source: Source,
@@ -57,6 +60,7 @@ pub(crate) struct Menu {
 }
 
 impl Menu {
+    /// What the menu acts on.
     fn target(&self) -> Option<Target<'_>> {
         match &self.source {
             Source::Strip(row) => Some(Target::Row(*row)),
@@ -264,6 +268,12 @@ impl AppState {
             && let Modal::Tabs(pane) = &mut **under
         {
             pane.follow(&self.screen);
+            // The menu for the checked tabs stays below the keyboard's row.
+            if let Anchor::Control(Control::TabsRow(_)) = menu.anchor
+                && let Some(row) = pane.current()
+            {
+                menu.anchor = Anchor::Control(Control::TabsRow(row));
+            }
         }
     }
 
@@ -606,6 +616,51 @@ pub(crate) mod tests {
             let control = Control::TabsRow(row(&app, name));
             right_click_on(&mut app, control);
             assert_eq!(texts(&mut app, AREA), expected, "{name}");
+        }
+    }
+
+    /// The highlighted item is in reverse video, and the ones that close tabs
+    /// are red.
+    #[test]
+    fn items_that_close_tabs_are_red() {
+        use ratatui::style::{Color, Modifier};
+        let tabs = "*p Docs:a Docs:b Docs:c x y";
+        let checked = || {
+            let mut app = session(tabs, "x");
+            app.open_tabs();
+            let ids = [id(&app, "x"), id(&app, "y")];
+            check(&mut app, &ids);
+            shift_f10(&mut app);
+            app
+        };
+        let open = |name: &str, in_pane: bool| {
+            let mut app = session(tabs, "x");
+            open_for(&mut app, name, in_pane);
+            app
+        };
+        for (mut app, close) in [
+            (open("b", false), 3),
+            (open("Docs", false), 1),
+            (open("p", true), 1),
+            (open("Docs", true), 1),
+            (open("Pinned", true), 1),
+            (checked(), 1),
+        ] {
+            let texts = texts(&mut app, AREA);
+            for step in 0..texts.len() {
+                let (buffer, layout, _) = draw(&mut app, AREA);
+                let menu = layout.overlay.unwrap();
+                let mut red = 0;
+                for (index, text) in texts.iter().enumerate() {
+                    let cell = &buffer[(menu.x + 2, menu.y + 1 + index as u16)];
+                    assert_eq!(cell.fg == Color::Red, text.starts_with("Close"), "{text}");
+                    red += usize::from(cell.fg == Color::Red);
+                    let reversed = cell.modifier.contains(Modifier::REVERSED);
+                    assert_eq!(reversed, index == step, "{text}");
+                }
+                assert_eq!(red, close, "{texts:?}");
+                assert!(key(&mut app, KeyCode::Down).is_none());
+            }
         }
     }
 
@@ -1596,15 +1651,19 @@ pub(crate) mod tests {
     /// and in the pane to the menu's row.
     #[test]
     fn a_stopped_close_returns_to_where_the_menu_was_opened() {
-        let tabs = "Docs:a Docs:b Docs:c Docs:d x y z";
+        let tabs = "*p *q Docs:a Docs:b Docs:c Docs:d x y z";
         for (name, text, first, back) in [
             ("b", CLOSE, "b", "b"),
             ("b", RIGHT, "c", "b"),
             ("c", LEFT, "a", "c"),
             ("y", RIGHT, "z", "y"),
             ("Docs", CLOSE_GROUP, "a", "Docs"),
+            ("Pinned", "Close Pinned", "p", "Pinned"),
         ] {
             for in_pane in [false, true] {
+                if name == "Pinned" && !in_pane {
+                    continue; // The pinned tabs have no chip.
+                }
                 let start = || {
                     let mut app = session(tabs, "x");
                     open_for(&mut app, name, in_pane);
@@ -1751,6 +1810,27 @@ pub(crate) mod tests {
         update(&mut app, "*p Docs:a Docs:b y z new");
         assert_eq!(checked(&app), [ids[1]]);
 
+        // The menu stays below the keyboard's row, also when that is another.
+        let mut app = session(tabs, "y");
+        open_at(&mut app, "z");
+        let ids = [id(&app, "a"), id(&app, "x")];
+        check(&mut app, &ids);
+        shift_f10(&mut app);
+        for (after, name) in [
+            ("*p *q Docs:a Docs:b x y z", "z"),
+            ("*p *q Docs:a Docs:b x y", "y"),
+            ("*q Docs:a Docs:b x y", "y"),
+        ] {
+            update(&mut app, after);
+            let (buffer, shown, _) = draw(&mut app, AREA);
+            let menu = shown.overlay.unwrap();
+            let cells = (0..AREA.width).map(|x| buffer[(x, menu.y - 1)].symbol());
+            let line: String = cells.collect();
+            assert!(line.contains(&format!("[ ]  {name}")), "{line}");
+        }
+        assert!(key(&mut app, KeyCode::Esc).is_none());
+        assert_eq!(current(&app), Some(row(&app, "y")));
+
         // Another session has other tabs and groups.
         let mut app = start("x", false);
         let mut screen = app.screen.clone();
@@ -1789,6 +1869,11 @@ pub(crate) mod tests {
             Some(Control::TabMenuItem(Item::CloseToRight))
         );
         assert!(app.input(mouse(MouseEventKind::Up(left)), &after).is_none());
+        assert!(is_open(&app) && app.tab_close.is_none());
+        // A click on the item that is gone, before the window is drawn again.
+        for kind in [MouseEventKind::Down(left), MouseEventKind::Up(left)] {
+            assert!(app.input(mouse(kind), &before).is_none());
+        }
         assert!(is_open(&app) && app.tab_close.is_none());
     }
 

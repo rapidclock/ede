@@ -3125,10 +3125,7 @@ impl AppState {
             Command::CloseTabsToLeft => self.close_tabs_beside(true),
             Command::CloseTabsToRight => self.close_tabs_beside(false),
             Command::TabContextMenu => {
-                // The Tabs pane has its own; in other dialogs there is none.
-                if self.modal.is_none() {
-                    self.active_tab_menu(layout);
-                }
+                self.active_tab_menu(layout);
                 None
             }
             Command::About => {

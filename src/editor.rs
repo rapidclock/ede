@@ -1217,9 +1217,10 @@ struct Coordinator {
     /// bound, so their working files are removed before the process ends.
     capture_threads: Arc<crate::stream::Threads>,
     stream_guard: Option<After>,
-    /// The tab whose close is being decided, and the one to show in its place
-    /// when it is the active one.
-    close_beside: Option<(TabId, TabId)>,
+    /// The tab beside which the batch under way closes tabs. It is shown when
+    /// the batch closes the active one. Set for each of its tabs, and
+    /// forgotten when another close is asked for.
+    close_beside: Option<TabId>,
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
@@ -2551,10 +2552,9 @@ impl Coordinator {
             Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
-                self.remove_tab(tab)?;
+                self.remove_guarded_tab(tab)?;
             }
             Action::RemoveTab(id) => {
-                self.close_beside = None;
                 let open = self.tabs.iter().any(|tab| tab.id == id);
                 self.event(Event::RemoveSkipped(id, open));
             }
@@ -2563,7 +2563,6 @@ impl Coordinator {
             Action::CancelGuard => {
                 self.quit_ready = false;
                 self.stream_guard = None;
-                self.close_beside = None;
                 self.waiting_guard = None;
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;

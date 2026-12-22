@@ -420,8 +420,8 @@ impl Coordinator {
     ///
     /// The catalog is read at the tab's turn, since another window may have
     /// placed the tab elsewhere after the batch began. The section stays part
-    /// of the close until it is decided, and so does `beside`, the tab to show
-    /// when `tab` is the active one.
+    /// of the close until it is decided. `beside` is the tab to show when `tab`
+    /// is the active one and is closed.
     pub(in crate::editor) fn guard_in_section(
         &mut self,
         tab: TabId,
@@ -455,7 +455,7 @@ impl Coordinator {
             }
         }
         self.guard(After::Close(tab))?;
-        self.close_beside = beside.map(|beside| (tab, beside));
+        self.close_beside = beside;
         if let Some(guard) = self
             .shared
             .as_mut()
@@ -2640,28 +2640,80 @@ pub(in crate::editor::shared) mod tests {
         }
     }
 
-    /// The tab beside which a batch closes is shown only in place of the tab
-    /// that the batch closes, not when another one goes first.
+    /// Stage 07, C8: the tab beside which a batch closes is shown when the batch
+    /// closes the active tab, unless it is hidden by then. When the active tab
+    /// goes in another way, during the batch or after it, a neighbor is shown.
     #[test]
     fn a_batch_shows_its_tab_only_for_its_own_close() {
-        let docs_and = |own: bool| {
+        for (case, expected) in [
+            ("closed by the batch", "a"),
+            ("the tab was hidden meanwhile", "e"),
+            ("closed in another way meanwhile", "f"),
+            ("closed later, after the batch was cancelled", "f"),
+            ("closed later, in another way", "f"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let mut local = window(&options(&root));
-            open(&mut local, &root, "abcde");
+            open(&mut local, &root, "abcdef");
             let docs = new_group(&mut local, "abcd", "Docs");
-            let [a, c, d] = ["a", "c", "d"].map(|label| tab(&local, label));
+            let text = new_group(&mut local, "f", "Text");
+            assert_eq!(shown(&mut local), "Docs:a Docs:b Docs:c Docs:d Text:f e");
+            let [a, d] = ["a", "d"].map(|label| tab(&local, label));
             local.switch_tab(d).unwrap();
-            let guarded = if own { d } else { c };
-            let section = Placement::Group(docs);
-            local.guard_in_section(guarded, section, Some(a)).unwrap();
-            local.remove_tab(d).unwrap();
-            let screen = local.tab.screen.tab;
-            (screen, a, tab(&local, "e"))
+            local
+                .action(Action::GuardInSection(d, Placement::Group(docs), Some(a)))
+                .unwrap();
+            match case {
+                "closed by the batch" => local.action(Action::RemoveTab(d)).unwrap(),
+                "the tab was hidden meanwhile" => {
+                    place(&mut local, "a", PlaceTo::Group(text));
+                    collapse(&mut local, text, true);
+                    local.action(Action::RemoveTab(d)).unwrap();
+                }
+                "closed in another way meanwhile" => local.remove_tab(d).unwrap(),
+                "closed later, after the batch was cancelled" => {
+                    local.action(Action::CancelGuard).unwrap();
+                    local.action(Action::Guard(After::Close(d))).unwrap();
+                    local.action(Action::RemoveTab(d)).unwrap();
+                }
+                _ => {
+                    local.action(Action::CancelGuard).unwrap();
+                    local.remove_tab(d).unwrap();
+                }
+            }
+            let expected = tab(&local, expected);
+            assert_eq!(local.tab.screen.tab, Some(expected), "{case}");
+        }
+    }
+
+    /// Stage 07, C8: a stream tab is gone as soon as its question is answered.
+    /// The batch shows its tab in place of that one too.
+    #[test]
+    fn a_batch_that_closes_a_stream_shows_its_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abc");
+        let docs = new_group(&mut local, "ab", "Docs");
+        let (live, writer) = stream(&mut local);
+        let request = PlacementRequest::Place {
+            session: local.session_scope().unwrap(),
+            tabs: vec![(live, Placement::Ungrouped)],
+            to: PlaceTo::Group(docs),
+            gate: None,
         };
-        let (shown, a, _) = docs_and(true);
-        assert_eq!(shown, Some(a));
-        let (shown, _, e) = docs_and(false);
-        assert_eq!(shown, Some(e));
+        local.action(Action::Placement(request)).unwrap();
+        let mut window = Window::new(local, "c");
+        window.local.switch_tab(live).unwrap();
+        window.show();
+        window.choose("a", Item::CloseToRight, false, |_, _| {});
+        assert_eq!(window.progress(), Some((2, 2)));
+        window.app.focus = Some(Control::ConfirmDiscard);
+        window.command(Command::Activate, |_, _| {});
+        assert_eq!(shown(&mut window.local), "Docs:a c");
+        let a = tab(&window.local, "a");
+        assert_eq!(window.local.tab.screen.tab, Some(a));
+        assert_eq!(window.app.status.text(), "Closed 2 tabs");
+        drop(writer);
     }
 
     /// Stage 07, C7: the strip's menu changes tabs and groups while another tab
