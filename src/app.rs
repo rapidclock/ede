@@ -1122,7 +1122,10 @@ impl AppState {
         let status = self.screen_status(&screen);
         self.notify(status);
         self.sync_search_selection(&screen.search.rows);
-        let tabs = |screen: &Screen| screen.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let tabs = |screen: &Screen| {
+            let tabs = screen.tabs.iter().map(|tab| (tab.id, tab.placement));
+            tabs.collect::<Vec<_>>()
+        };
         if let Some(Modal::Sessions(dialog)) = &mut self.modal
             && dialog.moving.is_some()
             && tabs(&self.screen) != tabs(&screen)
@@ -1143,6 +1146,7 @@ impl AppState {
         self.follow_tabs();
         self.follow_groups();
         self.follow_rename();
+        self.follow_move();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;

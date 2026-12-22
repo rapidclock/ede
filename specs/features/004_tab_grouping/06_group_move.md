@@ -93,8 +93,75 @@ confirm C5 fails.
 
 ## Implementation notes and amendments
 
-None yet.
+### The session list
+
+- **Heading.** The list has never shown a count for tabs: its heading there is
+  still `Move to session`. For a group it is `Move group Docs · 3 tabs to
+  session`. In a narrow window ` to session` goes first, and then the end of the
+  name is cut. The tab count always shows.
+- **What moves.** The heading, and the tabs that the request names, are the
+  group as it was when the list opened. A change that another window makes after
+  that is refused, also when this window has seen it already. From the first
+  refusal on, the heading and the next attempt follow the group, so trying again
+  moves what the heading says. Any refusal does that, not only this one.
+- **Double-clicks.** A tab that changes its placement between the two clicks
+  makes the second one a first click, as a tab that comes or goes did before.
+
+### The move
+
+- **What counts as changed.** The tabs must also be in the same order.
+- **Which message comes first.** Closing a tab of the group also changes the
+  session's `membership`. The group is checked before that, so the message is
+  the one about the group and not `Session tabs changed. Retry Move.`
+- **Records.** The moved group's record is written after the session records and
+  not in its old place. A reader of one session starts at the session's record,
+  so a group whose record came before it was not found when the destination was
+  the younger session. Any other change to a group's record puts it there too.
+- **A group that comes back.** A window keeps its own collapsed flag for a group
+  only while the group has the same creation. One that left the session and came
+  back between two looks at the catalog therefore starts expanded, like any
+  group that arrives.
+- **Uncertain writes.** A group move whose write is uncertain waits for its
+  receipt, as a move of tabs does, and reports the name the group then has.
+
+### Afterwards
+
+- **Report while a file loads.** When the tab shown next is still loading, the
+  message that ends its load does not replace the report.
+
+### For later stages
+
+- `open_group_move(pane, group)` in `app::sessions` opens the session list for a
+  group and comes back to `pane` when it is cancelled. Stage 07 can call it for a
+  group row's menu.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/group_move` at `0.4.0-dev.6` (`ede --version`
+reports `ede 0.4.0-dev.6`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `registry` below is
+`recovery::catalog::registry::movement`, `names` is `recovery::catalog::groups`,
+`move` is `editor::shared::movement`, `list` is `app::sessions`, `tabs` is
+`app::tabs` and `draw` is `ui::tabs`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `tabs`: `a_row_has_exactly_the_buttons_that_apply`, `a_selection_has_exactly_the_buttons_that_apply`; `draw`: `narrow_panes_use_short_labels`, `buttons_have_role_colors_and_a_focus_order`; `list`: `a_group_moves_from_its_row`, `a_narrow_heading_keeps_the_tab_count`. |
+| C2 | `registry`: `a_group_moves_as_a_whole`, `a_group_moves_to_an_older_and_a_newer_session`, `an_uncertain_group_move_is_resolved_by_its_receipt`; `move`: `a_group_moves_with_its_unsaved_tabs` (relaunch). |
+| C3 | `names`: `an_arriving_name_is_free_and_fits`; `registry`: `an_arriving_group_gets_a_free_name`; `move`: `a_group_moves_with_its_unsaved_tabs`. |
+| C4 | `registry`: `an_arriving_group_gets_a_free_color`. |
+| C5 | `registry`: `a_blocked_group_move_changes_nothing`; `move`: `a_live_stream_keeps_its_group`; `runtime`: `a_refused_group_move_keeps_the_session_list` (the editor is busy). |
+| C6 | `registry`: `a_changed_group_is_not_moved`; `move`: `a_group_changed_meanwhile_is_not_moved`; `list`: `a_refused_group_move_takes_up_the_changed_group`. |
+| C7 | `move`: `a_visible_tab_is_shown_after_a_group_move`, `a_group_moves_with_its_unsaved_tabs` (text and undo history), `the_report_outlasts_a_load`. |
+| C8 | `move`: `a_group_arrives_expanded_in_another_window`. |
+| C9 | `registry`: `pinned_and_grouped_tabs_do_not_move`; `tabs`: `a_mixed_selection_is_not_moved`. |
+| C10 | `list`: `a_cancelled_group_move_returns_to_its_row`, `a_group_moves_from_its_row`. |
+| C11 | `tests/terminal.rs`: `a_group_moves_to_another_session`. |
+| Regression | `cargo fmt --check`, clippy without warnings, and the workspace tests with 256 file descriptors pass on Linux. |
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| PENDING | |

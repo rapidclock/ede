@@ -2721,6 +2721,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
             _ => String::new(),
         };
+        let move_title = match &app.modal {
+            Some(Modal::Sessions(dialog)) => move_title(dialog, overlay.width - 2),
+            _ => String::new(),
+        };
         let title = match &app.modal {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
@@ -2737,7 +2741,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
                 Mode::SaveRemote => " Save As (new path) ",
             },
-            Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
+            Some(Modal::Sessions(d)) if d.moving.is_some() => &move_title,
             Some(Modal::Sessions(d)) if d.closing.is_some() => " Move scratches to ",
             Some(Modal::CloseSession(d))
                 if d.stage == crate::app::closing::Stage::ConfirmDiscard =>
@@ -4362,6 +4366,24 @@ fn paint_syntax(
         }
     }
 }
+/// The title of the session list while it chooses a destination, in `cells`
+/// cells. For a group it names what moves, and a long name is cut before the
+/// tab count after it.
+fn move_title(dialog: &crate::app::sessions::Dialog, cells: u16) -> String {
+    let moving = dialog.moving.as_ref();
+    let Some((name, tabs)) = moving.and_then(|selection| selection.group()) else {
+        return " Move to session ".into();
+    };
+    let (name, count) = (safe(name), groups::tab_count(tabs));
+    let full = format!(" Move group {name} · {count} to session ");
+    if full.width() <= usize::from(cells) {
+        return full;
+    }
+    let around = format!(" Move group  · {count} ").width() as u16;
+    let name = fit_cells(&name, cells.saturating_sub(around).max(1));
+    format!(" Move group {name} · {count} ")
+}
+
 /// Body of the Replace All confirmation, shared by drawing and the scroll limit.
 fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     format!(

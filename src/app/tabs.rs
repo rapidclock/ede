@@ -312,7 +312,10 @@ impl Pane {
         match self.highlighted() {
             Some(Row::Pinned) => return vec![Button::UnpinAll, Button::ClosePinned],
             Some(Row::Group(_)) => {
-                return vec![Button::RenameGroup, Button::UngroupAll, Button::CloseGroup];
+                let mut buttons = vec![Button::RenameGroup, Button::UngroupAll];
+                buttons.extend(session.then_some(Button::Move));
+                buttons.push(Button::CloseGroup);
+                return buttons;
             }
             Some(Row::Tab(_)) | None => {}
         }
@@ -612,6 +615,10 @@ impl AppState {
                 self.open_group_chooser(tabs, Some(back));
             }
             Button::Move => {
+                if let Some(Row::Group(group)) = pane.highlighted() {
+                    let pane = pane.clone();
+                    return self.open_group_move(pane, group);
+                }
                 let placed = targets
                     .iter()
                     .filter(|(_, placement)| *placement != Placement::Ungrouped);
@@ -775,7 +782,7 @@ pub(crate) mod tests {
     }
 
     /// Press a button with the keyboard. It has to be there.
-    fn press(app: &mut AppState, button: Button) -> Option<Intent> {
+    pub(crate) fn press(app: &mut AppState, button: Button) -> Option<Intent> {
         let control = Control::TabsButton(button);
         assert!(layout(app, AREA).contains(control), "{button:?}");
         app.focus = Some(control);
@@ -1099,17 +1106,23 @@ pub(crate) mod tests {
             ("a", "[Details] [Add to Group] [Ungroup] [Close]"),
             ("p", "[Details] [Unpin] [Close]"),
             ("v", "[Details] [Close]"),
-            ("Docs", "[Rename Group] [Ungroup All] [Close Group]"),
+            (
+                "Docs",
+                "[Rename Group] [Ungroup All] [Move to Session] [Close Group]",
+            ),
             ("Pinned", "[Unpin All] [Close Pinned]"),
         ] {
             let mut app = session(MIXED, "x");
             open_at(&mut app, name);
             assert_eq!(buttons(&mut app), expected, "{name}");
         }
-        let mut app = session("x", "x");
+        let mut app = session("Docs:a x", "x");
         app.screen.session = None;
         app.open_tabs();
         assert_eq!(buttons(&mut app), "[Details] [Close]");
+        open_at(&mut app, "Docs");
+        let group = "[Rename Group] [Ungroup All] [Close Group]";
+        assert_eq!(buttons(&mut app), group);
         check_only(&mut app, "x");
         assert_eq!(buttons(&mut app), "[Close 1]");
     }
@@ -1390,6 +1403,8 @@ pub(crate) mod tests {
             ("x", "[Pin] [Add to Group] [Move to Session] [Close 1]"),
             ("p q", "[Unpin] [Close 2]"),
             ("a c", "[Add to Group] [Ungroup] [Close 2]"),
+            // Every tab of Docs: a group moves only from its own row.
+            ("a b", "[Add to Group] [Ungroup] [Close 2]"),
             ("a x", "[Add to Group] [Move to Session] [Close 2]"),
             ("p x", "[Move to Session] [Close 2]"),
             ("p a", "[Close 2]"),

@@ -706,6 +706,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
                     checkpoint: None,
                 },
             ],
+            group: None,
         })
     };
     let before = || fs::read(options.root.join("catalog")).unwrap();

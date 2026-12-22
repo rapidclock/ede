@@ -78,6 +78,11 @@ fn same_name(a: &str, b: &str) -> bool {
     UniCase::new(a) == UniCase::new(b)
 }
 
+/// How wide a name is drawn, one grapheme at a time.
+fn cells(name: &str) -> usize {
+    name.graphemes(true).map(UnicodeWidthStr::width).sum()
+}
+
 /// Check a name a user typed and return it trimmed.
 ///
 /// `others` are the names of the session's other groups; when renaming, leave
@@ -91,8 +96,7 @@ pub(crate) fn check_name<'a>(
     if name.chars().any(char::is_control) {
         return Err(NameError::Control);
     }
-    // Counted as drawn, one grapheme at a time.
-    let cells: usize = name.graphemes(true).map(UnicodeWidthStr::width).sum();
+    let cells = cells(name);
     if cells == 0 {
         return Err(NameError::Empty);
     }
@@ -106,6 +110,34 @@ pub(crate) fn check_name<'a>(
         Some(other) => Err(NameError::Taken(other.to_owned())),
         None => Ok(name.to_owned()),
     }
+}
+
+/// The name of a group that arrives in a session whose groups are called
+/// `others`.
+///
+/// It keeps its name unless one of them has it. Then it takes the first free
+/// one of `Name (2)`, `Name (3)` and so on, with the name before the number cut
+/// where that is needed to stay within the limits of [`check_name`].
+pub(super) fn arriving_name(name: &str, others: &[&str]) -> String {
+    let free = |name: &String| !others.iter().any(|other| same_name(name, other));
+    let numbered = (2u32..).map(|number| {
+        let number = format!(" ({number})");
+        let room = (NAME_CELLS - number.len(), NAME_BYTES - number.len());
+        let ends = name
+            .grapheme_indices(true)
+            .map(|(at, part)| at + part.len());
+        let end = ends
+            .take_while(|end| *end <= room.1 && cells(&name[..*end]) <= room.0)
+            .last()
+            .unwrap_or_default();
+        // Nothing is left of a name that starts with one huge grapheme.
+        let numbered = name[..end].trim_end().to_owned() + &number;
+        numbered.trim_start().to_owned()
+    });
+    std::iter::once(name.to_owned())
+        .chain(numbered)
+        .find(free)
+        .expect("there are more numbers than groups")
 }
 
 /// Whether a stored name is valid on its own; the audit checks uniqueness.
@@ -231,6 +263,70 @@ mod tests {
         assert_eq!(check(&marked(36)), Ok(()));
         assert_eq!(check(&marked(37)), too_long);
         assert_eq!(NameError::TooLong.to_string(), "Use at most 24 cells.");
+    }
+
+    /// Group move C3: a name that is taken, in any case, gets the first free
+    /// number. It is cut to leave room for the number, between characters, and
+    /// every result is a name a user could have typed.
+    #[test]
+    fn an_arriving_name_is_free_and_fits() {
+        let wide = "\u{6f22}".repeat(12);
+        // One cell and seven bytes each.
+        let marked = "e\u{301}\u{302}\u{303}".repeat(13);
+        let heavy = format!("e{}", "\u{301}".repeat(47));
+        for (name, others, expected) in [
+            ("Docs", vec![], "Docs".to_owned()),
+            ("Docs", vec!["Docs (2)", "Doc"], "Docs".into()),
+            ("Docs", vec!["dOCS"], "Docs (2)".into()),
+            ("Docs", vec!["DOCS (2)", "docs"], "Docs (3)".into()),
+            ("Docs (2)", vec!["Docs (2)"], "Docs (2) (2)".into()),
+            ("Stra\u{df}e", vec!["STRASSE"], "Stra\u{df}e (2)".into()),
+            // 24 cells, of which four go to the number.
+            (
+                "abcdefghijklmnopqrstuvwx",
+                vec!["Abcdefghijklmnopqrstuvwx"],
+                "abcdefghijklmnopqrst (2)".into(),
+            ),
+            // The cut name is taken as well.
+            (
+                "abcdefghijklmnopqrstuvwx",
+                vec!["abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrst (2)"],
+                "abcdefghijklmnopqrst (3)".into(),
+            ),
+            // No blank is left before the one of the number.
+            (
+                "abcdefghijklmnopqrs uvwx",
+                vec!["abcdefghijklmnopqrs uvwx"],
+                "abcdefghijklmnopqrs (2)".into(),
+            ),
+            (&wide, vec![&wide], format!("{} (2)", "\u{6f22}".repeat(10))),
+            // A wide character does not fit in the one cell that is left.
+            (
+                "a\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}",
+                vec![
+                    "a\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}",
+                ],
+                format!("a{} (2)", "\u{6f22}".repeat(9)),
+            ),
+            (
+                &marked,
+                vec![&marked],
+                format!("{} (2)", "e\u{301}\u{302}\u{303}".repeat(13)),
+            ),
+            (&heavy, vec![&heavy], "(2)".into()),
+        ] {
+            let arriving = arriving_name(name, &others);
+            assert_eq!(arriving, expected);
+            assert_eq!(check_name(&arriving, others), Ok(expected));
+        }
+        // The number takes more room when it has two digits.
+        let mut others = vec!["abcdefghijklmnopqrstuvwx".to_owned()];
+        for _ in 0..9 {
+            let taken: Vec<_> = others.iter().map(String::as_str).collect();
+            others.push(arriving_name("abcdefghijklmnopqrstuvwx", &taken));
+        }
+        assert_eq!(others[8], "abcdefghijklmnopqrst (9)");
+        assert_eq!(others[9], "abcdefghijklmnopqrs (10)");
     }
 
     /// C6: a new group never repeats a color while one is free, every free

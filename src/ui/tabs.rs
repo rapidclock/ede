@@ -822,21 +822,21 @@ mod tests {
                 "Docs",
                 None,
                 "[Multi Select: Off] 5 tabs",
-                "/[Back] [Rename Group] [Ungroup All] [Close Group]",
+                "/[Back] [Rename] [Ungroup] [Move] [Close]",
             ),
             (
                 44,
                 "Docs",
                 None,
                 "[Multi Select: Off] 5 tabs",
-                "/[Back] [Rename] [Ungroup] [Close]",
+                "/[Back] [Rename] [Ungroup] [Move] [Close]",
             ),
             (
                 36,
                 "Docs",
                 None,
                 "[Multi Select: Off] 5 tabs",
-                "/[Back] [Rename] [Ungroup] [Close]",
+                "[Rename] [Ungroup] [Move] [Close]/[Back]",
             ),
             (
                 36,
@@ -939,6 +939,7 @@ mod tests {
             &[
                 (Button::RenameGroup, plain),
                 (Button::UngroupAll, plain),
+                (Button::Move, ACCENT_ORANGE),
                 (Button::CloseGroup, Color::Red),
             ],
         );

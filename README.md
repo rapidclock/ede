@@ -303,8 +303,8 @@ place while the rest of the strip scrolls, and take at most half of it: when
 they do not all fit, `▪+3` stands for the three that are not shown. Click it to
 open the Tabs pane. Pins belong to the session, so every window showing it
 follows, and they are restored on relaunch.
-Unpin a tab before you move it to another session. A saved-version comparison
-is private to its window and cannot be pinned or grouped.
+A pinned tab does not move to another session; unpin it first. A saved-version
+comparison is private to its window and cannot be pinned or grouped.
 
 **Menu → Tabs → Add Tab to Group** puts the active tab in a named group. Choose a
 group with Up/Down and press Enter, double-click it, or click **Add Here**. To
@@ -353,7 +353,8 @@ apply are shown:
 
 - On a tab: **Details**, **Pin** or **Unpin**, **Add to Group**, **Ungroup**,
   **Move to Session** and **Close**.
-- On a group: **Rename Group**, **Ungroup All** and **Close Group**.
+- On a group: **Rename Group**, **Ungroup All**, **Move to Session** and
+  **Close Group**.
 - On **Pinned**: **Unpin All** and **Close Pinned**.
 
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
@@ -374,8 +375,18 @@ double-click its name, or click **Move Here**. Escape, **Back**, and an outside
 click return to the pane as it was.
 
 Moved tabs appear at the end of the destination in their original order. Pinned
-and grouped tabs do not move; when the selection has any, nothing moves and the
-status row says how many to unpin or ungroup.
+tabs never move, and a grouped tab moves only with its group; when the selection
+has any, nothing moves and the status row says how many to unpin or ungroup.
+
+To move a whole group, highlight its own row with **Multi Select** off. The
+group comes last among the groups of the destination, expanded and with its tabs
+in order. When a group there already has its name, `Docs` arrives as `Docs (2)`,
+and the status row says so. When its color is taken, it gets a random color that
+no other group there has while one is free. If another window changes the group
+while you choose, nothing moves; choose the session again to move the group as it
+is now. A group with a Stdin tab, a follower or a remote tab cannot move until
+you take that tab out of it.
+
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
