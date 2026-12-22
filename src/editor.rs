@@ -1218,8 +1218,7 @@ struct Coordinator {
     capture_threads: Arc<crate::stream::Threads>,
     stream_guard: Option<After>,
     /// The tab beside which the batch under way closes tabs. It is shown when
-    /// the batch closes the active one. Set for each of its tabs, and
-    /// forgotten when another close is asked for.
+    /// the batch closes the active one. Each new guard sets or clears it.
     close_beside: Option<TabId>,
     quit_ready: bool,
     settings_generation: u64,
