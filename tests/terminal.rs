@@ -5260,6 +5260,9 @@ fn the_tabs_pane_pins_groups_renames_and_closes() {
     second.expect_status("No open tabs");
     second.choose_session("Session 1");
     second.expect("body of d.txt");
+    // A tab that finishes loading changes the strip, which drops a click.
+    second.expect("│▪b.txt║d.txt ×│");
+    second.expect_status("Ready");
     second.click_label("[Tabs]", 1);
     second.expect(" 2 tabs│");
     second.expect("   └─ b.txt ");
