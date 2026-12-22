@@ -35,7 +35,12 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
     ("Search", &[Command::Find, Command::Replace]),
     (
         "Tabs",
-        &[Command::Tabs, Command::CloseTab, Command::TabDetails],
+        &[
+            Command::Tabs,
+            Command::CloseTab,
+            Command::TabDetails,
+            Command::TogglePinTab,
+        ],
     ),
     (
         "Highlighting",

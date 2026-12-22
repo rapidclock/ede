@@ -10,14 +10,18 @@
 //! them to an existing destination.
 
 use super::{
-    Reader, Record, Registry, ScratchCheckpoint, Session, SessionUpdate, Tab, TabAuthority,
-    TabUpdate, Update, instance_is_live, invalid, tabs,
+    Placement, Reader, Record, Registry, ScratchCheckpoint, Session, SessionUpdate, Tab,
+    TabAuthority, TabUpdate, Update, instance_is_live, invalid, placement::session_groups, tabs,
 };
 use crate::{
     document::Cancellation,
-    recovery::{Id, View, catalog::TabKind, lock_file},
+    recovery::{
+        Id, View,
+        catalog::{TabKind, groups::DisplayOrder},
+        lock_file,
+    },
 };
-use std::{error, fmt, io, path::Path};
+use std::{collections::HashMap, error, fmt, io, path::Path};
 
 /// A Move All refusal that choosing a destination again can fix.
 ///
@@ -155,9 +159,16 @@ impl Registry {
             return Err(changed());
         }
         let rows = session_rows(path, id)?;
+        // A peer that pins or groups a tab reorders the rows but changes
+        // nothing the user approved, so compare them by identity.
+        let approved: HashMap<_, _> = batch
+            .tabs
+            .iter()
+            .map(|(at, content)| (at.id, (*at, *content)))
+            .collect();
         if rows.len() != batch.tabs.len()
-            || rows.iter().zip(&batch.tabs).any(|(row, (at, content))| {
-                TabAuthority::from(row) != *at || scratch_content(row) != *content
+            || rows.iter().any(|row| {
+                approved.get(&row.id) != Some(&(TabAuthority::from(row), scratch_content(row)))
             })
         {
             return Err(changed());
@@ -204,10 +215,13 @@ impl Registry {
         let mut tabs_update: Vec<TabUpdate> = Vec::with_capacity(rows.len());
         let mut sessions = Vec::new();
         let mut checkpoints = batch.checkpoints;
-        let moving: Vec<_> = rows
+        // Scratches arrive in the order the user saw them in.
+        let mut moving: Vec<_> = rows
             .iter()
             .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
             .collect();
+        let display = DisplayOrder::new(&session_groups(path, id)?);
+        moving.sort_by_key(|row| display.key(row.placement, row.order));
         if checkpoints
             .iter()
             .any(|(tab, ..)| !moving.iter().any(|row| row.id == *tab))
@@ -227,17 +241,18 @@ impl Registry {
             let mut order = 0u64;
             let mut ordinary = 0usize;
             let mut first = None;
+            let display = DisplayOrder::new(&session_groups(path, destination)?);
             for row in session_rows(path, destination)? {
-                order = order.max(
-                    row.order
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("Tab ordering limit reached"))?,
-                );
-                if !matches!(row.kind, TabKind::Scratch { recovery: true, .. }) {
+                order = order.max(tabs::order_after(row.order)?);
+                if !row.kind.is_retained() {
                     ordinary += 1;
-                    first = first.or(Some(row.id));
+                    let key = display.key(row.placement, row.order);
+                    if first.is_none_or(|(first, _)| key < first) {
+                        first = Some((key, row.id));
+                    }
                 }
             }
+            let mut first = first.map(|(_, id)| id);
             // Retained scratches also count: they may be restored after the move.
             if ordinary + moving.len() > crate::TAB_LIMIT {
                 return Err(ChooseAgain::error(format!(
@@ -284,10 +299,11 @@ impl Registry {
                 }
                 tab.session = destination;
                 tab.membership = generation;
+                tab.placement = Placement::Ungrouped;
                 tab.order = order
                     .checked_add(index as u64)
                     .ok_or_else(|| invalid("Tab ordering limit reached"))?;
-                if first.is_none() && !matches!(tab.kind, TabKind::Scratch { recovery: true, .. }) {
+                if first.is_none() && !tab.kind.is_retained() {
                     first = Some(tab.id);
                 }
                 tabs_update.push(TabUpdate {
@@ -319,6 +335,7 @@ impl Registry {
             sessions,
             tabs: tabs_update,
             removed: Some(id),
+            ..Update::default()
         })
     }
 
@@ -355,7 +372,8 @@ impl Registry {
     }
 }
 
-/// Every row of one session, sorted by its stable order.
+/// Every row of one session, sorted by its catalog order, which changes when
+/// tabs are pinned or grouped.
 fn session_rows(path: &Path, session: Id) -> io::Result<Vec<Tab>> {
     let mut rows = Vec::new();
     for row in Reader::open(path)? {
@@ -463,7 +481,7 @@ pub(super) mod tests {
     }
 
     /// Place a scratch in Recovery, as an overflow or unloadable row would be.
-    fn retain(options: &Options, id: Id, diagnostic: &str) {
+    pub(in super::super) fn retain(options: &Options, id: Id, diagnostic: &str) {
         let path = options.root.join("catalog");
         let generation = Reader::open(&path).unwrap().generation + 1;
         let rows: Vec<_> = Reader::open(&path)
@@ -490,7 +508,7 @@ pub(super) mod tests {
             .unwrap();
     }
 
-    fn batch(survey: &CloseSurvey, destination: Option<&Session>) -> Change {
+    pub(in super::super) fn batch(survey: &CloseSurvey, destination: Option<&Session>) -> Change {
         Change::Close(CloseBatch {
             session: (survey.session.id, survey.session.membership),
             viewers: survey.viewers.clone(),
@@ -713,9 +731,78 @@ pub(super) mod tests {
         );
     }
 
+    /// C8: moved scratches arrive ungrouped, in the order they were shown,
+    /// and a destination without a focus gets the first tab it shows.
+    #[test]
+    fn move_all_drops_placement_and_keeps_the_display_order() {
+        use crate::recovery::catalog::registry::{
+            PlaceBatch, PlaceTab, PlaceTo, placement::tests::Fixture,
+        };
+        for target_tabs in ["", "xyz"] {
+            let mut work = Fixture::new("n");
+            let source = work.session;
+            let texts = ["one", "two", "three", "four"];
+            let rows = texts.map(|text| scratch(&mut work.registry, source, text));
+            let place = |work: &mut Fixture, row: &Tab, to| {
+                let place = PlaceBatch {
+                    session: source,
+                    tabs: vec![PlaceTab {
+                        at: TabAuthority::from(row),
+                        from: Placement::Ungrouped,
+                        name: String::new(),
+                    }],
+                    to,
+                };
+                work.change(Change::Place(place)).unwrap();
+            };
+            let docs = PlaceTo::NewGroup {
+                name: "Docs".into(),
+                color: 1,
+            };
+            let order = |work: &Fixture| {
+                let rows = session_rows(&work.registry.path(), source).unwrap();
+                rows.iter().map(|row| row.id).collect::<Vec<_>>()
+            };
+            let survey = work.registry.close_survey(source).unwrap();
+            place(&mut work, &rows[2], docs);
+            place(&mut work, &rows[0], PlaceTo::Pinned);
+            // The first row is the named tab.
+            let scratches = [1, 3, 2, 0].map(|row: usize| rows[row].id);
+            assert_eq!(order(&work)[1..], scratches);
+
+            work.session = create(&mut work.registry, "Target").id;
+            for name in target_tabs.chars() {
+                let path = format!("/{name}");
+                named(&mut work.registry, work.session, Path::new(&path));
+            }
+            if !target_tabs.is_empty() {
+                work.place("z", PlaceTo::Pinned).unwrap();
+            }
+            let target = tabs::require_session(&work.registry.path(), work.session).unwrap();
+            assert_eq!(target.focus, None);
+            // The survey was taken before the tabs were placed. That reorders
+            // the rows but changes nothing the user approved.
+            work.change(batch(&survey, Some(&target))).unwrap();
+            let view = work.registry.snapshot(Some(target.id), None).unwrap();
+            let view = view.unwrap();
+            let moved = &view.tabs[target_tabs.len()..];
+            assert_eq!(
+                moved.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                [0, 2, 1, 3].map(|row: usize| rows[row].id)
+            );
+            assert!(
+                moved
+                    .iter()
+                    .all(|tab| tab.placement == Placement::Ungrouped)
+            );
+            assert_eq!(view.session.focus, Some(view.tabs[0].id));
+            assert_eq!(view.groups, []);
+        }
+    }
+
     /// Fail only the directory sync that follows a catalog rename.
     #[derive(Debug, Default)]
-    struct FailSync(std::sync::atomic::AtomicBool);
+    pub(in super::super) struct FailSync(std::sync::atomic::AtomicBool);
 
     impl crate::recovery::FaultInjector for FailSync {
         fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {

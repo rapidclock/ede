@@ -2,7 +2,7 @@
 
 use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
-use crate::recovery::catalog::registry::TabAuthority;
+use crate::recovery::catalog::{Placement, registry::TabAuthority};
 mod conflicts;
 mod undo_views;
 use conflicts::Reopen;
@@ -74,6 +74,19 @@ pub(crate) struct TabSummary {
     pub stream: Option<super::StreamStatus>,
     /// Zero-based logical line and display column for an inactive tab.
     pub parked_cursor: Option<(u64, u64)>,
+    /// Pinned, in one of the screen's groups, or neither.
+    pub placement: Placement,
+}
+
+/// A group of the session as the terminal shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GroupSummary {
+    pub id: crate::recovery::Id,
+    pub name: Arc<str>,
+    /// An index into the group colors.
+    pub color: u8,
+    /// How many of the screen's tabs are in it; at least one.
+    pub tabs: usize,
 }
 
 #[cfg(test)]
@@ -100,6 +113,7 @@ impl TabSummary {
             counts: None,
             stream: None,
             parked_cursor: None,
+            placement: Placement::Ungrouped,
         }
     }
 }
@@ -188,7 +202,8 @@ impl TabState {
     }
 }
 
-/// Creation order stays stable; the active entry's state lives in the coordinator.
+/// One open tab. A session's tabs are kept in display order: pinned tabs,
+/// groups, then the rest. The active entry's state lives in the coordinator.
 pub(super) struct Tab {
     pub(super) id: TabId,
     pub(super) label: Arc<str>,
@@ -525,12 +540,17 @@ impl Coordinator {
                     }),
                     stream: state.screen.stream.clone(),
                     parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
+                    placement: self.shown_placement(tab),
                 }
             });
         if !summaries.clone().eq(self.summaries.iter().cloned()) {
             self.summaries = summaries.collect();
         }
         self.tab.screen.tabs = self.summaries.clone();
+        let groups = self.summarize_groups();
+        if *groups != *self.tab.screen.groups {
+            self.tab.screen.groups = groups.into();
+        }
         let reserved = self
             .saves
             .iter()
@@ -821,6 +841,7 @@ impl Coordinator {
         old.screen.syntax_config = Arc::default();
         old.screen.syntax_notice = None;
         old.screen.tabs = Arc::default();
+        old.screen.groups = Arc::default();
         old.screen.reserved_paths = Arc::default();
         old.screen.pointer_press = None;
         let cache = std::mem::take(&mut self.cache);

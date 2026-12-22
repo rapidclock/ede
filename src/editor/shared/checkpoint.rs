@@ -646,6 +646,7 @@ impl Coordinator {
             }
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
+        self.save_all_collapsed();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared
             .profile
@@ -971,6 +972,46 @@ mod tests {
             fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
         });
         assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// Stage 02 of tab grouping: the row an old publication returns once it is
+    /// confirmed does not take back a pin that another window made since.
+    #[test]
+    fn a_late_acknowledgement_keeps_a_newer_placement() {
+        use crate::recovery::catalog::Placement;
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(UnconfirmedSync::default());
+        let options = with_faults(&root, gate.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        gate.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+
+        let (mut peer, _) = window(&profile(&root), false);
+        let request = PlacementRequest::TogglePin(peer.tab.screen.tab.unwrap());
+        peer.action(Action::Placement(request)).unwrap();
+        assert!(peer.tab.screen.message.starts_with("Pinned "));
+
+        gate.release.store(true, Ordering::Release);
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        let deadline = crate::test_support::deadline();
+        while attached(&local, tab).row.placement != Placement::Pinned {
+            assert!(Instant::now() < deadline, "the pin was never observed");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let shared = local.shared.as_mut().unwrap();
+        assert!(shared.checkpoint_ack.is_some());
+        shared.checkpoint_due = Instant::now();
+        pump(&mut local, |local| {
+            let shared = local.shared.as_ref().unwrap();
+            shared.checkpoint_ack.is_none() && shared.generation.is_some()
+        });
+        assert_eq!(attached(&local, tab).row.placement, Placement::Pinned);
     }
 
     /// F3b: an unconfirmed checkpoint during Quit cancels the quit and

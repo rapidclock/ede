@@ -1,10 +1,13 @@
 //! Admit and publish a bounded batch against one locked catalog generation.
 
 use super::{
-    NewTab, Reader, Record, Registry, ScratchCheckpoint, SessionUpdate, TabAuthority, TabUpdate,
-    Update, invalid, tabs,
+    NewTab, Placement, Reader, Record, Registry, ScratchCheckpoint, SessionUpdate, TabAuthority,
+    TabUpdate, Update, invalid, tabs,
 };
-use crate::recovery::{Id, View, catalog::TabKind};
+use crate::recovery::{
+    Id, View,
+    catalog::{TabKind, groups::DisplayOrder},
+};
 use std::{collections::HashSet, io, path::Path};
 
 /// The two membership revisions shown when the user chose a destination.
@@ -41,48 +44,64 @@ impl Registry {
             return Err(io::Error::other("Session tabs changed. Retry Move."));
         }
         let mut paths = HashSet::new();
-        let mut first_source = None;
-        let mut first_target = None;
+        // The tabs either session could show first, with their placement.
+        let mut staying = Vec::new();
+        let mut present = Vec::new();
+        let mut groups = Vec::new();
+        let mut placed = 0;
         let mut order = 0;
-        let mut count = 0;
         let moved = |id| batch.items.iter().any(|item| item.at.id == id);
         for record in Reader::open(path)? {
-            let Record::Tab(tab) = record? else { continue };
-            let retained = matches!(tab.kind, TabKind::Scratch { recovery: true, .. });
+            let tab = match record? {
+                Record::Tab(tab) => tab,
+                Record::Group(group) => {
+                    groups.push(group);
+                    continue;
+                }
+                _ => continue,
+            };
+            let ordinary = !tab.kind.is_retained();
             if tab.session == destination.id {
-                order = order.max(
-                    tab.order
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("Tab ordering limit reached"))?,
-                );
-                if !retained {
-                    count += 1;
-                    first_target = Some(first_target.map_or((tab.order, tab.id), |old| {
-                        std::cmp::min(old, (tab.order, tab.id))
-                    }));
+                order = order.max(tabs::order_after(tab.order)?);
+                if ordinary {
+                    present.push((tab.id, tab.placement, tab.order));
                 }
                 if let TabKind::Named { path, .. } = tab.kind {
                     paths.insert(path.into_os_string());
                 }
-            } else if tab.session == source.id && !retained && !moved(tab.id) {
-                first_source = Some(first_source.map_or((tab.order, tab.id), |old| {
-                    std::cmp::min(old, (tab.order, tab.id))
-                }));
+            } else if tab.session == source.id && ordinary {
+                if !moved(tab.id) {
+                    staying.push((tab.id, tab.placement, tab.order));
+                } else if tab.placement != Placement::Ungrouped {
+                    placed += 1;
+                }
             }
         }
-        if count + batch.items.len() > crate::TAB_LIMIT {
+        if placed > 0 {
+            return Err(io::Error::other(format!(
+                "Unpin or ungroup {placed} {} to move",
+                if placed == 1 { "tab" } else { "tabs" }
+            )));
+        }
+        if present.len() + batch.items.len() > crate::TAB_LIMIT {
             return Err(io::Error::other(format!(
                 "Destination exceeds {}",
                 *crate::OPEN_TAB_LIMIT
             )));
         }
+        let display = DisplayOrder::new(&groups);
+        let first = |tabs: &[(Id, Placement, u64)]| {
+            tabs.iter()
+                .min_by_key(|(_, placement, order)| display.key(*placement, *order))
+                .map(|(id, ..)| *id)
+        };
         source.focus = source
             .focus
             .filter(|id| !moved(*id))
-            .or_else(|| first_source.map(|(_, id)| id));
+            .or_else(|| first(&staying));
         destination.focus = destination
             .focus
-            .or_else(|| first_target.map(|(_, id)| id))
+            .or_else(|| first(&present))
             .or(Some(batch.items[0].at.id));
         let mut previous = None;
         let mut accepted = Vec::with_capacity(batch.items.len());
@@ -141,7 +160,102 @@ impl Registry {
         Ok(Update {
             sessions,
             tabs,
-            removed: None,
+            ..Update::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::{
+        catalog::registry::{
+            Change, PlaceTo, ViewBatch,
+            closing::tests::{create, named},
+            placement::tests::Fixture,
+        },
+        profile::transact,
+    };
+
+    fn moving(work: &Fixture, names: &str, to: Id) -> Change {
+        let membership = |id| {
+            let view = work.registry.snapshot(Some(id), None).unwrap().unwrap();
+            (id, view.session.membership)
+        };
+        let item = |tab: super::super::PlaceTab| MoveItem {
+            at: tab.at,
+            base: None,
+            checkpoint: None,
+        };
+        Change::Move(MoveBatch {
+            source: membership(work.session),
+            destination: membership(to),
+            items: work.tabs(names).into_iter().map(item).collect(),
+        })
+    }
+
+    fn focus(work: &Fixture, session: Id) -> Option<Id> {
+        let view = work.registry.snapshot(Some(session), None).unwrap();
+        view.unwrap().session.focus
+    }
+
+    /// C8: pinned and grouped tabs do not move, and the refusal counts them.
+    #[test]
+    fn pinned_and_grouped_tabs_do_not_move() {
+        let mut work = Fixture::new("abcde");
+        let to = create(&mut work.registry, "Elsewhere").id;
+        work.place("b", PlaceTo::Pinned).unwrap();
+        work.grouped("cd", "Docs");
+        for (names, message) in [
+            ("b", "Unpin or ungroup 1 tab to move"),
+            ("c", "Unpin or ungroup 1 tab to move"),
+            ("abcde", "Unpin or ungroup 3 tabs to move"),
+        ] {
+            let before = work.bytes();
+            let change = moving(&work, names, to);
+            let error = work.change(change).unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert_eq!(work.bytes(), before);
+        }
+        let change = moving(&work, "ae", to);
+        work.change(change).unwrap();
+        assert_eq!(work.shown(), "*b Docs:c Docs:d");
+        work.session = to;
+        assert_eq!(work.shown(), "a e");
+    }
+
+    /// C8: a session whose focus moved away, and a destination without one,
+    /// focus their first tab in display order rather than the oldest.
+    #[test]
+    fn focus_falls_back_to_the_first_tab_shown() {
+        let mut work = Fixture::new("abcd");
+        let source = work.session;
+        let to = create(&mut work.registry, "Elsewhere").id;
+        for name in ["/x", "/y", "/z"] {
+            named(&mut work.registry, to, Path::new(name));
+        }
+        work.grouped("c", "Docs");
+        work.place("d", PlaceTo::Pinned).unwrap();
+        let moved = work.row("a");
+        transact(
+            &mut work.registry,
+            Change::Views(ViewBatch {
+                session: source,
+                focus: Some(moved.id),
+                views: Vec::new(),
+            }),
+        )
+        .unwrap();
+        work.session = to;
+        work.grouped("z", "Docs");
+        let expected = work.row("z").id;
+        assert_eq!(focus(&work, to), None);
+        work.session = source;
+
+        let change = moving(&work, "a", to);
+        work.change(change).unwrap();
+        assert_eq!(work.shown(), "*d Docs:c b");
+        assert_eq!(focus(&work, source), Some(work.row("d").id));
+        assert_eq!(focus(&work, to), Some(expected));
     }
 }

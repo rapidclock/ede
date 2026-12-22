@@ -265,8 +265,127 @@ on an isolated copy with the intended assertion failing:
 
 ## Implementation notes and amendments
 
-None yet.
+No requirement changed.
+
+### Catalog
+
+- **Emptied groups.** No transaction deletes a group itself. `Registry::change`
+  keeps a group record only when a tab of the resulting catalog is in it, so
+  every route that takes a group's last tab away, present or future, deletes
+  the group in the same publication.
+- **What the audit does not repeat.** Invariant 2 has two halves: the group
+  has a tab, and its session exists. The audit checks the first in the
+  group's own session. That tab's session reference is checked already, so
+  the second follows.
+- **A name nobody can see.** A name that would be drawn with no cells, such
+  as a lone zero-width space, is refused with `Name the group.`
+- **Close Session compares by identity.** Pinning or grouping a tab changes
+  `order` values. Close Session compares the tabs it surveyed by ID, so such
+  a change between the question and the answer does not refuse it.
+
+### Windows
+
+- **Order of work after a change.** A window that makes a change adopts the
+  rows, groups and order from a snapshot taken right after it, then lets its
+  next observation run in full. A publication whose acknowledgement arrives
+  late returns the row as it was then; the full observation keeps that row
+  from taking back a placement a peer has published since.
+- **Order in Quit and Close Session.** Quit asks about modified files in tab
+  order. Close Session asks about scratches in tab order, then about retained
+  ones.
+- **Collapsed sets.** As for the folder panel, a write is tried again every
+  second while the registry is busy. For any other failure the status row
+  says `Collapsed groups were not saved: ERROR`, and the set is written after
+  the next change, when the window leaves the session, or at Quit.
+- **Search.** A search across tabs is invalidated when tabs that were already
+  there change their relative order. A tab that is merely added does not
+  invalidate it.
+
+### For later stages
+
+- The terminal asks for changes with `Action::Placement(PlacementRequest)`:
+  `TogglePin`, `Place`, `Dissolve`, `RenameGroup` and `Collapse`. `Place`
+  carries each tab with the placement the user saw. The last four, `Section`,
+  `PlaceTo::Group` and `PlaceTo::NewGroup` have no sender yet and carry an
+  `expect(dead_code)` each, which the compiler reports as soon as the stage
+  that uses them makes it wrong.
+- The status row confirms with `Pinned X`, `Unpinned X`, `Added X to GROUP`,
+  `Created GROUP with X`, `Removed NAME from GROUP` (one tab), `Ungrouped X`
+  (several tabs), `Ungrouped GROUP` (Dissolve) and `Renamed OLD to NEW`,
+  where `X` is a tab's name or `N tabs`. A request that changes nothing is
+  reported in the same words: `Added 0 tabs to GROUP` when every tab is in the
+  group already, `Unpinned 0 tabs` for an empty section and `Renamed Docs to
+  Docs`. The dialogs should not send those.
+- The screen has `groups` (`GroupSummary`: ID, name, color, tab count) and
+  each `TabSummary` has its `placement`. A group none of whose tabs has
+  reached the window is left out, and its tabs count as ungrouped until it
+  has. The window's collapsed state is in `SessionGroups`; stage 04 has to
+  add it to the summary.
+- `check_name` and `pick_color` in `recovery::catalog::groups` are the ones
+  to use in dialogs. The registry decides the color again under its lock.
+- `display_sequence` in `editor::shared::placement` decides where tabs
+  without a row go.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tab_placement` at `0.4.0-dev.2` (`ede --version`
+reports `ede 0.4.0-dev.2`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `placement` below is
+`recovery::catalog::registry::placement`, and `windows` is
+`editor::shared::placement`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `codec`: `a_catalog_without_placements_is_the_one_0_3_2_writes` (against `fixtures/catalog_0_3_2`, written by the code before this stage), `groups_and_placed_tabs_round_trip_with_their_layout`, `unknown_group_and_placement_bytes_are_refused`. |
+| C2 | `audit`: `a_group_id_is_unique`, `a_group_has_a_session_and_a_tab`, `a_group_is_created_by_a_published_generation`, `a_tab_is_grouped_within_its_session`, `a_group_name_is_valid_and_unique`, `a_group_color_is_in_range`, `a_retained_scratch_is_not_placed`, each also a batch apart where it matters; `a_full_session_with_pins_and_groups_is_accepted`. |
+| C3 | `placement`: `placing_tabs_gives_the_specified_display_order`. |
+| C4 | `placement`: `placing_the_last_tab_elsewhere_deletes_its_group`, `dissolving_a_group_deletes_it`, `removing_the_last_tab_deletes_its_group`, `reaping_a_dead_stream_deletes_its_group`, `closing_a_session_deletes_its_groups` (with and without Move All). |
+| C5 | `groups`: `names_are_checked_with_their_messages`, `names_are_limited_in_cells_and_bytes`; `placement`: `renaming_a_group_checks_the_new_and_the_expected_name`. |
+| C6 | `groups`: `colors_are_drawn_from_the_least_used`; `placement`: `a_proposed_color_is_honored_only_when_free`. |
+| C7 | `placement`: `refusals_name_their_reason_and_change_nothing`, `dissolving_includes_tabs_the_window_has_not_seen`. |
+| C8 | `movement`: `pinned_and_grouped_tabs_do_not_move`, `focus_falls_back_to_the_first_tab_shown`; `closing`: `move_all_drops_placement_and_keeps_the_display_order`; `tabs`: `content_owner_and_view_changes_keep_the_placement`, `a_restored_scratch_arrives_last`; `windows`: `save_as_keeps_the_placement`. |
+| C9 | `windows`: `another_window_follows_without_losing_anything`, `tabs_without_a_row_keep_their_neighbour`. |
+| C10 | `placement`: `work_admitted_before_a_pin_still_succeeds`; C3's test compares every `membership`. |
+| C11 | `windows`: `a_relaunch_restores_pins_and_groups`, `each_window_keeps_its_own_collapsed_groups`, `a_refused_save_of_collapsed_groups_is_retried`; `placement`: `saving_the_collapsed_groups_skips_deleted_ones`. |
+| C12 | `app`: `the_pin_command_runs_from_the_menu_and_a_user_binding`; `windows`: `toggling_a_pin_moves_the_tab_and_reports_it`, `only_tabs_of_an_attached_session_are_placed`. |
+| C13 | `placement`: `an_uncertain_change_is_resolved_by_its_receipt`; `windows`: `an_uncertain_change_is_reported_once_it_is_resolved`. |
+| C14 | `tests/terminal.rs`: `a_tab_pinned_from_the_menu_stays_first_after_relaunch`. |
+
+Two more guards have tests: `a_late_acknowledgement_keeps_a_newer_placement`
+(`editor::shared::checkpoint`) and
+`move_all_carries_unsaved_scratch_text_and_history` (`editor::shared::closing`),
+which pins a tab between the Close Session question and the answer.
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| Keep emptied groups | All of C4 and six others. The audit refuses the publication. |
+| `Place` bumps `membership` | C10 and 13 others, C9 included |
+| No authority comparison; no believed-placement comparison | C7, for each |
+| Move accepts a pinned tab | C8, `pinned_and_grouped_tabs_do_not_move` |
+| Renumber onto a retained row's `order` | C3 |
+| Each audit invariant removed; 1 and 5 separately within a batch and across batches, 4 also without its session comparison | Its own C2 test |
+| No full observation after a publication | `a_late_acknowledgement_keeps_a_newer_placement` |
+| Collapsed sets always written | C11, `each_window_keeps_its_own_collapsed_groups` |
+| Close Session compares rows by position, in the registry or in the window | `move_all_drops_placement_and_keeps_the_display_order` or `move_all_carries_unsaved_scratch_text_and_history` |
+
+Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
+--workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
+--locked` with `ulimit -Sn 256` pass.
+
+### Review
+
+One independent review pass per `REVIEW.md` found no defect that puts data at
+risk and no requirement left out. It rebuilt the C1 fixture with the `0.3.2`
+encoder and got the same bytes. It found that the tests did not force a
+reorder between the Close Session question and the answer, that a tab without
+a row could come before a tab that a peer had added and placed between two
+polls, and two inaccurate notes above. Two more passes over the fixes found
+three more orders of that kind, in which a peer puts several tabs first
+between two polls. All are fixed with tests, and a simulation of 1.6 million
+combinations of changes found no other.
+
+Pending for stage 08: two windows and a relaunch in macOS Terminal and Ubuntu
+Ptyxis, and a running `0.3.2` window beside a profile with a pinned tab.

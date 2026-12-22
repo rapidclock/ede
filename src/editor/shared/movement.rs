@@ -327,7 +327,7 @@ mod tests {
             add(&mut peer, i);
         }
         local
-            .reconcile_shared(peer.snapshot(None, None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(None, None).unwrap().unwrap(), &[])
             .unwrap();
         local.create_session("Source".into()).unwrap();
         local.action(Action::New).unwrap();
@@ -476,7 +476,7 @@ mod tests {
         let dest = sessions[0].id;
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap(), &[])
             .unwrap();
         assert!(
             local
@@ -502,7 +502,7 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
         local
-            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap(), &[])
             .unwrap();
         local.action(Action::SaveGuard(after, Some(path))).unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab)) if tab == id));
@@ -549,7 +549,10 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         gate.release();
         saved(&mut local);
@@ -639,12 +642,18 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         let (sender, events) = std::sync::mpsc::sync_channel(16);
         local.events = sender;
@@ -711,7 +720,10 @@ mod tests {
         }
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         if move_before_guard {
             local.action(Action::Guard(After::QuitTab(id))).unwrap();

@@ -47,7 +47,12 @@ impl Category {
                 | C::SaveAs
                 | C::RetryRefresh
                 | C::Recovery => Self::Files,
-                C::Tabs | C::PreviousTab | C::NextTab | C::CloseTab | C::TabDetails => Self::Tabs,
+                C::Tabs
+                | C::PreviousTab
+                | C::NextTab
+                | C::CloseTab
+                | C::TabDetails
+                | C::TogglePinTab => Self::Tabs,
                 C::Find
                 | C::Replace
                 | C::FindNext

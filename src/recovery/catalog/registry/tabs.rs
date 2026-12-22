@@ -1,8 +1,8 @@
 //! Membership and content transactions for active profile sessions.
 
 use super::{
-    Reader, Record, Registry, Session, SessionUpdate, Tab, TabUpdate, Update, instance_is_live,
-    invalid,
+    Group, Placement, Reader, Record, Registry, Session, SessionUpdate, Tab, TabUpdate, Update,
+    instance_is_live, invalid,
 };
 use crate::{
     document::{ByteOffset, Cancellation, IoPoint, Snapshot},
@@ -10,7 +10,7 @@ use crate::{
         Id, Options, View,
         catalog::{
             Binding, REMOTE_CACHE_LIMIT, RemoteCache, RemoteDetails, RemoteRow, SavedView,
-            StreamSource, TabKind,
+            StreamSource, TabKind, groups::DisplayOrder,
         },
         check_cancel, document_error, lock_file, private_open,
     },
@@ -44,6 +44,9 @@ impl From<&Tab> for TabAuthority {
 pub(crate) struct CatalogView {
     pub(crate) generation: u64,
     pub(crate) session: Session,
+    /// The session's groups in display order.
+    pub(crate) groups: Vec<Group>,
+    /// Its ordinary tabs in display order: pinned, by group, then the rest.
     pub(crate) tabs: Vec<Tab>,
 }
 
@@ -208,6 +211,7 @@ impl Registry {
         let generation = self.verify(&path)?;
         let mut selected = None;
         let mut tabs = Vec::with_capacity(crate::TAB_LIMIT);
+        let mut groups = Vec::new();
         for row in Reader::open(&path)? {
             match row? {
                 Record::Session(row) if session.map_or(row.ordinal == 0, |id| id == row.id) => {
@@ -217,19 +221,29 @@ impl Registry {
                     if selected
                         .as_ref()
                         .is_some_and(|session| session.id == row.session)
-                        && !matches!(row.kind, TabKind::Scratch { recovery: true, .. }) =>
+                        && !row.kind.is_retained() =>
                 {
                     tabs.push(row)
+                }
+                Record::Group(row)
+                    if selected
+                        .as_ref()
+                        .is_some_and(|session| session.id == row.session) =>
+                {
+                    groups.push(row)
                 }
                 _ => {}
             }
         }
         let session = selected
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))?;
-        tabs.sort_unstable_by_key(|tab| tab.order);
+        groups.sort_unstable_by_key(|group| (group.created, group.id));
+        let display = DisplayOrder::new(&groups);
+        tabs.sort_unstable_by_key(|tab| display.key(tab.placement, tab.order));
         Ok(Some(CatalogView {
             generation,
             session,
+            groups,
             tabs,
         }))
     }
@@ -413,7 +427,7 @@ impl Registry {
                 session,
             }],
             tabs,
-            removed: None,
+            ..Update::default()
         })
     }
 
@@ -436,6 +450,7 @@ impl Registry {
                     session: session.id,
                     order,
                     membership: generation,
+                    placement: Placement::Ungrouped,
                     kind,
                     view,
                 };
@@ -613,6 +628,9 @@ impl Registry {
                     return Err(stale_tab());
                 }
                 *recovery = false;
+                // It arrives as the last tab, not where it stood before the
+                // upgrade that retained it.
+                tab.order = next_order(path, at.session)?;
                 tab.membership = generation;
                 let mut session = require_session(path, at.session)?;
                 session.membership = generation;
@@ -634,7 +652,7 @@ impl Registry {
                 })
                 .collect(),
             tabs: tab.into_iter().collect(),
-            removed: None,
+            ..Update::default()
         })
     }
 
@@ -741,14 +759,12 @@ fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64>
                 return Err(invalid("Tab identity already exists"));
             }
             Record::Tab(row) if row.id == id => return Err(invalid("Tab identity already exists")),
+            Record::Group(row) if row.id == id => {
+                return Err(invalid("Tab identity already exists"));
+            }
             Record::Tab(row) if row.session == session => {
-                order = order.max(
-                    row.order
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("Tab ordering limit reached"))?,
-                );
-                ordinary +=
-                    usize::from(!matches!(row.kind, TabKind::Scratch { recovery: true, .. }));
+                order = order.max(order_after(row.order)?);
+                ordinary += usize::from(!row.kind.is_retained());
             }
             _ => {}
         }
@@ -758,6 +774,27 @@ fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64>
     }
     if let NewTab::Named(destination) = kind {
         check_path_duplicate(path, session, id, destination)?;
+    }
+    Ok(order)
+}
+
+/// The order value after `order`.
+pub(super) fn order_after(order: u64) -> io::Result<u64> {
+    order
+        .checked_add(1)
+        .ok_or_else(|| invalid("Tab ordering limit reached"))
+}
+
+/// The first order value above every row of the session, retained scratches
+/// included.
+fn next_order(path: &Path, session: Id) -> io::Result<u64> {
+    let mut order = 0;
+    for row in Reader::open(path)? {
+        if let Record::Tab(row) = row?
+            && row.session == session
+        {
+            order = order.max(order_after(row.order)?);
+        }
     }
     Ok(order)
 }
@@ -821,11 +858,12 @@ mod tests {
         catalog::{
             NamedVersion,
             registry::{
-                Change,
-                closing::tests::{create, named, options, scratch},
+                Change, PlaceBatch, PlaceTab, PlaceTo,
+                closing::tests::{create, named, options, retain, scratch},
+                placement::tests::Fixture,
             },
         },
-        profile::transact,
+        profile::{transact, transact_tab},
     };
 
     /// Leaving a session saves the views of rows that are still as the window
@@ -901,5 +939,133 @@ mod tests {
         gone.session = Id::fresh().unwrap();
         let error = transact(&mut owner, Change::Views(gone)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+    /// C8: a transaction that changes what a tab holds, who owns it or where
+    /// its cursor is leaves it where it is.
+    #[test]
+    fn content_owner_and_view_changes_keep_the_placement() {
+        let mut work = Fixture::new("ab");
+        let session = work.session;
+        let text = scratch(&mut work.registry, session, "text");
+        let mut peer = Registry::open(work.options.clone()).unwrap();
+        let page = transact_tab(
+            &mut peer,
+            TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Remote("page".into(), "https://example.com/".into()),
+            },
+        )
+        .unwrap();
+        for row in [&text, &page] {
+            let place = PlaceBatch {
+                session,
+                tabs: vec![PlaceTab {
+                    at: TabAuthority::from(row),
+                    from: Placement::Ungrouped,
+                    name: String::new(),
+                }],
+                to: PlaceTo::Pinned,
+            };
+            work.change(Change::Place(place)).unwrap();
+        }
+        work.grouped("b", "Docs");
+        let row = |registry: &Registry, id: Id| find_tab(&registry.path(), id).unwrap().unwrap();
+        // Runs a change on the row and returns it, still where it was.
+        let kept = |registry: &mut Registry, id: Id, change: Change| {
+            let before = row(registry, id);
+            transact(registry, change).unwrap();
+            let after = row(registry, id);
+            assert_ne!(after.placement, Placement::Ungrouped);
+            assert_eq!(after.placement, before.placement);
+            assert_eq!(after.order, before.order);
+            assert_ne!(after, before, "the change did something");
+            after
+        };
+        let object = |registry: &Registry| {
+            let writer = registry.writer();
+            writer.prepare(None, &Cancellation::default()).unwrap()
+        };
+        let view = View {
+            caret: 1,
+            ..View::default()
+        };
+
+        let TabKind::Scratch { content, .. } = text.kind else {
+            panic!("a scratch")
+        };
+        let checkpoint = |object, base, view| {
+            Change::Tab(TabChange::Checkpoint {
+                at: TabAuthority::from(&text),
+                base,
+                object,
+                view,
+            })
+        };
+        let registry = &mut work.registry;
+        kept(registry, text.id, checkpoint(None, content, view));
+        let new = Some(object(registry));
+        let text = kept(registry, text.id, checkpoint(new, content, view));
+        let views = ViewBatch {
+            session,
+            focus: Some(text.id),
+            views: vec![(
+                TabAuthority::from(&text),
+                SavedView {
+                    view: View::default(),
+                    ..text.view.unwrap()
+                },
+            )],
+        };
+        let text = kept(registry, text.id, Change::Views(views));
+        // Save As turns the scratch into a named tab.
+        let convert = Change::Tab(TabChange::Convert {
+            at: TabAuthority::from(&text),
+            kind: NewTab::Named("/saved".into()),
+        });
+        kept(registry, text.id, convert);
+
+        let cache = Change::Tab(TabChange::RemoteCache {
+            at: TabAuthority::from(&page),
+            object: object(&peer),
+            details: RemoteDetails {
+                saved: 1,
+                final_url: "https://example.com/".into(),
+                content_type: None,
+                etag: None,
+                last_modified: None,
+            },
+        });
+        let page = kept(&mut peer, page.id, cache);
+        let owner = peer.instance();
+        drop(peer);
+        let adopt = TabChange::Adopt(TabAuthority::from(&page), owner);
+        kept(&mut work.registry, page.id, Change::Tab(adopt));
+
+        let grouped = work.row("b").id;
+        let retarget = Change::RetargetPaths {
+            spellings: vec![("/b".into(), "/c".into())],
+        };
+        kept(&mut work.registry, grouped, retarget);
+        assert_eq!(work.shown(), "*saved *page Docs:c a");
+    }
+
+    /// C8: a scratch restored from Recovery is the last tab, whatever order
+    /// it had when it was retained, and it is ungrouped.
+    #[test]
+    fn a_restored_scratch_arrives_last() {
+        let mut work = Fixture::new("");
+        let session = work.session;
+        let first = scratch(&mut work.registry, session, "retained");
+        for name in ["/a", "/b"] {
+            named(&mut work.registry, session, Path::new(name));
+        }
+        retain(&work.options, first.id, "missing");
+        work.grouped("b", "Docs");
+        let highest = work.row("b").order;
+        let restore = TabChange::RestoreRetained(TabAuthority::from(&first));
+        let restored = transact_tab(&mut work.registry, restore).unwrap();
+        assert_eq!(restored.order, highest + 1);
+        assert_eq!(work.shown(), "Docs:b a scratch");
     }
 }

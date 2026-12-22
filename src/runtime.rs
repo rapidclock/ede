@@ -1542,25 +1542,8 @@ mod tests {
             let mut app = AppState::new();
             app.screen.tab = Some(TabId(1));
             app.screen.tabs = Arc::from([TabSummary {
-                id: TabId(1),
-                label: Arc::from("Untitled 1"),
-                path_hint: None,
-                path: None,
-                modified: false,
-                waiting: false,
-                loading: false,
-                saving: false,
-                queued_save: false,
-                attention: false,
                 scratch: true,
-                retention: "",
-                warning: None,
-                language: None,
-                language_auto: true,
-                line_ending: crate::editor::LineEndingStatus::Hidden,
-                counts: None,
-                stream: None,
-                parked_cursor: None,
+                ..TabSummary::sample(TabId(1), "Untitled 1")
             }]);
             app.search.open = true;
             app.search.replace = true;

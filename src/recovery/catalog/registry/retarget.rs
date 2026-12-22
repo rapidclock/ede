@@ -201,7 +201,7 @@ impl Registry {
         Ok(Update {
             sessions,
             tabs,
-            removed: None,
+            ..Update::default()
         })
     }
 

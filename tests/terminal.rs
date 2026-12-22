@@ -5062,6 +5062,61 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.assert_restored();
 }
 
+/// Tab grouping stage 02, C14: **Pin / Unpin Tab** in the Actions menu puts the
+/// active tab first in the strip, and it is first again after a relaunch.
+#[test]
+fn a_tab_pinned_from_the_menu_stays_first_after_relaunch() {
+    /// Wait until the tab strip shows the labels in this order.
+    #[track_caller]
+    fn expect_order(process: &mut PtyChild, labels: [&str; 3]) {
+        let deadline = support::deadline();
+        loop {
+            process.drain();
+            let screen = process.parser.screen();
+            let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
+            let places = labels.map(|label| strip.find(label));
+            if places.iter().all(Option::is_some) && places.is_sorted() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "not {labels:?}: {strip}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["alpha.txt", "beta.txt", "gamma.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect_status("Ready");
+    expect_order(&mut first, ["alpha.txt", "beta.txt", "gamma.txt"]);
+    // The previous tab of the first one is the last one.
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("gamma.txt");
+    first.expect_status("Ready");
+    first.send(b"\x1bOQ");
+    first.click_label(" Tabs", 1);
+    first.click_label("Pin / Unpin Tab", 1);
+    first.expect_status("Pinned gamma.txt");
+    expect_order(&mut first, ["gamma.txt", "alpha.txt", "beta.txt"]);
+    first.expect_active_tab("gamma.txt");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of gamma.txt");
+    expect_order(&mut second, ["gamma.txt", "alpha.txt", "beta.txt"]);
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
 /// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse
 /// click on **New** or **Rename** opens the name form rather than
 /// dismissing the pane. Each click arrives as a terminal with any-motion

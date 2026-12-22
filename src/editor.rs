@@ -48,7 +48,7 @@ use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
-pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
+pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
@@ -308,6 +308,8 @@ pub(crate) enum Action {
     ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
     DismissSessions,
     MoveTabs(shared::MoveRequest),
+    /// Pin, unpin or group tabs, or change a group.
+    Placement(shared::PlacementRequest),
     CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
@@ -428,6 +430,7 @@ impl Action {
             }
             Self::Insert(text) => text.capacity(),
             Self::MoveTabs(request) => request.tabs.capacity() * size_of::<TabId>(),
+            Self::Placement(request) => request.bytes(),
             Self::NewSession(name) => name.capacity(),
             Self::RenameSession(_, previous, name) => {
                 previous.as_ref().map_or(0, String::capacity) + name.capacity()
@@ -608,7 +611,10 @@ pub(crate) struct Screen {
     pub can_replace: bool,
     pub search: Arc<search::Status>,
     pub tab: Option<TabId>,
+    /// The session's tabs in display order.
     pub tabs: Arc<[TabSummary]>,
+    /// Its groups in display order.
+    pub groups: Arc<[GroupSummary]>,
     pub reserved_paths: Arc<[Arc<Path>]>,
     pub document: Option<DocumentId>,
     pub view: Option<Arc<View>>,
@@ -667,6 +673,7 @@ impl Default for Screen {
             search: Arc::default(),
             tab: None,
             tabs: Arc::default(),
+            groups: Arc::default(),
             reserved_paths: Arc::default(),
             document: None,
             view: None,
@@ -2227,6 +2234,10 @@ impl Coordinator {
             ));
             return Ok(());
         }
+        // Where a tab sits does not depend on the caret or on a pending edit.
+        if let Action::Placement(request) = action {
+            return self.change_placement(request);
+        }
         if let Action::CloseSession(command) = action {
             self.close_command(command);
             return Ok(());
@@ -2366,7 +2377,7 @@ impl Coordinator {
                     self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
-            Action::MoveTabs(_) | Action::CloseSession(_) => {
+            Action::MoveTabs(_) | Action::Placement(_) | Action::CloseSession(_) => {
                 unreachable!("handled before edit reconciliation")
             }
             Action::ListSessions(after) => self.list_sessions(after)?,
