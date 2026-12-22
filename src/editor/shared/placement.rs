@@ -615,29 +615,44 @@ fn display_sequence(
         .iter()
         .filter(|(id, row)| row.is_none() && !was.contains_key(id));
 
-    // The tabs the change put first: everything before the tab that was the
-    // first of the staying ones, because tabs are otherwise only added at the
-    // end. With no staying tab, everything up to the last arrival from another
-    // section; what follows it is new to this window and was added.
-    let first_staying = before.iter().find(|(id, _)| staying.contains(id));
-    let arrivals = match first_staying {
-        Some((first, _)) => ungrouped.iter().position(|(id, ..)| id == first),
-        None => ungrouped
-            .iter()
-            .rposition(|(id, ..)| was.get(id).is_some_and(Option::is_some))
-            .map(|last| last + 1),
-    }
-    .unwrap_or(0);
-    let (arrived, rest) = ungrouped.split_at(arrivals);
-
-    let mut sequence: Vec<TabId> = placed.iter().chain(arrived).map(|(id, ..)| *id).collect();
-    sequence.extend(followers.remove(&None).unwrap_or_default());
-    for (id, ..) in rest {
+    let mut sequence: Vec<TabId> = placed.iter().map(|(id, ..)| *id).collect();
+    let arrivals = put_first(before, &staying, ungrouped);
+    for (index, (id, ..)) in ungrouped.iter().enumerate() {
+        if index == arrivals {
+            sequence.extend(followers.remove(&None).unwrap_or_default());
+        }
         sequence.push(*id);
         sequence.extend(followers.remove(&Some(*id)).unwrap_or_default());
     }
+    sequence.extend(followers.remove(&None).unwrap_or_default());
     sequence.extend(new.map(|(id, _)| *id));
     sequence
+}
+
+/// How many of the session's ungrouped tabs, in their new order, were put
+/// first by the changes since `before`.
+///
+/// Tabs join only at the end, and those left alone keep their order. So the
+/// ones put first end before the last run of `staying` tabs that are in their
+/// old order with no arrival from another section among them. A tab this
+/// window has not seen with a row counts as added when no staying tab follows.
+fn put_first(
+    before: &Standing,
+    staying: &HashSet<TabId>,
+    ungrouped: &[(TabId, Placement, u64)],
+) -> usize {
+    let mut run: Option<(usize, usize)> = None;
+    for (index, (id, ..)) in ungrouped.iter().enumerate().rev() {
+        let known = |(old, was): &(TabId, Option<Placement>)| old == id && was.is_some();
+        let Some(old) = before.iter().position(known) else {
+            continue;
+        };
+        if !staying.contains(id) || run.is_some_and(|(_, next)| old > next) {
+            return run.map_or(index + 1, |(start, _)| start);
+        }
+        run = Some((index, old));
+    }
+    run.map_or(0, |(start, _)| start)
 }
 
 #[cfg(test)]
@@ -1382,6 +1397,28 @@ mod tests {
         let before = [(10, None), (3, Some(U)), (4, Some(U))];
         let now = [(10, None), (3, Some((U, 7))), (4, Some((U, 6)))];
         check(&before, &now, &[4, 10, 3]);
+        // A tab that a peer put first brings along the one that follows it.
+        let before = [(3, Some(U)), (4, Some(U)), (10, None), (5, Some(U))];
+        let now = [
+            (3, Some((U, 7))),
+            (4, Some((U, 6))),
+            (10, None),
+            (5, Some((U, 8))),
+        ];
+        check(&before, &now, &[4, 10, 3, 5]);
+        // 1 was unpinned, and then 3 put first as well.
+        let before = [(1, Some(P)), (10, None), (3, Some(U)), (4, Some(U))];
+        let now = [
+            (1, Some((U, 6))),
+            (10, None),
+            (3, Some((U, 5))),
+            (4, Some((U, 8))),
+        ];
+        check(&before, &now, &[3, 1, 10, 4]);
+        // The row of a tab opened here was committed: 4 was added, not put first.
+        let before = [(10, None), (3, Some(U)), (4, None)];
+        let now = [(10, None), (3, Some((U, 1))), (4, Some((U, 2)))];
+        check(&before, &now, &[10, 3, 4]);
         // With no tab left to stay, it still comes after those put first and
         // before one that was added.
         let before = [(1, Some(P)), (10, None)];
@@ -1389,5 +1426,51 @@ mod tests {
         check(&before, &now, &[1, 10, 4]);
         let before = [(10, None)];
         check(&before, &[(10, None), (4, Some((U, 8)))], &[10, 4]);
+    }
+    /// Whatever happened to three tabs, no tab is lost, and the one without a
+    /// row follows its neighbour or else the pinned and newly unpinned tabs.
+    #[test]
+    fn every_change_keeps_every_tab() {
+        use Placement::{Pinned as P, Ungrouped as U};
+        let own = TabId(10);
+        let place = |bits: usize, n: usize| if bits >> n & 1 == 0 { U } else { P };
+        let orders = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+        for case in 0..8 * 8 * 4 * orders.len() {
+            let (was, is, at) = (case % 8, case / 8 % 8, case / 64 % 4);
+            let order = orders[case / 256];
+            let mut before: Standing = (0..3)
+                .map(|n| (TabId(n as u64), Some(place(was, n))))
+                .collect();
+            before.insert(at, (own, None));
+            let mut now: Vec<_> = (0..3)
+                .map(|n| (TabId(n as u64), Some((place(is, n), order[n]))))
+                .collect();
+            now.push((own, None));
+            let sequence = display_sequence(&before, &now, &DisplayOrder::default());
+
+            let mut sorted = sequence.clone();
+            sorted.sort_unstable_by_key(|id| id.0);
+            assert_eq!(sorted, now.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let position = sequence.iter().position(|id| *id == own).unwrap();
+            let state = format!("{before:?} {now:?} {sequence:?}");
+            let neighbour = (0..at.min(3)).rev().find(|n| place(was | is, *n) == U);
+            if let Some(n) = neighbour {
+                assert_eq!(sequence[position - 1], TabId(n as u64), "{state}");
+            } else {
+                let after = &sequence[position..];
+                let first = |n: usize| place(was | is, n) != U;
+                assert!(
+                    (0..3).all(|n| !(first(n) && after.contains(&TabId(n as u64)))),
+                    "{state}"
+                );
+            }
+        }
     }
 }
