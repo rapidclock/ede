@@ -173,7 +173,7 @@ fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     let mut old = Store::open(options.clone()).unwrap();
-    let count = PAGE_ENTRIES + 3;
+    let count = crate::TAB_LIMIT + 5;
     let document = Document::new(OpenOptions::default()).unwrap();
     let cancel = Cancellation::default();
     let mut ids = Vec::new();
@@ -275,6 +275,57 @@ fn catalog_round_trips_native_path_and_view_binding() {
     .confirmed()
     .unwrap();
     assert_eq!(Reader::open(&path).unwrap().nth(1).unwrap().unwrap(), named);
+}
+
+/// C5: the audit accepts a session with exactly the tab limit, however many
+/// more scratches Recovery retains, and never publishes one tab more.
+#[test]
+fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let Record::Session(default) = Reader::open(&path).unwrap().next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    let publish_tabs = |generation, ordinary: usize| {
+        let tabs = (0..ordinary + 2).map(|order| {
+            Record::Tab(Tab {
+                id: Id(0x100 + order as u128),
+                session: default.id,
+                order: order as u64,
+                membership: 1,
+                kind: if order < ordinary {
+                    TabKind::Named {
+                        path: format!("/tmp/file-{order}").into(),
+                        diagnostic: String::new(),
+                    }
+                } else {
+                    TabKind::Scratch {
+                        content: 1,
+                        creator: Id(0x71),
+                        object: Id(0x72),
+                        len: 4,
+                        format: Format::default(),
+                        recovery: true,
+                        diagnostic: String::new(),
+                    }
+                },
+                view: None,
+            })
+        });
+        let records = std::iter::once(Record::Session(default.clone())).chain(tabs);
+        publish(&options, generation, records.map(Ok))
+    };
+    publish_tabs(2, crate::TAB_LIMIT)
+        .unwrap()
+        .confirmed()
+        .unwrap();
+    assert_eq!(audit::validate(&path).unwrap(), 2);
+    let full = fs::read(&path).unwrap();
+    let error = publish_tabs(3, crate::TAB_LIMIT + 1).err().unwrap();
+    assert_eq!(error.to_string(), "Session has too many ordinary tabs");
+    assert_eq!(fs::read(&path).unwrap(), full);
 }
 
 #[test]

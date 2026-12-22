@@ -1872,13 +1872,11 @@ impl State {
                             target.top = mapping.top;
                             target.left = mapping.left;
                             target.preferred = mapping.before.preferred;
-                            target.redo_views.clear();
-                            target
-                                .undo_views
-                                .push_back((before, mapping.position.into()));
-                            for _ in 0..report.history_pruned.min(target.undo_views.len() as u64) {
-                                target.undo_views.pop_front();
-                            }
+                            target.undo_views.record(
+                                before,
+                                mapping.position.into(),
+                                report.history_pruned,
+                            );
                             target.screen.view = None;
                         }
                     }

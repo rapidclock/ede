@@ -4803,6 +4803,14 @@ fn unusable_term_is_a_plain_error() {
     }
 }
 
+/// The descriptor limit an editor under test starts with.
+enum DescriptorLimit {
+    /// Only the soft limit, which the editor can raise.
+    Soft(u16),
+    /// The soft and the hard limit.
+    Hard(u16),
+}
+
 impl PtyChild {
     /// Override TERM after the harness sets up TTY handles, testing the actual child environment.
     fn editor_with_term(term: Option<&str>) -> Self {
@@ -4830,20 +4838,21 @@ impl PtyChild {
         Self::editor_with_options(term, args, state, None, None)
     }
 
-    /// Start the editor with isolated state, highlighting configuration and optional soft limit.
+    /// Start the editor with isolated state, highlighting configuration and an optional
+    /// descriptor limit.
     fn editor_with_options(
         term: Option<&str>,
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
         state: Option<&std::path::Path>,
         config: Option<&std::path::Path>,
-        descriptor_limit: Option<u16>,
+        descriptor_limit: Option<DescriptorLimit>,
     ) -> Self {
         // The interactive parent supplies job control and stays alive after ede exits,
         // allowing exact post-exit termios capture before Darwin revokes the slave PTY.
         let mut command = Command::new("/bin/sh");
         let script = r#"
 if [ "$1" = unset ]; then unset TERM; else TERM=$2; export TERM; fi
-if [ -n "$3" ]; then ulimit -Sn "$3" || exit 1; fi
+if [ -n "$3" ]; then ulimit "$3" "$4" || exit 1; shift; fi
 shift 3
 # The nested shell expands its own PID and positional parameters.
 # shellcheck disable=SC2016
@@ -4866,7 +4875,11 @@ exit "$result"
         } else {
             script.into()
         };
-        let descriptor_limit = descriptor_limit.map(|limit| limit.to_string());
+        // `ulimit -n` lowers the soft and the hard limit together.
+        let descriptor_limit = descriptor_limit.map(|limit| match limit {
+            DescriptorLimit::Soft(limit) => ["-Sn".into(), limit.to_string()],
+            DescriptorLimit::Hard(limit) => ["-n".into(), limit.to_string()],
+        });
         command.args([
             "-i",
             "-c",
@@ -4874,9 +4887,12 @@ exit "$result"
             "ede-term-test",
             if term.is_none() { "unset" } else { "set" },
             term.unwrap_or(""),
-            descriptor_limit.as_deref().unwrap_or(""),
-            env!("CARGO_BIN_EXE_ede"),
         ]);
+        match descriptor_limit {
+            Some(limit) => command.args(limit),
+            None => command.arg(""),
+        };
+        command.arg(env!("CARGO_BIN_EXE_ede"));
         command.args(args);
         if let Some(state) = state {
             command.env("EDE_STATE_DIR", state);
@@ -5353,9 +5369,10 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
     process.assert_restored();
 }
 
-/// Two windows share the 64 ordinary slots and can reuse a slot after its peer closes a tab.
+/// Two windows share the 150 ordinary slots and can reuse a slot after its peer closes a tab.
 #[test]
 fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let launch = || {
@@ -5367,27 +5384,27 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     };
     let mut first = launch();
     first.new_scratch();
-    first.send(&[0x0e; 63]);
-    first.expect_with_timeout("Untitled 64", Duration::from_secs(20));
+    first.send(&[0x0e; ede::TAB_LIMIT - 1]);
+    first.expect_with_timeout("Untitled 150", Duration::from_secs(60));
     let mut peer = launch();
     peer.expect_status("Ready");
     peer.send(b"\x0e");
-    peer.expect("64 open tabs");
+    peer.expect("150 open tabs");
     peer.send(b"\x1b");
     peer.expect_absent("Details");
     peer.send(b"\x1b[18~");
-    peer.expect_active_tab("Untitled 64");
-    // The last tab can still be queued behind 63 recovery reads on a busy runner.
+    peer.expect_active_tab("Untitled 150");
+    // The last tab can still be queued behind 149 recovery reads on a busy runner.
     peer.expect_with_timeout("Ready", Duration::from_secs(60));
     peer.expect_status("Ready");
     first.send(b"\x17");
     first.expect("Unsaved changes");
     first.send(b"\t\t\r");
-    first.expect_active_tab("Untitled 63");
-    peer.expect_active_tab("Untitled 63");
+    first.expect_active_tab("Untitled 149");
+    peer.expect_active_tab("Untitled 149");
     peer.send(b"\x0e");
     peer.expect_status("Ready");
-    peer.expect_active_tab("Untitled 65");
+    peer.expect_active_tab("Untitled 151");
     for editor in [&mut first, &mut peer] {
         editor.send(b"\x11");
         assert!(editor.wait().success());
@@ -6324,32 +6341,32 @@ fn tab_strip_overflow_arrows_and_wheel() {
     assert!(!process.parser.screen().contents().contains('‹'));
     // Wheel down, then right, over the strip each show one later tab.
     process.send(b"\x1b[<65;10;1M");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     process.expect("4›│");
     process.send(b"\x1b[<67;10;1M");
-    process.expect("‹2 │");
+    process.expect("‹2  │");
     process.expect("3›│");
     process.expect_body("body-0", support::timeout());
     // Wheel up and the left arrow each show one earlier tab.
     process.send(b"\x1b[<64;10;1M");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     process.click_label("‹1", 1);
     process.expect_absent("‹");
     process.expect("5›│");
     // Clicking the right arrow scrolls, and clicking a visible heading
     // switches to it without moving the strip.
     process.click_label("5›", 1);
-    process.expect("‹1 │");
-    let (_, column) = process.label_position("‹1 │");
-    let heading = column + 4;
+    process.expect("‹1  │");
+    let (_, column) = process.label_position("‹1  │");
+    let heading = column + 5;
     process.send(format!("\x1b[<0;{heading};1M\x1b[<0;{heading};1m").as_bytes());
     process.expect_body("body-1", support::timeout());
     process.expect_status("Ready");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     // A keyboard switch returns the strip to show the new active tab.
     process.send(b"\x1b[18~\x1b[18~");
     process.expect_body("body-6", support::timeout());
-    process.expect("‹5 │");
+    process.expect("‹5  │");
     process.expect_absent("4›");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -8613,19 +8630,25 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 }
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
-fn sixty_four_highlighted_tabs_keep_foreground_budget() {
+fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
-    let paths: Vec<_> = (0..64)
+    let paths: Vec<_> = (0..ede::TAB_LIMIT)
         .map(|index| {
-            let path = directory.path().join(format!("s{index:02}.md"));
-            std::fs::write(&path, format!("# Heading {index:02}\n")).unwrap();
+            let path = directory.path().join(format!("s{index:03}.md"));
+            std::fs::write(&path, format!("# Heading {index:03}\n")).unwrap();
             path
         })
         .collect();
-    let mut process =
-        PtyChild::editor_with_options(Some("xterm-256color"), &paths, None, None, Some(256));
-    for index in 0..64 {
-        process.expect_body(&format!("# Heading {index:02}"), support::timeout());
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        &paths,
+        None,
+        None,
+        Some(DescriptorLimit::Soft(256)),
+    );
+    for index in 0..ede::TAB_LIMIT {
+        process.expect_body(&format!("# Heading {index:03}"), support::timeout());
         let deadline = support::deadline();
         loop {
             process.drain();
@@ -8650,16 +8673,16 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        if index < 63 {
+        if index < ede::TAB_LIMIT - 1 {
             process.send(b"\x1b[19~");
         }
     }
     process.send(b"fresh \x13");
-    process.expect("fresh # Heading 63");
+    process.expect("fresh # Heading 149");
     process.expect_status("Saved");
     assert_eq!(
-        std::fs::read_to_string(&paths[63]).unwrap(),
-        "fresh # Heading 63\n"
+        std::fs::read_to_string(&paths[149]).unwrap(),
+        "fresh # Heading 149\n"
     );
     process.send(b"\x11");
     let status = process.wait();
@@ -8669,6 +8692,227 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
         String::from_utf8_lossy(&process.output)
     );
     process.assert_restored();
+}
+
+/// Hold the returned guard for a test that opens about a hundred tabs or more.
+/// Such tests run one at a time, so that together they do not take every core
+/// from the timing of the tests beside them.
+fn full_session_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write `count` small files named after `prefix` and their index, each
+/// holding its own name.
+fn numbered_files(
+    directory: &std::path::Path,
+    prefix: &str,
+    count: usize,
+) -> Vec<std::path::PathBuf> {
+    (0..count)
+        .map(|index| {
+            let name = format!("{prefix}-{index:03}");
+            let path = directory.join(format!("{name}.txt"));
+            std::fs::write(&path, format!("body {name}\n")).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// C5: a session of 150 tabs comes back after Quit in the same order, with
+/// its carets and scratches.
+#[test]
+fn a_full_session_survives_quit_and_relaunch() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 2);
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    first.expect_body("body f-000", support::timeout());
+    first.expect_status("Ready");
+    first.send(b"\x1b[C\x1b[C\x1b[C");
+    first.expect("Ln 1, Col 4");
+    for (label, text) in [("Untitled 1", "scratch one"), ("Untitled 2", "scratch two")] {
+        first.send(b"\x0e");
+        first.expect_active_tab(label);
+        first.expect_status("Ready");
+        first.send(text.as_bytes());
+        first.expect_body(text, support::timeout());
+    }
+    first.send(b"\x0e");
+    first.expect("150 open tabs");
+    first.send(b"\x1b");
+    first.expect_absent("150 open tabs");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect_body("scratch two", support::timeout());
+    second.expect("Ln 1, Col 12");
+    second.send(b"\x1b[18~");
+    second.expect_body("scratch one", support::timeout());
+    second.send(b"\x1b[19~");
+    second.expect_body("scratch two", support::timeout());
+    for index in 0..paths.len() {
+        second.send(b"\x1b[19~");
+        second.expect_body(&format!("body f-{index:03}"), support::timeout());
+        if index == 0 {
+            second.expect("Ln 1, Col 4");
+        }
+    }
+    second.send(b"\x1b[19~");
+    second.expect_body("scratch one", support::timeout());
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// C9: a large file opens, edits and saves as the last tab of a full
+/// session under the default storage limits.
+#[test]
+fn a_large_file_edits_beside_a_full_session() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let mut paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 1);
+    let large = directory.path().join("large.txt");
+    let line = "a line of ordinary text in a large file\n";
+    let body = format!("large start\n{}", line.repeat((32 << 20) / line.len()));
+    std::fs::write(&large, &body).unwrap();
+    paths.push(large.clone());
+    let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"\x1b[18~");
+    process.expect_body("large start", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"edited \x13");
+    process.expect_body("edited large start", support::timeout());
+    process.expect_status("Saved");
+    let saved = std::fs::read_to_string(&large).unwrap();
+    assert!(saved == format!("edited {body}"), "{} bytes", saved.len());
+    process.send(b"\x1b[19~");
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C8: under a hard limit of 256 descriptors, tabs open until descriptors
+/// run out. A tab that gets none reports it, whether from the command line or
+/// New, the earlier tabs keep editing and saving, and Quit restores the
+/// terminal.
+#[test]
+fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "f", 100);
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        &paths,
+        None,
+        None,
+        Some(DescriptorLimit::Hard(256)),
+    );
+    // Files open in order, and each that could not has its own alert.
+    process.expect("Too many open files");
+    let screen = process.parser.screen().contents();
+    let (_, alert) = screen.split_once("Open f-").unwrap();
+    let failed: usize = alert[..3].parse().unwrap();
+    assert!(failed > 40, "only {failed} tabs opened");
+    for index in failed..paths.len() {
+        let alert = format!("Open f-{index:03}.txt: Too many open files");
+        process.expect(&alert);
+        process.send(b"\x1b");
+        process.expect_absent(&alert);
+    }
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"kept \x13");
+    process.expect_body("kept body f-000", support::timeout());
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "kept body f-000\n"
+    );
+    process.send(b"\x1b[19~");
+    process.expect_body("body f-001", support::timeout());
+    process.send(b"\x0e");
+    process.expect("Too many open files");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
+    process.expect_body("body f-001", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C11: one window attaches three full sessions in turn and returns to the
+/// first under a soft limit of 256 descriptors. Tabs in each open and edit,
+/// and at least 256 descriptors stay free, more than three full sessions of
+/// 64 tabs left of the 1,024 asked for before.
+#[test]
+fn a_window_visits_three_full_sessions() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let names = ["one", "two", "three"];
+    for name in names {
+        let paths = numbered_files(directory.path(), name, ede::TAB_LIMIT);
+        let mut editor =
+            PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+        editor.expect_body(&format!("body {name}-000"), support::timeout());
+        editor.send(b"\x11");
+        assert!(editor.wait().success());
+    }
+    let mut window = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+        None,
+        Some(DescriptorLimit::Soft(256)),
+    );
+    window.expect_status("No open tabs");
+    for (index, name) in names.iter().enumerate() {
+        window.choose_session(&format!("Session {}", index + 1));
+        window.expect_body(&format!("body {name}-000"), support::timeout());
+        // Tabs load in order, so the last one shows once all have opened.
+        window.send(b"\x1b[18~");
+        window.expect_body(&format!("body {name}-149"), support::timeout());
+        // The text can be a read-only preview, which takes no input yet.
+        window.expect_status("Ready");
+        window.send(b"new \x13");
+        window.expect_body(&format!("new body {name}-149"), support::timeout());
+        window.expect_status("Saved");
+        // The heading drops its saving mark next, and moving the strip then
+        // would cancel a click on the session button.
+        window.expect_absent("↑ ");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let process = std::path::PathBuf::from(format!("/proc/{}", window.editor_pid()));
+        let open = std::fs::read_dir(process.join("fd")).unwrap().count();
+        let limits = std::fs::read_to_string(process.join("limits")).unwrap();
+        let soft: usize = limits
+            .lines()
+            .find_map(|line| line.strip_prefix("Max open files"))
+            .and_then(|line| line.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(open >= 3 * 4 * ede::TAB_LIMIT, "{open} descriptors");
+        assert!(soft - open >= 256, "{open} of {soft} descriptors");
+    }
+    window.choose_session("Session 1");
+    window.expect_body("new body one-149", support::timeout());
+    window.send(b"\x11");
+    assert!(window.wait().success());
+    window.assert_restored();
 }
 
 /// H08: exercise both the size fallback and real parser work while search scans a parked 1 GiB tab.
@@ -9964,6 +10208,8 @@ fn escape_cancels_a_running_folder_search() {
     // Results still arriving can move the row under the pointer, so the
     // click is repeated until Search Details opens.
     process.click_label_until("[Summary]", "Search Details");
+    // The notice follows the files found so far, which can fill the window.
+    process.send(b"\x1b[F");
     process.expect("Folder search cancelled after ");
     process.send(b"\x1b");
     process.expect_absent("Search Details");
@@ -10298,7 +10544,7 @@ exit "$result"
 /// F15: the library's public entry points run a whole session on the
 /// caller's terminal and give it back as they found it: `run` starts with
 /// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
-/// and `run_with_paths` open their files in order, and more than 64 paths
+/// and `run_with_paths` open their files in order, and more than 150 paths
 /// are refused with exit status 2 before the terminal is touched.
 #[test]
 fn library_entry_points_run_a_session() {
@@ -10341,7 +10587,7 @@ fn library_entry_points_run_a_session() {
     process.assert_restored();
 
     let mut process = library_child("too-many", &[]);
-    process.expect_raw("Expected at most 64 startup paths");
+    process.expect_raw("Expected at most 150 startup paths");
     assert_eq!(process.wait().code(), Some(2));
     assert_eq!(process.restored.clone().unwrap(), process.original);
     assert!(
@@ -10388,7 +10634,7 @@ fn library_entry_point_child() {
         }
         "path" => ede::run_with_path(paths.into_iter().next()),
         "paths" => ede::run_with_paths(paths),
-        "too-many" => ede::run_with_paths(vec!["file".into(); 65]),
+        "too-many" => ede::run_with_paths(vec!["file".into(); ede::TAB_LIMIT + 1]),
         other => panic!("unknown mode {other}"),
     };
     let code = match result {
@@ -10826,6 +11072,9 @@ fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
     process.resize_observed(20, 4);
+    // Drawn before the barrier, or this frame could be taken for its first
+    // one and the size after it change back unseen.
+    process.expect("Resize to 40x8");
     process.send(b"\t");
     process.barrier();
     process.resize_observed(80, 24);

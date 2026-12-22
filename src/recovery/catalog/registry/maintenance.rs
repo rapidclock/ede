@@ -22,17 +22,6 @@ pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
     }
 }
 
-pub(super) fn object_for(path: &Path, id: Id) -> io::Result<Option<(Id, Id)>> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && tab.id == id
-        {
-            return Ok(object_of(&tab));
-        }
-    }
-    Ok(None)
-}
-
 pub(super) fn reclaim(options: &Options, path: &Path, object: (Id, Id)) -> io::Result<()> {
     for row in Reader::open(path)? {
         if let Record::Tab(tab) = row?

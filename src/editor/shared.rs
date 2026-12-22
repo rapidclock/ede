@@ -6,7 +6,9 @@ use crate::recovery::{
     catalog::{
         Binding, FolderPanel, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab,
         TabKind, folder,
-        registry::{CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, Work},
+        registry::{
+            CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
+        },
     },
     profile::{Profile, reap_streams, transact, transact_tab},
 };
@@ -836,10 +838,18 @@ impl Coordinator {
         Ok(Some(Request::RestorePinned { file, format, len }))
     }
 
-    pub(super) fn pending_shared_load(&self, id: TabId) -> Option<LoadAuthority> {
-        let tab = self.tabs.iter().find(|tab| tab.id == id)?.shared.as_ref()?;
+    /// The row whose content `entry` still has to load, if any. Polling asks
+    /// this of every tab, so it takes the entry instead of looking it up.
+    pub(super) fn pending_shared_load(&self, entry: &super::session::Tab) -> Option<LoadAuthority> {
+        let tab = entry.shared.as_ref()?;
         if tab.is_scratch()
-            && self.state(id)?.screen.document.is_some()
+            && entry
+                .state
+                .as_ref()
+                .unwrap_or(&self.tab)
+                .screen
+                .document
+                .is_some()
             && self.shared.as_ref()?.scratch_refresh.is_some()
         {
             return None;
@@ -1091,7 +1101,6 @@ impl Coordinator {
         state.preferred = view.preferred;
         state.attention = false;
         state.undo_views.clear();
-        state.redo_views.clear();
         state.apply_info(info);
         state.screen.message = match state.loaded_message.take() {
             Some(message) => message,
@@ -1635,30 +1644,14 @@ impl Coordinator {
             })
             .collect();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        shared.profile.call(move |registry| {
-            for (at, view) in views {
-                match transact(registry, Change::Tab(TabChange::View { at, view })) {
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        continue;
-                    }
-                    result => {
-                        result?;
-                    }
-                }
-            }
-            transact(
-                registry,
-                Change::Tab(TabChange::Focus {
-                    session,
-                    tab: focus,
-                }),
-            )
-        })?;
+        let batch = ViewBatch {
+            session,
+            focus,
+            views,
+        };
+        shared
+            .profile
+            .call(move |registry| transact(registry, Change::Views(batch)))?;
         shared.refresh_after_publication();
         Ok(())
     }
@@ -1695,6 +1688,8 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
+mod capacity_tests;
 #[cfg(test)]
 mod discard_tests;
 

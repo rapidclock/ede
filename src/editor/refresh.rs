@@ -602,7 +602,6 @@ impl Coordinator {
         }
         .into();
         if report.changed {
-            state.redo_views.clear();
             if report.undo_reset {
                 state.undo_views.clear();
             } else {
@@ -613,10 +612,9 @@ impl Coordinator {
                 } else {
                     view.before.into()
                 };
-                state.undo_views.push_back((before, view.position.into()));
-                for _ in 0..report.history_pruned.min(state.undo_views.len() as u64) {
-                    state.undo_views.pop_front();
-                }
+                state
+                    .undo_views
+                    .record(before, view.position.into(), report.history_pruned);
             }
         }
         if self.tab.screen.tab == Some(tab) {
@@ -774,7 +772,7 @@ mod tests {
             .unwrap();
         assert_eq!(worker.tab.info.as_ref().unwrap().revision.0, 1);
         assert!(worker.tab.view_retry.is_some());
-        assert_eq!(worker.tab.undo_views.len(), 1);
+        assert_eq!(worker.tab.undo_views.undoable(), 1);
         faults.0.store(false, Ordering::Release);
         worker.action(Action::Command(Command::Undo)).unwrap();
         assert_eq!(
@@ -1008,7 +1006,7 @@ mod tests {
             worker.install_refresh(tab, document, candidate).unwrap();
         }
         assert_eq!(worker.tab.screen.message, "Refreshed from disk");
-        assert_eq!(worker.tab.undo_views.len(), 1);
+        assert_eq!(worker.tab.undo_views.undoable(), 1);
         std::fs::write(&path, "x".repeat(70 << 10)).unwrap();
         let candidate = prepared(&mut worker, document);
         worker.install_refresh(tab, document, candidate).unwrap();
@@ -1019,7 +1017,7 @@ mod tests {
             worker.tab.screen.message,
             "Refreshed from disk; previous contents exceeded the undo limit"
         );
-        assert!(worker.tab.undo_views.is_empty());
+        assert_eq!(worker.tab.undo_views.undoable(), 0);
         shutdown(worker);
     }
 
@@ -1046,7 +1044,7 @@ mod tests {
         let candidate = prepared(&mut worker, document);
         worker.install_refresh(tab, document, candidate).unwrap();
         assert_eq!(worker.tab.screen.message, "Disk baseline updated");
-        assert!(worker.tab.undo_views.is_empty());
+        assert_eq!(worker.tab.undo_views.undoable(), 0);
         // The caret on the last line; the file shrinks to one short line.
         worker
             .action(Action::Command(Command::Move(Movement::Finish, false)))

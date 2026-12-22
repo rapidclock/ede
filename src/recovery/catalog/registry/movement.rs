@@ -71,7 +71,10 @@ impl Registry {
             }
         }
         if count + batch.items.len() > crate::TAB_LIMIT {
-            return Err(io::Error::other("Destination exceeds 64 open tabs"));
+            return Err(io::Error::other(format!(
+                "Destination exceeds {}",
+                *crate::OPEN_TAB_LIMIT
+            )));
         }
         source.focus = source
             .focus
