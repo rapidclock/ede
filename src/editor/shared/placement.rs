@@ -632,27 +632,28 @@ fn display_sequence(
 /// How many of the session's ungrouped tabs, in their new order, were put
 /// first by the changes since `before`.
 ///
-/// Tabs join only at the end, and those left alone keep their order. So the
-/// ones put first end before the last run of `staying` tabs that are in their
-/// old order with no arrival from another section among them. A tab this
-/// window has not seen with a row counts as added when no staying tab follows.
+/// Tabs join only at the end, and those left alone keep their order. So from
+/// the end there are the tabs that joined, which this window has not seen with
+/// a row, and then `staying` tabs in their old order. The first tab that does
+/// not fit was put first, and so was every tab before it.
 fn put_first(
     before: &Standing,
     staying: &HashSet<TabId>,
     ungrouped: &[(TabId, Placement, u64)],
 ) -> usize {
-    let mut run: Option<(usize, usize)> = None;
+    // Where the tab after this one stood, once there is a staying one.
+    let mut next = None;
     for (index, (id, ..)) in ungrouped.iter().enumerate().rev() {
         let known = |(old, was): &(TabId, Option<Placement>)| old == id && was.is_some();
-        let Some(old) = before.iter().position(known) else {
-            continue;
-        };
-        if !staying.contains(id) || run.is_some_and(|(_, next)| old > next) {
-            return run.map_or(index + 1, |(start, _)| start);
+        match before.iter().position(known) {
+            None if next.is_none() => {}
+            Some(old) if staying.contains(id) && next.is_none_or(|next| old < next) => {
+                next = Some(old);
+            }
+            _ => return index + 1,
         }
-        run = Some((index, old));
     }
-    run.map_or(0, |(start, _)| start)
+    0
 }
 
 #[cfg(test)]
@@ -1415,6 +1416,15 @@ mod tests {
             (4, Some((U, 8))),
         ];
         check(&before, &now, &[3, 1, 10, 4]);
+        // 5 was added and put first, and then 1 as well.
+        let before = [(10, None), (1, Some(U)), (3, Some(U))];
+        let now = [
+            (10, None),
+            (1, Some((U, 6))),
+            (3, Some((U, 8))),
+            (5, Some((U, 7))),
+        ];
+        check(&before, &now, &[1, 5, 10, 3]);
         // The row of a tab opened here was committed: 4 was added, not put first.
         let before = [(10, None), (3, Some(U)), (4, None)];
         let now = [(10, None), (3, Some((U, 1))), (4, Some((U, 2)))];

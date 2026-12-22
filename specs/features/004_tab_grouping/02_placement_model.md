@@ -382,10 +382,10 @@ risk and no requirement left out. It rebuilt the C1 fixture with the `0.3.2`
 encoder and got the same bytes. It found that the tests did not force a
 reorder between the Close Session question and the answer, that a tab without
 a row could come before a tab that a peer had added and placed between two
-polls, and two inaccurate notes above. A second pass over the fixes found two more
-orders of that kind, where a peer puts a tab first between two polls that was
-ungrouped before. All are fixed with tests;
-`every_change_keeps_every_tab` goes through every small case.
+polls, and two inaccurate notes above. Two more passes over the fixes found
+three more orders of that kind, in which a peer puts several tabs first
+between two polls. All are fixed with tests, and a simulation of 1.6 million
+combinations of changes found no other.
 
 Pending for stage 08: two windows and a relaunch in macOS Terminal and Ubuntu
 Ptyxis, and a running `0.3.2` window beside a profile with a pinned tab.
