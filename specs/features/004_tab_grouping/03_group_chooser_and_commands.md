@@ -192,9 +192,11 @@ No requirement changed.
   tab that moves while its own unsaved prompt is open is kept as well, once
   the window has observed the move.
 - **Count.** The status row says `Closed N tabs` for the tabs that did close.
-  When every tab of the range was skipped it says `Tabs changed in another
-  window.` The batch close of the Tabs pane returns to the pane and reports
-  no count, as before.
+  A tab that leaves the session in the moment between its approval and its
+  removal can be counted too, since the window no longer has it. When every
+  tab of the range was skipped it says `Tabs changed in another window.` The
+  batch close of the Tabs pane returns to the pane and reports no count, as
+  before.
 - **Settings.** At 40 columns the two labels are cut to the same text, so the
   shortcut list in Settings names them `Close left tabs` and `Close right
   tabs`.
@@ -211,7 +213,8 @@ No requirement changed.
   was closed is left to stage 07, which adds other targets.
 - `TabSummary::shared` says whether the catalog knows the tab. A tab without
   a row, such as a comparison, cannot be pinned or grouped.
-- `ui::groups` has `GROUP_COLORS` and `chip_style` for chips.
+- `ui::groups` has `GROUP_COLORS` and `chip_style` for chips, both still
+  private to it.
 - Still without a sender, each with an `expect(dead_code)`: `Dissolve`,
   `RenameGroup`, `Collapse` and `Section`.
 
@@ -236,7 +239,7 @@ the terminal state and a real coordinator and catalog.
 | C8 | `groups`: `the_dialog_follows_the_session`, `a_deleted_group_is_reported_in_the_dialog`; `windows`: `a_waiting_dialog_gets_one_answer`. |
 | C9 | `windows`: `groups_are_made_and_left_by_command`; `groups`: `a_command_that_does_not_apply_says_why`. |
 | C10 | `windows`: `closing_beside_a_tab_closes_only_its_section`; `groups`: `closing_beside_a_tab_stays_in_its_section`, `a_command_that_does_not_apply_says_why`. |
-| C11 | `windows`: `a_batch_asks_about_unsaved_tabs`, `a_batch_skips_tabs_that_left_the_section`, `a_tab_that_moves_during_its_prompt_is_kept`, `a_stream_tab_in_a_batch_is_counted`; `groups`: `a_section_batch_ends_in_the_editor`. |
+| C11 | `windows`: `a_batch_asks_about_unsaved_tabs`, `a_batch_skips_tabs_that_left_the_section`, `a_tab_that_moves_during_its_prompt_is_kept`, `an_approved_tab_that_moves_is_kept`, `a_stream_tab_in_a_batch_is_counted`; `groups`: `a_section_batch_ends_in_the_editor`. |
 | C12 | `tests/terminal.rs`: `a_group_made_from_the_menu_is_closed_beside_and_restored`. |
 
 `runtime`: `a_refused_group_change_is_answered_to_the_chooser` covers an Add
@@ -256,6 +259,7 @@ Mutation checks, each on an isolated copy. The named test fails:
 | A second Add while one is in flight | C5, `adding_waits_for_the_answer` |
 | No name check in the window | C6, `a_refused_name_is_explained` |
 | A closed stream tab is not counted | C11, `a_stream_tab_in_a_batch_is_counted` |
+| An approved tab that stays open is counted | C11, `an_approved_tab_that_moves_is_kept` |
 
 Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
@@ -267,7 +271,9 @@ One independent review pass per `REVIEW.md` found no defect that puts data at
 risk and no requirement left out. It found that a stream tab closed by a batch
 was missing from the count, and that the test for skipped tabs passed without
 the placement check at a tab's turn. Both are fixed: the count has a test, and
-the skipped tab now has unsaved edits and must not ask about them.
+the skipped tab now has unsaved edits and must not ask about them. A second
+pass over the fixes confirmed them, repeated every mutation above but the last,
+and asked for the test that mutation fails.
 
 Pending for stage 08: chip preview colors on dark and light themes, and
 wide-character group names in the field and the list.

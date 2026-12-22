@@ -1740,7 +1740,7 @@ mod tests {
 
         /// Run a command and everything that follows from it, until the window
         /// waits for the user. `before` runs ahead of each action.
-        fn command(&mut self, command: Command, mut before: impl FnMut(&Action)) {
+        fn command(&mut self, command: Command, mut before: impl FnMut(&mut Coordinator, &Action)) {
             let layout = self.layout();
             let intent = self.app.input(Input::Command(command), &layout);
             let mut intents = VecDeque::from_iter(intent);
@@ -1754,7 +1754,7 @@ mod tests {
                     }
                     intent => panic!("unexpected {intent:?}"),
                 };
-                before(&action);
+                before(&mut self.local, &action);
                 self.sequence += 1;
                 self.local.active_sequence = self.sequence;
                 match action {
@@ -1815,14 +1815,14 @@ mod tests {
             let target = tab(&window.local, active);
             window.local.switch_tab(target).unwrap();
             window.show();
-            window.command(command, |_| {});
+            window.command(command, |_, _| {});
             if command == add {
                 assert!(matches!(window.app.modal, Some(Modal::GroupChooser(_))));
                 if !name.is_empty() {
                     let layout = window.layout();
                     window.app.input(Input::Text(name.into()), &layout);
                 }
-                window.command(Command::Activate, |_| {});
+                window.command(Command::Activate, |_, _| {});
             }
             assert!(window.app.modal.is_none());
             assert_eq!(window.app.status.text(), message);
@@ -1904,7 +1904,7 @@ mod tests {
 
             let mut window = Window::new(local, active);
             let target = window.local.tab.screen.tab;
-            window.command(command, |_| {});
+            window.command(command, |_, _| {});
             assert_eq!(shown(&mut window.local), expected);
             assert_eq!(window.app.status.text(), message);
             assert_eq!(window.local.tab.screen.tab, target);
@@ -1925,15 +1925,15 @@ mod tests {
             local.action(Action::Insert("mine ".into())).unwrap();
             let mut window = Window::new(local, "a");
             let target = window.local.tab.screen.tab;
-            window.command(Command::CloseTabsToRight, |_| {});
+            window.command(Command::CloseTabsToRight, |_, _| {});
             assert_eq!(window.progress(), Some((2, 4)));
             assert_eq!(shown(&mut window.local), "a c d e");
             if cancel {
-                window.command(Command::Cancel, |_| {});
+                window.command(Command::Cancel, |_, _| {});
                 assert_eq!(shown(&mut window.local), "a c d e");
             } else {
                 window.app.focus = Some(Control::ConfirmDiscard);
-                window.command(Command::Activate, |_| {});
+                window.command(Command::Activate, |_, _| {});
                 assert_eq!(shown(&mut window.local), "a");
                 assert_eq!(window.app.status.text(), "Closed 4 tabs");
             }
@@ -1965,10 +1965,10 @@ mod tests {
                 }
             }
             let mut window = Window::new(local, "a");
-            window.command(Command::CloseTabsToLeft, |_| {});
+            window.command(Command::CloseTabsToLeft, |_, _| {});
             assert!(window.progress().is_some(), "{tabs}");
             window.app.focus = Some(Control::ConfirmDiscard);
-            window.command(Command::Activate, |_| {});
+            window.command(Command::Activate, |_, _| {});
             assert_eq!(shown(&mut window.local), "a");
             assert_eq!(window.app.status.text(), message, "{tabs}");
         }
@@ -1996,7 +1996,7 @@ mod tests {
         let target = window.local.tab.screen.tab;
         let first = tab(&window.local, "b");
         let mut turns = Vec::new();
-        window.command(Command::CloseTabsToRight, |action| {
+        window.command(Command::CloseTabsToRight, |_, action| {
             if let Action::GuardInSection(tab, _) = action {
                 turns.push(*tab);
             }
@@ -2028,6 +2028,36 @@ mod tests {
         assert_eq!(shown(&mut peer), expected);
     }
 
+    /// C11: a tab that another window pins between its approval and its removal
+    /// stays open and is not counted, in the middle of the range and at its end.
+    #[test]
+    fn an_approved_tab_that_moves_is_kept() {
+        for (names, message) in [
+            ("abc", "Closed 1 tab"),
+            ("ab", "Tabs changed in another window."),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, names);
+            let mut peer = window(&options);
+            settle(&mut peer, loaded);
+            let mut window = Window::new(local, "a");
+            let b = tab(&window.local, "b");
+            window.command(Command::CloseTabsToRight, |local, action| {
+                if matches!(action, Action::RemoveTab(tab) if *tab == b) {
+                    pin(&mut peer, "b");
+                    settle(local, |local| {
+                        local.row_placement(b) == Some(Placement::Pinned)
+                    });
+                }
+            });
+            assert_eq!(shown(&mut window.local), "*b a", "{names}");
+            assert_eq!(window.app.status.text(), message, "{names}");
+            assert!(window.app.tab_close.is_none());
+        }
+    }
+
     /// C11: a tab that is pinned elsewhere while its unsaved prompt is open is
     /// skipped when the prompt is answered, and keeps its edits.
     #[test]
@@ -2041,7 +2071,7 @@ mod tests {
         local.switch_tab(tab(&local, "b")).unwrap();
         local.action(Action::Insert("mine ".into())).unwrap();
         let mut window = Window::new(local, "a");
-        window.command(Command::CloseTabsToRight, |_| {});
+        window.command(Command::CloseTabsToRight, |_, _| {});
         assert_eq!(window.progress(), Some((1, 2)));
         pin(&mut peer, "b");
         let b = tab(&window.local, "b");
@@ -2050,16 +2080,16 @@ mod tests {
         });
         window.show();
         window.app.focus = Some(Control::ConfirmDiscard);
-        window.command(Command::Activate, |_| {});
+        window.command(Command::Activate, |_, _| {});
         assert_eq!(shown(&mut window.local), "*b a");
         assert_eq!(window.app.status.text(), "Closed 1 tab");
         window.local.switch_tab(b).unwrap();
         assert_eq!(contents(&mut window.local), "mine b\n");
         // An ordinary close is not about the section: it closes the tab.
         window.show();
-        window.command(Command::CloseTab, |_| {});
+        window.command(Command::CloseTab, |_, _| {});
         window.app.focus = Some(Control::ConfirmDiscard);
-        window.command(Command::Activate, |_| {});
+        window.command(Command::Activate, |_, _| {});
         assert_eq!(shown(&mut window.local), "a");
     }
 }
