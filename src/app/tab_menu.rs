@@ -1870,6 +1870,30 @@ pub(crate) mod tests {
         );
         assert!(app.input(mouse(MouseEventKind::Up(left)), &after).is_none());
         assert!(is_open(&app) && app.tab_close.is_none());
+        // Also when the item under the pointer is still the same.
+        let mut same = session("a b c", "a");
+        open_for(&mut same, "b", false);
+        let first = |kind| {
+            Input::Pointer(MouseEvent {
+                kind,
+                column: x,
+                row: menu.y + 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let pressed = layout(&mut same, AREA);
+        assert!(
+            same.input(first(MouseEventKind::Down(left)), &pressed)
+                .is_none()
+        );
+        update(&mut same, "b c");
+        let after = layout(&mut same, AREA);
+        assert_eq!(after.hit(x, menu.y + 1), pressed.hit(x, menu.y + 1));
+        assert!(
+            same.input(first(MouseEventKind::Up(left)), &after)
+                .is_none()
+        );
+        assert!(is_open(&same));
         // A click on the item that is gone, before the window is drawn again.
         for kind in [MouseEventKind::Down(left), MouseEventKind::Up(left)] {
             assert!(app.input(mouse(kind), &before).is_none());
