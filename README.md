@@ -378,14 +378,15 @@ Moved tabs appear at the end of the destination in their original order. Pinned
 tabs never move, and a grouped tab moves only with its group; when the selection
 has any, nothing moves and the status row says how many to unpin or ungroup.
 
-To move a whole group, highlight its own row with **Multi Select** off. The
-group comes last among the groups of the destination, expanded and with its tabs
-in order. When a group there already has its name, `Docs` arrives as `Docs (2)`,
-and the status row says so. When its color is taken, it gets a random color that
-no other group there has while one is free. If another window changes the group
-while you choose, nothing moves; choose the session again to move the group as it
-is now. A group with a Stdin tab, a follower or a remote tab cannot move until
-you take that tab out of it.
+To move a whole group, turn **Multi Select** off, highlight the group's own row
+and click **Move to Session**. The group comes last among the groups of the
+destination, expanded and with its tabs in order. When a group there already has
+its name, `Docs` arrives as `Docs (2)`, with a long name cut to make room, and the
+status row says so. When its color is taken, it gets a random color that no other
+group there has while one is free. If another window changes the group while you
+choose, nothing moves; choose the session again to move the group as it is now. A
+group with a Stdin tab, a follower or a remote tab cannot move until you take that
+tab out of it.
 
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this

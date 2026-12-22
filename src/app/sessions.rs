@@ -436,7 +436,10 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::app::{
-        groups::tests::{AREA, click, click_on, dialog_rows, follow, group, key, session, update},
+        groups::tests::{
+            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout, session,
+            update,
+        },
         tabs::tests::{current, open_at, press, row},
     };
     use ratatui::layout::Rect;
@@ -983,6 +986,115 @@ mod tests {
         assert_eq!(heading(&mut app, AREA), now);
         key(&mut app, KeyCode::Esc);
         assert_eq!(current(&app), Some(row(&app, "a")));
+    }
+
+    /// The second click of a double-click starts over when the group changed
+    /// between the two, also when no tab came, went or changed its place.
+    #[test]
+    fn a_double_click_does_not_span_a_change_of_the_group() {
+        let mut app = session("Docs:a Docs:b Text:c x", "x");
+        let target = Control::SessionRow(choosing(&mut app).id);
+        assert!(click_on(&mut app, target).is_none());
+        update(&mut app, "Docs:a Text:b Text:c x");
+        assert!(click_on(&mut app, target).is_none());
+        assert!(click_on(&mut app, target).is_some());
+    }
+
+    /// The first click on **Move to Session** opens the list, and the second
+    /// one of a double-click is then over something else. In a small window
+    /// that can be **Move Here**. It chooses nothing, and neither does a later
+    /// click below the last session.
+    #[test]
+    fn only_a_choice_moves_the_group() {
+        let asked = |app: &AppState| match &app.modal {
+            Some(Modal::Sessions(dialog)) => dialog.pending.is_some(),
+            modal => panic!("the list closed: {modal:?}"),
+        };
+        let (mut buttons, mut blanks) = (0, 0);
+        for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
+            let area = Rect::new(0, 0, width, height);
+            for (name, end) in [("Docs", false), ("Docs", true), ("x", false), ("x", true)] {
+                let mut app = session(DOCS, "x");
+                open_at(&mut app, name);
+                let button = Control::TabsButton(tabs::Button::Move);
+                let place = layout(&mut app, area).target_area(button).unwrap();
+                let at = (if end { place.right() - 1 } else { place.x }, place.y);
+                assert!(click_in(&mut app, area, at.0, at.1).is_some());
+                let target = session_row("Target", false);
+                app.sessions_reply(vec![target.clone()].into(), None);
+                let below = layout(&mut app, area).hit(at.0, at.1);
+                buttons += usize::from(below == Some(Control::MoveHere));
+                for _ in 0..2 {
+                    assert!(click_in(&mut app, area, at.0, at.1).is_none());
+                    assert!(!asked(&app), "{width}x{height} {name}");
+                }
+                // Too late for a double-click.
+                app.button_click = None;
+                let layout = layout(&mut app, area);
+                let row = layout.target_area(Control::SessionRow(target.id)).unwrap();
+                if layout.hit(row.x, row.y + 1) == Some(Control::SessionList) {
+                    blanks += 1;
+                    app.focus = Some(Control::TabListBack);
+                    for _ in 0..2 {
+                        assert!(click_in(&mut app, area, row.x, row.y + 1).is_none());
+                        assert!(!asked(&app));
+                        assert_eq!(app.focus, Some(Control::SessionList));
+                    }
+                }
+                let here = layout.target_area(Control::MoveHere).unwrap();
+                let request = move_request(click_in(&mut app, area, here.x, here.y));
+                assert_eq!(request.group.is_some(), name == "Docs");
+            }
+        }
+        assert!(buttons > 0 && blanks > 0, "{buttons} {blanks}");
+    }
+
+    /// The reason for a refusal has as many rows as it needs, and the sessions
+    /// come after it. Where the window has no room, it is cut.
+    #[test]
+    fn a_long_refusal_leaves_the_sessions_readable() {
+        const CHANGED: &str = "Group changed in another window. Try again.";
+        for (width, height, paged, expected) in [
+            (100, 26, false, &[CHANGED, "  Target"] as &[&str]),
+            (
+                40,
+                14,
+                true,
+                &["Group changed in another window.", "Try again.", "  Target"],
+            ),
+            (
+                40,
+                8,
+                false,
+                &["Group changed in another window.", "Try again.", "  Target"],
+            ),
+            (
+                40,
+                8,
+                true,
+                &["Group changed in another window. …", "  Target"],
+            ),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            let mut app = session(DOCS, "x");
+            let target = choosing(&mut app);
+            let request = move_request(key(&mut app, KeyCode::Enter));
+            app.event(Event::Moved(request.gate, Err(CHANGED.into())));
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.next = paged.then(Cursor::sample);
+            }
+            let rows = dialog_rows(&mut app, area);
+            let shown = rows[1..=expected.len()].iter();
+            let shown = shown.map(|row| row.trim_matches('│').trim_end());
+            assert_eq!(shown.collect::<Vec<_>>(), expected, "{width}x{height}");
+            // The row is where it is drawn.
+            let layout = layout(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let line = overlay.y + expected.len() as u16;
+            let hit = layout.hit(overlay.x + 3, line);
+            assert_eq!(hit, Some(Control::SessionRow(target.id)));
+            assert!(layout.contains(Control::TabListBack));
+        }
     }
 
     /// The heading gives up its last words first and then the end of a long

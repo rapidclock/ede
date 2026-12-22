@@ -106,6 +106,16 @@ confirm C5 fails.
   moves what the heading says. Any refusal does that, not only this one.
 - **Double-clicks.** A tab that changes its placement between the two clicks
   makes the second one a first click, as a tab that comes or goes did before.
+- **A second click on the button.** Move to Session puts the list under the
+  pointer. The second click of a double-click on it could press Move Here, or
+  count as a click outside. It now does nothing, and that goes for every dialog
+  that a button of the Tabs pane opens.
+- **Clicks below the last session** chose the highlighted one, here and in the
+  Sessions pane. They now only move the focus to the list.
+- **Long refusals.** `Group changed in another window. Try again.` is wider than
+  the list in a window of 40 columns and ran into the first session. A notice now
+  takes the rows it needs, as long as one session still shows, and is cut with
+  `…` otherwise.
 
 ### The move
 
@@ -148,15 +158,15 @@ Tests are inline in the file they test. `registry` below is
 | Check | Evidence |
 | --- | --- |
 | C1 | `tabs`: `a_row_has_exactly_the_buttons_that_apply`, `a_selection_has_exactly_the_buttons_that_apply`; `draw`: `narrow_panes_use_short_labels`, `buttons_have_role_colors_and_a_focus_order`; `list`: `a_group_moves_from_its_row`, `a_narrow_heading_keeps_the_tab_count`. |
-| C2 | `registry`: `a_group_moves_as_a_whole`, `a_group_moves_to_an_older_and_a_newer_session`, `an_uncertain_group_move_is_resolved_by_its_receipt`; `move`: `a_group_moves_with_its_unsaved_tabs` (relaunch). |
+| C2 | `registry`: `a_group_moves_as_a_whole`, `a_group_moves_to_an_older_and_a_newer_session`, `an_uncertain_group_move_is_resolved_by_its_receipt`; `move`: `a_group_moves_with_its_unsaved_tabs` (relaunch), `an_uncertain_group_move_is_reported`. |
 | C3 | `names`: `an_arriving_name_is_free_and_fits`; `registry`: `an_arriving_group_gets_a_free_name`; `move`: `a_group_moves_with_its_unsaved_tabs`. |
 | C4 | `registry`: `an_arriving_group_gets_a_free_color`. |
 | C5 | `registry`: `a_blocked_group_move_changes_nothing`; `move`: `a_live_stream_keeps_its_group`; `runtime`: `a_refused_group_move_keeps_the_session_list` (the editor is busy). |
-| C6 | `registry`: `a_changed_group_is_not_moved`; `move`: `a_group_changed_meanwhile_is_not_moved`; `list`: `a_refused_group_move_takes_up_the_changed_group`. |
+| C6 | `registry`: `a_changed_group_is_not_moved`; `move`: `a_group_changed_meanwhile_is_not_moved`; `list`: `a_refused_group_move_takes_up_the_changed_group`, `a_double_click_does_not_span_a_change_of_the_group`, `a_long_refusal_leaves_the_sessions_readable`. |
 | C7 | `move`: `a_visible_tab_is_shown_after_a_group_move`, `a_group_moves_with_its_unsaved_tabs` (text and undo history), `the_report_outlasts_a_load`. |
 | C8 | `move`: `a_group_arrives_expanded_in_another_window`. |
 | C9 | `registry`: `pinned_and_grouped_tabs_do_not_move`; `tabs`: `a_mixed_selection_is_not_moved`. |
-| C10 | `list`: `a_cancelled_group_move_returns_to_its_row`, `a_group_moves_from_its_row`. |
+| C10 | `list`: `a_cancelled_group_move_returns_to_its_row`, `a_group_moves_from_its_row`, `only_a_choice_moves_the_group`. |
 | C11 | `tests/terminal.rs`: `a_group_moves_to_another_session`. |
 | Regression | `cargo fmt --check`, clippy without warnings, and the workspace tests with 256 file descriptors pass on Linux. |
 
@@ -164,4 +174,27 @@ Mutation checks, each on an isolated copy. The named test fails:
 
 | Mutation | Fails |
 | --- | --- |
-| PENDING | |
+| The group's tabs are not compared with the named ones | C6, `a_changed_group_is_not_moved`, `a_group_changed_meanwhile_is_not_moved` |
+| Only their number is compared | C6, `a_changed_group_is_not_moved` |
+| The destination's capacity is not checked | C5, `a_blocked_group_move_changes_nothing` |
+| The group's record stays in its old place | C2, `a_group_moves_to_an_older_and_a_newer_session` |
+| The group keeps its old creation | C2, `a_group_moves_as_a_whole` |
+| The saved collapsed flag stays | C2, `a_group_moves_as_a_whole` |
+| A returning group is matched by its ID only | C8, `a_group_arrives_expanded_in_another_window` |
+| Names are compared with their case | C3, `an_arriving_group_gets_a_free_name` |
+| A long name is cut to only one of the two limits | C3, `an_arriving_name_is_free_and_fits` |
+| The color always stays | C4, `an_arriving_group_gets_a_free_color` |
+| A new color is always drawn | C2, `a_group_moves_as_a_whole` |
+| A tab of a group can move without it | C9, `pinned_and_grouped_tabs_do_not_move` |
+| The button is there without a session | C1, `a_row_has_exactly_the_buttons_that_apply` |
+| The list follows the group before a refusal | C6, `a_refused_group_move_takes_up_the_changed_group` |
+| The list never follows the group | C6, `a_refused_group_move_takes_up_the_changed_group` |
+| A tab that this window saw leave is reported as for tabs | C6, `a_group_changed_meanwhile_is_not_moved` |
+| A tab of a collapsed group can be shown next | C7, `a_visible_tab_is_shown_after_a_group_move` |
+| The end of a load replaces the report | C7, `the_report_outlasts_a_load` |
+| The new name is not reported | C3, `a_group_moves_with_its_unsaved_tabs` |
+| The heading is never cut | C1, `a_narrow_heading_keeps_the_tab_count` |
+| A change of placement does not start a double-click over | C6, `a_double_click_does_not_span_a_change_of_the_group` |
+| A second click on the button reaches the list | C10, `only_a_choice_moves_the_group` |
+| A click below the last session chooses one | C10, `only_a_choice_moves_the_group` |
+| A refusal has one row, whatever its length | C6, `a_long_refusal_leaves_the_sessions_readable` |

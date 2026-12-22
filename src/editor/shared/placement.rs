@@ -965,8 +965,8 @@ pub(in crate::editor::shared) mod tests {
     /// Fails the directory sync of the next publication after it is armed, so
     /// the publication has to be resolved by its receipt.
     #[derive(Debug, Default)]
-    struct FailSync {
-        armed: AtomicBool,
+    pub(in crate::editor::shared) struct FailSync {
+        pub(in crate::editor::shared) armed: AtomicBool,
         renamed: AtomicBool,
     }
 

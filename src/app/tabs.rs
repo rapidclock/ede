@@ -106,7 +106,7 @@ pub(crate) struct Pane {
 
 /// The last click on a row or a button, to recognize a double-click.
 #[derive(Clone, Copy, Debug)]
-struct Click {
+pub(super) struct Click {
     control: Control,
     x: u16,
     y: u16,
@@ -461,6 +461,7 @@ impl AppState {
 
     /// Other input came after the last click.
     pub(super) fn forget_tabs_click(&mut self) {
+        self.button_click = None;
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = None;
         }
@@ -470,7 +471,20 @@ impl AppState {
     pub(super) fn tabs_button_click(&mut self, button: Button, mouse: &MouseEvent) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = Some(Click::new(Control::TabsButton(button), mouse));
+            self.button_click = pane.click;
         }
+    }
+
+    /// Whether `mouse` presses what a button of the pane opened, as the second
+    /// click of a double-click on that button. It is not meant for whatever
+    /// came up under the pointer, which can be a button such as Move Here.
+    pub(super) fn repeats_tabs_button(&mut self, mouse: &MouseEvent) -> bool {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return false;
+        }
+        let same = |click: &Click| click.is_recent() && click.is_at(mouse);
+        self.button_click = self.button_click.filter(same);
+        self.button_click.is_some() && !matches!(self.modal, Some(Modal::Tabs(_)))
     }
 
     /// Space, wherever the focus is: turn Multi Select on if it is off, and
