@@ -425,6 +425,8 @@ Mutation checks, each on an isolated copy. The named test fails:
 | The second click is on what the pointer is over | C4 and C8, `a_double_click_stays_on_its_row` |
 | A change can be asked for again while it is made | C6, `a_change_is_asked_for_once` |
 | The pane does not wait for an answer | C6, `a_refused_pin_keeps_the_tabs_pane` |
+| A failure is dropped when a dialog was opened meanwhile | C6, `a_change_is_asked_for_once` |
+| The click on a row that is gone still counts | C4, `a_double_click_stays_on_its_row` |
 | A close that stops highlights the tab, not the section | C7, `a_heading_acts_on_its_section` |
 | Close Group closes tabs that left the group | C7, `close_group_spares_a_later_tab` |
 | Space does nothing while Multi Select is off | C12, `checks_last_as_long_as_multi_select` |

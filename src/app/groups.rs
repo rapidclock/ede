@@ -295,36 +295,35 @@ impl AppState {
 
     /// The editor answered a request that a dialog or the Tabs pane waits for.
     /// The status row reports what was done. When it was not done, the dialog
-    /// stays open and shows why, and for the pane the status row does.
+    /// that asked stays open and shows why. For the pane the status row does,
+    /// also when a dialog was opened from it in the meantime.
     pub(super) fn placement_reply(
         &mut self,
         gate: &Arc<RequestGate>,
         result: Result<(), NotPlaced>,
     ) {
-        self.placing &= result.is_ok();
-        if matches!(self.modal, Some(Modal::RenameGroup(_))) {
-            self.rename_reply(gate, result);
-            return;
-        }
-        let Some(Modal::GroupChooser(dialog)) = &mut self.modal else {
-            if let Err(error) = result {
-                self.tab_notice(error.to_string());
-            }
-            return;
+        let asked = |pending: &Option<Arc<RequestGate>>| {
+            pending.as_ref().is_some_and(|own| Arc::ptr_eq(own, gate))
         };
-        if !dialog
-            .pending
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, gate))
-        {
-            return;
-        }
-        dialog.pending = None;
-        match result {
-            Ok(()) => self.close_group_chooser(),
-            Err(error) => {
-                self.group_error(error.to_string());
-                self.follow_groups();
+        match &mut self.modal {
+            Some(Modal::RenameGroup(dialog)) if asked(&dialog.pending) => {
+                self.rename_reply(result);
+            }
+            Some(Modal::GroupChooser(dialog)) if asked(&dialog.pending) => {
+                dialog.pending = None;
+                match result {
+                    Ok(()) => self.close_group_chooser(),
+                    Err(error) => {
+                        self.group_error(error.to_string());
+                        self.follow_groups();
+                    }
+                }
+            }
+            _ => {
+                if let Err(error) = result {
+                    self.placing = false;
+                    self.tab_notice(error.to_string());
+                }
             }
         }
     }

@@ -21,7 +21,7 @@ pub(crate) struct Rename {
     /// soon as a screen has it.
     outdated: bool,
     /// Set while the editor has not answered.
-    pending: Option<Arc<RequestGate>>,
+    pub(super) pending: Option<Arc<RequestGate>>,
     back: Back,
 }
 
@@ -173,14 +173,10 @@ impl AppState {
 
     /// The editor answered: the status row reports the new name, or the dialog
     /// stays open and shows the error.
-    pub(super) fn rename_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), NotPlaced>) {
+    pub(super) fn rename_reply(&mut self, result: Result<(), NotPlaced>) {
         let Some(Modal::RenameGroup(dialog)) = &mut self.modal else {
             return;
         };
-        let pending = dialog.pending.as_ref();
-        if !pending.is_some_and(|pending| Arc::ptr_eq(pending, gate)) {
-            return;
-        }
         dialog.pending = None;
         match result {
             Ok(()) => self.close_rename(),

@@ -97,7 +97,7 @@ pub(crate) struct Pane {
     /// The checked tabs, while Multi Select is on.
     checked: Option<HashSet<TabId>>,
     /// The first line shown. The list moves only as far as it must to show
-    /// the current row, so the row under the pointer stays there when clicked.
+    /// the current row, so a click does not scroll it.
     top: usize,
     /// The rows the list had last, to find the one nearest to a row that went.
     rows: Vec<Row>,
@@ -1058,6 +1058,17 @@ pub(crate) mod tests {
                 }
             }
         }
+        // The row that was clicked is gone, so the next click is a first one.
+        let mut app = session("a b", "b");
+        open_at(&mut app, "b");
+        assert!(click_row(&mut app, "a").is_none());
+        update(&mut app, "b");
+        assert!(click_row(&mut app, "b").is_none());
+        assert_eq!(current_name(&app), "b");
+        assert!(matches!(
+            click_row(&mut app, "b"),
+            Some(Intent::Editor(Action::Switch(_)))
+        ));
         // Select All is followed by Clear Selection in the same place.
         let area = Rect::new(0, 0, 40, 8);
         let mut app = session("x y z", "x");
@@ -1521,6 +1532,18 @@ pub(crate) mod tests {
             app.event(Event::Placed(gate, Err(failed)));
             assert_eq!(app.status.text(), "No space left");
             assert_eq!(current_name(&app), row);
+
+            // It can arrive when a dialog was opened from the pane.
+            let gate = ask(&mut app).unwrap();
+            match row {
+                "Docs" => assert!(press(&mut app, Button::RenameGroup).is_none()),
+                "Pinned" => {}
+                _ => assert!(press(&mut app, Button::AddToGroup).is_none()),
+            }
+            let failed = NotPlaced::Failed("Disk failed".into());
+            app.event(Event::Placed(gate, Err(failed)));
+            assert_eq!(app.status.text(), "Disk failed");
+            open_at(&mut app, row);
 
             let gate = ask(&mut app).unwrap();
             app.event(Event::Placed(gate, Ok(())));
