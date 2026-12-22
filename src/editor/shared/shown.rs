@@ -493,7 +493,7 @@ mod tests {
         let section = Placement::Group(docs);
         for guard in [
             Action::Guard(After::Close(hidden)),
-            Action::GuardInSection(hidden, section),
+            Action::GuardInSection(hidden, section, None),
         ] {
             local.action(guard).unwrap();
             wait(&mut local, &events, |event| {

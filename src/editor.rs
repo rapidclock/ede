@@ -154,7 +154,7 @@ impl ViewControl {
             Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
                 after.target().or(current)
             }
-            Action::GuardInSection(tab, _) => Some(*tab),
+            Action::GuardInSection(tab, ..) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
             | Action::SetLanguage(..)
@@ -351,8 +351,10 @@ pub(crate) enum Action {
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
     /// Guard the close of a tab that a batch closes because of where it sits.
-    /// The tab is skipped when another window has put it elsewhere.
-    GuardInSection(TabId, crate::recovery::catalog::Placement),
+    /// The tab is skipped when another window has put it elsewhere. The last
+    /// tab, if any, is the one beside which the batch closes tabs: the window
+    /// shows it when its own tab is closed.
+    GuardInSection(TabId, crate::recovery::catalog::Placement, Option<TabId>),
     Discard(After, Option<JobId>),
     Size {
         width: u16,
@@ -1215,6 +1217,9 @@ struct Coordinator {
     /// bound, so their working files are removed before the process ends.
     capture_threads: Arc<crate::stream::Threads>,
     stream_guard: Option<After>,
+    /// The tab beside which the batch under way closes tabs. It is shown when
+    /// the batch closes the active one. Each new guard sets or clears it.
+    close_beside: Option<TabId>,
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
@@ -1311,6 +1316,7 @@ impl Coordinator {
             reader_slots: Arc::default(),
             capture_threads: Arc::default(),
             stream_guard: None,
+            close_beside: None,
             quit_ready: false,
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
@@ -2297,7 +2303,7 @@ impl Coordinator {
                     export.defer(action, self.active_sequence);
                     return Ok(());
                 }
-                Action::GuardInSection(tab, _) if *tab == export.tab => {
+                Action::GuardInSection(tab, ..) if *tab == export.tab => {
                     export.defer(action, self.active_sequence);
                     return Ok(());
                 }
@@ -2545,7 +2551,7 @@ impl Coordinator {
             Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
-                self.remove_tab(tab)?;
+                self.remove_guarded_tab(tab)?;
             }
             Action::RemoveTab(id) => {
                 let open = self.tabs.iter().any(|tab| tab.id == id);
@@ -2578,7 +2584,9 @@ impl Coordinator {
                 }
             }
             Action::Guard(after) => self.guard(after)?,
-            Action::GuardInSection(tab, section) => self.guard_in_section(tab, section)?,
+            Action::GuardInSection(tab, section, beside) => {
+                self.guard_in_section(tab, section, beside)?;
+            }
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,

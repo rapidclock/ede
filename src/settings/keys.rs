@@ -230,6 +230,9 @@ const OCCURRENCE_DEFAULTS: [(Command, Chord); 3] = [
     ),
 ];
 
+/// **Tab Context Menu** in the `dialog` context, for the Tabs pane.
+const TAB_MENU_DEFAULT: Chord = Chord(K::F(10), M::SHIFT);
+
 impl Default for Keymap {
     fn default() -> Self {
         let mut map = Self {
@@ -282,6 +285,7 @@ impl Default for Keymap {
             C::CollapseTabGroup,
             C::CloseTabsToLeft,
             C::CloseTabsToRight,
+            C::TabContextMenu,
             C::About,
             C::Language,
             C::SyntaxTheme,
@@ -445,6 +449,7 @@ impl Default for Keymap {
         ] {
             map.add(X::Dialog, command, None);
         }
+        map.add(X::Dialog, C::TabContextMenu, Some(TAB_MENU_DEFAULT));
         for command in [
             C::ReloadSettings,
             C::SaveSettings,
@@ -530,6 +535,7 @@ impl Keymap {
         self.apply_picker_field_defaults();
         self.apply_folder_defaults();
         self.apply_occurrence_defaults();
+        self.apply_tab_menu_default();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -661,6 +667,25 @@ impl Keymap {
                 .expect("occurrence command row");
             row.defaults = if taken { Vec::new() } else { vec![chord] };
         }
+    }
+
+    /// The Tabs pane's menu key (added in 0.4.0) yields to a dialog shortcut
+    /// that a configuration already assigned, for the same reason as
+    /// [`Self::apply_folder_defaults`].
+    fn apply_tab_menu_default(&mut self) {
+        let menu = |row: &Row| row.context == X::Dialog && row.command == C::TabContextMenu;
+        let taken = self.rows.iter().any(|row| {
+            let keys = row.override_keys.as_ref();
+            row.context == X::Dialog
+                && !menu(row)
+                && keys.is_some_and(|keys| keys.contains(&TAB_MENU_DEFAULT))
+        });
+        let row = self.rows.iter_mut().find(|row| menu(row));
+        row.expect("tab menu row").defaults = if taken {
+            Vec::new()
+        } else {
+            vec![TAB_MENU_DEFAULT]
+        };
     }
 
     /// The folder panel's defaults (added in 0.3.0) yield to shortcuts a
@@ -1125,6 +1150,36 @@ mod tests {
         // Select next and Skip repeat while held; Select all does not.
         assert!(C::SelectNextOccurrence.repeatable() && C::SkipOccurrence.repeatable());
         assert!(!C::SelectAllOccurrences.repeatable());
+    }
+
+    /// The Tabs pane's menu key is only bound in dialogs. A configuration
+    /// from before it, which uses the key for something else in dialogs, still
+    /// loads and keeps its shortcut.
+    #[test]
+    fn the_tab_menu_key_yields_to_an_older_dialog_shortcut() {
+        let key = press("Shift+F10");
+        let map = Keymap::default();
+        assert_eq!(map.command(X::Dialog, key), Some(C::TabContextMenu));
+        assert_eq!(map.command(X::Folder, key), Some(C::FolderContextMenu));
+        for context in [X::Editor, X::Controls, X::Search, X::Picker, X::Settings] {
+            assert_eq!(map.command(context, key), None, "{context:?}");
+        }
+        assert_eq!(map.shortcuts(X::Global, C::TabContextMenu), "");
+
+        let mut map = configured(&[(X::Dialog, "select_row", "Shift+F10")]).unwrap();
+        assert_eq!(map.command(X::Dialog, key), Some(C::SelectRow));
+        assert_eq!(map.shortcuts(X::Dialog, C::TabContextMenu), "");
+        // Without the override the default returns.
+        map.set_override(X::Dialog, "select_row", Vec::new())
+            .unwrap();
+        map.revalidate().unwrap();
+        assert_eq!(map.command(X::Dialog, key), Some(C::TabContextMenu));
+        // Two shortcuts of this version that collide are still reported.
+        let error = configured(&[
+            (X::Dialog, "select_row", "Shift+F10"),
+            (X::Dialog, "tab_context_menu", "Shift+F10"),
+        ]);
+        assert!(error.unwrap_err().contains("conflicts"));
     }
 
     /// A keymap with `overrides` (context, command id, space-separated

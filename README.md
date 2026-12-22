@@ -342,6 +342,14 @@ pinned tabs. Click an arrow, or turn the mouse wheel over the strip, to scroll
 it one tab or collapsed group at a time without switching tabs. Switching tabs
 brings the active tab back into view.
 
+Right-click a tab heading or a group's chip for a menu of what applies to it: pin
+or unpin the tab, put it in a group or take it out, close it, or close the tabs on
+one side of it in its own part of the strip; collapse, rename, ungroup or close the
+group. The menu acts on what you clicked, and the active tab stays active unless
+you close it or collapse its group. **Menu → Tabs → Tab Context Menu** opens the
+menu of the active tab. In iTerm2, right-clicks need the setting described for the
+folder panel.
+
 The **Tabs pane** lists the pinned tabs, each group with its tabs, and then the
 ungrouped tabs. ` · active` follows the name of the active tab. Move the
 highlight with the arrow keys, Page Up, Page Down, Home and End, or with a
@@ -357,12 +365,18 @@ apply are shown:
   **Close Group**.
 - On **Pinned**: **Unpin All** and **Close Pinned**.
 
+A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
+menu. It has these actions, but for a tab neither **Details** nor **Move to
+Session**. Instead it can also close the tabs to the left or right of the tab.
+
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
 row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
 a group or **Pinned** all its tabs. **Select All** and **Clear Selection** include
 rows outside the visible list. The buttons act on the checked tabs only, and
 nothing switches tabs until you turn **Multi Select** off, which clears the
-checks. Narrow windows shorten the button labels.
+checks. A right-click on a checked tab, or Shift+F10 in the list, opens the same
+actions as a menu for all the checked tabs. Narrow windows shorten the button
+labels.
 
 Closing several tabs goes through them in order with the normal close checks. An
 unsaved tab asks Save / Discard / Cancel and shows progress such as
@@ -963,6 +977,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `settings` | F5 |
 | `global` | `suspend` | — |
 | `global` | `syntax_theme` | — |
+| `global` | `tab_context_menu` | — |
 | `global` | `tab_details` | — |
 | `global` | `tabs` | — |
 | `global` | `toggle_folder_panel` | Ctrl+B |
@@ -1103,6 +1118,7 @@ that a command starts unbound and is available when its surface permits it.
 | `dialog` | `save` | — |
 | `dialog` | `save_as` | F4 / Shift+Cmd+S |
 | `dialog` | `select_row` | — |
+| `dialog` | `tab_context_menu` | Shift+F10 |
 | `settings` | `accept_setting` | — |
 | `settings` | `activate` | Enter |
 | `settings` | `add_shortcut` | — |

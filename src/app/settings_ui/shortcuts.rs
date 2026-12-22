@@ -57,7 +57,8 @@ impl Category {
                 | C::RemoveTabFromGroup
                 | C::CollapseTabGroup
                 | C::CloseTabsToLeft
-                | C::CloseTabsToRight => Self::Tabs,
+                | C::CloseTabsToRight
+                | C::TabContextMenu => Self::Tabs,
                 C::Find
                 | C::Replace
                 | C::FindNext

@@ -86,6 +86,25 @@ fn listed(groups: &[GroupSummary], tabs: &[TabSummary], targets: &[TabId]) -> Ve
     offered.map(|group| group.id).collect()
 }
 
+/// The section of `target` and the tabs before or after it there, or `None`
+/// for a pinned tab. A comparison tab has no placement of its own and counts
+/// as ungrouped.
+pub(super) fn beside(
+    screen: &Screen,
+    target: TabId,
+    left: bool,
+) -> Option<(Placement, VecDeque<TabId>)> {
+    let mut tabs = screen.tabs.iter();
+    let section = tabs.find(|tab| tab.id == target)?.placement;
+    if section == Placement::Pinned {
+        return None;
+    }
+    let tabs = screen.tabs.iter().filter(|tab| tab.placement == section);
+    let mut ids = tabs.map(|tab| tab.id);
+    let before: VecDeque<_> = ids.by_ref().take_while(|id| *id != target).collect();
+    Some((section, if left { before } else { ids.collect() }))
+}
+
 impl AppState {
     /// Show `text` in the status row until the next deliberate input. Unlike a
     /// message, it is not replaced when the editor publishes another screen.
@@ -184,26 +203,33 @@ impl AppState {
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or
     /// after the active one in its own section, through the ordinary guard.
     pub(super) fn close_tabs_beside(&mut self, left: bool) -> Option<Intent> {
-        let target = self.placeable_tab()?;
-        if target.placement == Placement::Pinned {
+        let target = self.placeable_tab()?.id;
+        let Some((_, tabs)) = beside(&self.screen, target, left) else {
             self.tab_notice("Close Tabs to the Left and Right do not apply to pinned tabs.");
             return None;
-        }
-        // A comparison tab has no placement of its own and counts as ungrouped.
-        let mut section = self
-            .screen
-            .tabs
-            .iter()
-            .filter(|tab| tab.placement == target.placement)
-            .map(|tab| tab.id);
-        let before: VecDeque<_> = section.by_ref().take_while(|id| *id != target.id).collect();
-        let tabs = if left { before } else { section.collect() };
+        };
         if tabs.is_empty() {
             let side = if left { "left" } else { "right" };
             self.tab_notice(format!("No tabs to close on the {side}."));
             return None;
         }
-        self.start_tab_close(tabs, Some(target.placement), None)
+        self.close_beside(target, left, None)
+    }
+
+    /// Close the tabs before or after `target` in its section. `pane` is the
+    /// Tabs pane with the target highlighted, when the request came from
+    /// there.
+    pub(super) fn close_beside(
+        &mut self,
+        target: TabId,
+        left: bool,
+        pane: Option<tabs::Pane>,
+    ) -> Option<Intent> {
+        let (section, tabs) = beside(&self.screen, target, left)?;
+        let (mut batch, first) = TabCloseBatch::new(tabs, Some(section), pane)?;
+        batch.beside = Some(target);
+        batch.from_menu = batch.pane.is_some();
+        Some(self.begin_tab_close(batch, first))
     }
 
     /// Open the chooser for `tabs` over the editor, or over the dialog in
@@ -706,6 +732,7 @@ pub(crate) mod tests {
             Command::CollapseTabGroup,
             Command::CloseTabsToLeft,
             Command::CloseTabsToRight,
+            Command::TabContextMenu,
             Command::Save,
         ] {
             let layout = layout(&mut app, AREA);
@@ -725,9 +752,10 @@ pub(crate) mod tests {
     }
 
     /// Bind F9 to `command` in the `global` context and press it.
-    fn from_binding(app: &mut AppState, command: Command) -> Option<Intent> {
+    pub(crate) fn from_binding(app: &mut AppState, command: Command) -> Option<Intent> {
+        let bundled = AppState::new().settings.applied.clone();
+        assert_eq!(bundled.map.shortcuts(Context::Global, command), "");
         let map = &mut app.settings.applied.map;
-        assert_eq!(map.shortcuts(Context::Global, command), "");
         let keys = vec!["F9".parse().unwrap()];
         map.set_override(Context::Global, command.id(), keys)
             .unwrap();
@@ -754,6 +782,7 @@ pub(crate) mod tests {
                 Command::CollapseTabGroup,
                 Command::CloseTabsToLeft,
                 Command::CloseTabsToRight,
+                Command::TabContextMenu,
             ]
         );
         for run in [from_menu, from_binding] {
@@ -796,8 +825,8 @@ pub(crate) mod tests {
                 let expected = id(&app, first);
                 assert!(matches!(
                     run(&mut app, command),
-                    Some(Intent::Editor(Action::GuardInSection(tab, section)))
-                        if tab == expected && section == from
+                    Some(Intent::Editor(Action::GuardInSection(tab, section, Some(beside))))
+                        if tab == expected && section == from && beside == id(&app, "b")
                 ));
                 assert!(app.modal.is_none());
             }
@@ -1432,7 +1461,7 @@ pub(crate) mod tests {
     /// The tabs a Close Tabs command would close, in order, by label.
     fn beside(tabs: &str, active: &str, command: Command) -> String {
         let mut app = session(tabs, active);
-        let Some(Intent::Editor(Action::GuardInSection(first, _))) =
+        let Some(Intent::Editor(Action::GuardInSection(first, ..))) =
             from_binding(&mut app, command)
         else {
             return String::new();
@@ -1489,7 +1518,8 @@ pub(crate) mod tests {
                 intent,
                 Some(Intent::Editor(Action::GuardInSection(
                     TabId(2),
-                    Placement::Ungrouped
+                    Placement::Ungrouped,
+                    Some(TabId(1))
                 )))
             ));
             app.expect_guard_for(1, After::Close(TabId(2)));
@@ -1505,14 +1535,14 @@ pub(crate) mod tests {
             steps[..],
             [
                 Intent::Editor(Action::RemoveTab(TabId(2))),
-                Intent::Editor(Action::GuardInSection(TabId(3), Placement::Ungrouped)),
+                Intent::Editor(Action::GuardInSection(TabId(3), Placement::Ungrouped, _)),
             ]
         ));
         update(&mut app, "a c d");
         app.expect_guard_for(2, After::Close(TabId(3)));
         assert!(matches!(
             app.event(Event::CloseSkipped(2, TabId(3))),
-            Some(Intent::Editor(Action::GuardInSection(TabId(4), _)))
+            Some(Intent::Editor(Action::GuardInSection(TabId(4), ..)))
         ));
         app.expect_guard_for(3, After::Close(TabId(4)));
         assert!(matches!(

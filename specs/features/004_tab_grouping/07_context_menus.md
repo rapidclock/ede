@@ -137,8 +137,135 @@ unless configured) and Ubuntu Ptyxis; Shift+F10 delivery in the Tabs pane.
 
 ## Implementation notes and amendments
 
-None yet.
+### Where the menu is
+
+- **At the pointer.** The box starts on the row below the pointer, at its
+  column, as in the picture above. The heading, the chip or the row that was
+  clicked stays visible. Without room below it ends on the row above the pointer,
+  and it moves left as far as it must. Only a window with too few rows on both
+  sides makes it cover the pointer.
+- **Below a row or a heading.** For Shift+F10 and `tab_context_menu` the same
+  goes for the row, the heading or the slot. A pinned tab that has no heading,
+  with either form of the slot, has its menu below the slot.
+- **The document stays as it is.** A menu over the editor covers a part of it and
+  changes nothing below. In particular the text keeps its syntax colors while
+  the menu opens and closes.
+
+### Using it
+
+- **Keys.** Up, Down, Tab, Shift+Tab, Home, Enter and Escape, as in the folder
+  menu.
+- **Wording for one checked tab.** Pin Tab, Unpin Tab and Close 1 Tab. For
+  checked tabs the item is Add to Group… also when they are grouped, since they
+  need not share a group.
+- **Colors.** Close items are red. All others have the default color.
+- **When it closes by itself.** The menu of a tab closes when the tab is gone or
+  has another placement, and so does the menu for the checked tabs when that
+  happens to one of them. The menu of a group or of the pinned tabs closes when
+  no tab is left there. Each closes when the window shows another session. Other
+  changes leave it open, with the items that apply then.
+- **Changed items.** A press on an item is dropped when the items change before
+  its release.
+- **Double-clicks.** The second click of a double-click on an item does nothing.
+  What the item opened, or the pane that the menu covered, is under the pointer
+  by then, and in a small window that can be a button such as Close.
+- **Multi Select on.** A right-click on a checked row leaves the keyboard's row
+  where it is. A menu below that row follows it when another window closes its
+  tab.
+- **A close that waits for its answer.** Nothing has a menu until then.
+
+### Close Tabs to the Left and Right
+
+- **The tab shown.** `GuardInSection` names the menu's tab. When the close that
+  it guards takes the active tab, the window shows that tab. Without it the
+  window would go on to the next visible tab, which can be in another section.
+  When the active tab goes in another way, for example because another window
+  closes it, a neighbor is shown as always.
+- **Closed N tabs** is shown after these two from every opener. Close Group and
+  Close Pinned say nothing, as from their buttons.
+- **After an error.** Dismissing the error of a close that began in a pane menu
+  returns to the list with the menu's row highlighted. After one that began with
+  a button the focus is on that button, as before.
+
+### The key
+
+- Shift+F10 in the `dialog` context yields to a dialog shortcut that a
+  configuration written before this version gives the same key. Without that such
+  a configuration would not load.
+
+### For later stages
+
+- `app::tab_menu` holds the menu and its actions, `ui::tab_menu` its geometry and
+  drawing. `app::tabs::Target` decides what applies to a row or to the checked
+  tabs, for the pane's buttons and for the menus.
+- `AppState::surface` is the dialog on the screen: the open one or, under a
+  context menu, the Tabs pane or nothing.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tab_menus` at `0.4.0-dev.7` (`ede --version`
+reports `ede 0.4.0-dev.7`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `menu` below is `app::tab_menu`, `draw`
+is `ui::tab_menu`, `window` is `editor::shared::placement`, which runs a window's
+two sides, `keys` is `settings::keys` and `runtime` is `runtime`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `menu`: `a_tab_offers_exactly_what_applies`, `a_section_offers_its_own_actions`, `the_checked_tabs_have_a_menu_of_their_own`, `items_that_close_tabs_are_red`. |
+| C2 | `menu`: `a_right_click_in_the_strip_opens_the_menu_of_what_it_is_on`, `a_right_click_elsewhere_in_the_header_does_nothing`. |
+| C3 | `menu`: `a_menu_in_the_strip_is_below_the_pointer_and_on_the_screen`, `a_menu_in_the_pane_is_beside_the_pointer_and_on_the_screen`; `draw`: `the_box_is_below_its_row_or_above_it`. |
+| C4 | `menu`: `a_right_click_in_the_pane_highlights_the_row_first`, `shift_f10_opens_the_menu_below_the_highlighted_row`, `the_checked_tabs_have_a_menu_of_their_own`, `the_checked_tabs_menu_acts_on_the_checked_tabs`, `a_menu_does_not_scroll_the_list`, `shift_f10_does_nothing_in_other_dialogs`; `keys`: `the_tab_menu_key_yields_to_an_older_dialog_shortcut`. |
+| C5 | `menu`: `the_command_opens_the_active_tabs_menu_below_its_heading`, `the_command_opens_below_the_slot_for_a_pinned_tab_without_a_heading`; `app::groups`: `commands_for_a_tab_do_nothing_when_none_is_shown`. |
+| C6 | `menu`: `the_keys_choose_an_item`, `the_mouse_chooses_an_item`, `a_click_outside_only_closes_the_menu`, `a_double_click_on_an_item_runs_it_once`. |
+| C7 | `menu`: `every_item_runs_on_the_menus_target`, `the_checked_tabs_menu_acts_on_the_checked_tabs`, `collapsing_from_the_menu_holds_the_strip`; `window`: `the_strip_menu_changes_other_tabs`. |
+| C8 | `menu`: `every_item_runs_on_the_menus_target` (the chooser and the rename dialog), `a_stopped_close_returns_to_where_the_menu_was_opened`, `a_completed_close_returns_to_the_editor`; `window`: `closing_beside_a_tab_that_is_not_active`, `a_menu_close_asks_about_unsaved_tabs`, `a_batch_shows_its_tab_only_for_its_own_close`, `a_batch_that_closes_a_stream_shows_its_tab`; `runtime`: `a_refused_menu_action_returns_to_the_opener` (the editor is busy). |
+| C9 | `menu`: `the_menu_follows_its_target`, `a_press_is_dropped_when_the_items_change`; `window`: `a_change_in_another_window_closes_the_menu`. |
+| C10 | `app::folder`: `context_menu_opens_by_right_click_and_shift_f10` and the other tests of that menu, unchanged except that a second Shift+F10 is now checked to do nothing. |
+| C11 | `tests/terminal.rs`: `context_menus_change_tabs_that_are_not_active`. |
+| Regression | `cargo fmt --check`, clippy without warnings, and the workspace tests with 256 file descriptors pass on Linux. `runtime`: `a_context_menu_does_not_lay_the_document_out_again`. |
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| A strip item acts on the active tab | C7, `every_item_runs_on_the_menus_target`, `the_strip_menu_changes_other_tabs` |
+| A pane item acts on the active tab | C7, `every_item_runs_on_the_menus_target` |
+| Close Tabs to the Left and Right act beside the active tab | C7, `every_item_runs_on_the_menus_target`; C8, `closing_beside_a_tab_that_is_not_active` |
+| The Multi Select menu acts on the row under the pointer | C4, `the_checked_tabs_menu_acts_on_the_checked_tabs`, `the_checked_tabs_have_a_menu_of_their_own` |
+| An empty side is offered | C1, `a_tab_offers_exactly_what_applies` |
+| A pinned tab offers Close Tabs to the Left and Right | C1, `a_tab_offers_exactly_what_applies` |
+| Move is offered for one tab, or on a chip | C1, `a_tab_offers_exactly_what_applies`, `a_section_offers_its_own_actions` |
+| A chip always says Collapse Group | C1, `a_section_offers_its_own_actions` |
+| One checked tab is named as several | C1, `the_checked_tabs_have_a_menu_of_their_own` |
+| Close items are not red | C1, `items_that_close_tabs_are_red` |
+| A release on another heading opens the menu | C2, `a_right_click_elsewhere_in_the_header_does_nothing` |
+| Losing the focus, or another button, keeps the right press | C2, `a_right_click_elsewhere_in_the_header_does_nothing` |
+| A menu opens while a close waits for its answer | C2, `a_right_click_elsewhere_in_the_header_does_nothing` |
+| The menu covers the row of the pointer | C3, `a_menu_in_the_strip_is_below_the_pointer_and_on_the_screen` |
+| The menu never goes above, or never moves left | C3, `the_box_is_below_its_row_or_above_it`, `a_menu_in_the_pane_is_beside_the_pointer_and_on_the_screen` |
+| A right-click does not highlight its row | C4, `a_right_click_in_the_pane_highlights_the_row_first` |
+| An unchecked row has a menu | C4, `the_checked_tabs_have_a_menu_of_their_own` |
+| A right-click moves the keyboard's row with Multi Select on | C4, `the_checked_tabs_have_a_menu_of_their_own` |
+| Shift+F10 works when a button has the focus | C4, `shift_f10_opens_the_menu_below_the_highlighted_row` |
+| The key does not yield to an older shortcut | C4, `the_tab_menu_key_yields_to_an_older_dialog_shortcut` |
+| The strip never scrolls to the active tab, or always does | C5, `the_command_opens_the_active_tabs_menu_below_its_heading` |
+| The menu of a pinned tab without a heading is in the corner | C5, `the_command_opens_below_the_slot_for_a_pinned_tab_without_a_heading` |
+| Up does not wrap | C6, `the_keys_choose_an_item` |
+| A right-click runs an item | C6, `the_mouse_chooses_an_item` |
+| A right-click outside does not close the menu | C6, `a_click_outside_only_closes_the_menu` |
+| A click outside also reaches what is there | C6, `a_click_outside_only_closes_the_menu` |
+| The second click on an item reaches what the item opened, or the pane | C6, `a_double_click_on_an_item_runs_it_once` |
+| The strip moves when a group is collapsed from the menu | C7, `collapsing_from_the_menu_holds_the_strip` |
+| The batch does not say which tab to show | C8, `closing_beside_a_tab_that_is_not_active`, `a_menu_close_asks_about_unsaved_tabs` |
+| A later close, or any other removal, still shows that tab | C8, `a_batch_shows_its_tab_only_for_its_own_close` |
+| That tab is shown although it is hidden | C8, `a_batch_shows_its_tab_only_for_its_own_close` |
+| A closed stream does not show that tab | C8, `a_batch_that_closes_a_stream_shows_its_tab` |
+| A stopped Close Tabs to the Left or Right highlights the tab that stopped it | C8, `a_stopped_close_returns_to_where_the_menu_was_opened` |
+| An error returns to the pane's close button | C8, `a_stopped_close_returns_to_where_the_menu_was_opened` |
+| A pane menu does not report the closed tabs, or Close Group does | C8, `a_completed_close_returns_to_the_editor` |
+| A changed placement, an empty group or another session keeps the menu | C9, `the_menu_follows_its_target` |
+| The pane under the menu does not follow, or the menu stays below a row that is gone | C9, `the_menu_follows_its_target` |
+| An item that no longer applies still runs | C9, `a_press_is_dropped_when_the_items_change` |
+| A press lasts although the items changed | C9, `a_press_is_dropped_when_the_items_change` |
+| The menu lays the document out again, or a dialog does not | Regression, `a_context_menu_does_not_lay_the_document_out_again` |

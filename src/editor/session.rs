@@ -902,8 +902,20 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Remove a tab that the user agreed to close. When it is the active one,
+    /// a batch that closes the tabs beside another tab shows that tab next.
+    pub(super) fn remove_guarded_tab(&mut self, id: TabId) -> Result<(), Error> {
+        self.remove_tab_for(id, self.close_beside)
+    }
+
     /// Remove only the indicated entry. A running open remains charged until it settles.
     pub(super) fn remove_tab(&mut self, id: TabId) -> Result<(), Error> {
+        self.remove_tab_for(id, None)
+    }
+
+    /// Remove a tab. When it is the active one, show `next` if that is visible,
+    /// and otherwise a visible neighbor.
+    fn remove_tab_for(&mut self, id: TabId, next: Option<TabId>) -> Result<(), Error> {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return Ok(());
         };
@@ -930,7 +942,11 @@ impl Coordinator {
                 .unwrap_or_else(|poison| poison.into_inner()) = None;
             self.tab = self.nothing_shown();
             self.cache = Checkpoints::default();
-            if let Some(next) = self.visible_beside(index) {
+            let next = next.filter(|next| {
+                let mut tabs = self.tabs.iter();
+                tabs.any(|tab| tab.id == *next && self.visible(tab))
+            });
+            if let Some(next) = next.or_else(|| self.visible_beside(index)) {
                 self.switch_tab(next)?;
             }
         }
@@ -1823,6 +1839,7 @@ impl Coordinator {
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
         self.stream_guard = None;
+        self.close_beside = None;
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {
@@ -1948,7 +1965,7 @@ impl Coordinator {
                 After::Quit => self.guard_regular(after),
                 After::Close(tab) if self.state(tab).is_some_and(|state| state.live.is_some()) => {
                     self.retire_shared_tab(tab)
-                        .and_then(|()| self.remove_tab(tab))
+                        .and_then(|()| self.remove_guarded_tab(tab))
                         .map(|()| self.event(Event::Proceed(self.active_sequence, after)))
                 }
                 _ => self.check_guard(after, self.active_sequence),

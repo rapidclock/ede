@@ -37,7 +37,7 @@ impl Row {
     }
 
     /// The placement of the tabs below a heading; `None` for a tab.
-    fn section(self) -> Option<Placement> {
+    pub(super) fn section(self) -> Option<Placement> {
         match self {
             Self::Pinned => Some(Placement::Pinned),
             Self::Group(id) => Some(Placement::Group(id)),
@@ -78,6 +78,69 @@ pub(crate) enum Button {
     CloseGroup,
     UnpinAll,
     ClosePinned,
+}
+
+/// What the pane's action buttons, or a context menu, act on.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Target<'a> {
+    /// The tab of a row, or all the tabs below a heading.
+    Row(Row),
+    /// The tabs checked with Multi Select on.
+    Checked(&'a HashSet<TabId>),
+}
+
+impl Target<'_> {
+    fn has(self, tab: &TabSummary) -> bool {
+        match self {
+            Self::Row(row) => row.has(tab),
+            Self::Checked(checked) => checked.contains(&tab.id),
+        }
+    }
+
+    /// The tabs of the target, in display order.
+    pub(super) fn tabs(self, screen: &Screen) -> impl Iterator<Item = &TabSummary> {
+        screen.tabs.iter().filter(move |tab| self.has(tab))
+    }
+
+    /// Exactly the actions that apply, in the order they are shown.
+    pub(super) fn actions(self, screen: &Screen) -> Vec<Button> {
+        let session = screen.session.is_some();
+        // A tab without a row in the catalog, such as a comparison, can only
+        // be looked at and closed.
+        let placeable = |tab: &TabSummary| session && tab.shared;
+        let targets: Vec<_> = self.tabs(screen).collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        match self {
+            Self::Row(Row::Pinned) => return vec![Button::UnpinAll, Button::ClosePinned],
+            Self::Row(Row::Group(_)) => {
+                let mut buttons = vec![Button::RenameGroup, Button::UngroupAll];
+                buttons.extend(session.then_some(Button::Move));
+                buttons.push(Button::CloseGroup);
+                return buttons;
+            }
+            Self::Row(Row::Tab(_)) | Self::Checked(_) => {}
+        }
+        let ungrouped = |tab: &TabSummary| placeable(tab) && tab.placement == Placement::Ungrouped;
+        let pinned = |tab: &TabSummary| tab.placement == Placement::Pinned;
+        let grouped = |tab: &TabSummary| matches!(tab.placement, Placement::Group(_));
+        let every = |applies: &dyn Fn(&TabSummary) -> bool| targets.iter().all(|tab| applies(tab));
+        let offered = [
+            (Button::Details, matches!(self, Self::Row(_))),
+            (Button::Pin, every(&ungrouped)),
+            (Button::Unpin, every(&pinned)),
+            (
+                Button::AddToGroup,
+                every(&|tab| placeable(tab) && !pinned(tab)),
+            ),
+            (Button::Ungroup, every(&grouped)),
+            (Button::Move, targets.iter().any(|tab| ungrouped(tab))),
+            (Button::Close, true),
+        ];
+        let offered = offered.into_iter().filter(|(_, applies)| *applies);
+        offered.map(|(button, _)| button).collect()
+    }
 }
 
 /// How many of a row's tabs are checked.
@@ -152,6 +215,11 @@ impl Pane {
         self.current
     }
 
+    /// Make `row` the highlighted one.
+    pub(super) fn highlight(&mut self, row: Row) {
+        self.current = Some(row);
+    }
+
     pub(crate) fn multi_select(&self) -> bool {
         self.checked.is_some()
     }
@@ -161,7 +229,7 @@ impl Pane {
         self.checked.as_ref().map_or(0, HashSet::len)
     }
 
-    fn is_checked(&self, tab: TabId) -> bool {
+    pub(super) fn is_checked(&self, tab: TabId) -> bool {
         self.checked
             .as_ref()
             .is_some_and(|checked| checked.contains(&tab))
@@ -301,57 +369,21 @@ impl Pane {
     /// The buttons below the list: exactly the actions that apply to the
     /// target, in the order they are shown.
     pub(crate) fn actions(&self, screen: &Screen) -> Vec<Button> {
-        let session = screen.session.is_some();
-        // A tab without a row in the catalog, such as a comparison, can only
-        // be looked at and closed.
-        let placeable = |tab: &TabSummary| session && tab.shared;
-        let targets: Vec<_> = self.targets(screen).collect();
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        match self.highlighted() {
-            Some(Row::Pinned) => return vec![Button::UnpinAll, Button::ClosePinned],
-            Some(Row::Group(_)) => {
-                let mut buttons = vec![Button::RenameGroup, Button::UngroupAll];
-                buttons.extend(session.then_some(Button::Move));
-                buttons.push(Button::CloseGroup);
-                return buttons;
-            }
-            Some(Row::Tab(_)) | None => {}
-        }
-        let ungrouped = |tab: &TabSummary| placeable(tab) && tab.placement == Placement::Ungrouped;
-        let pinned = |tab: &TabSummary| tab.placement == Placement::Pinned;
-        let grouped = |tab: &TabSummary| matches!(tab.placement, Placement::Group(_));
-        let every = |applies: &dyn Fn(&TabSummary) -> bool| targets.iter().all(|tab| applies(tab));
-        let offered = [
-            (Button::Details, !self.multi_select()),
-            (Button::Pin, every(&ungrouped)),
-            (Button::Unpin, every(&pinned)),
-            (
-                Button::AddToGroup,
-                every(&|tab| placeable(tab) && !pinned(tab)),
-            ),
-            (Button::Ungroup, every(&grouped)),
-            (Button::Move, targets.iter().any(|tab| ungrouped(tab))),
-            (Button::Close, true),
-        ];
-        let offered = offered.into_iter().filter(|(_, applies)| *applies);
-        offered.map(|(button, _)| button).collect()
+        let actions = self.target().map(|target| target.actions(screen));
+        actions.unwrap_or_default()
     }
 
-    /// The tabs that the action buttons act on, in display order: those of the
-    /// highlighted row or, with Multi Select on, the checked ones.
-    fn targets<'a>(&self, screen: &'a Screen) -> impl Iterator<Item = &'a TabSummary> {
-        let highlighted = self.highlighted();
-        let applies = move |tab: &&TabSummary| match highlighted {
-            Some(row) => row.has(tab),
-            None => self.is_checked(tab.id),
-        };
-        screen.tabs.iter().filter(applies)
+    /// What the action buttons act on: the highlighted row or, with Multi
+    /// Select on, the checked tabs.
+    pub(super) fn target(&self) -> Option<Target<'_>> {
+        match &self.checked {
+            Some(checked) => Some(Target::Checked(checked)),
+            None => self.current.map(Target::Row),
+        }
     }
 
     /// The button that closes the target.
-    fn close_button(&self) -> Button {
+    pub(super) fn close_button(&self) -> Button {
         match self.highlighted() {
             Some(Row::Pinned) => Button::ClosePinned,
             Some(Row::Group(_)) => Button::CloseGroup,
@@ -426,12 +458,6 @@ impl AppState {
         }
     }
 
-    /// Reopen the pane after an error stopped a close that began there.
-    pub(super) fn reopen_tabs(&mut self, pane: Pane) {
-        let close = Control::TabsButton(pane.close_button());
-        self.show_tabs(pane, close);
-    }
-
     /// What the second click of a double-click is on: the same as the first
     /// one, also when that changed the pane so that something else is under the
     /// pointer now. In a small window that can be a button.
@@ -467,6 +493,12 @@ impl AppState {
         }
     }
 
+    /// Remember a completed click on an item of a context menu, which runs
+    /// next.
+    pub(super) fn menu_item_click(&mut self, item: tab_menu::Item, mouse: &MouseEvent) {
+        self.button_click = Some(Click::new(Control::TabMenuItem(item), mouse));
+    }
+
     /// Remember a completed click on a button, which is pressed next.
     pub(super) fn tabs_button_click(&mut self, button: Button, mouse: &MouseEvent) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
@@ -475,20 +507,23 @@ impl AppState {
         }
     }
 
-    /// Whether `mouse` presses what a button of the pane opened, as the second
-    /// click of a double-click on that button. It is not meant for whatever
-    /// came up under the pointer, which can be a button such as Move Here. Nor
-    /// is any further click that follows as quickly.
-    pub(super) fn repeats_tabs_button(&mut self, mouse: &MouseEvent) -> bool {
+    /// Whether `mouse` presses what a button of the pane or an item of a
+    /// context menu opened or uncovered, as the second click of a double-click
+    /// on that button or item. It is not meant for whatever came up under the
+    /// pointer, which can be a button such as Move Here. Nor is any further
+    /// click that follows as quickly.
+    pub(super) fn repeats_click(&mut self, mouse: &MouseEvent) -> bool {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
         let same = |click: &Click| click.is_recent() && click.is_at(mouse);
         self.button_click = self.button_click.filter(same);
-        if matches!(self.modal, Some(Modal::Tabs(_))) {
-            return false;
-        }
-        let repeated = self.button_click.as_mut();
+        // While the pane is open it knows a double-click on its own buttons.
+        let in_pane = matches!(self.modal, Some(Modal::Tabs(_)));
+        let repeated = self.button_click.as_mut().filter(|click| {
+            let button = matches!(click.control, Control::TabsButton(_));
+            !(in_pane && button)
+        });
         repeated.map(|click| click.at = Instant::now()).is_some()
     }
 
@@ -565,6 +600,7 @@ impl AppState {
                 self.dirty = true;
             }
             Command::SelectRow => return self.choose_tabs_row(),
+            Command::TabContextMenu => self.tab_menu_in_pane(),
             Command::CloseSelectedTab => return self.press_tabs_button(Button::Close),
             Command::Activate | Command::Newline => match self.focus? {
                 Control::TabListBack => return self.command(Command::Cancel, layout),
@@ -578,7 +614,7 @@ impl AppState {
     }
 
     /// Run a button that the pane offers for its target.
-    fn press_tabs_button(&mut self, button: Button) -> Option<Intent> {
+    pub(super) fn press_tabs_button(&mut self, button: Button) -> Option<Intent> {
         let Some(Modal::Tabs(pane)) = &mut self.modal else {
             return None;
         };
@@ -586,8 +622,9 @@ impl AppState {
             return None;
         }
         self.dirty = true;
-        let targets: Vec<_> = pane
-            .targets(&self.screen)
+        let target = pane.target().into_iter();
+        let targets: Vec<_> = target
+            .flat_map(|target| target.tabs(&self.screen))
             .map(|tab| (tab.id, tab.placement))
             .collect();
         let tabs = targets.iter().map(|(id, _)| *id);
@@ -840,7 +877,7 @@ pub(crate) mod tests {
     fn guarded(intent: Option<Intent>) -> (TabId, Option<Placement>) {
         match intent {
             Some(Intent::Editor(Action::Guard(After::Close(tab)))) => (tab, None),
-            Some(Intent::Editor(Action::GuardInSection(tab, section))) => (tab, Some(section)),
+            Some(Intent::Editor(Action::GuardInSection(tab, section, _))) => (tab, Some(section)),
             intent => panic!("expected a close: {intent:?}"),
         }
     }

@@ -4417,6 +4417,13 @@ mod tests {
         );
         let delete = layout.target_area(Control::FolderMenuItem(3)).unwrap();
         assert_eq!(buffer[(delete.x + 1, delete.y)].fg, Color::Red);
+        // Shift+F10 opens a menu in the Tabs pane too, but nothing from here.
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        assert_eq!(
+            menu(&app).target,
+            Some((PathBuf::from("b.txt"), Kind::File))
+        );
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
         // Escape closes it with no effect.
         key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.modal.is_none());

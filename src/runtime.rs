@@ -512,12 +512,7 @@ fn deliver_clipboard(
 fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
-        if layout.area == area
-            && layout.content() == next.content()
-            && layout.overlay.is_some() == next.overlay.is_some()
-        {
-            next.document_generation = layout.document_generation;
-        }
+        next.keep_document(layout);
         app.preserve_search_press(layout, &next);
         app.preserve_save_press(layout, &next);
         app.preserve_unchanged_press(layout, &next);
@@ -641,7 +636,7 @@ fn effect(
                     Action::Guard(after)
                     | Action::Discard(after, _)
                     | Action::SaveGuard(after, _) => Some(after),
-                    Action::GuardInSection(tab, _) => Some(After::Close(tab)),
+                    Action::GuardInSection(tab, ..) => Some(After::Close(tab)),
                     _ => None,
                 };
                 let switching = matches!(
@@ -1096,6 +1091,88 @@ mod tests {
                 assert_eq!(app.status.text(), message);
             }
         }
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// A context menu over the editor leaves the document as it is, so its view
+    /// stays valid and keeps its colors. What covers the document, or gives it
+    /// another size, does not.
+    #[test]
+    fn a_context_menu_does_not_lay_the_document_out_again() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = crate::app::groups::tests::session("x y z", "z");
+        let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.sync_layout(&layout);
+        let mut run = |app: &mut AppState, command, area| {
+            let before = (layout.generation, layout.document_generation);
+            app.input(Input::Command(command), &layout);
+            reconcile_layout(area, app, &mut layout);
+            assert_ne!(layout.generation, before.0, "{command:?}");
+            layout.document_generation == before.1
+        };
+        assert!(run(&mut app, Command::TabContextMenu, area));
+        assert!(run(&mut app, Command::Cancel, area));
+        assert!(!run(&mut app, Command::Tabs, area));
+        app.focus = Some(crate::ui::Control::TabList);
+        assert!(run(&mut app, Command::TabContextMenu, area));
+        assert!(run(&mut app, Command::Cancel, area));
+        assert!(!run(&mut app, Command::Cancel, area));
+        let narrow = Rect::new(0, 0, 60, 24);
+        assert!(!run(&mut app, Command::TabContextMenu, narrow));
+    }
+
+    /// A context menu's action that the busy editor refuses is reported, and
+    /// the menu's opener is there again with the menu's row highlighted.
+    #[test]
+    fn a_refused_menu_action_returns_to_the_opener() {
+        use crate::app::{
+            Modal,
+            tab_menu::{Item, tests::open_for},
+            tabs::{
+                Button, Row,
+                tests::{current, row},
+            },
+        };
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        editor.set_queue_full(true);
+        let mut host = Fake::new(Vec::new());
+        for in_pane in [false, true] {
+            for item in [
+                Item::Button(Button::Pin),
+                Item::Button(Button::Close),
+                Item::CloseToRight,
+            ] {
+                let mut app = crate::app::groups::tests::session("x y z", "z");
+                open_for(&mut app, "x", in_pane);
+                let from: Row = row(&app, "x");
+                app.focus = Some(Control::TabMenuItem(item));
+                let request = input(&mut app, Input::Command(Command::Activate));
+                let request = request.expect("a request to the editor");
+                assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+                let message = "Busy: input rejected; retry when ready";
+                assert!(app.tab_close.is_none());
+                // The pane says so in the status row for a change it made.
+                if in_pane && item == Item::Button(Button::Pin) {
+                    assert_eq!(app.status.text(), message);
+                } else {
+                    let Some(Modal::Details(text, _)) = &app.modal else {
+                        panic!("{item:?}: {:?}", app.modal);
+                    };
+                    assert!(text.contains(message), "{text}");
+                    assert!(input(&mut app, Input::Command(Command::Cancel)).is_none());
+                }
+                if in_pane {
+                    assert_eq!(current(&app), Some(from), "{item:?}");
+                    assert_eq!(app.focus, Some(Control::TabList), "{item:?}");
+                } else {
+                    assert!(app.modal.is_none(), "{:?}", app.modal);
+                }
+            }
+        }
+        editor.set_queue_full(false);
         editor.shutdown().unwrap().join().unwrap();
     }
 

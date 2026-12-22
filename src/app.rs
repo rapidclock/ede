@@ -35,6 +35,7 @@ pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
+pub(crate) mod tab_menu;
 pub(crate) mod tabs;
 
 /// Status prefix shown when a document press or typed text arrives while the
@@ -142,6 +143,12 @@ pub(crate) struct TabCloseBatch {
     /// The Tabs pane to return to when the batch stops. `None` for a batch
     /// from the editor.
     pane: Option<tabs::Pane>,
+    /// The batch was chosen in a context menu of the pane, whose list has the
+    /// focus after an error, and not the button for the same close.
+    from_menu: bool,
+    /// The tab that **Close Tabs to the Left** or **Right** was chosen for. It
+    /// is shown when the window's own tab is closed.
+    beside: Option<TabId>,
     /// How many removals were asked for and not refused.
     closed: usize,
 }
@@ -162,6 +169,8 @@ impl TabCloseBatch {
             removing: None,
             section,
             pane,
+            from_menu: false,
+            beside: None,
             closed: 0,
         };
         Some((batch, first))
@@ -170,7 +179,7 @@ impl TabCloseBatch {
     /// Ask the editor whether `tab` can be closed now.
     fn guard(&self, tab: TabId) -> Action {
         match self.section {
-            Some(section) => Action::GuardInSection(tab, section),
+            Some(section) => Action::GuardInSection(tab, section, self.beside),
             None => Action::Guard(After::Close(tab)),
         }
     }
@@ -178,7 +187,11 @@ impl TabCloseBatch {
     /// Where the batch returns when it stops at `tab`.
     fn surface(&self, tab: TabId) -> Option<Modal> {
         let pane = self.pane.as_ref()?;
-        Some(Modal::Tabs(pane.stopped_at(tab, self.section)))
+        Some(Modal::Tabs(match self.beside {
+            // The tab that the menu was for is still the highlighted one.
+            Some(_) => pane.clone(),
+            None => pane.stopped_at(tab, self.section),
+        }))
     }
 }
 
@@ -265,6 +278,8 @@ pub(crate) enum Modal {
     FolderOptions,
     /// The folder side panel's context menu.
     FolderMenu(folder::Menu),
+    /// The context menu of a tab, a group or the checked tabs.
+    TabMenu(Box<tab_menu::Menu>),
     /// The folder side panel's Delete confirmation.
     FolderDelete(Box<folder::delete::Dialog>),
 }
@@ -447,6 +462,8 @@ pub(crate) struct AppState {
     pub pending: bool,
     opener: Option<Control>,
     capture: Option<Capture>,
+    /// The tab or group that the right button went down on.
+    menu_press: Option<tabs::Row>,
     save_press: Option<SavePress>,
     editor_clicks: EditorClicks,
     pointer_press: u64,
@@ -460,10 +477,11 @@ pub(crate) struct AppState {
     conflict_copy: Option<NamedConflict>,
     guard_focus: Option<Control>,
     guard_return: Option<Modal>,
-    /// The Tabs pane to reopen when the error that stopped a close started
-    /// from it is dismissed. Set by each error that aborts a guard; cleared
-    /// when the error's own follow-up (Save As, Retry, …) is chosen.
-    error_return: Option<Modal>,
+    /// The Tabs pane to reopen, and its control that gets the focus, when the
+    /// error that stopped a close started from it is dismissed. Set by each
+    /// error that aborts a guard; cleared when the error's own follow-up
+    /// (Save As, Retry, …) is chosen.
+    error_return: Option<(tabs::Pane, Control)>,
     /// Remaining work of a request to close several tabs.
     pub(crate) tab_close: Option<TabCloseBatch>,
     /// A tab command's message, kept until the next deliberate input.
@@ -552,6 +570,7 @@ impl AppState {
             pending: false,
             opener: None,
             capture: None,
+            menu_press: None,
             save_press: None,
             editor_clicks: EditorClicks::default(),
             pointer_press: 0,
@@ -1148,6 +1167,7 @@ impl AppState {
         }
         self.placing &= pending;
         self.follow_tabs();
+        self.follow_tab_menu();
         self.follow_groups();
         self.follow_rename();
         self.follow_move();
@@ -1514,13 +1534,18 @@ impl AppState {
         pane: Option<tabs::Pane>,
     ) -> Option<Intent> {
         let (batch, first) = TabCloseBatch::new(tabs, section, pane)?;
+        Some(self.begin_tab_close(batch, first))
+    }
+
+    /// Begin a batch with its `first` tab.
+    fn begin_tab_close(&mut self, batch: TabCloseBatch, first: TabId) -> Intent {
         self.modal = None;
         self.guard_return = batch.surface(first);
         let guard = Intent::Editor(batch.guard(first));
         self.tab_close = Some(batch);
         self.capture = None;
         self.dirty = true;
-        Some(guard)
+        guard
     }
 
     /// The last tab of a batch was closed or skipped. Close Tabs to the Left
@@ -1534,7 +1559,7 @@ impl AppState {
         match batch.closed {
             _ if batch.section.is_none() => {}
             0 => self.tab_notice(groups::TABS_CHANGED),
-            _ if batch.pane.is_some() => {}
+            _ if batch.beside.is_none() => {}
             1 => self.tab_notice("Closed 1 tab"),
             closed => self.tab_notice(format!("Closed {closed} tabs")),
         }
@@ -1721,19 +1746,26 @@ impl AppState {
     /// Remember the Tabs pane a close started from, before an error that
     /// stops the close replaces it. Any other error forgets an older return.
     fn keep_error_return(&mut self) {
-        self.error_return = self
-            .tab_close
-            .is_some()
-            .then(|| self.guard_return.clone())
-            .flatten()
-            .filter(|modal| matches!(modal, Modal::Tabs(_)));
+        let stopped = self.tab_close.as_ref().zip(self.guard_return.as_ref());
+        self.error_return = stopped.and_then(|(batch, surface)| {
+            let Modal::Tabs(pane) = surface else {
+                return None;
+            };
+            let focus = if batch.from_menu {
+                Control::TabList
+            } else {
+                Control::TabsButton(pane.close_button())
+            };
+            Some((pane.clone(), focus))
+        });
     }
 
     /// Reopen the Tabs pane after its close stopped at a dismissed error,
-    /// with the focus on the button that began the close.
+    /// with the focus on the button that began the close or, when that was a
+    /// context menu, on the list.
     fn reopen_after_error(&mut self) {
-        if let Some(Modal::Tabs(pane)) = self.error_return.take() {
-            self.reopen_tabs(pane);
+        if let Some((pane, focus)) = self.error_return.take() {
+            self.show_tabs(pane, focus);
         }
     }
 
@@ -2166,6 +2198,7 @@ impl AppState {
             Input::KeyboardSupported => None,
             Input::FocusLost => {
                 self.capture = None;
+                self.menu_press = None;
                 None
             }
             Input::FocusGained => {
@@ -2418,6 +2451,9 @@ impl AppState {
             )
         {
             return None;
+        }
+        if matches!(self.modal, Some(Modal::TabMenu(_))) {
+            return self.tab_menu_command(command, layout);
         }
         if matches!(self.modal, Some(Modal::Settings)) {
             return self.settings_command(command, layout);
@@ -2991,6 +3027,7 @@ impl AppState {
                     | Command::About
                     | Command::TabDetails
                     | Command::AddTabToGroup
+                    | Command::TabContextMenu
                     | Command::Tabs
                     | Command::Sessions
                     | Command::Open
@@ -3087,6 +3124,10 @@ impl AppState {
             Command::CollapseTabGroup => self.collapse_tab_group(),
             Command::CloseTabsToLeft => self.close_tabs_beside(true),
             Command::CloseTabsToRight => self.close_tabs_beside(false),
+            Command::TabContextMenu => {
+                self.active_tab_menu(layout);
+                None
+            }
             Command::About => {
                 self.opener = self.focus;
                 self.open_about(None);
@@ -3343,8 +3384,15 @@ impl AppState {
         if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
             self.caret_press = None;
         }
-        if self.repeats_tabs_button(&mouse) {
+        let menu_press = match mouse.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => None,
+            _ => self.menu_press.take(),
+        };
+        if self.repeats_click(&mouse) {
             return None;
+        }
+        if matches!(self.modal, Some(Modal::TabMenu(_))) {
+            return self.tab_menu_pointer(&mouse, layout);
         }
         let hit = if matches!(
             mouse.kind,
@@ -3838,6 +3886,14 @@ impl AppState {
                             return self.command(command, layout);
                         }
                     }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => self.menu_press = self.tab_menu_row(hit),
+            MouseEventKind::Up(MouseButton::Right) => {
+                if let Some(row) = menu_press
+                    && self.tab_menu_row(hit) == Some(row)
+                {
+                    self.tab_menu_click(row, &mouse);
                 }
             }
             MouseEventKind::ScrollUp
@@ -6197,6 +6253,8 @@ mod coverage_tests {
             removing: Some(TabId(2)),
             section: None,
             pane: None,
+            from_menu: false,
+            beside: None,
             closed: 1,
         };
         let mut app = two_tabs();
