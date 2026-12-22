@@ -153,6 +153,7 @@ impl ViewControl {
             Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
                 after.target().or(current)
             }
+            Action::GuardInSection(tab, _) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
             | Action::SetLanguage(..)
@@ -341,6 +342,9 @@ pub(crate) enum Action {
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
+    /// Guard the close of a tab that a batch closes because of where it sits.
+    /// The tab is skipped when another window has put it elsewhere.
+    GuardInSection(TabId, crate::recovery::catalog::Placement),
     Discard(After, Option<JobId>),
     Size {
         width: u16,
@@ -403,6 +407,7 @@ impl Action {
                         Self::Search(_)
                             | Self::SearchPage(search::results::PageRequest { jump: Some(_), .. })
                             | Self::Guard(_)
+                            | Self::GuardInSection(..)
                             | Self::RemoveTab(_)
                             | Self::New
                             | Self::Open(_)
@@ -534,8 +539,11 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 /// UI-facing asynchronous control event, kept separate from the replaceable screen slot.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
-    MoveWaiting(Arc<shared::MoveGate>, String),
-    Moved(Arc<shared::MoveGate>, Result<(), String>),
+    MoveWaiting(Arc<shared::RequestGate>, String),
+    Moved(Arc<shared::RequestGate>, Result<(), String>),
+    /// The answer to a [`shared::PlacementRequest`] that a dialog waits for:
+    /// done, with the outcome in the status row, or why the dialog stays open.
+    Placed(Arc<shared::RequestGate>, Result<(), String>),
     CloseSurvey(Arc<shared::CloseSummary>),
     /// Open the guarded Save As picker for a scratch of the closing session.
     CloseSaveAs(u64, TabId, String),
@@ -557,7 +565,8 @@ pub(crate) enum Event {
     Saved(TabId, SaveResult, String),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
-    RemoveSkipped(TabId),
+    /// An approved removal was not made. `true`: the tab is still open.
+    RemoveSkipped(TabId, bool),
     Failure(String),
     OpenFailed(String),
     /// A tab that stays open, marked `!`, failed to load: the message and
@@ -998,6 +1007,7 @@ impl Editor {
             Action::Size { .. }
                 | Action::Scroll(..)
                 | Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
                 | Action::RemoveTab(_)
@@ -1006,7 +1016,7 @@ impl Editor {
         } else {
             self.view_cancel.layout.load(Ordering::Acquire)
         };
-        let navigation_epoch = if matches!(inner, Action::Guard(_)) {
+        let navigation_epoch = if matches!(inner, Action::Guard(_) | Action::GuardInSection(..)) {
             self.view_cancel.navigation.fetch_add(1, Ordering::AcqRel) + 1
         } else {
             self.view_cancel.navigation.load(Ordering::Acquire)
@@ -2186,7 +2196,11 @@ impl Coordinator {
         };
         let restore_view = matches!(
             inner,
-            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+            Action::Guard(_)
+                | Action::GuardInSection(..)
+                | Action::Switch(_)
+                | Action::CycleTab(_)
+                | Action::RemoveTab(_)
         );
         self.dispatch(action)?;
         if restore_view
@@ -2258,6 +2272,10 @@ impl Coordinator {
                     export.defer(action, self.active_sequence);
                     return Ok(());
                 }
+                Action::GuardInSection(tab, _) if *tab == export.tab => {
+                    export.defer(action, self.active_sequence);
+                    return Ok(());
+                }
                 Action::CancelGuard => export.cancel_deferred(),
                 _ => {}
             }
@@ -2293,6 +2311,7 @@ impl Coordinator {
         if !matches!(
             action,
             Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Discard(..)
                 | Action::Save(_)
                 | Action::SaveGuard(..)
@@ -2497,7 +2516,10 @@ impl Coordinator {
                 self.retire_shared_tab(tab)?;
                 self.remove_tab(tab)?;
             }
-            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
+            Action::RemoveTab(id) => {
+                let open = self.tabs.iter().any(|tab| tab.id == id);
+                self.event(Event::RemoveSkipped(id, open));
+            }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
@@ -2525,6 +2547,7 @@ impl Coordinator {
                 }
             }
             Action::Guard(after) => self.guard(after)?,
+            Action::GuardInSection(tab, section) => self.guard_in_section(tab, section)?,
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,
@@ -2841,6 +2864,29 @@ mod tests {
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         coordinator_with_profile(options, None)
+    }
+
+    /// Start a standard-input stream in the active session and wait for its first bytes.
+    pub(super) fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
+        use std::io::Write;
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = std::fs::File::from(write);
+        local
+            .add_stream(crate::stream::Source::Stdin(read.into()), true)
+            .unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        writer.write_all(b"live").unwrap();
+        let deadline = crate::test_support::deadline();
+        while local
+            .state(tab)
+            .and_then(|state| state.info.as_ref())
+            .is_none_or(|info| info.len != 4)
+        {
+            assert!(Instant::now() < deadline, "stream bytes did not arrive");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        (tab, writer)
     }
 
     /// A coordinator whose saves publish under `profile`'s file-save lock,

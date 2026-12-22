@@ -168,8 +168,112 @@ themes; wide-character group names in the field and the list.
 
 ## Implementation notes and amendments
 
-None yet.
+No requirement changed.
+
+### Chooser
+
+- **Errors.** An error that is wider than the room beside the name field
+  starts further left on its line. When the window is so short that the color
+  line is dropped, the bottom border shows the error.
+- **What keeps the dialog open.** The registry's refusals of a name and of a
+  group that is gone, and failures that are not about placement, such as a
+  busy editor or a failed write. Every other refusal closes it and goes to
+  the status row.
+- **Canceled in time.** The request carries a gate. Cancel closes the dialog
+  only while the coordinator has not started on the request, and then nothing
+  changes. After that the dialog waits for the answer.
+
+### Close Tabs to the Left and Right
+
+- **Without a session** they report `Pins and groups need a session.` like the
+  other commands of this stage.
+- **When a tab's place is checked.** The coordinator reads the catalog anew
+  at the tab's turn, so it does not depend on the window's last observation. A
+  tab that moves while its own unsaved prompt is open is kept as well, once
+  the window has observed the move.
+- **Count.** The status row says `Closed N tabs` for the tabs that did close.
+  A tab that leaves the session in the moment between its approval and its
+  removal can be counted too, since the window no longer has it. When every
+  tab of the range was skipped it says `Tabs changed in another window.` The
+  batch close of the Tabs pane returns to the pane and reports no count, as
+  before.
+- **Settings.** At 40 columns the two labels are cut to the same text, so the
+  shortcut list in Settings names them `Close left tabs` and `Close right
+  tabs`.
+
+### For later stages
+
+- `open_group_chooser(tabs, back)` in `app::groups` opens the dialog for any
+  number of tabs, and `back` is the pane to return to. Stage 05 passes the
+  Tabs pane and stage 07 a context menu's tab; this stage passes `None`, the
+  editor.
+- `start_tab_close(tabs, section)` runs both batches. With a section it
+  returns to the editor, counts, and skips tabs that left the section; with
+  `None` it is the Tabs pane's batch. Showing the target when the active tab
+  was closed is left to stage 07, which adds other targets.
+- `TabSummary::shared` says whether the catalog knows the tab. A tab without
+  a row, such as a comparison, cannot be pinned or grouped.
+- `ui::groups` has `GROUP_COLORS` and `chip_style` for chips, both still
+  private to it.
+- Still without a sender, each with an `expect(dead_code)`: `Dissolve`,
+  `RenameGroup`, `Collapse` and `Section`.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tab_commands` at `0.4.0-dev.3` (`ede --version`
+reports `ede 0.4.0-dev.3`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `groups` below is `app::groups` and
+`windows` is `editor::shared::placement`, whose tests run the commands through
+the terminal state and a real coordinator and catalog.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `groups`: `the_commands_run_from_the_menu_and_a_user_binding`, `a_command_that_does_not_apply_says_why`. |
+| C2 | `groups`: `the_dialog_matches_the_mockup`, `the_dialog_shrinks_with_the_window` (twelve groups; 60×17 and the minimum window), `long_names_are_clipped`. |
+| C3 | `groups`: `the_keyboard_drives_the_dialog`, `a_paste_fills_the_name`. |
+| C4 | `groups`: `the_mouse_drives_the_dialog`. |
+| C5 | `windows`: `groups_are_made_and_left_by_command`; `groups`: `a_group_that_holds_the_tabs_is_not_listed`, `adding_waits_for_the_answer`. |
+| C6 | `groups`: `a_refused_name_is_explained`; `windows`: `a_name_or_color_taken_meanwhile_is_noticed`. |
+| C7 | `groups`: `adding_waits_for_the_answer`; `windows`: `a_name_or_color_taken_meanwhile_is_noticed`. |
+| C8 | `groups`: `the_dialog_follows_the_session`, `a_deleted_group_is_reported_in_the_dialog`; `windows`: `a_waiting_dialog_gets_one_answer`. |
+| C9 | `windows`: `groups_are_made_and_left_by_command`; `groups`: `a_command_that_does_not_apply_says_why`. |
+| C10 | `windows`: `closing_beside_a_tab_closes_only_its_section`; `groups`: `closing_beside_a_tab_stays_in_its_section`, `a_command_that_does_not_apply_says_why`. |
+| C11 | `windows`: `a_batch_asks_about_unsaved_tabs`, `a_batch_skips_tabs_that_left_the_section`, `a_tab_that_moves_during_its_prompt_is_kept`, `an_approved_tab_that_moves_is_kept`, `a_stream_tab_in_a_batch_is_counted`; `groups`: `a_section_batch_ends_in_the_editor`. |
+| C12 | `tests/terminal.rs`: `a_group_made_from_the_menu_is_closed_beside_and_restored`. |
+
+`runtime`: `a_refused_group_change_is_answered_to_the_chooser` covers an Add
+that a busy editor does not take.
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| Other sections in the Left and Right range | C10, both tests |
+| No unsaved-changes guard for the batch | C11, `a_batch_asks_about_unsaved_tabs` |
+| No placement check at a tab's turn | C11, `a_batch_skips_tabs_that_left_the_section` |
+| No placement check after a tab's prompt | C11, `a_tab_that_moves_during_its_prompt_is_kept` |
+| A canceled request still changes the group | `a_waiting_dialog_gets_one_answer` |
+| Every refusal closes the dialog | C6, `a_name_or_color_taken_meanwhile_is_noticed` |
+| The dialog ignores changes in the session | C8, both `groups` tests |
+| A second Add while one is in flight | C5, `adding_waits_for_the_answer` |
+| No name check in the window | C6, `a_refused_name_is_explained` |
+| A closed stream tab is not counted | C11, `a_stream_tab_in_a_batch_is_counted` |
+| An approved tab that stays open is counted | C11, `an_approved_tab_that_moves_is_kept` |
+
+Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
+--workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
+--locked` with `ulimit -Sn 256` pass.
+
+### Review
+
+One independent review pass per `REVIEW.md` found no defect that puts data at
+risk and no requirement left out. It found that a stream tab closed by a batch
+was missing from the count, and that the test for skipped tabs passed without
+the placement check at a tab's turn. Both are fixed: the count has a test, and
+the skipped tab now has unsaved edits and must not ask about them. A second
+pass over the fixes confirmed them, repeated every mutation above but the last,
+and asked for the test that mutation fails.
+
+Pending for stage 08: chip preview colors on dark and light themes, and
+wide-character group names in the field and the list.

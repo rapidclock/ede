@@ -223,11 +223,12 @@ impl AppState {
         if self.search_field_focused() {
             return PasteTarget::SearchField(self.field_generation, self.search.field);
         }
-        if self.field_open()
-            && (matches!(
-                self.focus,
-                Some(Control::PathField | Control::SettingsField | Control::FolderName)
-            ) || self.search_field_focused())
+        if self.group_name_focused()
+            || self.field_open()
+                && (matches!(
+                    self.focus,
+                    Some(Control::PathField | Control::SettingsField | Control::FolderName)
+                ) || self.search_field_focused())
         {
             PasteTarget::Field(self.field_generation)
         } else if self.editor_focused() && self.ready() && self.guard_request.is_none() {
@@ -681,7 +682,7 @@ impl AppState {
     /// Each tab goes through the ordinary close guard in tab order. Cancel
     /// returns to Tabs with the remaining tabs and their marks intact.
     fn close_tabs(&mut self, highlight: TabId) -> Option<Intent> {
-        let mut targets: std::collections::VecDeque<_> = self
+        let targets = self
             .screen
             .tabs
             .iter()
@@ -694,19 +695,7 @@ impl AppState {
                 }
             })
             .collect();
-        let total = targets.len();
-        let first = targets.pop_front()?;
-        self.modal = None;
-        self.tab_close = Some(super::TabCloseBatch {
-            remaining: targets,
-            position: 1,
-            total,
-            removing: None,
-        });
-        self.guard_return = Some(Modal::Tabs(Some(first)));
-        self.capture = None;
-        self.dirty = true;
-        Some(Intent::Editor(Action::Guard(After::Close(first))))
+        self.start_tab_close(targets, None)
     }
 
     /// Close `tab` as a one-tab Tabs batch: the Tabs pane comes back after
@@ -715,17 +704,7 @@ impl AppState {
         if self.switching.is_some() || !self.screen.tabs.iter().any(|entry| entry.id == tab) {
             return None;
         }
-        self.modal = None;
-        self.tab_close = Some(super::TabCloseBatch {
-            remaining: Default::default(),
-            position: 1,
-            total: 1,
-            removing: None,
-        });
-        self.guard_return = Some(Modal::Tabs(Some(tab)));
-        self.capture = None;
-        self.dirty = true;
-        Some(Intent::Editor(Action::Guard(After::Close(tab))))
+        self.start_tab_close([tab].into(), None)
     }
 
     pub(super) fn tab_label_click(
@@ -852,6 +831,15 @@ impl AppState {
         if matches!(self.modal, Some(Modal::Sessions(_))) {
             for _ in 0..3 {
                 self.sessions_command(
+                    Command::Move(if up { Movement::Up } else { Movement::Down }, false),
+                    layout,
+                );
+            }
+            return true;
+        }
+        if matches!(self.modal, Some(Modal::GroupChooser(_))) {
+            for _ in 0..3 {
+                self.group_command(
                     Command::Move(if up { Movement::Up } else { Movement::Down }, false),
                     layout,
                 );

@@ -10,6 +10,7 @@ use crate::{
     },
     input::{CLICK_INTERVAL, Input},
     picker,
+    recovery::catalog::Placement,
     settings::{self, ClipboardMode, Context},
     status::{Severity, StatusMessage},
     syntax::Choice,
@@ -27,6 +28,7 @@ use std::{
 pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
+pub(crate) mod groups;
 mod line_numbers;
 pub(crate) mod menu;
 pub(crate) mod recovery;
@@ -132,7 +134,45 @@ pub(crate) struct TabCloseBatch {
     /// until a screen shows the tab gone, so an error from the removal
     /// still returns to Tabs.
     pub(crate) removing: Option<TabId>,
+    /// The section whose tabs are closed, for Close Tabs to the Left and
+    /// Right. A tab that another window has put elsewhere is skipped, and the
+    /// batch ends in the editor. `None` for a batch from the Tabs pane, which
+    /// closes its tabs wherever they are and ends in the pane.
+    section: Option<Placement>,
+    /// How many removals were asked for and not refused.
+    closed: usize,
 }
+
+impl TabCloseBatch {
+    /// A batch over `tabs`, and the first of them.
+    fn new(mut tabs: VecDeque<TabId>, section: Option<Placement>) -> Option<(Self, TabId)> {
+        let total = tabs.len();
+        let first = tabs.pop_front()?;
+        let batch = Self {
+            remaining: tabs,
+            position: 1,
+            total,
+            removing: None,
+            section,
+            closed: 0,
+        };
+        Some((batch, first))
+    }
+
+    /// Ask the editor whether `tab` can be closed now.
+    fn guard(&self, tab: TabId) -> Action {
+        match self.section {
+            Some(section) => Action::GuardInSection(tab, section),
+            None => Action::Guard(After::Close(tab)),
+        }
+    }
+
+    /// Where the batch returns when it stops at `tab`.
+    fn surface(&self, tab: TabId) -> Option<Modal> {
+        self.section.is_none().then_some(Modal::Tabs(Some(tab)))
+    }
+}
+
 /// Where the user scrolled the tab strip to.
 ///
 /// The position applies while `active` is the active tab, and while a switch
@@ -174,6 +214,7 @@ pub(crate) enum Modal {
     OpenUrl(String),
     Open(Box<picker::Dialog>),
     Tabs(Option<TabId>),
+    GroupChooser(Box<groups::Chooser>),
     Sessions(Box<sessions::Dialog>),
     CloseSession(Box<closing::Dialog>),
     SessionName {
@@ -402,6 +443,8 @@ pub(crate) struct AppState {
     error_return: Option<Modal>,
     /// Remaining work of a Tabs pane Close Tab(s) request.
     pub(crate) tab_close: Option<TabCloseBatch>,
+    /// A tab command's message, kept until the next deliberate input.
+    tab_notice: Option<String>,
     /// The scrolled tab strip position, if any.
     tab_strip: Option<TabStrip>,
     /// Counts editor actions refused as busy, so a sequence can stop at one.
@@ -495,6 +538,7 @@ impl AppState {
             guard_return: None,
             error_return: None,
             tab_close: None,
+            tab_notice: None,
             tab_strip: None,
             editor_rejections: 0,
             quit_remaining: None,
@@ -780,7 +824,13 @@ impl AppState {
     fn field_open(&self) -> bool {
         matches!(
             self.modal,
-            Some(Modal::GoTo(_) | Modal::OpenUrl(_) | Modal::Open(_) | Modal::SessionName { .. })
+            Some(
+                Modal::GoTo(_)
+                    | Modal::OpenUrl(_)
+                    | Modal::Open(_)
+                    | Modal::SessionName { .. }
+                    | Modal::GroupChooser(_)
+            )
         ) || self.search_field_focused()
             || self.folder_naming()
             || matches!(self.modal, Some(Modal::Settings))
@@ -1055,9 +1105,9 @@ impl AppState {
                 .removing
                 .is_some_and(|tab| !self.screen.tabs.iter().any(|t| t.id == tab))
         }) {
-            self.tab_close = None;
-            self.guard_return = None;
+            self.finish_tab_close();
         }
+        self.follow_groups();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
@@ -1083,6 +1133,7 @@ impl AppState {
                 }
             }
             Event::Moved(gate, result) => self.move_reply(&gate, result),
+            Event::Placed(gate, result) => self.group_reply(&gate, result),
             Event::CloseSurvey(summary) => self.close_survey(summary),
             Event::CloseSaveAs(plan, tab, progress) => {
                 return self.close_save_as(plan, tab, progress);
@@ -1148,19 +1199,18 @@ impl AppState {
             }
             Event::QuitReady(_) => return Some(Intent::QuitConfirmed),
             Event::RemoveFailed(tab, message) => {
-                if self.tab_close.is_some() {
-                    self.guard_return = Some(Modal::Tabs(Some(tab)));
+                if let Some(batch) = &self.tab_close {
+                    self.guard_return = batch.surface(tab);
                 }
                 return self.event(Event::Failure(message));
             }
-            Event::RemoveSkipped(tab) => {
-                if self
-                    .tab_close
-                    .as_ref()
-                    .is_some_and(|batch| batch.removing == Some(tab))
-                {
-                    self.tab_close = None;
-                    self.guard_return = None;
+            Event::RemoveSkipped(tab, open) => {
+                if let Some(batch) = &mut self.tab_close {
+                    // A stream tab is gone as soon as its prompt is answered.
+                    batch.closed = batch.closed.saturating_sub(open.into());
+                    if batch.removing == Some(tab) {
+                        self.finish_tab_close();
+                    }
                 }
             }
             Event::Failure(message) if matches!(&self.modal,Some(Modal::Sessions(d)) if d.moving.is_some() || d.closing.is_some()) => {
@@ -1387,26 +1437,63 @@ impl AppState {
         let Some(mut batch) = batch else {
             return remove;
         };
+        batch.closed += usize::from(authorized);
         let tabs = &self.screen.tabs;
         let next = std::iter::from_fn(|| batch.remaining.pop_front())
             .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
         let Some(next) = next else {
             if authorized {
                 batch.removing = Some(tab);
+                self.guard_return = batch.surface(tab);
                 self.tab_close = Some(batch);
-                self.guard_return = Some(Modal::Tabs(Some(tab)));
+            } else {
+                self.tab_close = Some(batch);
+                self.finish_tab_close();
             }
             return remove;
         };
         batch.position = batch.total - batch.remaining.len();
+        self.guard_return = batch.surface(next);
+        let guard = Intent::Editor(batch.guard(next));
         self.tab_close = Some(batch);
-        self.guard_return = Some(Modal::Tabs(Some(next)));
-        let guard = Intent::Editor(Action::Guard(After::Close(next)));
         Some(match remove {
             Some(remove) => Intent::Sequence(vec![remove, guard]),
             None => guard,
         })
     }
+
+    /// Begin closing `tabs`, one at a time in the given order.
+    fn start_tab_close(
+        &mut self,
+        tabs: VecDeque<TabId>,
+        section: Option<Placement>,
+    ) -> Option<Intent> {
+        let (batch, first) = TabCloseBatch::new(tabs, section)?;
+        self.modal = None;
+        self.guard_return = batch.surface(first);
+        let guard = Intent::Editor(batch.guard(first));
+        self.tab_close = Some(batch);
+        self.capture = None;
+        self.dirty = true;
+        Some(guard)
+    }
+
+    /// The last tab of a batch was closed or skipped. Close Tabs to the Left
+    /// and Right say how many they closed; that can be none, when another
+    /// window put them all elsewhere.
+    fn finish_tab_close(&mut self) {
+        self.guard_return = None;
+        if let Some(batch) = self.tab_close.take()
+            && batch.section.is_some()
+        {
+            self.tab_notice(match batch.closed {
+                0 => groups::TABS_CHANGED.to_owned(),
+                1 => "Closed 1 tab".to_owned(),
+                closed => format!("Closed {closed} tabs"),
+            });
+        }
+    }
+
     fn next_quit_tab(&mut self) -> Option<Intent> {
         self.quit_target = self.quit_remaining.as_mut()?.pop_front();
         let next = self.quit_target.as_ref().map(|(tab, _)| *tab);
@@ -1781,6 +1868,7 @@ impl AppState {
         ) || matches!(&input, Input::Pointer(mouse) if !matches!(mouse.kind, MouseEventKind::Moved))
         {
             self.clear_line_numbers_notice();
+            self.clear_tab_notice();
         }
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
@@ -1805,6 +1893,9 @@ impl AppState {
         if !matches!(input, Input::Pointer(_)) {
             self.tab_click = None;
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
+                dialog.click = None;
+            }
+            if let Some(Modal::GroupChooser(dialog)) = &mut self.modal {
                 dialog.click = None;
             }
             self.reset_editor_clicks();
@@ -1898,9 +1989,10 @@ impl AppState {
                     self.focus = Some(Control::PathField);
                     return self.picker_edit(picker::FieldEdit::Text(text));
                 }
-                if self.field_open()
-                    && self.focus == Some(Control::PathField)
-                    && !matches!(self.modal, Some(Modal::Open(_)))
+                if self.group_name_focused()
+                    || self.field_open()
+                        && self.focus == Some(Control::PathField)
+                        && !matches!(self.modal, Some(Modal::Open(_)))
                 {
                     self.edit_field(FieldEdit::Text(text));
                 } else if self.editor_focused() && self.ready() && self.guard_request.is_none() {
@@ -2307,6 +2399,10 @@ impl AppState {
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
                 return self.close_chooser_back();
             }
+            if matches!(self.modal, Some(Modal::GroupChooser(_))) {
+                self.cancel_group_chooser();
+                return None;
+            }
             // A close being published cannot be canceled; its reply is final.
             if let Some(Modal::CloseSession(d)) = &self.modal
                 && d.stage == closing::Stage::Working
@@ -2392,6 +2488,9 @@ impl AppState {
         }
         if matches!(self.modal, Some(Modal::Tabs(_))) {
             return self.tabs_command(command, layout);
+        }
+        if matches!(self.modal, Some(Modal::GroupChooser(_))) {
+            return self.group_command(command, layout);
         }
         if matches!(self.modal, Some(Modal::CloseSession(_))) {
             return self.close_command(command, layout);
@@ -2798,6 +2897,7 @@ impl AppState {
                     | Command::Settings
                     | Command::About
                     | Command::TabDetails
+                    | Command::AddTabToGroup
                     | Command::Tabs
                     | Command::Sessions
                     | Command::Open
@@ -2895,6 +2995,13 @@ impl AppState {
                 let request = PlacementRequest::TogglePin(self.screen.tab?);
                 Some(Intent::Editor(Action::Placement(request)))
             }
+            Command::AddTabToGroup => {
+                self.add_tab_to_group();
+                None
+            }
+            Command::RemoveTabFromGroup => self.remove_tab_from_group(),
+            Command::CloseTabsToLeft => self.close_tabs_beside(true),
+            Command::CloseTabsToRight => self.close_tabs_beside(false),
             Command::About => {
                 self.opener = self.focus;
                 self.open_about(None);
@@ -3182,6 +3289,14 @@ impl AppState {
             {
                 dialog.click = None;
             }
+            if let Some(Modal::GroupChooser(dialog)) = &mut self.modal
+                && (!valid
+                    || dialog.click.is_some_and(|(id, line, _)| {
+                        hit != Some(Control::GroupRow(id)) || mouse.row != line
+                    }))
+            {
+                dialog.click = None;
+            }
         }
         let editor_click = hit == Some(Control::Content)
             && mouse.modifiers.is_empty()
@@ -3362,6 +3477,11 @@ impl AppState {
                 }) {
                     if let Control::Search(index @ (0 | 1)) = control {
                         self.search_focus(index);
+                    } else if matches!(
+                        control,
+                        Control::GroupRow(_) | Control::GroupNew | Control::GroupName
+                    ) {
+                        self.focus = Some(Control::GroupList);
                     } else {
                         self.focus = Some(control);
                     }
@@ -3409,6 +3529,8 @@ impl AppState {
                             | Control::TabListRow(_)
                             | Control::TabMark(_)
                             | Control::SessionRow(_)
+                            | Control::GroupRow(_)
+                            | Control::GroupNew
                             | Control::MenuItem(_)
                             | Control::MenuCategory(_)
                             | Control::PaneOutside
@@ -3525,6 +3647,12 @@ impl AppState {
                         }
                         if let Control::SessionRow(id) = capture.control {
                             return self.session_click(id, mouse.row);
+                        }
+                        if let control @ (Control::GroupRow(_)
+                        | Control::GroupNew
+                        | Control::GroupName) = capture.control
+                        {
+                            return self.group_click(control, mouse.row);
                         }
                         // Keyboard focus may have changed while the button was held.
                         // Activate the clicked control, not another focused button.
@@ -3647,6 +3775,7 @@ impl AppState {
                 | Modal::Language { .. }
                 | Modal::SyntaxTheme { .. }
                 | Modal::Tabs(_)
+                | Modal::GroupChooser(_)
                 | Modal::Sessions(_)
                 | Modal::Open(_)
                 | Modal::Recovery(_)
@@ -3801,7 +3930,13 @@ impl AppState {
                 .search_submit_field
                 .take()
                 .map(Control::Search)
-                .or(Some(Control::PathField));
+                .or(Some(
+                    if matches!(self.modal, Some(Modal::GroupChooser(_))) {
+                        Control::GroupList
+                    } else {
+                        Control::PathField
+                    },
+                ));
             return self.command(Command::Newline, layout);
         }
         if let Some(intent) = self.finish_picker(layout) {
@@ -3900,6 +4035,9 @@ impl AppState {
             return warning;
         }
         if let Some(notice) = self.line_numbers_notice() {
+            return StatusMessage::new(Severity::Info, notice);
+        }
+        if let Some(notice) = &self.tab_notice {
             return StatusMessage::new(Severity::Info, notice);
         }
         let message = self
@@ -4028,6 +4166,7 @@ impl AppState {
                     | Modal::OpenUrl(field)
                     | Modal::SessionName { text: field, .. },
                 ) => field,
+                Some(Modal::GroupChooser(dialog)) => &mut dialog.name,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
                     _ => return false,
@@ -5946,17 +6085,19 @@ mod coverage_tests {
             position: 2,
             total: 2,
             removing: Some(TabId(2)),
+            section: None,
+            closed: 1,
         };
         let mut app = two_tabs();
         app.tab_close = Some(batch());
         app.guard_return = Some(Modal::Tabs(Some(TabId(2))));
-        assert!(app.event(Event::RemoveSkipped(TabId(1))).is_none());
+        assert!(app.event(Event::RemoveSkipped(TabId(1), true)).is_none());
         assert!(
             app.tab_close.is_some(),
             "another tab's skip changes nothing"
         );
         assert!(app.guard_return.is_some());
-        app.event(Event::RemoveSkipped(TabId(2)));
+        app.event(Event::RemoveSkipped(TabId(2), true));
         assert!(app.tab_close.is_none());
         assert!(app.guard_return.is_none());
     }

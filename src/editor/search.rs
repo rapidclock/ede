@@ -711,7 +711,10 @@ impl State {
             && self.run.is_none()
             && matches!(
                 action,
-                Action::Guard(_) | Action::RemoveTab(_) | Action::FinishQuit
+                Action::Guard(_)
+                    | Action::GuardInSection(..)
+                    | Action::RemoveTab(_)
+                    | Action::FinishQuit
             )
         {
             self.drop_opening();
@@ -721,7 +724,10 @@ impl State {
             && self.status.replacing
             && matches!(
                 action,
-                Action::Guard(_) | Action::RemoveTab(_) | Action::FinishQuit
+                Action::Guard(_)
+                    | Action::GuardInSection(..)
+                    | Action::RemoveTab(_)
+                    | Action::FinishQuit
             )
         {
             self.cancel(false);

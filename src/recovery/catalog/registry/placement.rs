@@ -39,17 +39,9 @@ pub(crate) enum PlaceTo {
     /// The end of the pinned section.
     Pinned,
     /// The end of an existing group. Tabs already in it stay where they are.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no command puts tabs in a group yet")
-    )]
     Group(Id),
     /// A group created for them. The proposed color is used when no other
     /// group of the session has it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no command puts tabs in a group yet")
-    )]
     NewGroup { name: String, color: u8 },
     /// Before the other ungrouped tabs.
     Ungrouped,
@@ -98,9 +90,9 @@ pub(crate) enum Tabs {
 }
 
 impl PlacementError {
-    /// Whether `error` is a refusal rather than a failure.
-    pub(crate) fn matches(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    /// The refusal in `error`, or `None` when it is a failure.
+    pub(crate) fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
     }
 }
 
@@ -504,7 +496,7 @@ pub(super) mod tests {
             let before = self.bytes();
             let error = self.change(change).unwrap_err();
             assert_eq!(error.to_string(), message);
-            assert!(PlacementError::matches(&error), "{message}");
+            assert!(PlacementError::of(&error).is_some(), "{message}");
             assert_eq!(self.bytes(), before, "{message}");
         }
     }
@@ -979,7 +971,7 @@ pub(super) mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(!PlacementError::matches(&error));
+        assert!(PlacementError::of(&error).is_none());
     }
 
     /// C7: dissolving a section includes a tab a peer added that this window

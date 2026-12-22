@@ -5062,26 +5062,27 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.assert_restored();
 }
 
+/// Wait until the tab strip shows the labels in this order.
+#[track_caller]
+fn expect_order<const N: usize>(process: &mut PtyChild, labels: [&str; N]) {
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let screen = process.parser.screen();
+        let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
+        let places = labels.map(|label| strip.find(label));
+        if places.iter().all(Option::is_some) && places.is_sorted() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not {labels:?}: {strip}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Tab grouping stage 02, C14: **Pin / Unpin Tab** in the Actions menu puts the
 /// active tab first in the strip, and it is first again after a relaunch.
 #[test]
 fn a_tab_pinned_from_the_menu_stays_first_after_relaunch() {
-    /// Wait until the tab strip shows the labels in this order.
-    #[track_caller]
-    fn expect_order(process: &mut PtyChild, labels: [&str; 3]) {
-        let deadline = support::deadline();
-        loop {
-            process.drain();
-            let screen = process.parser.screen();
-            let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
-            let places = labels.map(|label| strip.find(label));
-            if places.iter().all(Option::is_some) && places.is_sorted() {
-                return;
-            }
-            assert!(Instant::now() < deadline, "not {labels:?}: {strip}");
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let paths = ["alpha.txt", "beta.txt", "gamma.txt"].map(|name| {
@@ -5112,6 +5113,81 @@ fn a_tab_pinned_from_the_menu_stays_first_after_relaunch() {
     second.choose_session("Session 1");
     second.expect("body of gamma.txt");
     expect_order(&mut second, ["gamma.txt", "alpha.txt", "beta.txt"]);
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 03, C12: two of four tabs are put in a new group through
+/// the chooser and come first in the strip. **Close Tabs to the Right** from
+/// the first of them closes only the other one. After a relaunch the group is
+/// back with its tab, and so are both ungrouped tabs.
+#[test]
+fn a_group_made_from_the_menu_is_closed_beside_and_restored() {
+    fn choose(process: &mut PtyChild, command: &str) {
+        process.send(b"\x1bOQ");
+        process.click_label(" Tabs", 1);
+        process.click_label(command, 1);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect_status("Ready");
+    // The previous tab of the first one is the last one, and the same again
+    // once that is in a group.
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("d.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Add Tab to Group");
+    first.expect("Add d.txt to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with d.txt");
+    expect_order(&mut first, ["d.txt", "a.txt", "b.txt", "c.txt"]);
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("c.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Add Tab to Group");
+    first.expect("Add c.txt to a group");
+    first.expect("1 tab");
+    first.send(b"\r");
+    first.expect_status("Added c.txt to Docs");
+    expect_order(&mut first, ["d.txt", "c.txt", "a.txt", "b.txt"]);
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("d.txt");
+    choose(&mut first, "Close Tabs to the Right");
+    first.expect_status("Closed 1 tab");
+    first.expect_active_tab("d.txt");
+    expect_order(&mut first, ["d.txt", "a.txt", "b.txt"]);
+    let strip = |process: &PtyChild| {
+        let screen = process.parser.screen();
+        screen.rows(0, ALL_COLUMNS).next().unwrap()
+    };
+    assert!(!strip(&first).contains("c.txt"), "{}", strip(&first));
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of d.txt");
+    expect_order(&mut second, ["d.txt", "a.txt", "b.txt"]);
+    assert!(!strip(&second).contains("c.txt"), "{}", strip(&second));
+    second.send(b"\x1b[19~");
+    second.expect_active_tab("a.txt");
+    second.expect_status("Ready");
+    choose(&mut second, "Add Tab to Group");
+    second.expect("Add a.txt to a group");
+    second.expect("Docs");
+    second.expect("1 tab");
+    second.send(b"\x1b");
+    second.expect_absent("Add a.txt to a group");
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();

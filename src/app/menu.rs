@@ -40,6 +40,10 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::CloseTab,
             Command::TabDetails,
             Command::TogglePinTab,
+            Command::AddTabToGroup,
+            Command::RemoveTabFromGroup,
+            Command::CloseTabsToLeft,
+            Command::CloseTabsToRight,
         ],
     ),
     (

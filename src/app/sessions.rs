@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    editor::shared::{MoveGate, MoveRequest, SessionRow},
+    editor::shared::{MoveRequest, RequestGate, SessionRow},
     recovery::{Id, catalog::registry::Cursor},
 };
 
@@ -18,7 +18,7 @@ pub(crate) struct Dialog {
     pub(super) current: Option<Cursor>,
     pub(super) click: Option<(Id, u16, Instant)>,
     pub(crate) moving: Option<Selection>,
-    pub(crate) pending: Option<Arc<MoveGate>>,
+    pub(crate) pending: Option<Arc<RequestGate>>,
     pub(crate) error: Option<String>,
     /// The close dialog this chooser returns to when choosing a Move All destination.
     pub(crate) closing: Option<Box<super::closing::Dialog>>,
@@ -97,7 +97,7 @@ impl AppState {
         Some(Intent::Editor(Action::DismissSessions))
     }
 
-    pub(super) fn move_reply(&mut self, gate: &Arc<MoveGate>, result: Result<(), String>) {
+    pub(super) fn move_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), String>) {
         let Some(Modal::Sessions(d)) = &mut self.modal else {
             return;
         };
@@ -248,7 +248,7 @@ impl AppState {
         {
             let row = d.rows.iter().find(|r| r.id == id)?;
             let source = self.screen.session.as_ref()?;
-            let gate = Arc::new(MoveGate::default());
+            let gate = Arc::new(RequestGate::default());
             let request = MoveRequest {
                 source: (source.id, source.membership),
                 destination: (row.id, row.membership),
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn move_waiting_and_failure_stay_in_the_chooser() {
         let tab = TabId(7);
-        let gate = Arc::new(MoveGate::default());
+        let gate = Arc::new(RequestGate::default());
         let mut app = AppState::new();
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
             moving: Some(Selection {
@@ -806,7 +806,7 @@ mod tests {
             other => panic!("the chooser closed: {other:?}"),
         };
         app.event(Event::MoveWaiting(
-            Arc::new(MoveGate::default()),
+            Arc::new(RequestGate::default()),
             "other".into(),
         ));
         assert_eq!(error(&app), (None, true), "another move's note is ignored");

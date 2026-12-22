@@ -933,7 +933,7 @@ impl Coordinator {
 #[cfg(test)]
 pub(in crate::editor) mod tests {
     use super::*;
-    use crate::editor::tests::{contents, coordinator};
+    use crate::editor::tests::{contents, coordinator, stream};
     use std::{
         fs,
         sync::mpsc::{Receiver, sync_channel},
@@ -1645,29 +1645,6 @@ pub(in crate::editor) mod tests {
         let error = closed(&mut local, &inbox).unwrap_err();
         assert!(error.contains("canceled"), "{error}");
         assert_eq!(sessions(&local).len(), 2);
-    }
-
-    /// Start a standard-input stream in the active session and wait for its first bytes.
-    fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
-        use std::io::Write;
-        let (read, write) = nix::unistd::pipe().unwrap();
-        let mut writer = std::fs::File::from(write);
-        local
-            .add_stream(crate::stream::Source::Stdin(read.into()), true)
-            .unwrap();
-        let tab = local.tab.screen.tab.unwrap();
-        writer.write_all(b"live").unwrap();
-        let deadline = crate::test_support::deadline();
-        while local
-            .state(tab)
-            .and_then(|state| state.info.as_ref())
-            .is_none_or(|info| info.len != 4)
-        {
-            assert!(Instant::now() < deadline, "stream bytes did not arrive");
-            local.poll_background();
-            thread::sleep(Duration::from_millis(5));
-        }
-        (tab, writer)
     }
 
     /// Open a file with unsaved edits in the active session.

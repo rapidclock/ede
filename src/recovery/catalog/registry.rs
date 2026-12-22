@@ -23,7 +23,7 @@ mod maintenance;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem};
 mod placement;
-pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section};
+pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;
 pub(crate) use retarget::{Renamed, rebase};
 mod tabs;

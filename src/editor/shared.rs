@@ -4,8 +4,8 @@ use super::*;
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, FolderPanel, SavedView as BoundView, Session, StreamSource, Tab as CatalogTab,
-        TabKind, folder,
+        Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
+        Tab as CatalogTab, TabKind, folder,
         registry::{
             CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
         },
@@ -25,7 +25,7 @@ pub(crate) use entries::{EntryKind, EntryRequest, holds_root};
 mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
-pub(crate) use movement::{MoveGate, MoveRequest};
+pub(crate) use movement::{MoveRequest, RequestGate};
 mod placement;
 pub(crate) use placement::{NEEDS_SESSION, PlacementRequest};
 mod refresh_scratch;
@@ -128,6 +128,15 @@ impl AttachedTab {
     }
 }
 
+/// The tab a pending close is about, as it was when the close was asked for.
+#[derive(Clone, Copy)]
+struct CloseGuard {
+    tab: TabId,
+    authority: LoadAuthority,
+    /// The section the tab has to stay in for the close to go on.
+    section: Option<Placement>,
+}
+
 /// A remote copy's catalog claim on its destination path, held from before
 /// the file is written until the tab has converted or the copy failed.
 pub(super) struct CopyReservation {
@@ -183,7 +192,7 @@ pub(super) struct Shared {
     checkpoint_ack: Option<checkpoint::PendingAcknowledgement>,
     recovery_page: Option<(u64, Id, Vec<CatalogTab>)>,
     scratch_refresh: Option<refresh_scratch::ScratchRefresh>,
-    close_guard: Option<(TabId, LoadAuthority)>,
+    close_guard: Option<CloseGuard>,
     sessions_page: Option<Option<crate::recovery::catalog::registry::Cursor>>,
     closing: Option<closing::ClosePlan>,
     close_counter: u64,
@@ -763,8 +772,8 @@ impl Coordinator {
         let shared = self.shared.as_mut().expect("attached tab has a profile");
         let LoadAuthority(at, content) = shared
             .close_guard
-            .take_if(|(tab, _)| *tab == id)
-            .map_or(current, |(_, authority)| authority);
+            .take_if(|guard| guard.tab == id)
+            .map_or(current, |guard| guard.authority);
         let result = shared.profile.call(move |registry| {
             transact(registry, Change::Tab(TabChange::Remove { at, content }))?;
             registry.release(at, Work::Dirty)
@@ -775,7 +784,7 @@ impl Coordinator {
     }
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
-        let authority = if let Some(After::Close(id)) = after
+        let guard = if let Some(After::Close(id)) = after
             && let Some(tab) = self
                 .tabs
                 .iter()
@@ -791,31 +800,44 @@ impl Coordinator {
             {
                 return Err(Error::Busy);
             }
-            Some((id, tab.authority()))
+            Some(CloseGuard {
+                tab: id,
+                authority: tab.authority(),
+                section: None,
+            })
         } else {
             None
         };
         if let Some(shared) = &mut self.shared {
-            shared.close_guard = authority;
+            shared.close_guard = guard;
         }
         Ok(())
     }
 
     /// Keep pending decisions bound to the source membership, even if the
-    /// window follows the tab to its destination or the tab moves back.
+    /// window follows the tab to its destination or the tab moves back. A
+    /// close that is about the tab's section also ends when the tab leaves it.
     pub(super) fn close_target_present(&self, id: TabId) -> bool {
         self.close_target_in_scope(id)
-            && self
-                .captured_close_membership(id)
-                .is_none_or(|at| self.tab_has_membership(id, at))
+            && self.captured_close(id).is_none_or(|guard| {
+                let LoadAuthority(at, _) = guard.authority;
+                self.tab_has_membership(id, at)
+                    && guard
+                        .section
+                        .is_none_or(|section| self.row_placement(id) == Some(section))
+            })
     }
 
     pub(super) fn captured_close_membership(&self, id: TabId) -> Option<TabAuthority> {
+        self.captured_close(id)
+            .map(|CloseGuard { authority, .. }| authority.0)
+    }
+
+    fn captured_close(&self, id: TabId) -> Option<CloseGuard> {
         self.shared
-            .as_ref()
-            .and_then(|shared| shared.close_guard)
-            .filter(|(tab, _)| *tab == id)
-            .map(|(_, LoadAuthority(at, _))| at)
+            .as_ref()?
+            .close_guard
+            .filter(|guard| guard.tab == id)
     }
 
     pub(super) fn tab_has_membership(&self, id: TabId, at: TabAuthority) -> bool {

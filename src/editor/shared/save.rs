@@ -216,10 +216,10 @@ impl Coordinator {
             attached.row = row;
             attached.claim = dirty;
             attached.loaded = Some(attached.authority());
-            if let Some((pending, authority)) = &mut shared.close_guard
-                && *pending == tab
+            if let Some(guard) = &mut shared.close_guard
+                && guard.tab == tab
             {
-                *authority = attached.authority();
+                guard.authority = attached.authority();
             }
         }
         shared.refresh_after_publication();

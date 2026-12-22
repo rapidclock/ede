@@ -11,7 +11,7 @@ use crate::{
     editor::session::GroupSummary,
     recovery::{
         catalog::{
-            Group, Placement,
+            Group,
             groups::DisplayOrder,
             registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
         },
@@ -30,14 +30,12 @@ pub(crate) enum PlacementRequest {
     /// Pin the tab, or unpin it when it is pinned.
     TogglePin(TabId),
     /// Put tabs somewhere else, each from where the user saw it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the group chooser is the first to send it")
-    )]
     Place {
         session: Id,
         tabs: Vec<(TabId, Placement)>,
         to: PlaceTo,
+        /// Set by a dialog that waits for [`Event::Placed`].
+        gate: Option<Arc<RequestGate>>,
     },
     /// Unpin or ungroup every tab of a section.
     #[cfg_attr(
@@ -86,6 +84,16 @@ impl PlacementRequest {
             Self::TogglePin(_) | Self::Dissolve { .. } | Self::Collapse { .. } => 0,
         }
     }
+}
+
+/// Whether a dialog that asked for the change can still be answered with
+/// another group or name, or by trying again after a failure. Any other refusal
+/// means that the tabs are not where the dialog shows them.
+fn stays_open(error: &io::Error) -> bool {
+    matches!(
+        PlacementError::of(error),
+        None | Some(PlacementError::TargetGone | PlacementError::Name(_))
+    )
 }
 
 /// The groups of one session as this window shows them, kept for as long as
@@ -144,7 +152,8 @@ type Standing = Vec<(TabId, Option<Placement>)>;
 
 impl Coordinator {
     /// Change pins or groups for the user, and report the outcome in the
-    /// status row. Only a storage failure is an error.
+    /// status row or in the dialog that asked. Without a dialog, a storage
+    /// failure is an error.
     pub(in crate::editor) fn change_placement(
         &mut self,
         request: PlacementRequest,
@@ -164,8 +173,21 @@ impl Coordinator {
             }
             return Ok(());
         }
+        let gate = match &request {
+            PlacementRequest::Place { gate, .. } => gate.clone(),
+            _ => None,
+        };
+        if gate.as_ref().is_some_and(|gate| !gate.admit()) {
+            return Ok(());
+        }
+        let answer = |local: &Self, result| {
+            if let Some(gate) = &gate {
+                local.event(Event::Placed(gate.clone(), result));
+            }
+        };
         let Some(session) = self.session_scope() else {
             self.tab.screen.message = NEEDS_SESSION.into();
+            answer(self, Ok(()));
             return Ok(());
         };
         let result = self
@@ -174,16 +196,26 @@ impl Coordinator {
                 let (groups, created) = self.publish_placement(session, change)?;
                 Ok(report.text(&groups, created))
             });
-        match result {
-            Ok(text) => self.tab.screen.message = text,
-            Err(error) if PlacementError::matches(&error) => {
-                self.tab.screen.message = error.to_string();
-                // The refusal may be news to this window: catch up now.
-                if let Some(shared) = &mut self.shared {
-                    shared.refresh_after_publication();
-                }
+        let error = match result {
+            Ok(text) => {
+                self.tab.screen.message = text;
+                answer(self, Ok(()));
+                return Ok(());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => error,
+        };
+        let refused = PlacementError::of(&error).is_some();
+        if refused && let Some(shared) = &mut self.shared {
+            // The refusal may be news to this window: catch up now.
+            shared.refresh_after_publication();
+        }
+        if gate.is_some() && stays_open(&error) {
+            answer(self, Err(error.to_string()));
+        } else if refused {
+            self.tab.screen.message = error.to_string();
+            answer(self, Ok(()));
+        } else {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -212,7 +244,9 @@ impl Coordinator {
                 };
                 self.place_change(viewed, &[(tab, from)], to)
             }
-            PlacementRequest::Place { session, tabs, to } => {
+            PlacementRequest::Place {
+                session, tabs, to, ..
+            } => {
                 current(session)?;
                 self.place_change(viewed, &tabs, to)
             }
@@ -335,6 +369,13 @@ impl Coordinator {
         let Some(view) = view else {
             return Ok((Vec::new(), created));
         };
+        self.follow_placement(session, &view);
+        Ok((view.groups, created))
+    }
+
+    /// Show the pins, groups and order of a catalog view that was just read,
+    /// without waiting for the next observation.
+    fn follow_placement(&mut self, session: Id, view: &CatalogView) {
         let standing = self.standing(session, &[]);
         for row in &view.tabs {
             if let Some(attached) = self
@@ -348,7 +389,59 @@ impl Coordinator {
         }
         self.adopt_groups(session, &view.groups);
         self.arrange(session, &standing);
-        Ok((view.groups, created))
+    }
+
+    /// Guard the close of a tab that is closed because it sits in `section`.
+    ///
+    /// The catalog is read at the tab's turn, since another window may have
+    /// placed the tab elsewhere after the batch began. The section stays part
+    /// of the close until it is decided.
+    pub(in crate::editor) fn guard_in_section(
+        &mut self,
+        tab: TabId,
+        section: Placement,
+    ) -> Result<(), Error> {
+        // A comparison has no row, so no other window can place it.
+        let row = self
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.shared.as_ref())
+            .map(|attached| attached.row.id);
+        if let Some(row) = row
+            && let Some(session) = self.session_scope()
+        {
+            let shared = self.shared.as_mut().expect("a session has a profile");
+            let view = shared
+                .profile
+                .call(move |registry| registry.snapshot(Some(session), None))?;
+            // An observation already under way may be older than this one.
+            shared.refresh_after_publication();
+            if let Some(view) = view {
+                self.follow_placement(session, &view);
+                let now = view.tabs.iter().find(|tab| tab.id == row);
+                if now.is_none_or(|tab| tab.placement != section) {
+                    self.capture_shared_close(None)?;
+                    self.event(Event::CloseSkipped(self.active_sequence, tab));
+                    return Ok(());
+                }
+            }
+        }
+        self.guard(After::Close(tab))?;
+        if let Some(guard) = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.close_guard.as_mut())
+        {
+            guard.section = Some(section);
+        }
+        Ok(())
+    }
+
+    /// Where the catalog has the tab, or `None` for a tab without a row.
+    pub(super) fn row_placement(&self, id: TabId) -> Option<Placement> {
+        let entry = self.tabs.iter().find(|tab| tab.id == id)?;
+        Some(entry.shared.as_ref()?.row.placement)
     }
 
     pub(super) fn adopt_groups(&mut self, session: Id, groups: &[Group]) {
@@ -660,19 +753,24 @@ fn put_first(
 mod tests {
     use super::*;
     use crate::{
+        app::{AppState, Intent, Modal},
+        command::Command,
         document::{FaultInjector, IoPoint},
         editor::{
             shared::tests::{settle, window},
-            tests::{contents, saved},
+            tests::{contents, saved, stream},
         },
+        input::Input,
         recovery::catalog::groups::COLORS,
+        ui::{Control, LayoutSnapshot},
     };
     use std::{
+        collections::VecDeque,
         fs,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
-            mpsc::sync_channel,
+            mpsc::{Receiver, sync_channel},
         },
     };
 
@@ -742,6 +840,16 @@ mod tests {
     }
 
     fn place(local: &mut Coordinator, labels: &str, to: PlaceTo) {
+        place_from(local, labels, to, None);
+    }
+
+    /// Place tabs for a dialog that waits for the answer to `gate`.
+    fn place_from(
+        local: &mut Coordinator,
+        labels: &str,
+        to: PlaceTo,
+        gate: Option<Arc<RequestGate>>,
+    ) {
         local.summarize();
         let tabs = labels.chars().map(|label| {
             let id = tab(local, &label.to_string());
@@ -752,6 +860,7 @@ mod tests {
             session: local.session_scope().unwrap(),
             tabs: tabs.collect(),
             to,
+            gate,
         };
         local.action(Action::Placement(request)).unwrap();
     }
@@ -1482,5 +1591,505 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The answers a dialog got, in order.
+    fn answers(inbox: &Receiver<Event>, gate: &Arc<RequestGate>) -> Vec<Result<(), String>> {
+        let events = inbox.try_iter().filter_map(|event| match event {
+            Event::Placed(of, result) if Arc::ptr_eq(&of, gate) => Some(result),
+            _ => None,
+        });
+        events.collect()
+    }
+
+    /// C5, C6, C8: a dialog that waits for its request is told when the change
+    /// is made, and why it was not when it can offer something else. Any other
+    /// refusal closes it and goes to the status row, and a request dismissed
+    /// before its turn changes nothing.
+    #[test]
+    fn a_waiting_dialog_gets_one_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailPublish::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..options(&root)
+        };
+        let mut local = window(&options);
+        open(&mut local, &root, "abcd");
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        let ask = |local: &mut Coordinator, labels: &str, to: PlaceTo| {
+            let gate = Arc::<RequestGate>::default();
+            local.tab.screen.message.clear();
+            place_from(local, labels, to, Some(gate.clone()));
+            assert!(!gate.dismiss(), "taken up");
+            let answers = answers(&inbox, &gate);
+            assert_eq!(answers.len(), 1, "{answers:?}");
+            (
+                answers.into_iter().next().unwrap(),
+                local.tab.screen.message.clone(),
+            )
+        };
+        let named = |name: &str| PlaceTo::NewGroup {
+            name: name.into(),
+            color: 3,
+        };
+        let done = |message: &str| (Ok(()), message.to_owned());
+        let refused = |error: &str| (Err(error.to_owned()), String::new());
+
+        let answer = ask(&mut local, "a", named("Docs"));
+        assert_eq!(answer, done("Created Docs with a"));
+        let docs = group(&mut local, "Docs");
+        assert_eq!(docs.color, 3, "C7: the proposed color is free");
+        let answer = ask(&mut local, "b", PlaceTo::Group(docs.id));
+        assert_eq!(answer, done("Added b to Docs"));
+        let answer = ask(&mut local, "c", named("docs"));
+        assert_eq!(answer, refused("A group named Docs already exists."));
+        // Moving the last tab away deletes a group.
+        let answer = ask(&mut local, "ab", named("Text"));
+        assert_eq!(answer, done("Created Text with 2 tabs"));
+        assert_ne!(group(&mut local, "Text").color, 3, "C7: taken when made");
+        let answer = ask(&mut local, "c", PlaceTo::Group(docs.id));
+        let gone = "That group no longer exists. Choose again.";
+        assert_eq!(answer, refused(gone));
+        pin(&mut local, "d");
+        let text = PlaceTo::Group(group(&mut local, "Text").id);
+        let answer = ask(&mut local, "d", text.clone());
+        assert_eq!(answer, done("Unpin d before adding it to a group."));
+
+        fail.0.store(true, Ordering::Release);
+        let (answer, message) = ask(&mut local, "c", text.clone());
+        let error = answer.unwrap_err();
+        assert!(error.contains("injected publish failure"), "{error}");
+        assert_eq!(message, "");
+        fail.0.store(false, Ordering::Release);
+
+        let gate = Arc::<RequestGate>::default();
+        assert!(gate.dismiss());
+        place_from(&mut local, "c", text, Some(gate.clone()));
+        assert!(answers(&inbox, &gate).is_empty());
+        assert_eq!(shown(&mut local), "*d Text:a Text:b c");
+    }
+
+    /// C6, C7: another window takes the name and then the color between the
+    /// dialog opening and Add.
+    #[test]
+    fn a_name_or_color_taken_meanwhile_is_noticed() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abc");
+        let mut peer = window(&options);
+        settle(&mut peer, loaded);
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        // `new_group` proposes color 0.
+        new_group(&mut peer, "a", "Docs");
+        let gate = Arc::<RequestGate>::default();
+        let to = |name: &str| PlaceTo::NewGroup {
+            name: name.into(),
+            color: 0,
+        };
+        place_from(&mut local, "b", to("DOCS"), Some(gate.clone()));
+        let taken = "A group named Docs already exists.";
+        assert_eq!(answers(&inbox, &gate), [Err(taken.to_owned())]);
+        assert_eq!(shown(&mut local), "a b c", "nothing changed");
+        let gate = Arc::<RequestGate>::default();
+        place_from(&mut local, "b", to("Text"), Some(gate.clone()));
+        assert_eq!(answers(&inbox, &gate), [Ok(())]);
+        assert_eq!(shown(&mut local), "Docs:a Text:b c");
+        assert_eq!(group(&mut local, "Docs").color, 0);
+        assert_ne!(group(&mut local, "Text").color, 0);
+        // The other window shows both.
+        settle(&mut peer, |peer| peer.viewed_groups().len() == 2);
+        assert_eq!(shown(&mut peer), "Docs:a Text:b c");
+    }
+
+    /// A window's terminal side and editor, stepped by hand.
+    struct Window {
+        app: AppState,
+        local: Coordinator,
+        inbox: Receiver<Event>,
+        sequence: u64,
+    }
+
+    impl Window {
+        fn new(mut local: Coordinator, active: &str) -> Self {
+            let (events, inbox) = sync_channel(256);
+            local.events = events;
+            local.switch_tab(tab(&local, active)).unwrap();
+            let mut app = AppState::new();
+            app.focus = Some(Control::Content);
+            let mut window = Self {
+                app,
+                local,
+                inbox,
+                sequence: 0,
+            };
+            window.show();
+            window
+        }
+
+        fn layout(&mut self) -> LayoutSnapshot {
+            self.sequence += 1;
+            let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+            let layout = LayoutSnapshot::for_app(area, &self.app, self.sequence);
+            self.app.sync_layout(&layout);
+            layout
+        }
+
+        /// Run a command and everything that follows from it, until the window
+        /// waits for the user. `before` runs ahead of each action.
+        fn command(&mut self, command: Command, mut before: impl FnMut(&mut Coordinator, &Action)) {
+            let layout = self.layout();
+            let intent = self.app.input(Input::Command(command), &layout);
+            let mut intents = VecDeque::from_iter(intent);
+            while let Some(intent) = intents.pop_front() {
+                let action = match intent {
+                    Intent::Editor(action) => action,
+                    Intent::Sequence(steps) => {
+                        assert!(intents.is_empty());
+                        intents.extend(steps);
+                        continue;
+                    }
+                    intent => panic!("unexpected {intent:?}"),
+                };
+                before(&mut self.local, &action);
+                self.sequence += 1;
+                self.local.active_sequence = self.sequence;
+                match action {
+                    Action::Guard(after) | Action::Discard(after, _) => {
+                        self.app.expect_guard_for(self.sequence, after);
+                    }
+                    Action::GuardInSection(tab, _) => {
+                        let after = After::Close(tab);
+                        self.app.expect_guard_for(self.sequence, after);
+                    }
+                    _ => {}
+                }
+                self.local.action(action).unwrap();
+                self.show();
+                for event in self.inbox.try_iter().collect::<Vec<_>>() {
+                    intents.extend(self.app.event(event));
+                }
+            }
+        }
+
+        fn show(&mut self) {
+            self.local.summarize();
+            self.local.tab.screen.session = self.local.session_row();
+            self.app.update(self.local.tab.screen.clone(), false);
+        }
+
+        /// The prompt's title line, when one is open.
+        fn progress(&self) -> Option<(usize, usize)> {
+            matches!(self.app.modal, Some(Modal::Confirm(..)))
+                .then(|| self.app.tab_close.as_ref())
+                .flatten()
+                .map(|batch| (batch.position, batch.total))
+        }
+    }
+
+    /// C5, C9: groups are made, joined, changed and left by command alone. The
+    /// tab stays active, a group without tabs is gone, and another window
+    /// shows the same.
+    #[test]
+    fn groups_are_made_and_left_by_command() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abcd");
+        let mut peer = window(&options);
+        let mut window = Window::new(local, "c");
+        let add = Command::AddTabToGroup;
+        let remove = Command::RemoveTabFromGroup;
+        for (active, command, name, message, expected) in [
+            ("c", add, "Docs", "Created Docs with c", "Docs:c a b d"),
+            ("a", add, "", "Added a to Docs", "Docs:c Docs:a b d"),
+            ("a", add, "Text", "Created Text with a", "Docs:c Text:a b d"),
+            ("c", add, "", "Added c to Text", "Text:a Text:c b d"),
+            ("c", remove, "", "Removed c from Text", "Text:a c b d"),
+            ("c", remove, "", "c is not in a group.", "Text:a c b d"),
+            ("a", remove, "", "Removed a from Text", "a c b d"),
+        ] {
+            let target = tab(&window.local, active);
+            window.local.switch_tab(target).unwrap();
+            window.show();
+            window.command(command, |_, _| {});
+            if command == add {
+                assert!(matches!(window.app.modal, Some(Modal::GroupChooser(_))));
+                if !name.is_empty() {
+                    let layout = window.layout();
+                    window.app.input(Input::Text(name.into()), &layout);
+                }
+                window.command(Command::Activate, |_, _| {});
+            }
+            assert!(window.app.modal.is_none());
+            assert_eq!(window.app.status.text(), message);
+            assert_eq!(shown(&mut window.local), expected);
+            assert_eq!(window.local.tab.screen.tab, Some(target));
+            let deadline = crate::test_support::deadline();
+            while shown(&mut peer) != expected {
+                assert!(Instant::now() < deadline, "{}", shown(&mut peer));
+                peer.poll_background();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(window.local.viewed_groups().is_empty());
+    }
+
+    /// C10: from a grouped tab, expanded or collapsed, only its group's tabs
+    /// close, and from an ungrouped one only ungrouped tabs, comparisons among
+    /// them. The target stays active.
+    #[test]
+    fn closing_beside_a_tab_closes_only_its_section() {
+        const LEFT: Command = Command::CloseTabsToLeft;
+        const RIGHT: Command = Command::CloseTabsToRight;
+        for (active, collapsed, command, expected, message) in [
+            (
+                "c",
+                false,
+                LEFT,
+                "*a Docs:c Docs:d Text:e f = g h",
+                "Closed 1 tab",
+            ),
+            (
+                "c",
+                true,
+                RIGHT,
+                "*a Docs:b Docs:c Text:e f = g h",
+                "Closed 1 tab",
+            ),
+            (
+                "b",
+                true,
+                RIGHT,
+                "*a Docs:b Text:e f = g h",
+                "Closed 2 tabs",
+            ),
+            (
+                "g",
+                false,
+                LEFT,
+                "*a Docs:b Docs:c Docs:d Text:e g h",
+                "Closed 2 tabs",
+            ),
+            (
+                "f",
+                false,
+                RIGHT,
+                "*a Docs:b Docs:c Docs:d Text:e f",
+                "Closed 3 tabs",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            open(&mut local, &root, "abcdefgh");
+            pin(&mut local, "a");
+            let docs = new_group(&mut local, "bcd", "Docs");
+            new_group(&mut local, "e", "Text");
+            collapse(&mut local, docs, collapsed);
+            // A private comparison of `f` beside it.
+            let private = local.admit_tab(None).unwrap();
+            let mut entry = local.tabs.pop().unwrap();
+            entry.comparison_of = Some(tab(&local, "f"));
+            entry.label = "=".into();
+            entry.state.as_mut().unwrap().screen.loading = false;
+            assert_eq!(entry.id, private);
+            let f = tab(&local, "f");
+            let at = local.tabs.iter().position(|tab| tab.id == f).unwrap();
+            local.tabs.insert(at + 1, entry);
+            let all = "*a Docs:b Docs:c Docs:d Text:e f = g h";
+            assert_eq!(shown(&mut local), all);
+
+            let mut window = Window::new(local, active);
+            let target = window.local.tab.screen.tab;
+            window.command(command, |_, _| {});
+            assert_eq!(shown(&mut window.local), expected);
+            assert_eq!(window.app.status.text(), message);
+            assert_eq!(window.local.tab.screen.tab, target);
+            assert!(window.app.modal.is_none() && window.app.tab_close.is_none());
+            assert_eq!(window.app.focus, Some(Control::Content));
+        }
+    }
+
+    /// C11: an unsaved tab asks with the batch's progress. Cancel keeps it and
+    /// the later ones, Discard goes on, and both end in the editor.
+    #[test]
+    fn a_batch_asks_about_unsaved_tabs() {
+        for cancel in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            open(&mut local, &root, "abcde");
+            local.switch_tab(tab(&local, "c")).unwrap();
+            local.action(Action::Insert("mine ".into())).unwrap();
+            let mut window = Window::new(local, "a");
+            let target = window.local.tab.screen.tab;
+            window.command(Command::CloseTabsToRight, |_, _| {});
+            assert_eq!(window.progress(), Some((2, 4)));
+            assert_eq!(shown(&mut window.local), "a c d e");
+            if cancel {
+                window.command(Command::Cancel, |_, _| {});
+                assert_eq!(shown(&mut window.local), "a c d e");
+            } else {
+                window.app.focus = Some(Control::ConfirmDiscard);
+                window.command(Command::Activate, |_, _| {});
+                assert_eq!(shown(&mut window.local), "a");
+                assert_eq!(window.app.status.text(), "Closed 4 tabs");
+            }
+            assert!(window.app.modal.is_none() && window.app.tab_close.is_none());
+            assert_eq!(window.app.focus, Some(Control::Content));
+            assert_eq!(window.local.tab.screen.tab, target);
+            assert_eq!(fs::read_to_string(root.path().join("c")).unwrap(), "c\n");
+        }
+    }
+
+    /// C11: a stream tab asks its own question and is gone as soon as that is
+    /// answered. It is counted like the others.
+    #[test]
+    fn a_stream_tab_in_a_batch_is_counted() {
+        // `~` is the stream.
+        for (tabs, message) in [
+            ("~ba", "Closed 2 tabs"),
+            ("b~a", "Closed 2 tabs"),
+            ("~a", "Closed 1 tab"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            let mut writers = Vec::new();
+            for name in tabs.chars() {
+                if name == '~' {
+                    writers.push(stream(&mut local));
+                } else {
+                    open(&mut local, &root, &name.to_string());
+                }
+            }
+            let mut window = Window::new(local, "a");
+            window.command(Command::CloseTabsToLeft, |_, _| {});
+            assert!(window.progress().is_some(), "{tabs}");
+            window.app.focus = Some(Control::ConfirmDiscard);
+            window.command(Command::Activate, |_, _| {});
+            assert_eq!(shown(&mut window.local), "a");
+            assert_eq!(window.app.status.text(), message, "{tabs}");
+        }
+    }
+
+    /// C11, controlled ordering: after the batch began and before their turns
+    /// another window pins one tab of the range and puts one into another
+    /// group. Both stay open, and so does a tab that joined the section.
+    #[test]
+    fn a_batch_skips_tabs_that_left_the_section() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abcdefg");
+        // A skipped tab does not ask about its edits.
+        local.switch_tab(tab(&local, "c")).unwrap();
+        local.action(Action::Insert("mine ".into())).unwrap();
+        new_group(&mut local, "abcde", "Docs");
+        new_group(&mut local, "f", "Text");
+        let all = "Docs:a Docs:b Docs:c Docs:d Docs:e Text:f g";
+        let mut peer = window(&options);
+        settle(&mut peer, loaded);
+        assert_eq!(shown(&mut peer), all);
+        let mut window = Window::new(local, "a");
+        let target = window.local.tab.screen.tab;
+        let first = tab(&window.local, "b");
+        let mut turns = Vec::new();
+        window.command(Command::CloseTabsToRight, |_, action| {
+            if let Action::GuardInSection(tab, _) = action {
+                turns.push(*tab);
+            }
+            // `b` was approved, and nothing else had its turn yet.
+            if matches!(action, Action::RemoveTab(tab) if *tab == first) {
+                let docs = PlaceTo::Group(group(&mut peer, "Docs").id);
+                let text = PlaceTo::Group(group(&mut peer, "Text").id);
+                place(&mut peer, "c", PlaceTo::Ungrouped);
+                pin(&mut peer, "c");
+                place(&mut peer, "d", text);
+                place(&mut peer, "g", docs);
+            }
+        });
+        assert_eq!(turns.len(), 4, "the range was fixed at the start");
+        assert!(window.app.modal.is_none(), "{:?}", window.app.modal);
+        let expected = "*c Docs:a Docs:g Text:f Text:d";
+        assert_eq!(shown(&mut window.local), expected);
+        assert_eq!(window.app.status.text(), "Closed 2 tabs");
+        assert_eq!(window.local.tab.screen.tab, target);
+        settle(&mut peer, |peer| {
+            let scope = peer.session_scope();
+            let open = |label| {
+                peer.tabs
+                    .iter()
+                    .any(|tab| tab.scope == scope && &*tab.label == label)
+            };
+            !open("b") && !open("e")
+        });
+        assert_eq!(shown(&mut peer), expected);
+    }
+
+    /// C11: a tab that another window pins between its approval and its removal
+    /// stays open and is not counted, in the middle of the range and at its end.
+    #[test]
+    fn an_approved_tab_that_moves_is_kept() {
+        for (names, message) in [
+            ("abc", "Closed 1 tab"),
+            ("ab", "Tabs changed in another window."),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, names);
+            let mut peer = window(&options);
+            settle(&mut peer, loaded);
+            let mut window = Window::new(local, "a");
+            let b = tab(&window.local, "b");
+            window.command(Command::CloseTabsToRight, |local, action| {
+                if matches!(action, Action::RemoveTab(tab) if *tab == b) {
+                    pin(&mut peer, "b");
+                    settle(local, |local| {
+                        local.row_placement(b) == Some(Placement::Pinned)
+                    });
+                }
+            });
+            assert_eq!(shown(&mut window.local), "*b a", "{names}");
+            assert_eq!(window.app.status.text(), message, "{names}");
+            assert!(window.app.tab_close.is_none());
+        }
+    }
+
+    /// C11: a tab that is pinned elsewhere while its unsaved prompt is open is
+    /// skipped when the prompt is answered, and keeps its edits.
+    #[test]
+    fn a_tab_that_moves_during_its_prompt_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abc");
+        let mut peer = window(&options);
+        settle(&mut peer, loaded);
+        local.switch_tab(tab(&local, "b")).unwrap();
+        local.action(Action::Insert("mine ".into())).unwrap();
+        let mut window = Window::new(local, "a");
+        window.command(Command::CloseTabsToRight, |_, _| {});
+        assert_eq!(window.progress(), Some((1, 2)));
+        pin(&mut peer, "b");
+        let b = tab(&window.local, "b");
+        settle(&mut window.local, |local| {
+            local.row_placement(b) == Some(Placement::Pinned)
+        });
+        window.show();
+        window.app.focus = Some(Control::ConfirmDiscard);
+        window.command(Command::Activate, |_, _| {});
+        assert_eq!(shown(&mut window.local), "*b a");
+        assert_eq!(window.app.status.text(), "Closed 1 tab");
+        window.local.switch_tab(b).unwrap();
+        assert_eq!(contents(&mut window.local), "mine b\n");
+        // An ordinary close is not about the section: it closes the tab.
+        window.show();
+        window.command(Command::CloseTab, |_, _| {});
+        window.app.focus = Some(Control::ConfirmDiscard);
+        window.command(Command::Activate, |_, _| {});
+        assert_eq!(shown(&mut window.local), "a");
     }
 }
