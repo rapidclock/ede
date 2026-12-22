@@ -414,7 +414,7 @@ pub(super) struct GroupRule {
 }
 
 fn strip_label(tab: &TabSummary) -> String {
-    format!("{} ", tab_text(tab, false).trim_start())
+    format!("{} ", tab_text(tab))
 }
 
 /// A heading label's natural width: markers, name and trailing space, capped
@@ -434,11 +434,6 @@ fn strip_text(tab: &TabSummary, cells: u16) -> String {
         "{} ",
         fit_cells(label.trim_end(), cells.saturating_sub(1).max(1))
     )
-}
-
-/// A pinned tab's markers and name.
-fn pin_label(tab: &TabSummary) -> String {
-    tab_text(tab, false).trim_start().to_owned()
 }
 
 /// Hand out up to `free` cells one at a time, first label first, round after
@@ -735,7 +730,7 @@ impl LayoutSnapshot {
         if tabs.is_empty() {
             return None;
         }
-        let natural = |tab: &&TabSummary| pin_label(tab).width().min(usize::from(MAX_PIN_LABEL));
+        let natural = |tab: &&TabSummary| tab_text(tab).width().min(usize::from(MAX_PIN_LABEL));
         let natural: Vec<u16> = tabs.iter().map(|tab| natural(tab) as u16).collect();
         let active = tabs.iter().position(|t| Some(t.id) == app.screen.tab);
         let pinned = Pinned::fit(&natural, active, strip.width / 2);
@@ -945,7 +940,7 @@ pub(super) fn render(
             let line = if control == Control::TabClose(id) {
                 "×".into()
             } else if tab.placement == Placement::Pinned {
-                pin_line(&fit_cells(&pin_label(tab), area.width - 1), shown)
+                pin_line(&fit_cells(&tab_text(tab), area.width - 1), shown)
             } else {
                 strip_text(tab, area.width).into()
             };

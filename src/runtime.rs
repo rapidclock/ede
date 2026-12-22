@@ -679,10 +679,7 @@ fn effect(
                     _ => None,
                 };
                 let place_gate = match &action {
-                    Action::Placement(crate::editor::shared::PlacementRequest::Place {
-                        gate,
-                        ..
-                    }) => gate.clone(),
+                    Action::Placement(request) => request.gate().cloned(),
                     _ => None,
                 };
                 let folder_entry = match &action {
@@ -728,7 +725,8 @@ fn effect(
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
                     } else if let Some(gate) = place_gate {
-                        app.event(crate::editor::Event::Placed(gate, Err(message.into())));
+                        let failed = crate::editor::shared::NotPlaced::Failed(message.into());
+                        app.event(crate::editor::Event::Placed(gate, Err(failed)));
                     } else if let Some(id) = folder_entry {
                         // The side panel waits for the answer to its create
                         // or rename: without one it would refuse every
@@ -1037,18 +1035,9 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
-    /// An Add the busy editor refuses is answered to the group chooser, which
-    /// stays open with its choice instead of waiting forever.
-    #[test]
-    fn a_refused_group_change_is_answered_to_the_chooser() {
-        use crate::app::Modal;
-        use crate::editor::shared::PlacementRequest;
+    /// An app that shows a session with one tab.
+    fn app_with_a_tab() -> AppState {
         use crate::editor::{TabId, TabSummary};
-        use crossterm::event::{KeyCode, KeyEvent};
-        crate::provide_descriptor_headroom();
-        let root = tempfile::tempdir().unwrap();
-        let mut editor = empty_editor(root.path());
-        let mut host = Fake::new(Vec::new());
         let mut app = AppState::new();
         app.screen.session = Some(crate::editor::shared::SessionRow {
             id: crate::recovery::Id::fresh().unwrap(),
@@ -1066,11 +1055,62 @@ mod tests {
             ..TabSummary::sample(TabId(1), "t.txt")
         }]
         .into();
-        let input = |app: &mut AppState, input| {
-            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
-            app.sync_layout(&layout);
-            app.input(input, &layout)
-        };
+        app
+    }
+
+    /// Lay the window out and give it one input.
+    fn input(app: &mut AppState, input: Input) -> Option<Intent> {
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
+        app.sync_layout(&layout);
+        app.input(input, &layout)
+    }
+
+    /// A pin the busy editor refuses is reported in the status row. The Tabs
+    /// pane stays open with its checks, and the button works again.
+    #[test]
+    fn a_refused_pin_keeps_the_tabs_pane() {
+        use crate::app::{Modal, tabs::Button};
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
+        app.open_tabs();
+        input(&mut app, Input::Text(" ".into()));
+        for busy in [true, false] {
+            app.focus = Some(Control::TabsButton(Button::Pin));
+            let request = input(&mut app, Input::Command(Command::Activate));
+            let request = request.expect("a placement request");
+            editor.set_queue_full(busy);
+            assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            assert_eq!(app.pending, !busy);
+            let Some(Modal::Tabs(pane)) = &app.modal else {
+                panic!("{:?}", app.modal);
+            };
+            assert_eq!(pane.checked_count(), 1);
+            if busy {
+                let screen = app.screen.clone();
+                app.update(screen, false);
+                let message = "Busy: input rejected; retry when ready";
+                assert_eq!(app.status.text(), message);
+            }
+        }
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// An Add the busy editor refuses is answered to the group chooser, which
+    /// stays open with its choice instead of waiting forever.
+    #[test]
+    fn a_refused_group_change_is_answered_to_the_chooser() {
+        use crate::app::Modal;
+        use crate::editor::shared::PlacementRequest;
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
         let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         input(&mut app, Input::Command(Command::AddTabToGroup));
         input(&mut app, Input::Text("Docs".into()));

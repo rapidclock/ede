@@ -4,8 +4,9 @@ use super::*;
 use crate::picker::Browse;
 
 impl AppState {
-    /// Open a details dialog without changing the active document or its viewport.
-    pub(super) fn open_tab_details(&mut self, tab: Option<TabId>, from_tabs: bool) {
+    /// Open a details dialog without changing the active document or its
+    /// viewport. It returns to `pane`, if it was opened from the Tabs pane.
+    pub(super) fn open_tab_details(&mut self, tab: Option<TabId>, pane: Option<tabs::Pane>) {
         // A file opened through a link keeps the link's path; show where it
         // leads too, for the active tab or a parked one.
         let path = if tab == self.screen.tab {
@@ -25,7 +26,7 @@ impl AppState {
         });
         self.modal = Some(Modal::TabDetails {
             tab,
-            from_tabs,
+            pane: pane.map(Box::new),
             resolved,
         });
         self.focus_details();
@@ -55,12 +56,13 @@ impl AppState {
 
     /// Restore the parent of a child dialog without consuming the workspace opener.
     pub(super) fn return_to_parent(&mut self) -> bool {
+        if let Some(Modal::TabDetails { pane, .. }) = &mut self.modal
+            && let Some(pane) = pane.take()
+        {
+            self.show_tabs(*pane, Control::TabsButton(tabs::Button::Details));
+            return true;
+        }
         (self.modal, self.focus) = match &self.modal {
-            Some(Modal::TabDetails {
-                tab,
-                from_tabs: true,
-                ..
-            }) => (Some(Modal::Tabs(*tab)), Some(Control::TabListDetails)),
             Some(
                 Modal::About {
                     settings_focus: Some(focus),
@@ -667,157 +669,6 @@ impl AppState {
         None
     }
 
-    pub(super) fn toggle_mark(&mut self, id: TabId) {
-        if self.screen.tabs.iter().any(|t| t.id == id) {
-            if !self.marked_tabs.insert(id) {
-                self.marked_tabs.remove(&id);
-            }
-            self.focus = Some(Control::TabList);
-            self.dirty = true;
-        }
-    }
-
-    /// Close the marked tabs, or the highlighted one when none are marked.
-    ///
-    /// Each tab goes through the ordinary close guard in tab order. Cancel
-    /// returns to Tabs with the remaining tabs and their marks intact.
-    fn close_tabs(&mut self, highlight: TabId) -> Option<Intent> {
-        let targets = self
-            .screen
-            .tabs
-            .iter()
-            .map(|tab| tab.id)
-            .filter(|id| {
-                if self.marked_tabs.is_empty() {
-                    *id == highlight
-                } else {
-                    self.marked_tabs.contains(id)
-                }
-            })
-            .collect();
-        self.start_tab_close(targets, None)
-    }
-
-    /// Close `tab` as a one-tab Tabs batch: the Tabs pane comes back after
-    /// the close, or after a cancelled unsaved-changes prompt.
-    pub(super) fn close_tab_from_tabs(&mut self, tab: TabId) -> Option<Intent> {
-        if self.switching.is_some() || !self.screen.tabs.iter().any(|entry| entry.id == tab) {
-            return None;
-        }
-        self.start_tab_close([tab].into(), None)
-    }
-
-    pub(super) fn tab_label_click(
-        &mut self,
-        id: TabId,
-        line: u16,
-        layout: &LayoutSnapshot,
-    ) -> Option<Intent> {
-        let Some(Modal::Tabs(highlight)) = &mut self.modal else {
-            return None;
-        };
-        let now = Instant::now();
-        let double = self.tab_click.is_some_and(|(old, row, at)| {
-            old == id && row == line && now.duration_since(at) <= CLICK_INTERVAL
-        });
-        self.tab_click = (!double).then_some((id, line, now));
-        *highlight = Some(id);
-        self.focus = Some(Control::TabList);
-        self.dirty = true;
-        double
-            .then(|| self.tabs_command(Command::Activate, layout))
-            .flatten()
-    }
-
-    pub(super) fn tabs_command(
-        &mut self,
-        command: Command,
-        layout: &LayoutSnapshot,
-    ) -> Option<Intent> {
-        layout.overlay?;
-        let Some(Modal::Tabs(highlight)) = &mut self.modal else {
-            return None;
-        };
-        let requested = match command {
-            Command::SelectRow => Some(Control::TabList),
-            Command::CloseSelectedTab => Some(Control::TabListClose),
-            _ => None,
-        };
-        if requested.is_some_and(|target| {
-            !layout.contains(target)
-                || command == Command::CloseSelectedTab && self.focus != Some(target)
-        }) {
-            return None;
-        }
-        match command {
-            Command::Tab | Command::FocusNext | Command::FocusPrevious => {
-                self.focus = layout.next(self.focus, command == Command::FocusPrevious);
-                self.dirty = true;
-            }
-            Command::Move(movement, _) => {
-                let rows = layout.list_rows() as isize;
-                let delta = match movement {
-                    Movement::Up => -1,
-                    Movement::Down => 1,
-                    Movement::PageUp => -rows,
-                    Movement::PageDown => rows,
-                    _ => return None,
-                };
-                let index = self
-                    .screen
-                    .tabs
-                    .iter()
-                    .position(|t| Some(t.id) == *highlight)
-                    .unwrap_or(0);
-                let next = index
-                    .saturating_add_signed(delta)
-                    .min(self.screen.tabs.len().saturating_sub(1));
-                *highlight = self.screen.tabs.get(next).map(|t| t.id);
-                self.focus = Some(Control::TabList);
-                self.dirty = true;
-            }
-            Command::Activate
-            | Command::Newline
-            | Command::SelectRow
-            | Command::CloseSelectedTab => {
-                let target = requested.or(self.focus)?;
-                if target == Control::TabListBack {
-                    return self.command(Command::Cancel, layout);
-                }
-                let id = highlight.filter(|id| self.screen.tabs.iter().any(|tab| tab.id == *id))?;
-                if !layout.contains(target) {
-                    return None;
-                }
-                let action = match target {
-                    Control::TabAll | Control::TabClear => {
-                        self.marked_tabs.clear();
-                        if target == Control::TabAll {
-                            self.marked_tabs
-                                .extend(self.screen.tabs.iter().map(|tab| tab.id));
-                        } else {
-                            // Clear Selection disappears once nothing is marked.
-                            self.focus = Some(Control::TabAll);
-                        }
-                        self.dirty = true;
-                        return None;
-                    }
-                    Control::TabMove => return self.open_move(id),
-                    Control::TabList | Control::TabListSwitch => Action::Switch(id),
-                    Control::TabListClose => return self.close_tabs(id),
-                    Control::TabListDetails => {
-                        self.open_tab_details(Some(id), true);
-                        return None;
-                    }
-                    _ => return None,
-                };
-                self.modal = None;
-                return self.tab_change(action);
-            }
-            _ => {}
-        }
-        None
-    }
-
     pub(super) fn dialog_wheel(&mut self, up: bool, layout: &LayoutSnapshot) -> bool {
         if matches!(self.modal, Some(Modal::Recovery(_))) {
             for _ in 0..3 {
@@ -877,7 +728,13 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        tabs::{
+            Row,
+            tests::{check, checked, current, open_on},
+        },
+        *,
+    };
     use ratatui::layout::Rect;
 
     /// An open failure's alert can arrive before the screen that marks its
@@ -906,7 +763,7 @@ mod tests {
             ),
             Modal::TabDetails {
                 tab: Some(TabId(1)),
-                from_tabs: false,
+                pane: None,
                 resolved: None,
             },
         ] {
@@ -984,7 +841,7 @@ mod tests {
         app.screen.tabs = marked([true, true]);
         app.modal = Some(Modal::TabDetails {
             tab: Some(TabId(2)),
-            from_tabs: false,
+            pane: None,
             resolved: None,
         });
         app.focus = Some(Control::DetailsCloseTab);
@@ -1052,7 +909,8 @@ mod tests {
                 ..tab.clone()
             })
             .collect();
-        app.open_tab_details(Some(TabId(2)), true);
+        let pane = tabs::Pane::new(&app.screen);
+        app.open_tab_details(Some(TabId(2)), Some(pane));
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutSnapshot::for_app(area, &app, 2);
         app.sync_layout(&layout);
@@ -1076,27 +934,27 @@ mod tests {
             .map(|id| crate::editor::TabSummary::sample(TabId(id), &format!("t{id}.txt")))
             .collect();
         app.screen.tab = Some(TabId(1));
-        app.modal = Some(Modal::Tabs(Some(TabId(1))));
+        open_on(&mut app, TabId(1));
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
         app.sync_layout(&layout);
         (app, layout)
     }
 
     fn press_close(app: &mut AppState, layout: &LayoutSnapshot) -> Option<Intent> {
-        app.focus = Some(Control::TabListClose);
+        app.focus = Some(Control::TabsButton(tabs::Button::Close));
         app.command(Command::Activate, layout)
     }
 
-    /// U5. Close Tab(s) closes the marked tabs in order through the normal
-    /// guard. Cancel stops the batch and returns to Tabs with later marks kept.
+    /// U5. Close N closes the checked tabs in order through the normal guard.
+    /// Cancel stops the batch and returns to Tabs with the later tabs checked.
     #[test]
-    fn close_tabs_runs_the_marked_batch_and_stops_on_cancel() {
+    fn close_tabs_runs_the_checked_batch_and_stops_on_cancel() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(3), TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(3), TabId(1), TabId(2)]);
         let Some(Intent::Editor(Action::Guard(After::Close(first)))) =
             press_close(&mut app, &layout)
         else {
-            panic!("the first marked tab is guarded");
+            panic!("the first checked tab is guarded");
         };
         assert_eq!(first, TabId(1));
         app.expect_guard_for(10, After::Close(first));
@@ -1144,17 +1002,17 @@ mod tests {
 
         app.focus = Some(Control::ConfirmCancel);
         app.command(Command::Activate, &layout);
-        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(2))))));
+        assert_eq!(current(&app), Some(Row::Tab(TabId(2))));
         assert!(app.tab_close.is_none(), "Cancel abandons the rest");
-        assert!(app.marked_tabs.contains(&TabId(2)) && app.marked_tabs.contains(&TabId(3)));
+        assert_eq!(checked(&app), [TabId(2), TabId(3)]);
     }
 
     /// U5. Discard continues the batch, a vanished target is skipped, and the
-    /// last close ends it. With no marks only the highlighted tab closes.
+    /// last close ends it. With Multi Select off, only the highlighted tab closes.
     #[test]
     fn close_tabs_skips_vanished_targets_and_defaults_to_the_highlight() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2), TabId(3)]);
+        check(&mut app, &[TabId(1), TabId(2), TabId(3)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(20, After::Close(TabId(1)));
         // A peer moved t2 away while t1 was being closed.
@@ -1183,9 +1041,7 @@ mod tests {
         assert!(app.tab_close.is_none());
 
         let (mut app, layout) = tabs_app();
-        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
-            *highlight = Some(TabId(2));
-        }
+        open_on(&mut app, TabId(2));
         assert!(matches!(
             press_close(&mut app, &layout),
             Some(Intent::Editor(Action::Guard(After::Close(TabId(2)))))
@@ -1202,7 +1058,7 @@ mod tests {
     #[test]
     fn close_tabs_escape_stops_and_stream_prompt_shows_progress() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(40, After::Close(TabId(1)));
         assert!(
@@ -1231,28 +1087,24 @@ mod tests {
         assert!(screen.contains("Close 1 of 2"), "{screen}");
         assert!(screen.contains("Discard the live stream?"), "{screen}");
         app.command(Command::Cancel, &layout);
-        assert!(matches!(app.modal, Some(Modal::Tabs(Some(TabId(1))))));
+        assert_eq!(current(&app), Some(Row::Tab(TabId(1))));
         assert!(app.tab_close.is_none());
-        assert!(app.marked_tabs.contains(&TabId(1)) && app.marked_tabs.contains(&TabId(2)));
+        assert_eq!(checked(&app), [TabId(1), TabId(2)]);
     }
 
-    /// Assert the Tabs pane is back with `tab` highlighted, Close focused and
-    /// the marks kept.
-    fn assert_back_in_tabs(app: &AppState, tab: TabId, marks: &[TabId]) {
-        assert!(
-            matches!(app.modal, Some(Modal::Tabs(Some(id))) if id == tab),
-            "{:?}",
-            app.modal
-        );
-        assert_eq!(app.focus, Some(Control::TabListClose));
-        assert!(marks.iter().all(|id| app.marked_tabs.contains(id)));
+    /// Assert the Tabs pane is back with `tab` current, Close focused and only
+    /// `checks` checked.
+    fn assert_back_in_tabs(app: &AppState, tab: TabId, checks: &[TabId]) {
+        assert_eq!(current(app), Some(Row::Tab(tab)));
+        assert_eq!(app.focus, Some(Control::TabsButton(tabs::Button::Close)));
+        assert_eq!(checked(app), checks);
         assert!(app.tab_close.is_none());
     }
 
     /// Start a two-tab batch and fail the first tab's guarded save.
     fn failed_batch_save() -> (AppState, LayoutSnapshot) {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(50, After::Close(TabId(1)));
         app.event(Event::Guard(50, After::Close(TabId(1)), true));
@@ -1317,9 +1169,7 @@ mod tests {
 
         // A single close from Tabs returns the same way.
         let (mut app, layout) = tabs_app();
-        if let Some(Modal::Tabs(highlight)) = &mut app.modal {
-            *highlight = Some(TabId(3));
-        }
+        open_on(&mut app, TabId(3));
         press_close(&mut app, &layout);
         app.expect_guard_for(60, After::Close(TabId(3)));
         app.event(Event::PersistenceFailed(
@@ -1368,7 +1218,7 @@ mod tests {
     #[test]
     fn busy_refusal_in_a_batch_returns_to_tabs_and_other_errors_do_not() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(70, After::Close(TabId(1)));
         app.event(Event::Proceed(70, After::Close(TabId(1))));
@@ -1386,7 +1236,7 @@ mod tests {
             (Control::KeepSeparateScratch, false),
         ] {
             let (mut app, layout) = tabs_app();
-            app.marked_tabs.insert(TabId(2));
+            check(&mut app, &[TabId(2)]);
             press_close(&mut app, &layout);
             app.expect_guard_for(80, After::Close(TabId(2)));
             let conflict = crate::editor::NamedConflict::sample(TabId(2));
@@ -1456,7 +1306,7 @@ mod tests {
     fn workspace_close_after_a_batch_does_not_reopen_tabs() {
         for fail in [false, true] {
             let (mut app, layout) = tabs_app();
-            app.marked_tabs.insert(TabId(2));
+            check(&mut app, &[TabId(2)]);
             press_close(&mut app, &layout);
             app.expect_guard_for(120, After::Close(TabId(2)));
             app.event(Event::Proceed(120, After::Close(TabId(2))));
@@ -1487,7 +1337,7 @@ mod tests {
     #[test]
     fn compact_stream_prompt_keeps_its_warning() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(110, After::Close(TabId(1)));
         app.event(Event::StreamGuard(
@@ -1522,7 +1372,7 @@ mod tests {
     #[test]
     fn failed_final_removal_returns_to_tabs() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.insert(TabId(2));
+        check(&mut app, &[TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(100, After::Close(TabId(2)));
         assert!(matches!(
@@ -1844,7 +1694,7 @@ mod tests {
     #[test]
     fn close_skips_departed_tab_without_a_remove_action() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(10, After::Close(TabId(1)));
         assert!(matches!(
@@ -1860,7 +1710,7 @@ mod tests {
     #[test]
     fn batch_removal_failure_highlights_the_failed_tab() {
         let (mut app, layout) = tabs_app();
-        app.marked_tabs.extend([TabId(1), TabId(2)]);
+        check(&mut app, &[TabId(1), TabId(2)]);
         press_close(&mut app, &layout);
         app.expect_guard_for(10, After::Close(TabId(1)));
         assert!(matches!(

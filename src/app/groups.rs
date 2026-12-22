@@ -1,9 +1,13 @@
-//! Tab groups from the terminal side: the group chooser, and the tab commands
-//! that add a tab to a group, take it out, and close the tabs beside it.
+//! Tab groups from the terminal side: the group chooser, the rename dialog,
+//! and the tab commands that add a tab to a group, take it out, and close the
+//! tabs beside it.
 
 use super::*;
 use crate::{
-    editor::{GroupSummary, shared::RequestGate},
+    editor::{
+        GroupSummary,
+        shared::{NotPlaced, RequestGate},
+    },
     recovery::{
         Id,
         catalog::{
@@ -12,8 +16,15 @@ use crate::{
         },
     },
 };
+mod rename;
+pub(crate) use rename::Rename;
+
 /// Another window closed, moved or placed every tab that a command was about.
 pub(super) const TABS_CHANGED: &str = "Tabs changed in another window.";
+
+/// The dialog to return to and the control that had its focus, or `None` for
+/// the editor.
+type Back = Option<(Box<Modal>, Option<Control>)>;
 
 /// The dialog that puts tabs in an existing group or in a new one.
 ///
@@ -37,8 +48,7 @@ pub(crate) struct Chooser {
     pub(super) pending: Option<Arc<RequestGate>>,
     /// The first click on a group row, to recognize a double-click.
     pub(super) click: Option<(Id, u16, Instant)>,
-    /// The dialog to return to; `None` returns to the editor.
-    back: Option<(Box<Modal>, Option<Control>)>,
+    back: Back,
 }
 
 impl Chooser {
@@ -193,7 +203,7 @@ impl AppState {
             self.tab_notice(format!("No tabs to close on the {side}."));
             return None;
         }
-        self.start_tab_close(tabs, Some(target.placement))
+        self.start_tab_close(tabs, Some(target.placement), None)
     }
 
     /// Open the chooser for `tabs` over the editor, or over the dialog in
@@ -265,38 +275,55 @@ impl AppState {
 
     /// Return to where the chooser was opened.
     fn close_group_chooser(&mut self) {
-        let Some(Modal::GroupChooser(dialog)) = self.modal.take() else {
-            return;
-        };
+        if let Some(Modal::GroupChooser(dialog)) = self.modal.take() {
+            self.return_to(dialog.back);
+        }
+    }
+
+    /// Show the dialog that a closed one was opened from, or the editor.
+    fn return_to(&mut self, back: Back) {
         self.reset_path_field();
-        self.focus = match dialog.back {
+        self.focus = match back {
             Some((modal, focus)) => {
                 self.modal = Some(*modal);
+                self.follow_tabs();
                 focus
             }
             None => self.opener.take().or(Some(Control::Content)),
         };
     }
 
-    /// The editor answered an Add: the status row reports it, or the dialog
-    /// stays open and shows `result`'s error.
-    pub(super) fn group_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), String>) {
-        let Some(Modal::GroupChooser(dialog)) = &mut self.modal else {
-            return;
+    /// The editor answered a request that a dialog or the Tabs pane waits for.
+    /// The status row reports what was done. When it was not done, the dialog
+    /// that asked stays open and shows why. For the pane the status row does,
+    /// also when a dialog was opened from it in the meantime.
+    pub(super) fn placement_reply(
+        &mut self,
+        gate: &Arc<RequestGate>,
+        result: Result<(), NotPlaced>,
+    ) {
+        let asked = |pending: &Option<Arc<RequestGate>>| {
+            pending.as_ref().is_some_and(|own| Arc::ptr_eq(own, gate))
         };
-        if !dialog
-            .pending
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, gate))
-        {
-            return;
-        }
-        dialog.pending = None;
-        match result {
-            Ok(()) => self.close_group_chooser(),
-            Err(error) => {
-                self.group_error(error);
-                self.follow_groups();
+        match &mut self.modal {
+            Some(Modal::RenameGroup(dialog)) if asked(&dialog.pending) => {
+                self.rename_reply(result);
+            }
+            Some(Modal::GroupChooser(dialog)) if asked(&dialog.pending) => {
+                dialog.pending = None;
+                match result {
+                    Ok(()) => self.close_group_chooser(),
+                    Err(error) => {
+                        self.group_error(error.to_string());
+                        self.follow_groups();
+                    }
+                }
+            }
+            _ => {
+                if let Err(error) = result {
+                    self.placing = false;
+                    self.tab_notice(error.to_string());
+                }
             }
         }
     }
@@ -434,16 +461,17 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::recovery::catalog::groups::NameError;
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 
-    const AREA: Rect = Rect::new(0, 0, 100, 26);
+    pub(crate) const AREA: Rect = Rect::new(0, 0, 100, 26);
 
     /// A session whose tabs are `tabs`: `*a` is pinned, `Docs:b` is in the
     /// group Docs, `~c` is a private comparison and `d` is ungrouped. Tab IDs
     /// count from 1 and `active` is the label of the active tab.
-    fn session(tabs: &str, active: &str) -> AppState {
+    pub(crate) fn session(tabs: &str, active: &str) -> AppState {
         let mut app = AppState::new();
         app.focus = Some(Control::Content);
         app.screen.loading = false;
@@ -469,7 +497,7 @@ mod tests {
 
     /// The next screen of `app` with other `tabs`. Tabs and groups that were
     /// there before keep their IDs, and group colors count up from 0.
-    fn follow(app: &AppState, tabs: &str) -> Screen {
+    pub(crate) fn follow(app: &AppState, tabs: &str) -> Screen {
         let mut screen = app.screen.clone();
         let old = &app.screen;
         let mut next = old.tabs.iter().map(|tab| tab.id.0).max().unwrap_or(0);
@@ -515,17 +543,17 @@ mod tests {
         screen
     }
 
-    fn update(app: &mut AppState, tabs: &str) {
+    pub(crate) fn update(app: &mut AppState, tabs: &str) {
         let screen = follow(app, tabs);
         app.update(screen, false);
     }
 
-    fn id(app: &AppState, label: &str) -> TabId {
+    pub(crate) fn id(app: &AppState, label: &str) -> TabId {
         let mut tabs = app.screen.tabs.iter();
         tabs.find(|tab| &*tab.label == label).unwrap().id
     }
 
-    fn group(app: &AppState, name: &str) -> Id {
+    pub(crate) fn group(app: &AppState, name: &str) -> Id {
         let mut groups = app.screen.groups.iter();
         groups.find(|group| &*group.name == name).unwrap().id
     }
@@ -550,7 +578,7 @@ mod tests {
         )
     }
 
-    fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
+    pub(crate) fn layout(app: &mut AppState, area: Rect) -> LayoutSnapshot {
         thread_local!(static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
         let generation = GENERATION.with(|next| next.replace(next.get() + 1));
         let layout = LayoutSnapshot::for_app(area, app, generation);
@@ -558,7 +586,7 @@ mod tests {
         layout
     }
 
-    fn key(app: &mut AppState, code: KeyCode) -> Option<Intent> {
+    pub(crate) fn key(app: &mut AppState, code: KeyCode) -> Option<Intent> {
         let layout = layout(app, AREA);
         let modifiers = if code == KeyCode::BackTab {
             KeyModifiers::SHIFT
@@ -568,15 +596,19 @@ mod tests {
         app.input(Input::Key(KeyEvent::new(code, modifiers)), &layout)
     }
 
-    fn text(app: &mut AppState, text: &str) {
+    pub(crate) fn text(app: &mut AppState, text: &str) {
         for ch in text.chars() {
             assert!(key(app, KeyCode::Char(ch)).is_none());
         }
     }
 
-    fn click(app: &mut AppState, x: u16, y: u16) -> Option<Intent> {
+    pub(crate) fn click(app: &mut AppState, x: u16, y: u16) -> Option<Intent> {
+        click_in(app, AREA, x, y)
+    }
+
+    pub(crate) fn click_in(app: &mut AppState, area: Rect, x: u16, y: u16) -> Option<Intent> {
         let mut intent = None;
-        let layout = layout(app, AREA);
+        let layout = layout(app, area);
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
@@ -592,13 +624,13 @@ mod tests {
         intent
     }
 
-    fn click_on(app: &mut AppState, control: Control) -> Option<Intent> {
+    pub(crate) fn click_on(app: &mut AppState, control: Control) -> Option<Intent> {
         let area = layout(app, AREA).target_area(control).unwrap();
         click(app, area.x + 3, area.y)
     }
 
     /// The drawn window, its layout, and the caret, at the origin when hidden.
-    fn draw(app: &mut AppState, area: Rect) -> (Buffer, LayoutSnapshot, (u16, u16)) {
+    pub(crate) fn draw(app: &mut AppState, area: Rect) -> (Buffer, LayoutSnapshot, (u16, u16)) {
         let layout = layout(app, area);
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal
@@ -609,7 +641,7 @@ mod tests {
     }
 
     /// The dialog as text, one string per row.
-    fn dialog_rows(app: &mut AppState, area: Rect) -> Vec<String> {
+    pub(crate) fn dialog_rows(app: &mut AppState, area: Rect) -> Vec<String> {
         let (buffer, layout, _) = draw(app, area);
         let overlay = layout.overlay.unwrap();
         let rows = overlay.top()..overlay.bottom();
@@ -620,9 +652,9 @@ mod tests {
         .collect()
     }
 
-    type Placed = (Vec<(TabId, Placement)>, PlaceTo, Option<Arc<RequestGate>>);
+    pub(crate) type Placed = (Vec<(TabId, Placement)>, PlaceTo, Option<Arc<RequestGate>>);
 
-    fn placed(intent: Option<Intent>) -> Placed {
+    pub(crate) fn placed(intent: Option<Intent>) -> Placed {
         match intent {
             Some(Intent::Editor(Action::Placement(PlacementRequest::Place {
                 tabs,
@@ -635,7 +667,7 @@ mod tests {
     }
 
     /// Choose `command` in the Actions menu.
-    fn from_menu(app: &mut AppState, command: Command) -> Option<Intent> {
+    pub(crate) fn from_menu(app: &mut AppState, command: Command) -> Option<Intent> {
         let mut menu = menu::Menu::default();
         let tabs = menu::GROUPS.iter().position(|(name, _)| *name == "Tabs");
         menu.select(tabs.unwrap());
@@ -1192,8 +1224,9 @@ mod tests {
         // Opened over another dialog, it returns there.
         for cancel in [false, true] {
             let tab = id(&app, "h");
-            let back = (Modal::Tabs(Some(tab)), Some(Control::TabListClose));
-            app.modal = Some(back.0.clone());
+            let close = Control::TabsButton(tabs::Button::Close);
+            tabs::tests::open_on(&mut app, tab);
+            let back = (app.modal.clone().unwrap(), Some(close));
             app.opener = Some(Control::Tabs);
             app.open_group_chooser(vec![tab], Some(back));
             if cancel {
@@ -1202,8 +1235,8 @@ mod tests {
                 let (_, _, gate) = placed(key(&mut app, KeyCode::Enter));
                 app.event(Event::Placed(gate.unwrap(), Ok(())));
             }
-            assert!(matches!(app.modal, Some(Modal::Tabs(Some(id))) if id == tab));
-            assert_eq!(app.focus, Some(Control::TabListClose));
+            assert_eq!(tabs::tests::current(&app), Some(tabs::Row::Tab(tab)));
+            assert_eq!(app.focus, Some(close));
             assert_eq!(app.opener, Some(Control::Tabs));
         }
     }
@@ -1270,7 +1303,11 @@ mod tests {
         text(&mut app, "Text");
         let (_, _, gate) = placed(key(&mut app, KeyCode::Enter));
         let taken = "A group named Text already exists.";
-        app.event(Event::Placed(gate.unwrap(), Err(taken.into())));
+        let refusal = PlacementError::Name(NameError::Taken("Text".into()));
+        app.event(Event::Placed(
+            gate.unwrap(),
+            Err(NotPlaced::Refused(refusal)),
+        ));
         assert!(dialog_rows(&mut app, AREA)[6].contains(taken));
         update(&mut app, "Docs:a Text:c b");
         assert_eq!(highlighted(&app), "+ New Group");
@@ -1349,7 +1386,8 @@ mod tests {
         update(&mut app, "B:b c");
         assert_eq!(chooser(&app).rows.len(), 2, "answered first");
         let gone = "That group no longer exists. Choose again.";
-        app.event(Event::Placed(gate.unwrap(), Err(gone.into())));
+        let refusal = NotPlaced::Refused(PlacementError::TargetGone);
+        app.event(Event::Placed(gate.unwrap(), Err(refusal)));
         assert_eq!(highlighted(&app), "B");
         let rows = dialog_rows(&mut app, AREA);
         assert!(

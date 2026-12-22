@@ -551,7 +551,7 @@ pub(crate) enum Event {
     Moved(Arc<shared::RequestGate>, Result<(), String>),
     /// The answer to a [`shared::PlacementRequest`] that a dialog waits for:
     /// done, with the outcome in the status row, or why the dialog stays open.
-    Placed(Arc<shared::RequestGate>, Result<(), String>),
+    Placed(Arc<shared::RequestGate>, Result<(), shared::NotPlaced>),
     CloseSurvey(Arc<shared::CloseSummary>),
     /// Open the guarded Save As picker for a scratch of the closing session.
     CloseSaveAs(u64, TabId, String),

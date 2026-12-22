@@ -49,10 +49,6 @@ pub(crate) enum PlaceTo {
 
 /// A section that can be dissolved into the ungrouped tabs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no command dissolves a section yet")
-)]
 pub(crate) enum Section {
     Pinned,
     Group(Id),

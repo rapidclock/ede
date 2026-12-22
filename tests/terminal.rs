@@ -695,9 +695,9 @@ fn tabs_details_preserves_active_document() {
     process.send(b"\x1b[19~");
     process.expect_body("active document text", support::timeout());
     run_action(&mut process, "Tabs", 0);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs — Enter or double-click switches ─");
     process.send(b"\x1b[A");
-    process.expect("> active.txt");
+    process.expect(" active.txt · active ");
     // The highlighted row (inactive.rs) gets the shared cyan bar; the active row does not.
     background_color(&mut process, 4, 12, vt100::Color::Idx(6));
     background_color(&mut process, 5, 12, vt100::Color::Default);
@@ -715,7 +715,7 @@ fn tabs_details_preserves_active_document() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b[<0;80;1M\x1b[<0;80;1m");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active document text", support::timeout());
 
     let config = root.path().join("ede");
@@ -728,7 +728,7 @@ fn tabs_details_preserves_active_document() {
     run_action(&mut process, "Highlighting", 2);
     process.expect_absent("Actions (wheel/arrows)");
     run_action(&mut process, "Tabs", 0);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.send(b"\x1b[A");
     process.click_label("[Details]", 1);
     process.expect("Language: Plain Text (Auto)");
@@ -738,7 +738,7 @@ fn tabs_details_preserves_active_document() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active document text", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -950,7 +950,7 @@ fn tab_details_tracks_parked_stream_without_switching() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active scratch", support::timeout());
     process.send(b"\x11");
     process.expect("discard retained stream history");
@@ -1775,8 +1775,8 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.expect(">Details<");
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
-    process.click_label("[Switch]", 1);
-    process.expect_absent("Tabs — Enter to switch");
+    process.click_label(" one.txt", 2);
+    process.expect_absent("┌ Tabs ");
     check_footer(&mut process, 40, "Ln 2, Col 2");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -1960,7 +1960,7 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1994,7 +1994,7 @@ fn tab_details_tracks_parked_file_line_ending() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active scratch", support::timeout());
     process.send(b"\x01\x7f\x11");
     assert!(process.wait().success());
@@ -4668,7 +4668,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         process.click_label("[Back]", 1);
         process.expect_absent("┌ Sessions");
         process.click_label("[Tabs]", 1);
-        process.expect("Tabs — Enter to switch");
+        process.expect("┌ Tabs ");
         process.send(b"\x1b");
         process.click_label("[Menu]", 1);
         process.expect("Actions (wheel/arrows)");
@@ -4739,8 +4739,8 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
     process.send(b"\r");
-    process.expect("Tabs — Enter to switch");
-    process.click_label("[Switch]", 1);
+    process.expect("┌ Tabs ");
+    process.click_label(" original.txt", 2);
     process.expect_body("edited original", support::timeout());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
     process.send(b"\x13");
@@ -5191,6 +5191,81 @@ fn a_group_made_from_the_menu_is_closed_beside_and_restored() {
     second.expect("1 tab");
     second.send(b"\x1b");
     second.expect_absent("Add a.txt to a group");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 05, C18: from the Tabs pane, a tab is pinned, two checked
+/// tabs are put in a new group, and the group is renamed and closed from its
+/// row. A relaunch has the pinned tab and the one that was left alone.
+#[test]
+fn the_tabs_pane_pins_groups_renames_and_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of a.txt");
+    first.expect_status("Ready");
+    // The other files load in the background and can still change the pane.
+    first.expect("│d.txt ×│");
+    first.expect_absent("…");
+    first.click_label("[Tabs]", 1);
+    first.expect(" a.txt · active ");
+    first.click_row(" b.txt");
+    first.expect(" Selected: b.txt ");
+    first.click_label("[Pin]", 1);
+    first.expect_status("Pinned b.txt");
+    first.expect(" ▪ Pinned · 1 tab ");
+    first.expect("   └─ b.txt ");
+
+    first.click_label("[Multi Select: Off]", 1);
+    first.expect(" Nothing selected ");
+    first.click_row("[ ]  c.txt");
+    first.expect("[x]  c.txt ");
+    first.click_row("[ ]  a.txt");
+    first.expect("[x]  a.txt · active ");
+    first.expect(" Selected: 2 tabs ");
+    first.click_label("[Add to Group]", 1);
+    first.expect("Add 2 tabs to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with 2 tabs");
+    first.expect("[x]   Docs  · 2 tabs ");
+    first.expect("[x]    ├─ a.txt · active ");
+    first.expect("[x]    └─ c.txt ");
+
+    first.click_label("[Multi Select: On]", 1);
+    first.click_row(" Docs ");
+    first.expect(" Selected: group Docs · 2 tabs ");
+    first.click_label("[Rename Group]", 1);
+    first.expect("┌ Rename group ─");
+    // The old name is selected, so typing replaces it.
+    first.send(b"Notes\r");
+    first.expect_status("Renamed Docs to Notes");
+    first.expect(" Selected: group Notes · 2 tabs ");
+    first.click_label("[Close Group]", 1);
+    first.expect_absent("┌ Tabs ");
+    first.expect_active_tab("d.txt");
+    first.expect_body("body of d.txt", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of d.txt");
+    second.click_label("[Tabs]", 1);
+    second.expect(" 2 tabs│");
+    second.expect("   └─ b.txt ");
+    second.expect(" d.txt · active ");
+    second.send(b"\x1b");
+    second.expect_absent("┌ Tabs ");
     second.send(b"\x11");
     assert!(second.wait().success());
     second.assert_restored();
@@ -6465,7 +6540,7 @@ fn startup_reports_each_failure_and_falls_back() {
     process.expect("missing-A");
     process.expect("missing-B");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.click_label("[Quit]", 1);
     assert!(process.wait().success());
     process.assert_restored();
@@ -6492,18 +6567,17 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
     // Later tabs may still be loading and reflow the strip under the click.
-    process.click_label_until("[Tabs]", "Tabs — Enter to switch");
+    process.click_label_until("[Tabs]", "┌ Tabs ");
     process.expect("tab-6");
     // Pending startup loads can still change the layout between a press and release.
     process.expect_absent("…");
     process.expect_absent("↓");
-    process.click_label("tab-5", 1);
-    process.click_label("[Switch]", 1);
+    process.click_label(" tab-5", 2);
     process.expect_body("body-5", support::timeout());
     process.send(b"\x1b[18~\x1b[18~\x1b[18~\x1b[18~");
     process.expect_body("body-1", support::timeout());
     process.click_label("[Tabs]", 1);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.click_label("tab-6", 1);
     let (row, column) = process.label_position("tab-6");
     background_color(
@@ -6513,16 +6587,16 @@ fn mouse_tabs_overflow_and_stale_release() {
         vt100::Color::Idx(6),
     );
     process.resize(40, 8);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.expect("[Back]");
     process.expect("[Details]");
-    // At 40×8 the actions sit right-aligned above Back with compact labels.
-    process.expect(" [Details] [Switch] [Move] [Close]│");
-    screen_color(&mut process, 4, 14, vt100::Color::Idx(32));
-    screen_color(&mut process, 4, 23, vt100::Color::Idx(166));
-    screen_color(&mut process, 4, 30, vt100::Color::Idx(1));
+    // At 40×8 the actions have short labels and take a second row above Back.
+    process.expect("│                   [Details] [Pin]│");
+    process.expect("│[Back]      [Group] [Move] [Close]│");
+    screen_color(&mut process, 5, 24, vt100::Color::Idx(166));
+    screen_color(&mut process, 5, 31, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.resize(40, 8);
     process.expect("Tabs");
     process.expect_status("Ready");
@@ -9428,7 +9502,7 @@ fn picker_mismatched_release_interrupts_double_click() {
     assert!(process.wait().success());
 }
 
-/// M1/M2: A compact chooser preserves marks and moves the actual edited document.
+/// M1/M2: A compact chooser preserves the checks and moves the actual edited document.
 #[test]
 fn move_tabs_compact_cancel_and_undo() {
     let directory = tempfile::tempdir().unwrap();
@@ -9452,18 +9526,19 @@ fn move_tabs_compact_cancel_and_undo() {
     editor.send(b"carry");
     editor.expect_body("carry", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.expect("[Select All]");
+    editor.expect("[Multi Select: Off]");
+    // Space turns Multi Select on and checks the highlighted tab.
     editor.send(b" ");
-    editor.expect(" 1 of ");
+    editor.expect(" Selected: 1 tab ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.expect("default");
     editor.send(b"\x1b");
-    editor.expect(" 1 of ");
-    editor.click_label("[Clear Selection]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: 1 tab ");
+    editor.click_label("[Clear]", 1);
+    editor.expect(" Nothing selected ");
     editor.click_label("[ ]", 1);
-    editor.expect(" 1 of ");
+    editor.expect(" Selected: 1 tab ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.click_label("default", 2);
@@ -9517,11 +9592,12 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     editor.send(b"scratch contents");
     editor.expect_body("scratch contents", support::timeout());
     editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
     editor.click_label("[Select All]", 1);
-    editor.expect(" 3 of ");
+    editor.expect(" Selected: 3 tabs ");
     editor.send(b"\x1b[A ");
-    editor.expect(" 2 of ");
-    editor.click_label("[Move to another Session]", 1);
+    editor.expect(" Selected: 2 tabs ");
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect_body("stays here", support::timeout());
     editor.expect_absent("notes.txt");
@@ -9563,9 +9639,9 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     assert!(reopened.wait().success());
 }
 
-/// M1/M3. Off-screen marks and the original edits survive a whole-batch rejection.
+/// M1/M3. Off-screen checks and the original edits survive a whole-batch rejection.
 #[test]
-fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
+fn move_tabs_duplicate_keeps_checks_across_resize_and_dismissal() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let file = directory.path().join("overlap.txt");
@@ -9582,28 +9658,31 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.expect_body("keep this", support::timeout());
     editor.resize(40, 8);
     editor.click_label("[Tabs]", 1);
-    editor.expect(" 0 of ");
-    // From the list, Shift+Tab reaches Select All; Clear Selection is hidden until a mark exists.
+    editor.expect("[Multi Select: Off]");
+    // Shift+Tab goes from the list to Multi Select, and Tab from there to
+    // Select All and Clear Selection, which exists once a tab is checked.
     editor.send(b"\x1b[Z\r");
-    editor.expect(" 5 of ");
+    editor.expect(">Multi Select: On<");
+    editor.expect(" Nothing selected ");
     editor.send(b"\t\r");
-    editor.expect(" 0 of ");
-    // Clearing moves focus to Select All, because Clear Selection is now hidden.
-    editor.expect(">Select All<");
-    editor.click_label("Select All", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
+    editor.send(b"\t\r");
+    editor.expect(" Nothing selected ");
+    // Clear Selection is gone again, so Select All has the focus.
+    editor.click_label(">Select All<", 1);
+    editor.expect(" Selected: 5 tabs ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.resize(80, 24);
     editor.expect("overlap.txt");
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     editor.click_label("[Back]", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.expect_absent("Move to session");
-    // From the list: Back, Details, Switch, then Move to another Session.
+    // From the list: Back, Pin, Add to Group, then Move to Session.
     editor.send(b"\t\t\t\t\r");
     editor.expect("Move to session");
     editor.expect("[Move Here]");
@@ -9619,7 +9698,7 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.send(b"\r");
     editor.expect("Path already open in destination");
     editor.click_label("[Back]", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.send(b"\x1b");
     editor.expect_body("keep this", support::timeout());
     for window in [&mut editor, &mut first] {
@@ -9628,8 +9707,8 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     }
 }
 
-/// U5. Close Tab(s) closes the marked tabs in order. Cancel at an unsaved tab
-/// keeps it and later tabs marked; Discard continues. Disk bytes are untouched.
+/// U5. Close N closes the checked tabs in order. Cancel at an unsaved tab
+/// keeps it and later tabs checked; Discard continues. Disk bytes are untouched.
 #[test]
 fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     let directory = tempfile::tempdir().unwrap();
@@ -9651,17 +9730,18 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     editor.send(b"edited ");
     editor.expect_body("edited two.txt", support::timeout());
     editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
     editor.click_label("[Select All]", 1);
-    editor.expect(" 3 of 3 marked");
-    editor.click_label("[Close Tab(s)]", 1);
+    editor.expect(" Selected: 3 tabs ");
+    editor.click_label("[Close 3]", 1);
     editor.expect("Close 2 of 3");
     editor.expect(">Cancel<");
     editor.send(b"\r");
-    editor.expect("Tabs — Enter to switch");
-    editor.expect(" 2 of 2 marked");
+    editor.expect("┌ Tabs ");
+    editor.expect(" Selected: 2 tabs ");
     editor.expect_absent("one.txt");
     // Focus returns to the button that started the batch.
-    editor.click_label(">Close Tab(s)<", 1);
+    editor.click_label(">Close 2<", 1);
     editor.expect("Close 1 of 2");
     editor.click_label("[Discard]", 1);
     editor.expect_status("No open tabs");
@@ -9693,13 +9773,13 @@ fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
     editor.expect_absent("↓");
     editor.expect_absent("…");
     editor.click_label("[Tabs]", 1);
-    editor.expect("Tabs — Enter to switch");
-    editor.expect(" 0 of 3 marked");
-    // The highlight starts on the active tab; move it to three.txt and mark it.
+    editor.expect("┌ Tabs ");
+    // The highlight starts on the active tab; move it to three.txt and check it.
+    editor.expect(" Selected: one.txt ");
     editor.send(b"\x1b[B\x1b[B ");
-    editor.expect(" 1 of 3 marked");
-    editor.click_label("[Close Tab(s)]", 1);
-    editor.expect_absent("Tabs — Enter to switch");
+    editor.expect(" Selected: 1 tab ");
+    editor.click_label("[Close 1]", 1);
+    editor.expect_absent("┌ Tabs ");
     editor.expect_absent("three.txt");
     // No further input: the active document must be drawn with its caret.
     editor.expect_body("one.txt body", support::timeout());
@@ -9720,7 +9800,7 @@ fn move_tabs_quit_guards_only_parked_file() {
     editor.send(b"unsaved ");
     editor.expect_body("unsaved original", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     editor.send(b"\r");
     editor.expect_status("No open tabs");
@@ -9761,7 +9841,7 @@ fn move_tabs_stale_double_click_cannot_transfer() {
     }
     editor.new_scratch();
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     let (y, x) = editor.label_position("default");
     let (other_y, other_x) = editor.label_position("Blue");
@@ -9771,9 +9851,9 @@ fn move_tabs_stale_double_click_cannot_transfer() {
     editor.send(format!("{click}{mismatch}{click}\t\t").as_bytes());
     editor.expect(">Move Here<");
     editor.send(b"\x1b");
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
     editor.expect_status("Ready");
     editor.send(b"\x11");
     assert!(editor.wait().success());
@@ -9786,17 +9866,17 @@ fn move_tabs_requires_completed_stdin() {
     producer.write_all(b"stdin body").unwrap();
     editor.expect_body("stdin body", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect("Cannot move a live stream");
     editor.click_label("[Back]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
     drop(producer);
     editor.expect_status("Editable scratch");
     editor.click_label("Tabs", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect_status("No open tabs");
     editor.choose_session("default");
@@ -9821,13 +9901,27 @@ fn move_tabs_private_comparison_rejected() {
     editor.expect_body("published", support::timeout());
     editor.expect_status("Ready");
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    // On its own it is not offered a move, so check a scratch as well.
+    editor.expect("      [Details] [Close]│");
+    editor.send(b"\x1b");
+    editor.expect_absent(" Selected: ");
+    editor.send(b"\x0e");
+    editor.expect_active_tab("Untitled 1");
+    editor.expect_status("Ready");
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
+    editor.click_row("[ ]  Saved version");
+    editor.click_row("[ ]  ~Untitled 1");
+    editor.expect(" Selected: 2 tabs ");
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect("Cannot move a private comparison");
     editor.click_label("[Back]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
+    editor.send(b"\x1b[18~");
+    editor.expect_body("published", support::timeout());
     editor.send(b"\x1b[18~");
     editor.expect_body("private base", support::timeout());
     editor.send(b"\x11");
@@ -9941,7 +10035,7 @@ fn follow_survives_copytruncate() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
     process.send(b"\x11");
     process.expect("discard retained stream history");

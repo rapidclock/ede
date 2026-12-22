@@ -1,11 +1,15 @@
-//! Geometry and drawing of the group chooser, and the group colors.
+//! Geometry and drawing of the group chooser and the rename dialog, and the
+//! group colors.
 
 use super::{
-    ACCENT_BLUE, Control, HIGHLIGHT_STYLE, LayoutSnapshot, button, button_color, button_style,
-    fit_cells, list_start,
+    ACCENT_BLUE, Control, HIGHLIGHT_STYLE, LayoutSnapshot, button, button_color, fit_cells,
+    folder::render_field, list_start, render_button,
 };
 use crate::{
-    app::{AppState, groups::Chooser},
+    app::{
+        AppState,
+        groups::{Chooser, Rename},
+    },
     command::Command,
     recovery::catalog::groups::COLORS,
     settings::Context,
@@ -29,11 +33,24 @@ const FIELD_CELLS: u16 = 30;
 /// dialog's left border.
 const FIELD_LEFT: u16 = 7;
 const COLOR_LABEL: &str = "Gets a random color: ";
-const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+/// The rename dialog's size, borders included. The shortest window, 8 rows,
+/// has room for all but its last blank row.
+const RENAME_SIZE: (u16, u16) = (48, 7);
+/// The cells of the rename dialog's name field, between its brackets.
+const RENAME_CELLS: u16 = 29;
+pub(super) const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
 /// The shade of a group color, given by its index.
 pub(super) fn group_color(color: u8) -> Color {
     Color::Indexed(GROUP_COLORS[usize::from(color) % GROUP_COLORS.len()])
+}
+
+/// `1 tab`, or `N tabs`.
+pub(super) fn tab_count(tabs: usize) -> String {
+    match tabs {
+        1 => "1 tab".to_owned(),
+        tabs => format!("{tabs} tabs"),
+    }
 }
 
 /// A group's name on its color, as the chooser and the tab strip show it.
@@ -126,17 +143,33 @@ impl LayoutSnapshot {
             Control::GroupName,
             Rect::new(overlay.x + FIELD_LEFT, top + rows.name, cells + 2, 1),
         );
-        let buttons = top + rows.buttons;
-        let (_, cancel) = button(Control::PathCancel);
+        self.add_cancel_and(Control::GroupAdd, top + rows.buttons, overlay);
+    }
+
+    /// **Cancel** at the left end of the row at `y`, and `submit` two cells
+    /// before its right end.
+    fn add_cancel_and(&mut self, submit: Control, y: u16, overlay: Rect) {
+        let (_, width) = button(Control::PathCancel);
+        self.add(Control::PathCancel, Rect::new(overlay.x + 1, y, width, 1));
+        let (_, width) = button(submit);
+        self.add(submit, Rect::new(overlay.right() - 3 - width, y, width, 1));
+    }
+
+    pub(super) fn group_rename_rect(&self) -> Rect {
+        // The window keeps two cells and one row around it.
+        let (width, height) = RENAME_SIZE;
+        self.overlay_rect(width + 4, height + 2)
+    }
+
+    /// The name field on the second row, the error's row under it, and then
+    /// the buttons.
+    pub(super) fn add_group_rename(&mut self, overlay: Rect) {
+        let cells = RENAME_CELLS.min(overlay.width.saturating_sub(FIELD_LEFT + 4));
         self.add(
-            Control::PathCancel,
-            Rect::new(overlay.x + 1, buttons, cancel, 1),
+            Control::PathField,
+            Rect::new(overlay.x + FIELD_LEFT + 1, overlay.y + 2, cells, 1),
         );
-        let (_, add) = button(Control::GroupAdd);
-        self.add(
-            Control::GroupAdd,
-            Rect::new(overlay.right() - 3 - add, buttons, add, 1),
-        );
+        self.add_cancel_and(Control::PathSubmit, overlay.y + 4, overlay);
     }
 }
 
@@ -202,18 +235,62 @@ pub(super) fn render(
             None => render_color(frame, dialog, active, y, overlay),
         }
     }
-    for control in [Control::PathCancel, Control::GroupAdd] {
+    render_buttons(frame, app, layout, [Control::PathCancel, Control::GroupAdd]);
+}
+
+fn render_buttons(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    buttons: [Control; 2],
+) {
+    for control in buttons {
         if let Some(area) = layout.target_area(control) {
-            let focused = app.focus == Some(control);
-            let label = if focused {
-                format!(">{}<", control.label())
-            } else {
-                format!("[{}]", control.label())
-            };
-            let style = button_style(button_color(app, control), focused);
-            frame.render_widget(Paragraph::new(label).style(style), area);
+            render_button(
+                frame,
+                control.label(),
+                button_color(app, control),
+                app.focus == Some(control),
+                area,
+            );
         }
     }
+}
+
+/// Draw the rename dialog over a cleared `overlay`.
+pub(super) fn render_rename(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    overlay: Rect,
+    dialog: &Rename,
+) {
+    let block = Block::default()
+        .title(" Rename group ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(ACCENT_BLUE));
+    frame.render_widget(block, overlay);
+    if let Some(area) = layout.target_area(Control::PathField) {
+        frame.render_widget("Name [", Rect::new(overlay.x + 2, area.y, 6, 1));
+        let filler = "_".repeat(usize::from(area.width));
+        frame.render_widget(
+            format!("{filler}]"),
+            Rect {
+                width: area.width + 1,
+                ..area
+            },
+        );
+        render_field(frame, &dialog.field, app.rename_field_focused(), area);
+        if let Some(error) = &app.field_error {
+            render_error(frame, &safe(error), area.y + 1, overlay);
+        }
+    }
+    render_buttons(
+        frame,
+        app,
+        layout,
+        [Control::PathCancel, Control::PathSubmit],
+    );
 }
 
 /// ` Add NAME to a group `, the name clipped to fit in `cells`.
@@ -249,10 +326,7 @@ fn render_group(
         (" ", Style::new(), DIM)
     };
     frame.render_widget(Paragraph::new(format!(" {marker}")).style(bar), area);
-    let count = match group.tabs {
-        1 => "1 tab".to_owned(),
-        tabs => format!("{tabs} tabs"),
-    };
+    let count = tab_count(group.tabs);
     let width = count.width() as u16;
     let x = area.right().saturating_sub(width + 2);
     frame.render_widget(

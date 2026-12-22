@@ -325,8 +325,113 @@ themes; double-click timing.
 
 ## Implementation notes and amendments
 
-None yet.
+### Pane
+
+- **Scrolling.** The list scrolls only as far as it must to show the current
+  row, so a click in a scrolled list leaves the rows in place.
+- **Double-clicks.** In a small pane the first click can wrap the buttons, or
+  shorten their labels, and so put something else under the pointer. The second
+  click still counts for the row or button that the first one was on.
+- **Nearest row.** When the current row is gone and one row on each side is as
+  near, the later one becomes current. After Ungroup All and Unpin All that is
+  the first of the freed tabs.
+- **Keys from a button.** Space acts on the current row, and the navigation
+  keys move it, wherever the focus is; the list then has the focus. Enter is
+  the key that presses a focused button. `close_selected_tab` works from any
+  button too.
+- **Focus of a button that goes away.** It moves to the list, and from Clear
+  Selection to Select All.
+- **Title.** It names the key bound to Enter's action, and is
+  `Tabs — double-click switches` when there is none.
+- **Tab rows.** One blank comes before the markers and the name, which are the
+  same text as in the tab strip: `   └─ *! a · active`.
+- **Comparison tabs in a selection.** They count as ungrouped tabs without a
+  shared row. A selection with one of them and a tab that can move offers Move
+  to Session, and the session list then says `Cannot move a private
+  comparison`, as before.
+
+### Closing
+
+- **Close Group and Close Pinned** also skip a tab that another window takes out
+  of the section during the batch, as Close Tabs to the Left and Right do.
+- **A close that stops** highlights the tab it stopped at or, with Multi Select
+  on, puts the keyboard there. For a section it highlights the section's row.
+
+### Placement and renaming
+
+- **Reports.** Pin, Unpin, Ungroup, Ungroup All and Unpin All are reported in
+  the status row. So is a failure, also when the editor is too busy to take the
+  change, and the pane stays as it was. Until the change is on the screen,
+  pressing these buttons again does nothing.
+- **Unpin All.** `Unpinned N tabs` counts the tabs that this window showed as
+  pinned. All pinned tabs of the session are unpinned.
+- **Rename while the editor is busy.** The dialog stays open and says so under
+  the field. A request that cannot be queued is answered like a refused one.
+
+### For later stages
+
+- `app::tabs` holds the pane's state and `ui::tabs` its geometry and drawing.
+  `Pane::actions` decides which buttons there are and `press_tabs_button` runs
+  them. Stage 06 adds Move to Session to the group rows in these two places.
+- `open_move(pane, tabs)` opens the session list and comes back to `pane`.
+- `open_group_rename(group, back)` and `open_group_chooser(tabs, back)` take the
+  dialog and focus to return to, or `None` for the editor.
+- `start_tab_close(tabs, section, pane)` closes tabs in order. With a
+  `section`, a tab that has left it is skipped.
+- `PlacementRequest::Dissolve` and `RenameGroup` have senders now, so no
+  `expect(dead_code)` is left from stage 02.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tabs_pane` at `0.4.0-dev.5` (`ede --version`
+reports `ede 0.4.0-dev.5`). Live checks pending for stage 08.
+
+Tests are inline in the file they test. `tabs` below is `app::tabs`, `draw` is
+`ui::tabs`, `rename` is `app::groups::rename`, `dialogs` is `app::dialogs` and
+`placement` is `editor::shared::placement`.
+
+| Check | Evidence |
+| --- | --- |
+| C1 | `draw`: `the_pane_looks_as_specified`, `the_frame_fills_the_window`, `the_title_tells_how_to_choose`, `the_tab_count_needs_room`, `a_session_without_tabs_has_an_empty_pane`. |
+| C2 | `draw`: `the_pane_looks_as_specified`, `rows_show_pins_and_groups`, `rows_show_the_tabs_markers`, `rows_use_the_groups_colors`, `a_long_name_is_cut_before_its_notes`, `a_large_session_scrolls`. |
+| C3 | `tabs`: `one_row_is_highlighted_and_the_keys_move_it`, `paging_ends_on_a_row`. |
+| C4 | `tabs`: `enter_and_double_click_switch_only_to_a_tab`, `a_double_click_works_in_a_scrolled_list`, `a_double_click_stays_on_its_row`; `placement`: `switching_from_the_pane_expands_the_group`. |
+| C5 | `tabs`: `a_row_has_exactly_the_buttons_that_apply`; `draw`: `the_pane_looks_as_specified`. |
+| C6 | `tabs`: `a_button_acts_on_the_highlighted_tab`, `a_change_is_asked_for_once`; `placement`: `the_pane_places_tabs`, `a_stopped_close_returns_to_the_pane`; `runtime`: `a_refused_pin_keeps_the_tabs_pane`. |
+| C7 | `tabs`: `a_heading_acts_on_its_section`; `placement`: `a_dissolved_section_includes_unseen_tabs`, `close_group_spares_a_later_tab`, `a_stopped_close_returns_to_the_pane`. |
+| C8 | `tabs`: `multi_select_toggles_boxes`, `a_double_click_stays_on_its_row`; `draw`: `the_pane_looks_as_specified`. |
+| C9 | `tabs`: `a_heading_checks_its_tabs`. |
+| C10 | `tabs`: `a_selection_has_exactly_the_buttons_that_apply`, `a_mixed_selection_is_not_moved`. |
+| C11 | `tabs`: `a_button_acts_on_the_checked_tabs`; `placement`: `the_pane_places_tabs`. |
+| C12 | `tabs`: `checks_last_as_long_as_multi_select`; `placement`: `a_stopped_close_returns_to_the_pane`; `dialogs`: `close_tabs_runs_the_checked_batch_and_stops_on_cancel`. |
+| C13 | `draw`: `the_border_names_the_target`. |
+| C14 | all of `rename`; `placement`: `a_group_is_renamed_from_the_pane`. |
+| C15 | `tabs`: `the_pane_follows_another_window`, `a_return_to_the_pane_catches_up`. |
+| C16 | `draw`: `narrow_panes_use_short_labels`, `the_smallest_window_shows_the_row`. |
+| C17 | `tabs`: `the_unbound_commands_act_on_the_row`, `one_row_is_highlighted_and_the_keys_move_it` (wheel), `a_heading_checks_its_tabs` (Select All); the earlier tests of Tab Details, the batch close and the move in `dialogs`, `app::sessions` and `tests/terminal.rs`, adapted to the new buttons. |
+| C18 | `tests/terminal.rs`: `the_tabs_pane_pins_groups_renames_and_closes`. |
+| Regression | `cargo fmt --check`, clippy without warnings, and the workspace tests with 256 file descriptors pass on Linux. |
+
+Mutation checks, each on an isolated copy. The named test fails:
+
+| Mutation | Fails |
+| --- | --- |
+| Close with Multi Select off uses the checks from before | C6, `a_button_acts_on_the_highlighted_tab` |
+| Close N includes the keyboard's unchecked row | C11, `a_button_acts_on_the_checked_tabs` |
+| Move to Session accepts a mixed selection | C10, `a_mixed_selection_is_not_moved` |
+| Pin is offered when any checked tab is ungrouped | C10, `a_selection_has_exactly_the_buttons_that_apply` |
+| Enter on a heading switches to its first tab | C4, `enter_and_double_click_switch_only_to_a_tab` |
+| A clicked row is scrolled to the middle | C4, `a_double_click_works_in_a_scrolled_list` |
+| The second click is on what the pointer is over | C4 and C8, `a_double_click_stays_on_its_row` |
+| A change can be asked for again while it is made | C6, `a_change_is_asked_for_once` |
+| The pane does not wait for an answer | C6, `a_refused_pin_keeps_the_tabs_pane` |
+| A failure is dropped when a dialog was opened meanwhile | C6, `a_change_is_asked_for_once` |
+| The click on a row that is gone still counts | C4, `a_double_click_stays_on_its_row` |
+| A close that stops highlights the tab, not the section | C7, `a_heading_acts_on_its_section` |
+| Close Group closes tabs that left the group | C7, `close_group_spares_a_later_tab` |
+| Space does nothing while Multi Select is off | C12, `checks_last_as_long_as_multi_select` |
+| The checks of closed tabs stay | C15, `the_pane_follows_another_window` |
+| The earlier of two nearest rows becomes current | C15, `the_pane_follows_another_window` |
+| The buttons always have their full labels | C16, `narrow_panes_use_short_labels` |
+| The name is not selected on opening | C14, `the_dialog_opens_with_the_name_selected` |
+| The name another window gave is not loaded | C14, `a_name_changed_elsewhere_is_loaded` |
