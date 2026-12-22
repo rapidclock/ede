@@ -82,7 +82,7 @@ fn a_window_visits_three_full_sessions_and_refuses_a_fourth() {
     let before = local.service.headroom();
     let error = local.attach_session(Some(sessions[3])).unwrap_err();
     assert!(
-        matches!(error, Error::ResourceLimit("aggregate buffer budget")),
+        matches!(error, Error::ResourceLimit("memory for open tabs")),
         "{error}"
     );
     assert_eq!(local.session_scope(), Some(sessions[2]));

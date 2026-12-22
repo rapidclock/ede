@@ -135,7 +135,8 @@ No requirement changed. Measurements are from a release build on Linux
   figure for three: with three full 64-tab sessions of small `.rs` files it
   refuses files of the third with `aggregate buffer budget`.
 - After three full sessions the allowance admits 62 more tabs. A fourth
-  session with more is refused and the current one stays.
+  session with more is refused with `Storage resource limit: memory for open
+  tabs`, and the current one stays.
 - Existing gap, unchanged here: the extra selections of a multi-caret undo
   step are not charged to any budget.
 
@@ -215,15 +216,19 @@ reports `ede 0.4.0-dev.1`). Live checks pending for stage 08.
 | C1 | `tests/cli.rs`: the parser's limit tests at 149, 150 and 151, and `too_many_file_arguments_name_the_limit`. `tests/terminal.rs`: `a_full_session_of_highlighted_tabs_keeps_foreground_budget` starts with 150 files. |
 | C2 | `a_full_session_survives_quit_and_relaunch` (Ctrl+N in a full session) and `shared_session_capacity_is_reused_after_a_peer_closes_a_tab`. |
 | C3 | `move_tabs_rechecks_capacity_and_reconciles_parked_destination`; `move_all_is_atomic_and_preserves_order_and_recovery` (`room for 2` with 148 tabs). |
-| C4 | `replace_all_refuses_past_the_tab_limit` and the search footer test in `src/ui/search.rs` (`150 free`). |
+| C4 | `replace_all_refuses_past_the_tab_limit` (one free tab with 149 open) and `replace_all_fits_exactly_the_free_tabs`. |
 | C5 | `audit_accepts_a_full_session_and_rejects_one_tab_more`; `a_full_session_survives_quit_and_relaunch` (148 files, two scratches, order, a moved caret). |
 | C6 | `tab_strip_shows_three_digit_counts_at_the_tab_limit`; narrowest strips above. |
 | C7 | `a_full_session_of_highlighted_tabs_keeps_foreground_budget`. |
 | C8 | `running_out_of_descriptors_fails_only_the_tab_being_opened` (100 files; also saves and quits). |
 | C9 | `a_window_visits_three_full_sessions_and_refuses_a_fourth` (headroom after one and three sessions); `a_large_file_edits_beside_a_full_session` (32 MiB). |
 | C10 | `git grep` for 59 to 66 over `src`, `tests` and `README.md`: none left means the tab limit, except README's note on what 0.3.x accepts. |
-| C11 | `a_window_visits_three_full_sessions` (PTY, soft limit 256) and the C9 unit test (refused attach). |
+| C11 | `a_window_visits_three_full_sessions` (PTY, soft limit 256; the spare descriptors are counted on Linux only) and the C9 unit test (refused attach). |
 | C12 | `migration_keeps_overflow_and_missing_objects_in_the_owning_session`, driven by `TAB_LIMIT + 5`. |
+
+Leaving a session is covered by
+`leaving_saves_views_only_on_unchanged_rows`: rows that moved, closed or
+changed content keep the catalog's view.
 
 Mutation checks:
 
@@ -233,10 +238,22 @@ Mutation checks:
   needs about 610 descriptors, and the test starts from a soft limit of 256,
   so it proves that the limit is raised but not how far. C11's terminal test
   proves how far: it fails in the second session with `Too many open files`.
+- With `check_descriptors` disabled, C8 fails: Save has no descriptor left.
+- With the two unchanged-row conditions in `prepare_views` joined by "or", the
+  test above fails.
 
 Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
 --locked` with `ulimit -Sn 256` pass. The memory-capped benchmarks run in CI.
+
+### Review
+
+One independent review pass per `REVIEW.md` found no blocking defect. This
+stage added the missing test for stale rows when leaving a session, gave the
+tab allowance its own error text instead of the buffer pool's, and corrected
+the evidence for C4. It noted that path copies draw on the buffer pool, so
+the 24 MiB after one full session holds for paths of up to about 670 bytes
+on average.
 
 Pending for stage 08: 150 tabs in macOS Terminal and Ubuntu Ptyxis, and strip
 scrolling by wheel and arrows across three-digit counts.

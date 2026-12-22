@@ -16,8 +16,8 @@ use std::{
 /// the catalog and Quit still work in a process that can open no more tabs.
 const SPARE_DESCRIPTORS: u64 = 32;
 
-/// Refuse to open another document with the system's own "Too many open files"
-/// while [`SPARE_DESCRIPTORS`] remain.
+/// Refuse to open another document, with the system's own "Too many open
+/// files", when fewer than [`SPARE_DESCRIPTORS`] are free.
 ///
 /// The open descriptors are counted, not probed: taking the spare ones even
 /// briefly could fail a save running in another thread. A system that does

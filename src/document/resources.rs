@@ -10,14 +10,17 @@ pub(super) struct Budget {
     used: AtomicUsize,
     peak: AtomicUsize,
     limit: usize,
+    /// What a refused reservation says ran out.
+    name: &'static str,
 }
 impl Budget {
-    /// Reserve an empty bounded aggregate buffer pool.
-    fn new(limit: usize) -> Arc<Self> {
+    /// Create an empty bounded pool, named in the error when it is full.
+    fn new(limit: usize, name: &'static str) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             limit,
+            name,
         })
     }
     /// Admission precedes allocation; a failed reservation has no side effects.
@@ -27,7 +30,7 @@ impl Budget {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|n| *n <= self.limit)
             })
-            .map_err(|_| Error::ResourceLimit("aggregate buffer budget"))?;
+            .map_err(|_| Error::ResourceLimit(self.name))?;
         self.peak.fetch_max(previous + bytes, Ordering::AcqRel);
         Ok(Permit {
             budget: self.clone(),
@@ -77,7 +80,7 @@ impl Resources {
     /// Validate all limits before exposing a resource pool.
     pub fn new(limits: &StorageLimits) -> Result<Arc<Self>, Error> {
         limits.validate()?;
-        let buffers = Budget::new(limits.buffer_bytes);
+        let buffers = Budget::new(limits.buffer_bytes, "aggregate buffer budget");
         let capacity = limits.buffer_bytes / (32 << 10);
         let bytes = capacity
             .checked_mul(std::mem::size_of::<super::source::StoreData>() + 64)
@@ -88,7 +91,7 @@ impl Resources {
             text: Arc::new(Mutex::new(Cache::new(limits.text_cache_bytes))),
             nodes: Arc::new(Mutex::new(Cache::new(limits.node_cache_bytes))),
             buffers,
-            tabs: Budget::new(limits.tab_bytes),
+            tabs: Budget::new(limits.tab_bytes, "memory for open tabs"),
             cleanup,
         }))
     }
