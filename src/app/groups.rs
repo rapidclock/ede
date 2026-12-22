@@ -143,6 +143,34 @@ impl AppState {
         })))
     }
 
+    /// `collapse_tab_group`: collapse the active tab's group in this window.
+    pub(super) fn collapse_tab_group(&mut self) -> Option<Intent> {
+        let tab = self.placeable_tab()?;
+        let Placement::Group(id) = tab.placement else {
+            self.tab_notice(format!("{} is not in a group.", tab.label));
+            return None;
+        };
+        let session = self.screen.session.as_ref()?.id;
+        self.tab_change(Action::CollapseGroup {
+            session,
+            id,
+            collapsed: true,
+        })
+    }
+
+    /// A chip was clicked or activated: collapse its group, or expand it. The
+    /// strip moves only as far as the tab shown afterwards needs.
+    pub(super) fn toggle_group(&mut self, id: Id, layout: &LayoutSnapshot) -> Option<Intent> {
+        let group = self.screen.groups.iter().find(|group| group.id == id)?;
+        let action = Action::CollapseGroup {
+            session: self.screen.session.as_ref()?.id,
+            id,
+            collapsed: !group.collapsed,
+        };
+        self.hold_strip(layout, None);
+        self.tab_change(action)
+    }
+
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or
     /// after the active one in its own section, through the ordinary guard.
     pub(super) fn close_tabs_beside(&mut self, left: bool) -> Option<Intent> {
@@ -469,6 +497,7 @@ mod tests {
                         name: group.into(),
                         color: known.map_or(groups.len() as u8 % 8, |known| known.color),
                         tabs: 0,
+                        collapsed: known.is_some_and(|known| known.collapsed),
                     });
                 }
                 let last = groups.last_mut().unwrap();
@@ -618,6 +647,40 @@ mod tests {
         key(app, KeyCode::Enter)
     }
 
+    /// C10: a window whose tabs are all in collapsed groups has no tab to
+    /// close, pin or group, and its chip and **Tabs** button still work.
+    #[test]
+    fn commands_for_a_tab_do_nothing_when_none_is_shown() {
+        let mut app = session("Docs:a Docs:b", "");
+        let mut groups = app.screen.groups.to_vec();
+        groups[0].collapsed = true;
+        app.screen.groups = groups.into();
+        for command in [
+            Command::CloseTab,
+            Command::TogglePinTab,
+            Command::AddTabToGroup,
+            Command::RemoveTabFromGroup,
+            Command::CollapseTabGroup,
+            Command::CloseTabsToLeft,
+            Command::CloseTabsToRight,
+            Command::Save,
+        ] {
+            let layout = layout(&mut app, AREA);
+            assert!(app.command(command, &layout).is_none(), "{command:?}");
+            assert!(app.modal.is_none(), "{command:?}");
+        }
+        let chip = Control::TabGroup(group(&app, "Docs"));
+        assert!(matches!(
+            click_on(&mut app, chip),
+            Some(Intent::Editor(Action::CollapseGroup {
+                collapsed: false,
+                ..
+            }))
+        ));
+        assert!(click_on(&mut app, Control::Tabs).is_none());
+        assert!(matches!(app.modal, Some(Modal::Tabs(_))));
+    }
+
     /// Bind F9 to `command` in the `global` context and press it.
     fn from_binding(app: &mut AppState, command: Command) -> Option<Intent> {
         let map = &mut app.settings.applied.map;
@@ -645,6 +708,7 @@ mod tests {
             [
                 Command::AddTabToGroup,
                 Command::RemoveTabFromGroup,
+                Command::CollapseTabGroup,
                 Command::CloseTabsToLeft,
                 Command::CloseTabsToRight,
             ]
@@ -661,6 +725,25 @@ mod tests {
             let from = Placement::Group(group(&app, "Docs"));
             assert_eq!(tabs, [(id(&app, "b"), from)]);
             assert_eq!(to, PlaceTo::Ungrouped);
+
+            let mut app = session("Docs:a Docs:b c", "b");
+            let docs = group(&app, "Docs");
+            let intent = run(&mut app, Command::CollapseTabGroup);
+            assert!(matches!(
+                intent,
+                Some(Intent::Editor(Action::CollapseGroup { session, id, collapsed: true }))
+                    if id == docs && Some(session) == app.screen.session.as_ref().map(|s| s.id)
+            ));
+            assert!(app.modal.is_none());
+            for (tabs, active, name) in [
+                ("Docs:a b", "b", "b"),
+                ("*a Docs:b", "a", "a"),
+                ("Docs:a ~b", "b", "b"),
+            ] {
+                let mut app = session(tabs, active);
+                assert!(run(&mut app, Command::CollapseTabGroup).is_none());
+                assert_eq!(app.status.text(), format!("{name} is not in a group."));
+            }
             for (command, first) in [
                 (Command::CloseTabsToLeft, "a"),
                 (Command::CloseTabsToRight, "c"),

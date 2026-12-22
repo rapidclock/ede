@@ -32,6 +32,7 @@ mod refresh_scratch;
 pub(super) mod remote_cache;
 mod retained;
 mod save;
+mod shown;
 pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -607,24 +608,21 @@ impl Coordinator {
         shared.generation = None;
         shared.refresh_after_publication();
         if previous != Some(id) {
-            let mut empty = TabState::default();
-            empty.screen.loading = false;
-            empty.screen.message = "No open tabs".into();
-            self.set_active(empty);
+            self.show_nothing();
             self.search.invalidate_documents();
         }
         self.reconcile_shared(view, &staged)?;
         if previous != Some(id) {
+            // A focus tab is shown even when its group was saved as collapsed.
             let mut tabs = self.tabs.iter().filter(|tab| tab.scope == Some(id));
             let fallback = tabs
-                .clone()
                 .find(|tab| {
                     tab.shared
                         .as_ref()
                         .is_some_and(|tab| Some(tab.row.id) == shared_focus)
                 })
-                .or_else(|| tabs.next())
-                .map(|tab| tab.id);
+                .map(|tab| tab.id)
+                .or_else(|| self.first_visible());
             let target = match saved_focus {
                 Some(Some(local))
                     if self
@@ -639,6 +637,7 @@ impl Coordinator {
             if let Some(tab) = target {
                 self.switch_tab(tab)?;
             }
+            self.settle_shown(None)?;
         }
         // Any successful attach ends a pending fallback and its backoff.
         if let Some(shared) = &mut self.shared {
@@ -1001,12 +1000,11 @@ impl Coordinator {
             && self.tab.screen.tab == Some(id)
             && self.tab.screen.document.is_none()
         {
-            let scope = self.session_scope();
             let next = self
                 .tabs
                 .iter()
                 .find(|tab| {
-                    tab.scope == scope
+                    self.visible(tab)
                         && tab.id != id
                         && self.state(tab.id).is_some_and(|state| {
                             state.screen.loading || state.screen.document.is_some()
@@ -1210,7 +1208,9 @@ impl Coordinator {
                 .collect();
             if active.is_some_and(|id| removed.iter().any(|(t, _)| *t == id)) {
                 let departing: Vec<_> = removed.iter().map(|(t, _)| *t).collect();
-                self.park_departing(&local, &departing);
+                // The view may also collapse a tab away or bring one back.
+                let visible = self.visible_after(view);
+                self.park_departing(&local, &departing, &visible);
             }
             for (id, stable) in removed {
                 if let Some(index) = relocated.iter().position(|t| t.id == stable) {
@@ -1289,24 +1289,6 @@ impl Coordinator {
             shared.selected = Some(view.session);
         }
         Ok(())
-    }
-
-    /// Show the first row of `session` when this window shows no tab, so rows
-    /// that another window moved in replace `No open tabs` instead of waiting
-    /// for a tab switch. Attaching picks its own tab, so only polling calls this.
-    fn show_first_arrival(&mut self, session: Id) -> Result<(), Error> {
-        if self.tab.screen.tab.is_some() {
-            return Ok(());
-        }
-        let first = self
-            .tabs
-            .iter()
-            .find(|tab| tab.scope == Some(session) && tab.shared.is_some())
-            .map(|tab| tab.id);
-        match first {
-            Some(tab) => self.switch_tab(tab),
-            None => Ok(()),
-        }
     }
 
     /// Keep the peer's private caret and history on a pure membership change.
@@ -1440,7 +1422,6 @@ impl Coordinator {
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {
-                        let session = view.session.id;
                         match self.reconcile_shared(view, &[]) {
                             Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                                 self.shared
@@ -1451,7 +1432,6 @@ impl Coordinator {
                             }
                             result => result?,
                         }
-                        self.show_first_arrival(session)?;
                         if let Some(after) =
                             self.shared.as_ref().and_then(|shared| shared.sessions_page)
                         {

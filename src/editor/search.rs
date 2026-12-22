@@ -445,6 +445,7 @@ pub(super) fn clears_anchor(action: &Action) -> bool {
             | Action::ToggleFollow(_)
             | Action::Switch(_)
             | Action::CycleTab(_)
+            | Action::CollapseGroup { .. }
             | Action::Command(
                 Command::Move(..)
                     | Command::SelectAll

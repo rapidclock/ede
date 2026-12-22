@@ -55,6 +55,7 @@ impl Category {
                 | C::TogglePinTab
                 | C::AddTabToGroup
                 | C::RemoveTabFromGroup
+                | C::CollapseTabGroup
                 | C::CloseTabsToLeft
                 | C::CloseTabsToRight => Self::Tabs,
                 C::Find

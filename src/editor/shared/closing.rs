@@ -893,10 +893,7 @@ impl Coordinator {
             })
             .map(|tab| tab.id)
             .collect();
-        let mut empty = TabState::default();
-        empty.screen.loading = false;
-        empty.screen.message = "No open tabs".into();
-        self.set_active(empty);
+        self.show_nothing();
         for tab in local {
             self.remove_tab(tab)?;
         }

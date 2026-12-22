@@ -139,6 +139,7 @@ impl ViewControl {
             Action::Size { .. }
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::New
                 | Action::Open(_)
                 | Action::OpenRetained { .. }
@@ -311,6 +312,13 @@ pub(crate) enum Action {
     MoveTabs(shared::MoveRequest),
     /// Pin, unpin or group tabs, or change a group.
     Placement(shared::PlacementRequest),
+    /// Collapse or expand a group in this window. It can change the active
+    /// tab, so it is ordered and admitted like a tab switch.
+    CollapseGroup {
+        session: crate::recovery::Id,
+        id: crate::recovery::Id,
+        collapsed: bool,
+    },
     CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
@@ -1010,6 +1018,7 @@ impl Editor {
                 | Action::GuardInSection(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
         ) {
             self.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1
@@ -1817,7 +1826,8 @@ impl Coordinator {
                 | self.poll_retention()?
                 | self.poll_refreshes()?
                 | self.poll_deletions()
-                | self.poll_search()?;
+                | self.poll_search()?
+                | self.settle_shown(None)?;
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
             self.syntax = syntax;
@@ -2200,9 +2210,23 @@ impl Coordinator {
                 | Action::GuardInSection(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
         );
+        // A report made while no tab is shown goes on to the tab that the
+        // action makes visible.
+        let idle = self.tab.screen.tab.is_none();
+        let before = idle.then(|| self.tab.screen.message.clone());
         self.dispatch(action)?;
+        if !self.parked_action {
+            let report = before.filter(|old| {
+                self.tab.screen.tab.is_none()
+                    && *old != self.tab.screen.message
+                    && self.tab.screen.message != self.tab.idle
+            });
+            let report = report.map(|_| self.tab.screen.message.clone());
+            self.settle_shown(report)?;
+        }
         if restore_view
             && self.tab.screen.view.is_none()
             && self.tab.screen.document.is_some()
@@ -2321,6 +2345,7 @@ impl Coordinator {
                 | Action::ForTab(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
                 | Action::CancelOpen(_)
                 | Action::CancelActiveOpen(_)
@@ -2511,6 +2536,11 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
+            Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            } => self.collapse_group(session, id, collapsed)?,
             Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
