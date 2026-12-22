@@ -253,13 +253,14 @@ action buttons.
 | --- | --- |
 | Ungrouped tab | Pin Tab · Add to Group… · Close Tab · Close Tabs to the Left · Close Tabs to the Right |
 | Grouped tab | Add to Another Group… · Remove from Group · Close Tab · Close Tabs to the Left · Close Tabs to the Right |
-| Pinned tab | Unpin Tab · Close Tab · Close Tabs to the Right |
+| Pinned tab | Unpin Tab · Close Tab |
 | Group chip | Collapse Group or Expand Group · Rename Group… · Ungroup All · Close Group |
 
-Close Tabs to the Left and to the Right follow display order from the target
-tab, include grouped tabs whether shown or collapsed, never close a pinned
-tab, and run the normal close checks. An item with nothing to close is
-hidden. In the Tabs pane the group row's menu has the pane's group actions,
+Close Tabs to the Left and to the Right close only tabs of the target's own
+section: the other tabs of its group for a grouped tab, shown or collapsed,
+and the other ungrouped tabs for an ungrouped tab. They are not offered on a
+pinned tab, never close a pinned tab, and run the normal close checks. An
+item with nothing to close is hidden. In the Tabs pane the group row's menu has the pane's group actions,
 and with Multi Select on the menu lists the actions for the checked tabs.
 [Stage 07](07_context_menus.md) holds the full rules.
 
@@ -382,7 +383,7 @@ be built as written, stop and ask.
 Points 1 to 12 were approved by the user before the specification was
 written. Points 13 to 32 were added while writing and reviewing it, to close
 gaps, and the user approved them on 2026-12-21, together with keeping the
-limit at 150 tabs.
+limit at 150 tabs. Point 33 is the user's own rule of the same day.
 
 1. `0.3.x` binaries refuse a profile in which a session has a pinned tab or
    a group. They report the catalog as invalid and leave the data in place.
@@ -458,12 +459,18 @@ limit at 150 tabs.
     tab and expands its group, even when the group was saved as collapsed.
 30. A moved group arrives as the last group of the destination,
     expanded.
-31. Close Tabs to the Left and Right include private
-    saved-version comparison tabs in their range.
+31. For Close Tabs to the Left and Right, private saved-version comparison
+    tabs count as ungrouped tabs, as targets and in the range.
 32. Close Session's Move All delivers the scratches in display
     order (pinned, groups, ungrouped) rather than in raw catalog order, and
     a session's replacement focus tab after a move is its first tab in
     display order.
+33. Close Tabs to the Left and Right act only within the section of the tab
+    they are used on: inside a group they close only that group's tabs, and
+    on an ungrouped tab only ungrouped tabs. They do not apply to a pinned
+    tab; several pinned tabs are closed with Multi Select or Close Pinned in
+    the Tabs pane. The commands in the Actions menu follow the same rule as
+    the context menus.
 
 ## Amendments
 

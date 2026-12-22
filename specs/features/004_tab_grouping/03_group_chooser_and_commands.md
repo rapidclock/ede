@@ -6,9 +6,9 @@ merged. Implementation branch `stage/tab_commands` when authorized.
 ## Outcome
 
 From **Menu → Tabs**, the user can add the active tab to an existing or a new
-group through a chooser dialog, remove it from its group, and close every tab
-to the left or right of it. Groups can therefore be created, joined and left
-by keyboard alone. Grouped tabs still look like ordinary headings until
+group through a chooser dialog, remove it from its group, and close the tabs
+of its section to the left or right of it. Groups can therefore be created,
+joined and left by keyboard alone. Grouped tabs still look like ordinary headings until
 stage 04; their order in the strip shows the grouping.
 
 ## Commands
@@ -108,10 +108,17 @@ While the dialog is open it follows the session:
 
 ## Close Tabs to the Left and Right
 
-- **Which tabs.** From the target tab, every tab before it (Left) or after it
-  (Right) in display order, except pinned tabs. Tabs in groups are included,
-  shown or collapsed, and so are private comparison tabs. From a pinned tab,
-  Right therefore means every unpinned tab, and Left is always empty.
+- **Which tabs.** Only tabs of the target's own section
+  ([overview decision 33](overview.md#decisions)). From a grouped tab, the
+  tabs of that group before it (Left) or after it (Right) in display order,
+  whether the group is shown or collapsed. From an ungrouped tab, the
+  ungrouped tabs before or after it; private comparison tabs sit among the
+  ungrouped tabs and count as ungrouped, as targets and in the range. Tabs
+  of other sections are never closed, so no pinned tab is ever closed.
+- **Pinned target.** The commands do not apply to a pinned tab. They report
+  `Close Tabs to the Left and Right do not apply to pinned tabs.` and close
+  nothing. Menus leave the items out (stage 07). Several pinned tabs are
+  closed with Multi Select or Close Pinned in the Tabs pane (stage 05).
 - **Empty.** With nothing to close the command reports `No tabs to close on
   the left.` or `No tabs to close on the right.` Menus hide the item instead
   (stage 07).
@@ -119,16 +126,18 @@ While the dialog is open it follows the session:
   with the normal checks; an unsaved tab asks Save / Discard / Cancel with
   progress such as `Close 2 of 5`; Cancel stops there and that tab and the
   later ones stay open; a failed save shows its error and stops.
-- **Pinned meanwhile.** Each tab's placement is checked again at its turn.
-  A tab that another window pinned after the batch began is skipped and
-  stays open.
+- **Moved meanwhile.** The tabs to close are fixed when the batch begins,
+  and each tab's placement is checked again at its turn. A tab that another
+  window moved out of the target's section after the batch began (pinned,
+  grouped, ungrouped or put into another group) is skipped and stays open. A
+  tab that joined the section after the batch began is not closed.
 - **Where it ends.** A batch started from the editor returns to the editor,
   not to the Tabs pane. The active tab is unchanged when it survives. When
   it was closed, the window shows the target tab if it is visible, and
   otherwise a visible tab chosen as after any close. (In this stage the
   target is the active tab and always survives; stage 07 adds other
-  targets.) Groups emptied by the batch are gone
-  ([stage 02](02_placement_model.md#existing-transactions)).
+  targets.) The target stays in its section, so these commands never empty
+  a group.
 - The status row reports the count, as the batch close does today.
 
 ## Acceptance and checks
@@ -144,13 +153,13 @@ While the dialog is open it follows the session:
 | C7 | The candidate color is free in the session, is shown in the preview, and is the color the created group has. When another window takes it first, the group gets a different free color. |
 | C8 | Following the session: a peer deleting the highlighted group, renaming a group and closing the target tab each update the open dialog as specified. |
 | C9 | `remove_tab_from_group` ungroups, places the tab first among ungrouped, keeps it active and deletes an emptied group; outside a group it reports its message. |
-| C10 | Close Tabs to the Left and Right close exactly the specified tabs for an ungrouped, a grouped and a pinned target; pinned tabs survive; grouped tabs are included; empty sides report their message. |
-| C11 | An unsaved tab in the range prompts with progress; Cancel keeps it and the later ones; the batch returns to the editor with the target still active. Controlled ordering: another window pins a tab in the range after the batch has started and before its turn; it is skipped. |
-| C12 | PTY: open four files, add two to a new group through the chooser by keyboard, see the grouped pair first in the strip, close tabs to the right of the first, relaunch, and find the group restored. |
+| C10 | Close Tabs to the Left and Right close exactly the specified tabs for an ungrouped target and for a grouped target in an expanded and in a collapsed group; every tab of another section survives, pinned tabs included; a comparison tab among the ungrouped tabs is closed from an ungrouped target and survives from a grouped one; a pinned target reports its message and closes nothing; empty sides report their message. |
+| C11 | An unsaved tab in the range prompts with progress; Cancel keeps it and the later ones; the batch returns to the editor with the target still active. Controlled ordering: another window pins one tab in the range and moves another into a different group after the batch has started and before their turns; both are skipped, and a tab that joined the section meanwhile is not closed. |
+| C12 | PTY: open four files, add two to a new group through the chooser by keyboard, see the grouped pair first in the strip, close tabs to the right of the first grouped tab, see that only the second grouped tab closed, relaunch, and find the group restored with one tab and both ungrouped tabs. |
 | Regression | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`. The README keymap-table test passes with the new commands. |
 
-Mutation checks: include pinned tabs in the Left and Right range and confirm
-C10 fails; bypass the unsaved-changes guard for the batch and confirm C11
+Mutation checks: include the tabs of other sections in the Left and Right
+range and confirm C10 fails; bypass the unsaved-changes guard for the batch and confirm C11
 fails; drop the placement re-check at a tab's turn and confirm the ordering
 test in C11 fails.
 
