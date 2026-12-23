@@ -248,6 +248,7 @@ struct Parser {
     /// Keep the last file owned by this I/O thread until every consumer releases it.
     /// This also limits completed terminal pastes independently of event-channel capacity.
     outstanding: Option<Arc<Spool>>,
+    clicks: Clicks,
 }
 impl Parser {
     /// Close completed spools here, so a rejected/dismissed UI event never closes a large file.
@@ -477,8 +478,72 @@ impl Parser {
             }
             Decoded::Input(input) => {
                 self.pending.clear();
-                vec![input]
+                let press = match &input {
+                    Input::Pointer(report) => self.clicks.missing_press(report, Instant::now()),
+                    _ => None,
+                };
+                press
+                    .map(Input::Pointer)
+                    .into_iter()
+                    .chain([input])
+                    .collect()
             }
+        }
+    }
+}
+/// The latest clicks in one place, to make up for a press that the terminal
+/// leaves out.
+///
+/// VTE on GTK 4 (Ptyxis, GNOME Console) reports the press of only the first
+/// three quick clicks in one place. Of every further one just the release
+/// arrives, so a button would react to three quick clicks and no more.
+#[derive(Default)]
+struct Clicks {
+    /// The latest press, and when it was reported.
+    press: Option<(MouseEvent, Instant)>,
+    /// The quick presses of that button in that place so far.
+    count: usize,
+    /// The button is down.
+    held: bool,
+}
+
+/// The time in which one quick click follows another. GNOME can be set to allow
+/// a second between two presses, and the release comes a while after its press.
+const QUICK_CLICK: Duration = Duration::from_secs(2);
+
+impl Clicks {
+    /// Follow a mouse report. Returns the press that belongs before it when a
+    /// release, or a move with the button down, shows that one was left out.
+    fn missing_press(&mut self, report: &MouseEvent, now: Instant) -> Option<MouseEvent> {
+        let quick = |at: Instant| now.duration_since(at) < QUICK_CLICK;
+        match report.kind {
+            MouseEventKind::Down(_) => {
+                let again = self.press.is_some_and(|(press, at)| {
+                    quick(at)
+                        && (press.kind, press.column, press.row)
+                            == (report.kind, report.column, report.row)
+                });
+                self.count = if again { self.count + 1 } else { 1 };
+                self.press = Some((*report, now));
+                self.held = true;
+                None
+            }
+            MouseEventKind::Up(button) | MouseEventKind::Drag(button) => {
+                let (press, at) = self.press.as_mut()?;
+                if press.kind != MouseEventKind::Down(button) {
+                    return None;
+                }
+                let down = matches!(report.kind, MouseEventKind::Drag(_));
+                if std::mem::replace(&mut self.held, down) || self.count < 3 || !quick(*at) {
+                    return None;
+                }
+                *at = now;
+                Some(MouseEvent {
+                    modifiers: report.modifiers,
+                    ..*press
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -1437,6 +1502,82 @@ mod tests {
             ]
         ));
     }
+    /// Ptyxis leaves out the press of every quick click after the third. Each
+    /// still arrives as a whole click, and so does a drag that begins with one.
+    #[test]
+    fn a_quick_click_without_its_press_is_completed() {
+        let mut parser = Parser::default();
+        let mut reports = |bytes: &[u8]| -> Vec<_> {
+            feed(&mut parser, bytes)
+                .into_iter()
+                .map(|event| match event {
+                    Input::Pointer(mouse) => (mouse.kind, mouse.column, mouse.row),
+                    _ => panic!("not a mouse report"),
+                })
+                .collect()
+        };
+        let (down, up, drag) = (
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                reports(b"\x1b[<0;2;1M\x1b[<0;2;1m"),
+                [(down, 1, 0), (up, 1, 0)]
+            );
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                reports(b"\x1b[<35;2;1M\x1b[<0;2;1m"),
+                [(MouseEventKind::Moved, 1, 0), (down, 1, 0), (up, 1, 0)]
+            );
+        }
+        assert_eq!(
+            reports(b"\x1b[<32;4;1M\x1b[<32;5;1M\x1b[<0;5;1m"),
+            [(down, 1, 0), (drag, 3, 0), (drag, 4, 0), (up, 4, 0)]
+        );
+    }
+
+    /// A release alone becomes a click only right after three quick clicks of
+    /// the same button in one place.
+    #[test]
+    fn another_release_without_a_press_stays_alone() {
+        let start = Instant::now();
+        let report = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        // The columns of the clicks, their distance in time, and the button
+        // whose release comes alone, one more such distance later.
+        for (columns, apart, button, completed) in [
+            (&[1, 1, 1][..], 400, left, true),
+            (&[1, 1, 1], 1000, left, true),
+            (&[1, 1, 1], 3000, left, false),
+            (&[1, 1], 400, left, false),
+            (&[1, 1, 2], 400, left, false),
+            (&[1, 1, 1], 400, right, false),
+        ] {
+            let mut clicks = Clicks::default();
+            let mut now = start;
+            for column in columns {
+                for kind in [MouseEventKind::Down(left), MouseEventKind::Up(left)] {
+                    assert_eq!(clicks.missing_press(&report(kind, *column), now), None);
+                }
+                now += Duration::from_millis(apart);
+            }
+            let column = columns[columns.len() - 1];
+            assert_eq!(
+                clicks.missing_press(&report(MouseEventKind::Up(button), column), now),
+                completed.then(|| report(MouseEventKind::Down(left), column)),
+                "{columns:?} {apart} ms apart, {button:?}"
+            );
+        }
+    }
+
     /// Legacy mouse release, shifted Unicode keys, and slow split UTF-8 cannot become stray text.
     #[test]
     fn legacy_mouse_and_fragmented_utf8() {

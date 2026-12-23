@@ -983,7 +983,8 @@ impl AppState {
         }
     }
     /// Keep a press on any unmoved control when only background state redraws
-    /// the layout, such as startup finishing between press and release.
+    /// the layout, such as startup finishing or another tab loading between
+    /// press and release.
     ///
     /// The press survives only while the control keeps its exact cells and the
     /// press point still hits it. Document content presses are excluded: they
@@ -998,22 +999,6 @@ impl AppState {
             && capture.generation == previous.generation
             && previous.only_background_changed(next)
             && previous.target_area(capture.control) == next.target_area(capture.control)
-            && next.hit(capture.x, capture.y) == Some(capture.control)
-        {
-            capture.generation = next.generation;
-        }
-    }
-
-    /// Keep a press on an unchanged Find control when only a tab badge updates.
-    pub(crate) fn preserve_search_press(
-        &mut self,
-        previous: &LayoutSnapshot,
-        next: &LayoutSnapshot,
-    ) {
-        if let Some(capture) = &mut self.capture
-            && matches!(capture.control, Control::Search(_))
-            && capture.generation == previous.generation
-            && previous.only_tab_label_widths_changed(next)
             && next.hit(capture.x, capture.y) == Some(capture.control)
         {
             capture.generation = next.generation;

@@ -513,7 +513,6 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         next.keep_document(layout);
-        app.preserve_search_press(layout, &next);
         app.preserve_save_press(layout, &next);
         app.preserve_unchanged_press(layout, &next);
         *layout = next;

@@ -1981,6 +1981,60 @@ mod tests {
         }
     }
 
+    /// With many tabs their labels change for seconds while they load. A click
+    /// in the strip counts all the same, as long as the tabs stay the same and
+    /// its target keeps its cells.
+    #[test]
+    fn a_click_survives_changes_to_other_labels() {
+        type Change = fn(&mut AppState);
+        let loaded: Change = |app| edit(app, "last", |tab| tab.loading = false);
+        let moved: Change = |app| edit(app, "a", |tab| tab.modified = true);
+        let closed: Change = |app| {
+            let tabs = app.screen.tabs.iter();
+            app.screen.tabs = tabs.filter(|tab| &*tab.label != "last").cloned().collect();
+        };
+        for (name, change, counting) in [
+            (
+                "no change",
+                (|_| ()) as Change,
+                ["c", "×", "Docs", "›"].as_slice(),
+            ),
+            ("another tab loaded", loaded, &["c", "×", "Docs", "›"]),
+            ("a label before c grew", moved, &["Docs", "›"]),
+            ("another tab closed", closed, &[]),
+        ] {
+            for target in ["c", "×", "Docs", "›"] {
+                let tabs = "Docs:a c d e f g h i j k l m last";
+                let mut app = session("Session 1", tabs, "a");
+                edit(&mut app, "last", |tab| tab.loading = true);
+                let (layout, _) = draw(&mut app, 80);
+                let control = match target {
+                    "c" => Control::Tab(tab(&app, "c")),
+                    "×" => Control::TabClose(tab(&app, "c")),
+                    "Docs" => Control::TabGroup(group(&app, "Docs").id),
+                    _ => Control::TabStripNext,
+                };
+                let at = layout.target_area(control).unwrap();
+                let first = app.strip_first();
+                let (down, up) = (
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                );
+                assert!(mouse(&mut app, &layout, down, at.x, at.y).is_none());
+                change(&mut app);
+                let next = LayoutSnapshot::for_app(layout.area, &app, 2);
+                app.preserve_unchanged_press(&layout, &next);
+                app.sync_layout(&next);
+                let intent = mouse(&mut app, &next, up, at.x, at.y);
+                assert_eq!(
+                    intent.is_some() || app.strip_first() != first,
+                    counting.contains(&target),
+                    "{name}: {target} {intent:?}"
+                );
+            }
+        }
+    }
+
     /// Chips and the slot take the keyboard focus, dividers do not, and Enter
     /// and Space activate them.
     #[test]
