@@ -1945,7 +1945,10 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.expect_body("Language: Rust (Auto)", support::timeout());
     process.expect_status("1 line · 0 B │ LF │ Plain Text");
 
+    // Half of the old frame, cut to the new size, can show every field.
+    let start = process.output.len();
     process.resize(40, 8);
+    process.expect_redraw_since(start);
     let mut visible = [false; 4];
     for offset in 0..20 {
         process.drain();
