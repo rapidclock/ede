@@ -99,10 +99,7 @@ impl Coordinator {
                     return None;
                 }
                 let clean = if attached.is_scratch() {
-                    let mark = self.shared_mark(tab.id)?;
-                    attached
-                        .acknowledged
-                        .is_some_and(|ack| ack.same_content(mark))
+                    self.is_stored(tab.id)
                 } else {
                     !state.screen.modified
                 };
@@ -113,6 +110,21 @@ impl Coordinator {
             self.release_shared_dirty(id, at)?;
         }
         Ok(())
+    }
+
+    /// Whether the catalog has the text that this scratch has now. The claim can
+    /// stay on for all that: a Save As that nobody has confirmed holds it.
+    fn is_stored(&self, id: TabId) -> bool {
+        let stored = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref()?.acknowledged);
+        self.state(id)
+            .is_some_and(|state| state.pending_edit.is_none())
+            && stored
+                .zip(self.shared_mark(id))
+                .is_some_and(|(stored, now)| stored.same_content(now))
     }
 
     pub(super) fn release_shared_dirty(
@@ -259,6 +271,7 @@ impl Coordinator {
                     attached.is_scratch()
                         && attached.claim
                         && !attached.conflicted
+                        && !self.is_stored(tab.id)
                         && self
                             .state(tab.id)
                             .is_some_and(|state| !state.screen.loading)
@@ -833,6 +846,68 @@ mod tests {
         }
         let expected = [(Some(path), "text and more".into()), (None, "kept".into())];
         assert_eq!(found, expected);
+    }
+
+    /// The disk does not confirm the file that a scratch is saved as. The text of
+    /// the scratch is stored once and not again and again, and Quit ends once the
+    /// user has given up that save.
+    #[test]
+    fn a_scratch_with_an_uncertain_save_as_is_stored_once() {
+        use crate::{
+            document::OpenOptions,
+            editor::{
+                shared::tests::FailSync,
+                tests::{coordinator, saved},
+            },
+        };
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let fail = Arc::new(FailSync::default());
+        let mut local = coordinator(OpenOptions {
+            faults: Some(fail.clone()),
+            ..OpenOptions::default()
+        });
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        fail.arm();
+        let path = root.path().join("saved.txt");
+        local.action(Action::Save(Some(path))).unwrap();
+        saved(&mut local);
+        let job = local.tab.uncertain.expect("an uncertain save");
+
+        pump(&mut local, |local| local.is_stored(tab));
+        let stored = attached(&local, tab).content();
+        for _ in 0..50 {
+            local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+            local.poll_background();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(attached(&local, tab).content(), stored);
+
+        let after = After::QuitTab(tab);
+        inbox.try_iter().count();
+        local.action(Action::Guard(after)).unwrap();
+        local.action(Action::Discard(after, None)).unwrap();
+        local.action(Action::Discard(after, Some(job))).unwrap();
+        let answers: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            matches!(
+                answers[..],
+                [
+                    Event::Guard(_, _, true),
+                    Event::Uncertain(..),
+                    Event::Proceed(..)
+                ]
+            ),
+            "{answers:?}"
+        );
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
     }
 
     /// Typing on while the file is saved takes nothing from what is said about

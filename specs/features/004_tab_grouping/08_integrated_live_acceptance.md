@@ -316,7 +316,8 @@ which this release loses text that `0.3.2` keeps, and:
 | News that came during a paste or a wait for a save was lost when a routine message followed it before the row was free, although stage 09 says otherwise | It is shown afterwards | `news_without_a_frame_is_shown_after_all` |
 | Three tests failed when the machine stood still for a moment | They wait for what they need | `search_window_jumps_to_another_unsaved_tab`, `tab_strip_closes_inactive_tab_by_id`, `a_refused_save_of_collapsed_groups_is_retried` |
 
-One more reviewer read these corrections. None of them lost a text or a tab, and:
+One more reviewer read these corrections, and random actions ran on the result
+again. No text and no tab was lost, and:
 
 | Found | Now | Test |
 | --- | --- | --- |
@@ -325,8 +326,9 @@ One more reviewer read these corrections. None of them lost a text or a tab, and
 | Why a pin had failed stayed the message of the shown tab. It came back after the pin had worked, with the next key. The same went for groups, other sessions and a close | It is told in an alert and, until the next key or click, in the status row | `a_refused_change_is_not_the_message_of_a_tab` |
 | `Not confirmed on disk yet` was said although the window had read the catalog since, which confirms it. After a **Save As** during which the user typed on it was not said | It is said when it is true | `a_session_change_that_stays_uncertain_is_made`, `a_change_that_stays_uncertain_is_shown_and_reported`, `an_answer_that_stays_uncertain_is_made_and_reported`, `a_save_as_that_stays_uncertain_says_so_after_typing` |
 | The full-session test passed when the first highlighting of every tab came too late | One tab in ten may need a second try | `a_full_session_of_highlighted_tabs_keeps_foreground_budget` |
+| When the disk did not confirm the file of a **Save As**, the scratch it came from was stored again and again until it was saved once more, and after **Discard** Quit did not end, as in `0.3.2` | It is stored when its text has changed | `a_scratch_with_an_uncertain_save_as_is_stored_once` |
 
-Two observations are left as they are, the same in `0.3.2`:
+Two observations are left as they are; `0.3.2` has them too:
 
 - A save that fails while the Tabs pane is open is told in the status row and by
   the marks `*!`, but not by the dialog that it has otherwise.
