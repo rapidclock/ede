@@ -385,7 +385,8 @@ themes; double-click timing.
 ## Validation record
 
 Status: implemented on `stage/tabs_pane` at `0.4.0-dev.5` (`ede --version`
-reports `ede 0.4.0-dev.5`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.5`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `tabs` below is `app::tabs`, `draw` is
 `ui::tabs`, `rename` is `app::groups::rename`, `dialogs` is `app::dialogs` and

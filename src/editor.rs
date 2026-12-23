@@ -1878,7 +1878,7 @@ impl Coordinator {
                 | self.poll_refreshes()?
                 | self.poll_deletions()
                 | self.poll_search()?
-                | self.settle_shown(None)?;
+                | self.settle_shown()?;
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
             self.syntax = syntax;
@@ -2265,19 +2265,9 @@ impl Coordinator {
                 | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
         );
-        // A report made while no tab is shown goes on to the tab that the
-        // action makes visible.
-        let idle = self.tab.screen.tab.is_none();
-        let before = idle.then(|| self.tab.screen.message.clone());
         self.dispatch(action)?;
         if !self.parked_action {
-            let report = before.filter(|old| {
-                self.tab.screen.tab.is_none()
-                    && *old != self.tab.screen.message
-                    && self.tab.screen.message != self.tab.idle
-            });
-            let report = report.map(|_| self.tab.screen.message.clone());
-            self.settle_shown(report)?;
+            self.settle_shown()?;
         }
         if restore_view
             && self.tab.screen.view.is_none()

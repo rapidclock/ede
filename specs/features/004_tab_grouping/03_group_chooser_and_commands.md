@@ -224,7 +224,8 @@ No requirement changed.
 ## Validation record
 
 Status: implemented on `stage/tab_commands` at `0.4.0-dev.3` (`ede --version`
-reports `ede 0.4.0-dev.3`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.3`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `groups` below is `app::groups` and
 `windows` is `editor::shared::placement`, whose tests run the commands through

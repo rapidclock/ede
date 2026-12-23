@@ -47,8 +47,8 @@ pub(super) struct Notices {
     /// Holds the row until the user's next deliberate input, news from the
     /// editor or another notice.
     notice: Option<StatusMessage>,
-    /// What the editor said last that a frame has not shown yet, or only
-    /// after a notice.
+    /// What the editor said last, until a frame has shown it or, once another
+    /// message has taken its place, until the user goes on from it.
     news: Option<News>,
     /// The last news of the shown tab. Saying it again is no news.
     told: String,
@@ -57,17 +57,8 @@ pub(super) struct Notices {
 /// News of the shown tab on its way to the user.
 struct News {
     status: StatusMessage,
-    stage: Stage,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Stage {
-    /// The next frame shows it, as the editor's current message.
-    Fresh,
-    /// A notice came before that frame. It has the row once the notice ends.
-    Covered,
-    /// A frame has shown it after the notice. It ends as a notice does.
-    Shown,
+    /// A frame has shown it before a newer message. It ends as a notice does.
+    shown: bool,
 }
 
 impl Notices {
@@ -79,10 +70,8 @@ impl Notices {
     /// What goes before the editor's current `message` in the row. News that
     /// still is that message stays there, with what belongs to it.
     pub(super) fn first(&self, message: &str) -> Option<&StatusMessage> {
-        let news = self.news.as_ref().filter(|news| {
-            let current = StatusMessage::new(Severity::Info, message);
-            news.stage != Stage::Fresh && news.status != current
-        });
+        let current = StatusMessage::new(Severity::Info, message);
+        let news = self.news.as_ref().filter(|news| news.status != current);
         self.notice.as_ref().or(news.map(|news| &news.status))
     }
 
@@ -118,7 +107,7 @@ impl Notices {
             self.notice = None;
             self.news = Some(News {
                 status,
-                stage: Stage::Fresh,
+                shown: false,
             });
         }
     }
@@ -126,19 +115,15 @@ impl Notices {
     /// Put `notice` before everything else. News that the user has seen, or
     /// that says the same, is done.
     fn show(&mut self, notice: StatusMessage) {
-        let done =
-            |news: &mut News| news.stage == Stage::Shown || news.status.text() == notice.text();
-        self.news.take_if(done);
-        if let Some(news) = &mut self.news {
-            news.stage = Stage::Covered;
-        }
+        self.news
+            .take_if(|news| news.shown || news.status.text() == notice.text());
         self.notice = Some(notice);
     }
 
     /// The user has gone on from what the row showed.
     fn end(&mut self) {
         if self.notice.take().is_none() {
-            self.news.take_if(|news| news.stage == Stage::Shown);
+            self.news.take_if(|news| news.shown);
         }
     }
 
@@ -146,10 +131,9 @@ impl Notices {
     fn drawn(&mut self, message: &str) {
         if self.notice.is_none() {
             let current = StatusMessage::new(Severity::Info, message);
-            let seen = |news: &mut News| news.stage == Stage::Fresh || news.status == current;
-            self.news.take_if(seen);
+            self.news.take_if(|news| news.status == current);
             if let Some(news) = &mut self.news {
-                news.stage = Stage::Shown;
+                news.shown = true;
             }
         }
     }
@@ -407,6 +391,72 @@ mod tests {
             key(&mut app);
             assert_eq!(app.status.text(), RETAINED);
         }
+    }
+
+    /// N3, N5: news that no frame could show, because a paste or a wait for a
+    /// save had the row or because a routine message came right after it,
+    /// shows as soon as it can, and then stays as a notice does.
+    #[test]
+    fn news_without_a_frame_is_shown_after_all() {
+        const NEWS: &str = "Scratch persistence failed: No space left";
+        const RETAINED: &str = "Scratch checkpoint retained";
+        for cover in ["paste", "wait", "nothing"] {
+            let (mut app, layout) = window("Ready");
+            app.focus = Some(Control::Content);
+            app.screen.document = Some(crate::document::DocumentId(1));
+            match cover {
+                "paste" => {
+                    app.input(Input::PasteStarted(Cancellation::default()), &layout);
+                    assert!(app.receiving_paste_status().is_some());
+                }
+                "wait" => app.expect_guard(1),
+                _ => {}
+            }
+            let mut screen = app.screen.clone();
+            screen.message = NEWS.into();
+            for step in 0..2 {
+                app.update(screen.clone(), false);
+                if cover != "nothing" {
+                    app.status_drawn();
+                }
+                if step == 0 {
+                    screen.report_routine(RETAINED);
+                }
+            }
+            if cover == "paste" {
+                let spool = crate::spool::Spool::new().unwrap();
+                app.input(Input::Paste(spool.into()), &layout);
+            }
+            app.guard_request = None;
+            app.update(screen.clone(), false);
+            // A key before the first frame with it is no answer to it.
+            app.input(Input::Text("x".into()), &layout);
+            for _ in 0..2 {
+                assert_eq!(app.status.text(), NEWS, "{cover}");
+                app.status_drawn();
+                app.update(screen.clone(), false);
+            }
+            // It was read by now, and does not come back after a notice.
+            if cover == "wait" {
+                app.message(NOTICE);
+            }
+            app.input(Input::Text("x".into()), &layout);
+            assert_eq!(app.status.text(), RETAINED, "{cover}");
+        }
+    }
+
+    /// N3: news that a frame has shown is done, and holds up nothing: the
+    /// editor's next message takes the row.
+    #[test]
+    fn news_that_was_shown_gives_way() {
+        let (mut app, _) = window("Ready");
+        let mut screen = app.screen.clone();
+        screen.message = "Changed on disk; local edits preserved".into();
+        app.update(screen.clone(), false);
+        app.status_drawn();
+        screen.report_routine("Scratch checkpoint retained");
+        app.update(screen, false);
+        assert_eq!(app.status.text(), "Scratch checkpoint retained");
     }
 
     /// N3: covered news does not outlive `Ready`, which says that it is over,

@@ -1039,6 +1039,72 @@ pub(in crate::editor) mod tests {
         profile.call(|registry| registry.page(None)).unwrap()
     }
 
+    /// The disk refuses twice in a row to confirm what becomes of a session. It is
+    /// made all the same, and once: the window goes on with it, and the user hears
+    /// what is open, except when it is only where the caret was.
+    #[test]
+    fn a_session_change_that_stays_uncertain_is_made() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let created = format!("Created the session. {}", FailSync::OPEN);
+        // `ede FILE` starts in a session of its own.
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options).unwrap());
+        fail.arm();
+        local.attach_startup(true, None).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [&*created]);
+        let labels = |local: &Coordinator| {
+            let labels: Vec<_> = sessions(local).iter().map(Session::label).collect();
+            labels
+        };
+        let shown = |local: &Coordinator| local.session_row().unwrap().label.clone();
+        let first = local.session_scope().unwrap();
+        assert_eq!(labels(&local), ["default", &shown(&local)]);
+
+        fail.arm();
+        local.action(Action::NewSession("Work".into())).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [&*created]);
+        assert_eq!(shown(&local), "Work");
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        fail.arm();
+        local.action(Action::OpenFolder(folder)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [&*created]);
+        assert_eq!(shown(&local), "project");
+        assert_eq!(sessions(&local).len(), 4);
+
+        fail.arm();
+        let id = local.session_scope().unwrap();
+        let name = Some("project".into());
+        local
+            .action(Action::RenameSession(id, name, "Docs".into()))
+            .unwrap();
+        assert!(fail.is_over());
+        let renamed = format!("Renamed the session. {}", FailSync::OPEN);
+        assert_eq!(notices(&inbox), [&*renamed]);
+        assert_eq!(labels(&local)[3], "Docs");
+
+        // Leaving a session stores where its tabs were.
+        let path = root.path().join("a");
+        fs::write(&path, "a\n").unwrap();
+        local.action(Action::Open(path)).unwrap();
+        fail.arm();
+        local.action(Action::SelectSession(first)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(local.session_scope(), Some(first));
+        assert_eq!(notices(&inbox), [""; 0]);
+    }
+
     /// F12. A catalog view whose reconcile meets a busy profile worker
     /// (WouldBlock) is observed again at once instead of after the poll
     /// interval, and the retry shows the peer's new tab.

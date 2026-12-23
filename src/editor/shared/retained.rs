@@ -96,7 +96,7 @@ impl Coordinator {
     ) -> Result<(), Error> {
         let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        let unconfirmed = shared.profile.call(move |registry| {
+        let (_, unconfirmed) = shared.profile.call(move |registry| {
             let change = Change::Tab(TabChange::Remove { at, content });
             transact_made(registry, Id::fresh()?, change)
         })?;

@@ -287,7 +287,8 @@ session name, as before this stage.
 ## Validation record
 
 Status: implemented on `stage/tab_strip` at `0.4.0-dev.4` (`ede --version`
-reports `ede 0.4.0-dev.4`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.4`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `strip` below is `ui::strip`, `shown`
 is `editor::shared::shown` and `groups` is `app::groups`.

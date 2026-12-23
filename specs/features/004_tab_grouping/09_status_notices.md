@@ -69,13 +69,15 @@ mechanism for all of them.
    still holds is repeated after an edit or a copy, but it is no news again
    either. News with the text of the notice leaves the notice, and its
    severity. The message of a tab that comes to the front is no news: it was
-   there before. What the editor has to say when it changes the tab by itself,
-   because the session was closed or `default` could not be shown, it therefore
-   gives the window as a notice.
+   there before. What the editor has to say about the session, and not about the
+   tab that shows, it therefore gives the window as a notice: that the session
+   was closed or `default` could not be shown, what became of a pin, a group or a
+   group move, and what the disk has not confirmed.
 4. **A newer notice replaces an older one.** Progress does not: that of a
    delete changes its own notice, and once something else has the row, only
-   the result takes it back. News that came just before a notice, so that no
-   frame has shown it, is not lost: it follows the notice, and then stays as a
+   the result takes it back. News that no frame has shown is not lost, whether a
+   notice came right after it, a routine message, or it came during a paste or a
+   wait for a save: it is shown as soon as the row is free, and then stays as a
    notice does, unless `Ready` or another tab comes first.
 5. **Order in the row.** As before, a paste being received and a wait for a
    save have the row to themselves, and the warning of a name edit outside the
@@ -139,7 +141,7 @@ Status: implemented on `stage/status_notices` at `0.4.0-dev.9`.
 | --- | --- |
 | N1 | Pass. `a_notice_stays_while_the_editor_repeats_itself`, `a_notice_outlasts_routine_messages`; the tests of the disk monitor, shared refresh, checkpoints, saves, deletes and the empty window check that each message is routine at its source. |
 | N2 | Pass. `only_deliberate_input_ends_a_notice`, `a_covered_notice_is_not_ended`, `a_notice_waits_for_the_end_of_a_paste`, `a_double_click_keeps_the_notice_of_the_first_click`. |
-| N3 | Pass. `news_replaces_a_notice`, `news_is_told_once`, `a_disk_change_is_news_only_for_a_tab_with_edits`, `another_notice_replaces_it_and_another_tab_does_not`, `the_editor_can_give_a_notice`, `a_close_reports_what_the_row_says`, `unseen_news_follows_the_notice`, `covered_news_can_be_over`, `only_a_visible_status_row_shows_news`. |
+| N3 | Pass. `news_replaces_a_notice`, `news_is_told_once`, `a_disk_change_is_news_only_for_a_tab_with_edits`, `another_notice_replaces_it_and_another_tab_does_not`, `the_editor_can_give_a_notice`, `a_close_reports_what_the_row_says`, `unseen_news_follows_the_notice`, `news_without_a_frame_is_shown_after_all`, `news_that_was_shown_gives_way`, `covered_news_can_be_over`, `only_a_visible_status_row_shows_news`. |
 | N4 | Pass. `write_status` is private to the module and the only code that sets the row outside tests. |
 | N5 | Pass. `changes_outside_the_folder_name_the_real_path`, `the_outside_warning_ends_with_the_edit`, `a_clipboard_outcome_waits_behind_a_notice`, `news_with_the_same_text_keeps_the_notice`; the warnings of refused and failed deletes, a missing folder, a full queue and suspension are checked with their severity. |
 | N6 | Pass. Their tests now read the row, not the fields that this stage removed. |
@@ -155,3 +157,8 @@ counted as news, and that what came during a paste, a wait or a name edit
 outside the folder could go unseen. All of it is corrected, with tests. A
 review of rule 8 found no way to miss another program's change; the Save As
 during a refresh and the uncertain save come from it.
+
+Rules 3 and 4 say since `0.4.0-dev.10` that the results of pins, groups and group
+moves are notices, and that a routine message does not hide unseen news. Both come
+from a later review of the whole feature, recorded in
+[stage 08](08_integrated_live_acceptance.md#corrections-after-the-second-review-of-the-whole-feature).

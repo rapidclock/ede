@@ -483,6 +483,17 @@ impl Registry {
                 {
                     return Err(stale_tab());
                 }
+                // What a stream has read is only in the window that reads it.
+                if let TabKind::Stream { owner, label, .. } = &old.kind
+                    && *owner != self.instance
+                    && matches!(change, TabChange::Remove { .. })
+                    && instance_is_live(&self.options.root.join("instances"), *owner)?
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        super::closing::captured_elsewhere(label),
+                    ));
+                }
                 self.check_peer_work(at.id, true)?;
                 let mut session = require_session(path, at.session)?;
                 session.focus = session.focus.filter(|id| *id != at.id);
@@ -865,6 +876,37 @@ mod tests {
         },
         profile::{transact, transact_tab},
     };
+
+    /// What a stream has read is only in the window that reads it, so only that
+    /// window can remove its row, until it is gone.
+    #[test]
+    fn a_stream_row_is_removed_by_its_window() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut owner = Registry::open(options(fixture.path())).unwrap();
+        let mut peer = Registry::open(options(fixture.path())).unwrap();
+        let session = create(&mut owner, "Work").id;
+        let stream = |owner: &mut Registry| {
+            let add = TabChange::Add {
+                session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Stream(StreamSource::Stdin, "Stdin".into()),
+            };
+            let at = TabAuthority::from(&transact_tab(owner, add).unwrap());
+            move || Change::Tab(TabChange::Remove { at, content: None })
+        };
+        let (first, second) = (stream(&mut owner), stream(&mut owner));
+        let refused = transact(&mut peer, first()).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            refused.to_string(),
+            "Another window is capturing Stdin. Stop it in that window."
+        );
+        transact(&mut owner, first()).unwrap();
+        drop(owner);
+        transact(&mut peer, second()).unwrap();
+        let view = peer.snapshot(Some(session), None).unwrap().unwrap();
+        assert!(view.tabs.is_empty());
+    }
 
     /// Leaving a session saves the views of rows that are still as the window
     /// saw them. A row that moved, closed or changed content keeps what the

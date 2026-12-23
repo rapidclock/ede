@@ -1,8 +1,8 @@
 # 08 — Integrated live acceptance
 
-Stage version `0.4.0-dev.8`, then `0.4.0` at finalization. Base
-`feat/tab-grouping` with stages 01–07 merged. Implementation branch
-`stage/tab_grouping_acceptance` when authorized.
+Stage version `0.4.0-dev.8`, `0.4.0-dev.10` for the corrections after stage 09,
+then `0.4.0` at finalization. Base `feat/tab-grouping` with stages 01–07 merged.
+Implementation branch `stage/tab_grouping_acceptance` when authorized.
 
 ## Outcome
 
@@ -299,9 +299,28 @@ found:
 | The key for the context menu opened the menu of the tab being left while another one came to the front | It does nothing until that one is there, like the other commands for the active tab | `the_command_opens_the_active_tabs_menu_below_its_heading` |
 | The context menu of the folder panel was partly outside a window that became smaller while it was open | It is whole and inside | `the_context_menu_stays_inside_a_smaller_window` |
 
-Each correction was switched off once, and its test failed. The reviewers' sequences
-that failed before pass now, and so do 173 new ones with two and three windows and
-56,000 random steps in one window.
+The reviewers' sequences that failed before pass now, and so do 173 new ones with
+two and three windows and 56,000 random steps in one window.
+
+Two more reviewers then read the result together with stage 09, one the editor's
+side, one the window's side, the tests and the documents. They found no way in
+which this release loses text that `0.3.2` keeps, and:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| The double refusal of the disk still counted as a failure after **Save As** of a scratch, **New Session**, **Open Folder**, a rename, a switch of sessions and a start with a file. After the Save As, nothing in the window was stored until that tab was saved again; New Session gave a second session when it was tried again | They are made, once, and the window says what is not confirmed yet | `a_save_as_that_stays_uncertain_holds_up_nothing`, `a_session_change_that_stays_uncertain_is_made` |
+| A tab whose close failed between the catalog and the window's own state file stayed without a row, and could not be closed again | It is closed | `a_close_does_not_depend_on_the_windows_state_file` |
+| Any window could close a running Stdin tab of another window without a question, and its text was gone, as in `0.3.2` | Only the window that reads a stream closes its tab, as for **Close Session**; the others say `Another window is capturing Stdin. Stop it in that window.` | `a_live_stream_is_closed_in_its_own_window`, `a_stream_row_is_removed_by_its_window` |
+| A tab that had no room in a window came only when a tab of that window went, not when memory came free otherwise | The window looks each time it looks at the catalog | `a_window_without_room_says_so_once_and_follows_the_rest` |
+| `Pinned a.txt` and the other results of pins, groups and group moves were messages of the shown tab. In a followed file they went within a tenth of a second; in another one they stayed after they had stopped being true | They are notices as in stage 09, and stay until the next key or click | `a_notice_outlasts_the_updates_of_a_followed_file`, `the_report_outlasts_a_load` |
+| News that came during a paste or a wait for a save was lost when a routine message followed it before the row was free, although stage 09 says otherwise | It is shown afterwards | `news_without_a_frame_is_shown_after_all` |
+| Three tests failed when the machine stood still for a moment | They wait for what they need | `search_window_jumps_to_another_unsaved_tab`, `tab_strip_closes_inactive_tab_by_id`, `a_refused_save_of_collapsed_groups_is_retried` |
+
+One observation is left as it is, the same in `0.3.2`: a save that fails while the
+Tabs pane is open is told in the status row and by the marks `*!`, but not by the
+dialog that it has otherwise.
+
+Each correction in both tables was switched off once, and its test failed.
 
 ## Decisions
 

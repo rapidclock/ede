@@ -65,6 +65,12 @@ pub(crate) struct CloseSurvey {
     pub(crate) blockers: Vec<String>,
 }
 
+/// Why a stream tab stays while the window that reads it runs: only that window
+/// has what was read.
+pub(super) fn captured_elsewhere(label: &str) -> String {
+    format!("Another window is capturing {label}. Stop it in that window.")
+}
+
 /// The exact state the user approved. Any difference at commit refuses the close.
 pub(crate) struct CloseBatch {
     /// Session identity and the membership revision observed by the survey.
@@ -130,9 +136,7 @@ impl Registry {
                 && *owner != self.instance
                 && instance_is_live(&instances, *owner)?
             {
-                blockers.push(format!(
-                    "Another window is capturing {label}. Stop it in that window."
-                ));
+                blockers.push(captured_elsewhere(label));
             }
         }
         Ok(CloseSurvey {

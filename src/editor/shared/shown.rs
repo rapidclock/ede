@@ -150,13 +150,8 @@ impl Coordinator {
 
     /// Bring the shown tab and the collapsed groups back in line after an
     /// action or a poll: expand the active tab's group, or show the first
-    /// visible tab when none is shown. `report` is what the action told the
-    /// user while no tab was shown; the tab that is shown now goes on saying
-    /// it. Returns whether anything changed.
-    pub(in crate::editor) fn settle_shown(
-        &mut self,
-        report: Option<String>,
-    ) -> Result<bool, Error> {
+    /// visible tab when none is shown. Returns whether anything changed.
+    pub(in crate::editor) fn settle_shown(&mut self) -> Result<bool, Error> {
         if let Some(active) = self.tab.screen.tab {
             let tab = self.tabs.iter().find(|tab| tab.id == active);
             let Some((session, group)) =
@@ -175,9 +170,6 @@ impl Coordinator {
         }
         if let Some(first) = self.first_visible() {
             self.switch_tab(first)?;
-            if let Some(report) = report {
-                self.tab.screen.message = report;
-            }
             return Ok(true);
         }
         // Tabs may have come, gone or moved inside the collapsed groups.
@@ -203,7 +195,7 @@ mod tests {
             shared::{
                 placement::tests::{
                     collapse, collapsed, group, new_group, open, options, pin, place, quit, shown,
-                    tab,
+                    tab, told,
                 },
                 tests::{settle, window},
             },
@@ -874,12 +866,14 @@ mod tests {
 
     /// The report of the change that brings a tab back stays readable.
     #[test]
-    fn a_report_goes_to_the_tab_that_is_shown() {
+    fn a_report_outlasts_the_tab_that_comes_with_it() {
         let root = tempfile::tempdir().unwrap();
         let (mut local, _) = all_collapsed(&root);
-        place(&mut local, "b", PlaceTo::Ungrouped);
+        let report = told(&mut local, |local| {
+            place(local, "b", PlaceTo::Ungrouped);
+        });
         assert_eq!(active(&local), "b");
-        assert_eq!(local.tab.screen.message, "Removed b from Build");
+        assert_eq!(report, "Removed b from Build");
     }
 
     /// C11: Open File and New Scratch work while no tab is shown.

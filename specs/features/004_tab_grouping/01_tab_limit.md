@@ -209,7 +209,8 @@ No requirement changed. Measurements are from a release build on Linux
 ## Validation record
 
 Status: implemented on `stage/tab_limit` at `0.4.0-dev.1` (`ede --version`
-reports `ede 0.4.0-dev.1`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.1`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 | Check | Evidence |
 | --- | --- |

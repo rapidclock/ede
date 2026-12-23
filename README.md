@@ -153,7 +153,8 @@ track pathname replacement and common truncations. Tab Details reports the
 latest detected boundary. Up to four live sources share an 8 GiB payload cap,
 with a 2 GiB cap per source. A stopped capture keeps its committed prefix and
 offers **Export Retained Copy** to a new path. A failed EOF conversion also
-offers **Retry Finish**.
+offers **Retry Finish**. Other windows of the session show a live tab without its
+text, and cannot close it while the window that reads it is running.
 
 ### Remote files
 
@@ -286,6 +287,10 @@ on the left and commands on the right. Use Left/Right or Tab to move between
 columns, Up/Down to navigate, and Enter to activate. The wheel scrolls the
 column under the pointer. Suspend is under **Menu → Help** and in the Help pane.
 Resume with the shell's `fg` command.
+
+The status row at the bottom says what became of an action, or why nothing
+happened, and keeps saying it until your next key or click or until the tab has
+something new to report. Otherwise it shows the state of the tab, such as `Ready`.
 
 A session holds up to 150 tabs. Each tab uses four of the files a process may have
 open; when the system's hard limit is too low for another tab, that tab reports

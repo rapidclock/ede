@@ -924,7 +924,6 @@ impl Coordinator {
             self.service.close(document);
         }
         let removed = self.tabs.remove(index);
-        self.retry_refused_rows();
         self.view_cancel
             .targets
             .lock()
@@ -1637,9 +1636,9 @@ impl Coordinator {
             return Ok(());
         };
         let result = match &pending.settlement {
-            SaveSettlement::ConfirmedCopy(path) => {
-                self.confirm_shared_save_as(id, pending.reservation, path)
-            }
+            SaveSettlement::ConfirmedCopy(path) => self
+                .confirm_shared_save_as(id, pending.reservation, path)
+                .map(drop),
             SaveSettlement::UncertainFile if !acknowledge_uncertain => Err(Error::SaveAsRequired(
                 "an earlier Save As needs acknowledgement",
             )),
@@ -1771,18 +1770,27 @@ impl Coordinator {
                     .state(id)
                     .and_then(|state| state.screen.path.clone())
                     .ok_or(Error::StaleRevision)?;
-                if let Err(error) = self.confirm_shared_save_as(id, reservation, &path) {
-                    result = SaveResult::Uncertain;
-                    message = format!(
-                        "Saved {}. Session membership could not be confirmed: {error}",
-                        crate::text::safe(&path.to_string_lossy())
-                    );
-                    if let Some(state) = self.state_mut(id) {
-                        state.uncertain = Some(completion.job);
-                        state.pending_shared_save = Some(PendingSave {
-                            reservation,
-                            settlement: SaveSettlement::ConfirmedCopy(path),
-                        });
+                match self.confirm_shared_save_as(id, reservation, &path) {
+                    Ok(None) => {}
+                    Ok(Some(error)) => {
+                        message = format!(
+                            "Saved {}. Not confirmed on disk yet that the session has it: {error}",
+                            crate::text::safe(&path.to_string_lossy())
+                        );
+                    }
+                    Err(error) => {
+                        result = SaveResult::Uncertain;
+                        message = format!(
+                            "Saved {}. Session membership could not be confirmed: {error}",
+                            crate::text::safe(&path.to_string_lossy())
+                        );
+                        if let Some(state) = self.state_mut(id) {
+                            state.uncertain = Some(completion.job);
+                            state.pending_shared_save = Some(PendingSave {
+                                reservation,
+                                settlement: SaveSettlement::ConfirmedCopy(path),
+                            });
+                        }
                     }
                 }
             } else if result != SaveResult::Uncertain {

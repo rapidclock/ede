@@ -10,12 +10,12 @@ use crate::recovery::{
             CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
         },
     },
-    profile::{Profile, reap_streams, transact, transact_made, transact_tab_made},
+    profile::{Profile, create_session, reap_streams, transact_made, transact_tab_made},
 };
 use std::{collections::HashMap, io, time::Instant};
 
 #[cfg(test)]
-use crate::recovery::profile::transact_tab;
+use crate::recovery::profile::{transact, transact_tab};
 
 mod checkpoint;
 mod delete;
@@ -347,21 +347,17 @@ impl Coordinator {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let target = if explicit || folder.is_some() {
-            Some(shared.profile.call(move |registry| {
-                let generation = transact(
-                    registry,
-                    Change::Create {
-                        name: String::new(),
-                        folder,
-                    },
-                )?;
-                registry.created_at(generation)
-            })?)
+        let (target, unconfirmed) = if explicit || folder.is_some() {
+            let (id, unconfirmed) = shared
+                .profile
+                .call(move |registry| create_session(registry, String::new(), folder))?;
+            (Some(id), unconfirmed)
         } else {
-            None
+            (None, None)
         };
-        self.attach_retrying(target)
+        self.attach_retrying(target)?;
+        self.tell_unconfirmed("Created the session", unconfirmed);
+        Ok(())
     }
 
     pub(super) fn list_sessions(
@@ -448,13 +444,14 @@ impl Coordinator {
     fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
         self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
-        let id = shared.profile.call(move |registry| {
-            let generation = transact(registry, Change::Create { name, folder })?;
-            registry.created_at(generation)
-        })?;
+        let (id, unconfirmed) = shared
+            .profile
+            .call(move |registry| create_session(registry, name, folder))?;
         let result = self.attach_retrying(Some(id));
         if result.is_err() {
             self.discard_created(id);
+        } else {
+            self.tell_unconfirmed("Created the session", unconfirmed);
         }
         result
     }
@@ -488,17 +485,14 @@ impl Coordinator {
             {
                 return Ok(());
             }
-            transact(
-                registry,
-                Change::Close(CloseBatch {
-                    session: (survey.session.id, survey.session.membership),
-                    viewers: Vec::new(),
-                    tabs: Vec::new(),
-                    destination: None,
-                    checkpoints: Vec::new(),
-                }),
-            )
-            .map(|_| ())
+            let change = Change::Close(CloseBatch {
+                session: (survey.session.id, survey.session.membership),
+                viewers: Vec::new(),
+                tabs: Vec::new(),
+                destination: None,
+                checkpoints: Vec::new(),
+            });
+            transact_made(registry, Id::fresh()?, change).map(drop)
         });
     }
 
@@ -509,18 +503,17 @@ impl Coordinator {
         name: String,
     ) -> Result<(), Error> {
         let shared = self.shared.as_mut().ok_or(Error::InvalidRange)?;
-        shared.profile.call(move |registry| {
-            transact(
-                registry,
-                Change::Rename {
-                    id,
-                    expected_name,
-                    name,
-                },
-            )
-        })?;
+        let change = Change::Rename {
+            id,
+            expected_name,
+            name,
+        };
+        let (_, unconfirmed) = shared
+            .profile
+            .call(move |registry| transact_made(registry, Id::fresh()?, change))?;
         shared.sessions_page = None;
         shared.refresh_after_publication();
+        self.tell_unconfirmed("Renamed the session", unconfirmed);
         Ok(())
     }
 
@@ -533,9 +526,10 @@ impl Coordinator {
         let Some(shared) = self.shared.as_mut() else {
             return Ok(());
         };
+        let change = Change::FolderPanel { id, panel };
         match shared
             .profile
-            .call(move |registry| transact(registry, Change::FolderPanel { id, panel }))
+            .call(move |registry| transact_made(registry, Id::fresh()?, change))
         {
             Ok(_) => {
                 shared.refresh_after_publication();
@@ -653,7 +647,7 @@ impl Coordinator {
             if let Some(tab) = target {
                 self.switch_tab(tab)?;
             }
-            self.settle_shown(None)?;
+            self.settle_shown()?;
         }
         // Any successful attach ends a pending fallback and its backoff.
         if let Some(shared) = &mut self.shared {
@@ -803,8 +797,10 @@ impl Coordinator {
             .map_or(current, |guard| guard.authority);
         let result = shared.profile.call(move |registry| {
             let change = Change::Tab(TabChange::Remove { at, content });
-            let unconfirmed = transact_made(registry, Id::fresh()?, change)?;
-            registry.release(at, Work::Dirty)?;
+            let (_, unconfirmed) = transact_made(registry, Id::fresh()?, change)?;
+            // Peers look at the claims of rows only. One that cannot be taken
+            // back now protects nothing, and is no reason to keep the tab.
+            let _ = registry.release(at, Work::Dirty);
             Ok(unconfirmed)
         });
         shared.refresh_after_publication();
@@ -1289,9 +1285,9 @@ impl Coordinator {
     /// Follow the catalog's rows, groups and display order. `staged` are the
     /// tabs an attach has just admitted for rows of this view.
     ///
-    /// When this window's allowance for tabs is used up, a tab that another
-    /// window opened has no place here. The user hears that once, and
-    /// everything else goes on following the catalog.
+    /// When this window has no memory left for a tab that another one opened,
+    /// the user hears that once, and everything else goes on following the
+    /// catalog. The tab comes as soon as there is room.
     fn reconcile_shared(&mut self, view: CatalogView, staged: &[TabId]) -> Result<(), Error> {
         #[cfg(test)]
         if let Some(kind) = self
@@ -1331,7 +1327,9 @@ impl Coordinator {
         self.adopt_groups(session, &view.groups);
         self.arrange(session, &standing);
         if let Some(shared) = &mut self.shared {
-            shared.generation = Some(view.generation);
+            // Without a generation the next look reads the session again, and
+            // finds out whether there is room by then.
+            shared.generation = refused.is_none().then_some(view.generation);
             shared.selected = Some(view.session);
             let told = std::mem::replace(&mut shared.crowded, refused.is_some());
             if let Some(error) = refused.filter(|_| !told) {
@@ -1341,14 +1339,6 @@ impl Coordinator {
             }
         }
         Ok(())
-    }
-
-    /// A tab of this window has gone, which can make room for one of the session
-    /// that had none.
-    pub(super) fn retry_refused_rows(&mut self) {
-        if let Some(shared) = self.shared.as_mut().filter(|shared| shared.crowded) {
-            shared.refresh_after_publication();
-        }
     }
 
     /// Keep the peer's private caret and history on a pure membership change.
@@ -1732,9 +1722,10 @@ impl Coordinator {
             focus,
             views,
         };
+        // The next publication confirms it, should the disk refuse to now.
         shared
             .profile
-            .call(move |registry| transact(registry, Change::Views(batch)))?;
+            .call(move |registry| transact_made(registry, Id::fresh()?, Change::Views(batch)))?;
         shared.refresh_after_publication();
         Ok(())
     }
@@ -2084,12 +2075,42 @@ pub(in crate::editor) mod tests {
         pin(&mut peer, "c");
         follow(&mut local, "*b *a *c");
         assert_eq!(told(), [notice], "it is full again");
+        // Nothing in the session tells that there is room now.
         held.clear();
-        local
-            .action(Action::RemoveTab(super::placement::tests::tab(&local, "a")))
-            .unwrap();
-        follow(&mut local, "*b *c d");
+        follow(&mut local, "*b *a *c d");
         assert_eq!(told(), [""; 0]);
+    }
+
+    /// Only the window that reads a stream has its text, so no other window can
+    /// close the tab while it runs.
+    #[test]
+    fn a_live_stream_is_closed_in_its_own_window() {
+        use super::placement::tests::{open, options, shown, tab};
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut owner = window(&options);
+        open(&mut owner, &root, "a");
+        let (stream, _writer) = crate::editor::tests::stream(&mut owner);
+        let mut peer = window(&options);
+        let there = tab(&peer, "Stdin (another window)");
+        let refused = peer.action(Action::RemoveTab(there)).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "Another window is capturing Stdin. Stop it in that window."
+        );
+        assert_eq!(shown(&mut peer), "a Stdin (another window)");
+        owner.shared.as_mut().unwrap().refresh_after_publication();
+        settle(&mut owner, |owner| {
+            owner.shared.as_ref().unwrap().generation.is_some()
+        });
+        let info = owner.state(stream).unwrap().info.as_ref();
+        assert_eq!(info.unwrap().len, 4, "its text is still there");
+
+        owner.action(Action::RemoveTab(stream)).unwrap();
+        settle(&mut peer, |peer| {
+            peer.tabs.iter().all(|tab| tab.id != there)
+        });
+        assert_eq!(shown(&mut peer), "a");
     }
 
     /// Open Folder creates a new named folder session each time and switches

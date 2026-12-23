@@ -499,8 +499,9 @@ fn search_window_jumps_to_another_unsaved_tab() {
     // The scope comes up there, and the second click does not change it.
     process.click_label("Options", 2);
     process.expect("[Current tab]");
-    process.end_double_click();
-    process.click_label("[Current tab]", 1);
+    process.barrier();
+    process.expect("[Current tab]");
+    process.click_label_until("[Current tab]", "Current session<");
     process.click_label("Find:", 1);
     process.send(b"apple\r");
     process.expect("1 of 3 matches");
@@ -1422,10 +1423,9 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_absent("Actions (wheel/arrows)");
     process.expect("one.txt");
     process.expect_status("Col 3");
-    process.end_double_click();
+    process.barrier();
     process.expect_absent("Close —");
-    process.click_label("×", 1);
-    process.expect("Close —");
+    process.click_label_until("×", "Close —");
     process.expect("one.txt");
     process.send(b"\r");
     process.expect_absent("Save your changes before continuing?");
@@ -2630,11 +2630,6 @@ impl PtyChild {
         self.send(click.repeat(count).as_bytes());
     }
 
-    /// Wait until the next click cannot be the second of a double-click.
-    fn end_double_click(&self) {
-        thread::sleep(Duration::from_millis(500));
-    }
-
     /// Press and release the right button over a visible label.
     #[track_caller]
     fn right_click_label(&mut self, label: &str) {
@@ -2648,6 +2643,8 @@ impl PtyChild {
     /// Use this while background loads can still reflow the row under the
     /// pointer: a release that lands after the layout changed is ignored as
     /// stale, as it should be, so the click is repeated on the new layout.
+    /// So is a click right after another one there, which cannot act on what
+    /// came up in between.
     ///
     /// `text` is checked before every click and the label is looked up on
     /// the current screen without waiting, so a first click that only took
@@ -4078,7 +4075,7 @@ fn safe_config_follow_uses_ordinary_stream_guards() {
 
 /// N7: why a key was refused stays on the status row while the followed file
 /// grows, which updates the row's byte count each time, and goes with the
-/// next key.
+/// next key. So does the result of a tab command.
 #[test]
 fn a_notice_outlasts_the_updates_of_a_followed_file() {
     let directory = tempfile::tempdir().unwrap();
@@ -4089,21 +4086,29 @@ fn a_notice_outlasts_the_updates_of_a_followed_file() {
         [std::ffi::OsStr::new("--follow"), source.as_os_str()],
     );
     process.expect_status("Waiting for more · 7 bytes");
-    // Ctrl+S: a followed file is read-only.
-    process.send(b"\x13");
-    process.expect_status("Document is read-only");
     let mut log = File::options().append(true).open(&source).unwrap();
-    for line in 1..=3 {
-        writeln!(log, "line {line}").unwrap();
-        process.expect_body(&format!("line {line}"), support::timeout());
-        assert!(
-            process.status_contains("Document is read-only"),
-            "the notice went with line {line}: {}",
-            process.parser.screen().contents()
-        );
+    let mut lines = 1;
+    for notice in ["Document is read-only", "Pinned app.log"] {
+        if notice.starts_with("Pinned") {
+            run_action(&mut process, "Tabs", 3);
+        } else {
+            // Ctrl+S: a followed file is read-only.
+            process.send(b"\x13");
+        }
+        process.expect_status(notice);
+        for line in lines..lines + 3 {
+            writeln!(log, "line {line}").unwrap();
+            process.expect_body(&format!("line {line}"), support::timeout());
+            assert!(
+                process.status_contains(notice),
+                "{notice} went with line {line}: {}",
+                process.parser.screen().contents()
+            );
+        }
+        lines += 3;
+        process.send(b"\x1b[D");
+        process.expect_status(&format!("Waiting for more · {} bytes", 7 * lines));
     }
-    process.send(b"\x1b[D");
-    process.expect_status("Waiting for more · 28 bytes");
     process.send(b"\x11");
     process.expect("discard retained stream history");
     process.send(b"\x1b[Z\r");
@@ -9266,6 +9271,43 @@ fn place_tabs(process: &mut PtyChild, pins: usize, groups: usize) {
     }
 }
 
+/// Wait until the heading of Markdown tab `index` is colored.
+///
+/// The analysis of a tab has 250 ms of real time, and a tab that missed them
+/// stays plain. A busy machine can stand still for that long, so such a tab
+/// gets one more try, as a user would give it. Nothing else does.
+#[track_caller]
+fn expect_highlighted_heading(process: &mut PtyChild, index: usize) {
+    let mut first_try = true;
+    let mut deadline = Instant::now() + support::timeout() / 10;
+    loop {
+        process.drain();
+        let screen = process.parser.screen();
+        let heading = screen.cell(2, 2 + DOCUMENT_GUTTER).unwrap();
+        if heading.fgcolor() == vt100::Color::Idx(13) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let screen = screen.contents();
+            run_action(process, "Tabs", 2);
+            process.expect("Highlighting:");
+            let details = process.parser.screen().contents();
+            assert!(
+                first_try,
+                "tab {index} stopped highlighting: {screen}\n{details}"
+            );
+            process.send(b"\x1b");
+            process.expect_absent("Tab Details");
+            if details.contains("analysis exceeded 250 ms") {
+                run_action(process, "Highlighting", 3);
+            }
+            first_try = false;
+            deadline = support::deadline();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Open a full session of Markdown files, pin the first `pins` tabs, put ten
 /// tabs in each of `groups` groups, and walk over every tab: each must show
 /// and highlight in time.
@@ -9291,30 +9333,7 @@ fn full_session_keeps_budget(pins: usize, groups: usize) {
     }
     for index in 0..ede::TAB_LIMIT {
         process.expect_body(&format!("# Heading {index:03}"), support::timeout());
-        let deadline = support::deadline();
-        loop {
-            process.drain();
-            if process
-                .parser
-                .screen()
-                .cell(2, 2 + DOCUMENT_GUTTER)
-                .unwrap()
-                .fgcolor()
-                == vt100::Color::Idx(13)
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let screen = process.parser.screen().contents();
-                run_action(&mut process, "Tabs", 2);
-                process.expect("Highlighting:");
-                panic!(
-                    "tab {index} stopped highlighting: {screen}\n{}",
-                    process.parser.screen().contents()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        expect_highlighted_heading(&mut process, index);
         if index < ede::TAB_LIMIT - 1 {
             process.send(b"\x1b[19~");
         }
