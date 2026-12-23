@@ -362,6 +362,10 @@ jobs:
             id: editing-long
             test: large_file_interactive_benchmark
             setenv: EDE_BENCH_MIB=1024 EDE_BENCH_CORPUS=long
+          - name: Full session with pinned tabs and groups
+            id: full-session
+            test: full_session_benchmark
+            setenv: EDE_BENCH_PEAK_RSS=1
     steps:
       - name: Check out repository
         uses: actions/checkout@v6

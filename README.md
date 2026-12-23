@@ -368,6 +368,9 @@ apply are shown:
 A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
 menu. It has these actions, but for a tab neither **Details** nor **Move to
 Session**. Instead it can also close the tabs to the left or right of the tab.
+GNOME Terminal, Ptyxis and Xfce Terminal keep Shift+F10 for their own menu; there,
+right-click, or bind another key to `tab_context_menu` in the `dialog` context (for
+the folder panel, to `folder_context_menu` in the `folder` context).
 
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
 row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
@@ -772,12 +775,18 @@ location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
 
-When you upgrade, quit the windows of older versions first. ede 0.3.x cannot open a
-profile in which any session has more than 64 tabs: it reports the catalog as
-invalid and leaves the data in place. The same applies to a profile with a pinned
-or grouped tab. A 0.3.x window that is still running when a 65th tab is added or
-a tab is pinned or grouped stops saving changes to its session until you restart it with the new
-version.
+When you upgrade, quit the windows of older versions before you pin a tab, make a
+group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
+has any of these: it reports `Unknown session record kind` or `Session has too many
+ordinary tabs` and leaves the data in place. A 0.3.x window that is still running
+shows the same message and keeps your text, but saves nothing: Save, Save As and Quit
+fail there. To get its unsaved text out, unpin, ungroup or close the extra tabs in the
+new version, and the old window saves again.
+
+ede 0.3.x also rejects a `config.toml` that binds one of the commands added for pins,
+groups and their menus, and falls back to its defaults with a warning. Those are
+`toggle_pin_tab`, `add_tab_to_group`, `remove_tab_from_group`, `collapse_tab_group`,
+`close_tabs_to_left`, `close_tabs_to_right` and `tab_context_menu`.
 
 Clean named tabs refresh automatically after external saves, including inactive
 tabs and rename saves. Local edits and paste reception prevent replacement;
@@ -1325,6 +1334,8 @@ cargo test --locked --test terminal isolated_tmux_editing_and_suspend_smoke \
   -- --ignored --exact --nocapture
 EDE_BENCH_CORPUS=ordinary cargo test --release --locked --test terminal \
   sustained_piped_capture_benchmark -- --ignored --exact --nocapture
+cargo test --release --locked --test terminal \
+  full_session_benchmark -- --ignored --exact --nocapture
 ```
 
 The opt-in interactive benchmark generates an allocated file, opens it in a real
@@ -1339,6 +1350,13 @@ counts and replaces one marker per MiB, measures input during a dense-match scan
 cancels, verifies the full saved output, and exercises Undo. Set
 `EDE_BENCH_MARKER_STRIDE_MIB=8` for an 8 MiB interval between matches when
 testing larger files within the existing undo budget.
+
+The full-session benchmark opens 150 tabs, eight of them pinned and a hundred in ten
+groups, and measures how soon the screen answers when you switch tabs, type, scroll
+the strip, open the Tabs pane, check every tab, and pin or ungroup tabs, and how soon a
+second window shows the change. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
+tabs without pins or groups instead, and `EDE_BENCH_EDITOR` names another `ede` binary
+to run, so that you can compare two versions.
 
 The resource probe runs the coordinator and UI against ordinary, dense, long-line
 and mixed Unicode files. It records managed allocation high waters, working-file
