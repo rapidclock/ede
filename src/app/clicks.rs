@@ -11,16 +11,24 @@ use crate::ui::{Control, LayoutSnapshot};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use std::{mem::Discriminant, time::Instant};
 
+/// A window that covers a part of the screen. A click beside it closes it.
+#[derive(Clone, Copy, PartialEq)]
+enum Window {
+    /// A dialog or a menu.
+    Dialog,
+    Find,
+}
+
 /// The last press of the left button, and what the screen showed then.
 pub(super) struct LastPress {
     x: u16,
     y: u16,
-    /// When the button last went down or up there.
+    /// When the button last went down there, or up.
     pub(super) at: Instant,
-    /// Whether Help was open, and which dialog.
-    dialog: (bool, Option<Discriminant<Modal>>),
-    /// The press was beside the open dialog or menu.
-    beside: bool,
+    /// Which dialog was open.
+    dialog: Option<Discriminant<Modal>>,
+    /// The open window that the press was beside.
+    beside: Option<Window>,
     /// What was in the nine cells around the pointer, by row.
     around: [[Option<Control>; 3]; 3],
     /// It became a click, which acted.
@@ -38,12 +46,15 @@ impl LastPress {
         let (row, column) = (press.y + 1 - self.y, press.x + 1 - self.x);
         let was = self.around[usize::from(row)][usize::from(column)];
         let is = press.around[1][1];
-        if self.beside && self.clicked {
-            // That closed the dialog. The text and the folder panel were on the
-            // screen all along, but not the controls in the first row. Nothing
-            // is here when another dialog is open now.
+        // A click beside a window closes it. Only Find can still be there then: it
+        // stays while its search cannot be told to stop.
+        let stays = [self.beside, press.beside] == [Some(Window::Find); 2];
+        if self.clicked && self.beside.is_some() && !stays {
+            // The text and the folder panel were on the screen all along, but
+            // not the controls in the first row. Beside another window that is
+            // open now, a click would close that one too.
             let shown = |is| is == Control::Content || AppState::folder_control(is);
-            return is.is_some_and(|is| was == Some(is) || shown(is));
+            return press.beside.is_none() && is.is_some_and(|is| was == Some(is) || shown(is));
         }
         // The next question can have the same button in the same place.
         let answered = self.clicked && self.around[1][1].is_some_and(Control::answers);
@@ -62,9 +73,7 @@ impl AppState {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {}
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(last) = &mut self.last_press
-                    && last.is_near(mouse)
-                {
+                if let Some(last) = &mut self.last_press {
                     last.at = now;
                 }
                 return false;
@@ -76,41 +85,38 @@ impl AppState {
                 return false;
             }
         }
-        let press = self.press(mouse, layout, now);
+        let mut press = self.press(mouse, layout, now);
+        let row = self.tabs_second_click(mouse);
+        if row.is_some() {
+            press.around[1][1] = row;
+        }
         let interval = self.click_interval;
         let quick = |last: &LastPress| last.is_near(mouse) && last.at + interval >= now;
         let last = self.last_press.take().filter(quick);
-        let repeated = last.filter(|last| !last.is_same(&press));
+        let repeated = last.filter(|last| row.is_none() && !last.is_same(&press));
         let repeats = repeated.is_some();
-        self.last_press = Some(match repeated {
-            Some(last) => LastPress { at: now, ..last },
-            None => press,
-        });
+        self.last_press = Some(repeated.unwrap_or(press));
         repeats
     }
 
     fn press(&self, mouse: &MouseEvent, layout: &LayoutSnapshot, at: Instant) -> LastPress {
         let (x, y) = (mouse.column, mouse.row);
-        let beside = |area: ratatui::layout::Rect| !area.contains((x, y).into());
-        let beside = layout.overlay.is_some_and(beside);
-        // A context menu leaves the controls beside it on the screen.
-        let shown = if beside { layout.surface() } else { layout };
+        let dialog = layout.overlay.map(|area| (area, Window::Dialog));
+        let window = dialog.or(layout.search_bounds().map(|area| (area, Window::Find)));
         let hit = |row: usize, column: usize| {
             let (x, y) = (usize::from(x) + column, usize::from(y) + row);
             let cell = |at: usize| u16::try_from(at.checked_sub(1)?).ok();
-            shown.hit(cell(x)?, cell(y)?)
+            layout.shown(cell(x)?, cell(y)?)
         };
-        let mut around = std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column)));
-        if let Some(row) = self.tabs_second_click(mouse) {
-            around[1][1] = Some(row);
-        }
         LastPress {
             x,
             y,
             at,
-            dialog: (self.help, self.modal.as_ref().map(std::mem::discriminant)),
-            beside,
-            around,
+            dialog: self.modal.as_ref().map(std::mem::discriminant),
+            beside: window
+                .filter(|(area, _)| !area.contains((x, y).into()))
+                .map(|(_, window)| window),
+            around: std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column))),
             clicked: false,
         }
     }
@@ -130,7 +136,7 @@ pub(crate) mod tests {
         app::{
             After, Intent,
             groups::tests::{click_in, layout, session},
-            tab_menu::tests::right_click_on,
+            tab_menu::tests::{right_click, right_click_on},
         },
         command::Command,
         document::JobId,
@@ -188,7 +194,10 @@ pub(crate) mod tests {
             (Control::ConfirmDiscard, unsaved),
             (Control::ConfirmDiscard, uncertain),
             (Control::OpenSavedVersion, changed),
+            (Control::KeepEditing, changed),
             (Control::DiscardScratchEdits, scratch),
+            (Control::KeepSeparateScratch, scratch),
+            (Control::KeepEditing, scratch),
         ] {
             let mut app = session("a b c", "a");
             ask(&mut app, 1);
@@ -200,8 +209,11 @@ pub(crate) mod tests {
                     | Action::Discard(After::Close(tab), None),
                 )) => tab.0,
                 Some(Intent::Editor(
-                    Action::OpenSavedVersion(conflict) | Action::DiscardScratchEdits(conflict),
+                    Action::OpenSavedVersion(conflict)
+                    | Action::DiscardScratchEdits(conflict)
+                    | Action::KeepSeparateScratch(conflict),
                 )) => conflict.tab.0,
+                Some(Intent::Editor(Action::FocusConflictTab(tab))) => tab.0,
                 intent => {
                     assert!(intent.is_none(), "{intent:?}");
                     0
@@ -345,6 +357,25 @@ pub(crate) mod tests {
             assert!(!is_open(&app), "{command:?}");
             assert_eq!(layout(&mut app, AREA).hit(2, 20), Some(Control::Content));
             assert!(presses(&mut app, 2, 20), "{command:?}");
+
+            // A click on the text would close Find, which is back by then.
+            let mut app = with_text();
+            app.search.open = true;
+            open(&mut app, command);
+            assert!(presses(&mut app, 2, 20));
+            assert!(!is_open(&app), "{command:?}");
+            click_on(&mut app, |app| {
+                assert!(!presses(app, 2, 20), "{command:?}");
+            });
+            for _ in 0..2 {
+                let intent = click_in(&mut app, AREA, 2, 20);
+                assert!(matches!(intent, Some(Intent::DismissSearch)), "{command:?}");
+                app.close_search();
+                // A quick click after that one is on the text.
+                assert!(presses(&mut app, 2, 20), "{command:?}");
+                app.search.open = true;
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+            }
         }
     }
 
@@ -354,10 +385,10 @@ pub(crate) mod tests {
     #[test]
     fn a_double_click_beside_a_context_menu_presses_only_what_it_shows() {
         let mut app = session("aa bb cc", "aa");
-        let tab = Control::Tab(TabId(3));
+        let place = layout(&mut app, AREA).target_area(Control::Tab(TabId(3)));
+        let place = place.unwrap();
         right_click_on(&mut app, Control::Tab(TabId(1)));
         assert!(matches!(app.modal, Some(Modal::TabMenu(_))));
-        let place = layout(&mut app, AREA).surface().target_area(tab).unwrap();
         assert!(click_in(&mut app, AREA, place.x, 0).is_none());
         assert!(app.modal.is_none());
         assert!(matches!(
@@ -376,6 +407,40 @@ pub(crate) mod tests {
         });
         assert!(click_in(&mut app, AREA, 0, 0).is_none());
         assert!(app.modal.is_none());
+    }
+
+    /// The menu covers what is below it. A quick second click that is a cell
+    /// off and so on what the menu covered presses nothing there.
+    #[test]
+    fn a_double_click_beside_a_context_menu_spares_what_it_covered() {
+        let area = Rect::new(0, 0, 60, 14);
+        let start = || {
+            let mut app = session("a b c d e", "a");
+            app.open_tabs();
+            let row = Control::TabsRow(crate::app::tabs::Row::Tab(TabId(2)));
+            let place = layout(&mut app, area).target_area(row).unwrap();
+            right_click(&mut app, area, place.x + 4, place.y);
+            app
+        };
+        let menu = layout(&mut start(), area).overlay.unwrap();
+        let covers = |(x, y): (u16, u16)| menu.contains((x, y).into());
+        let cells = |x: u16, y: u16| {
+            (y - 1..=y + 1).flat_map(move |y| (x - 1..=x + 1).map(move |x| (x, y)))
+        };
+        let mut buttons = 0;
+        for (x, y) in (1..area.height - 1).flat_map(|y| (1..area.width - 1).map(move |x| (x, y))) {
+            for second in cells(x, y).filter(|cell| !covers((x, y)) && covers(*cell)) {
+                let mut app = start();
+                assert!(click_in(&mut app, area, x, y).is_none());
+                assert!(matches!(app.modal, Some(Modal::Tabs(_))));
+                let there = layout(&mut app, area).hit(second.0, second.1);
+                buttons += usize::from(matches!(there, Some(Control::TabsButton(_))));
+                let taken = app.pointer_press;
+                assert!(click_in(&mut app, area, second.0, second.1).is_none());
+                assert_eq!(app.pointer_press, taken, "{x} {y} {second:?} {there:?}");
+            }
+        }
+        assert!(buttons > 0);
     }
 
     /// A click that a new layout canceled did nothing, so a quick second one on
@@ -448,28 +513,32 @@ pub(crate) mod tests {
         assert!(elsewhere > 0);
     }
 
-    /// The wheel or a key between two clicks makes the second a click of its
-    /// own, on whatever is there.
+    /// The wheel, another button or a key between two clicks makes the second a
+    /// click of its own, on whatever is there. A pointer that moves does not.
     #[test]
     fn other_input_ends_a_double_click() {
-        for wheel in [true, false] {
+        for (kind, ends) in [
+            (Some(MouseEventKind::ScrollDown), true),
+            (Some(MouseEventKind::Down(MouseButton::Middle)), true),
+            (None, true),
+            (Some(MouseEventKind::Moved), false),
+        ] {
             let mut app = with_text();
             open(&mut app, Command::Help);
             let close = layout(&mut app, AREA).target_area(Control::HelpClose);
             let close = close.unwrap();
             assert!(presses(&mut app, close.x, close.y));
             let shown = layout(&mut app, AREA);
-            let input = match wheel {
-                true => Input::Pointer(MouseEvent {
-                    kind: MouseEventKind::ScrollDown,
-                    column: close.x,
-                    row: close.y,
-                    modifiers: KeyModifiers::NONE,
-                }),
-                false => Input::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: close.x,
+                row: close.y,
+                modifiers: KeyModifiers::NONE,
             };
+            let key = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+            let input = kind.map_or(Input::Key(key), |kind| Input::Pointer(mouse(kind)));
             app.input(input, &shown);
-            assert!(presses(&mut app, close.x, close.y), "wheel: {wheel}");
+            assert_eq!(presses(&mut app, close.x, close.y), ends, "{kind:?}");
         }
     }
 

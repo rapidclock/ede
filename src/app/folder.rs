@@ -3831,6 +3831,24 @@ mod tests {
         }
     }
 
+    /// The panel stays on the screen beside a dialog. A click on it closes the
+    /// dialog, and a quick second one is on the entry there.
+    #[test]
+    fn a_double_click_beside_a_dialog_reaches_the_panel() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let y = row_y(&layout, 1);
+        app.modal = Some(Modal::GoTo(String::new()));
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert!(app.modal.is_none());
+        assert_ne!(selected(&app), "src");
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert_eq!(selected(&app), "src");
+    }
+
     /// F17. A row deeper than the panel is wide keeps its indicator and a
     /// clipped label: indentation stops short of the last cells.
     #[test]

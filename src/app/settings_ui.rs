@@ -4122,6 +4122,7 @@ mod tests {
             Some(Modal::Settings) => fingerprint(app),
             _ => "closed".into(),
         };
+        let shown_page = |app: &AppState| app.settings_ui.as_ref().map(|draft| draft.page);
         let mut hazards = std::collections::BTreeSet::new();
         for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
             for (page, prepare) in pages {
@@ -4143,10 +4144,13 @@ mod tests {
                         continue;
                     }
                     let (mut app, _config) = start();
+                    let before = shown_page(&app);
                     click_in(&mut app, area, x, y);
                     let first = state(&app);
                     let there = LayoutSnapshot::for_app(area, &app, 1).hit(x, y);
-                    if there == control {
+                    // The same button on another page answers something else.
+                    let button = matches!(control, Some(Control::SettingsButton(_)));
+                    if there == control && !(button && shown_page(&app) != before) {
                         continue;
                     }
                     for _ in 0..3 {
@@ -4162,6 +4166,42 @@ mod tests {
             }
         }
         assert!(hazards.len() > 30, "{hazards:#?}");
+        for button in [Button::Discard, Button::Back] {
+            let button = format!("{:?}", Control::SettingsButton(button));
+            let twice = |hazard: &String| hazard.matches(&button).count() == 2;
+            assert!(hazards.iter().any(twice), "{button}");
+        }
+    }
+
+    /// **Remove** goes on to the next shortcut. The second click of a
+    /// double-click does not remove that one too. A later click does.
+    #[test]
+    fn a_double_click_removes_one_shortcut() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let area = Rect::new(0, 0, 80, 24);
+        let (mut app, _config) = remote_settings(area);
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = GENERAL_ROWS;
+        for chord in ["Ctrl+F7", "Ctrl+F8", "Ctrl+F9"] {
+            let chord = chord.parse().unwrap();
+            draft.update_keys(Some((Operation::Add, chord))).unwrap();
+        }
+        app.switch_settings(Page::Binding);
+        let count = |app: &AppState| {
+            let draft = app.settings_ui.as_ref().unwrap();
+            draft.revision.map.rows[draft.index()].keys().len()
+        };
+        let keys = count(&app);
+        for removed in 1..3 {
+            for _ in 0..3 {
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                let remove = Control::SettingsButton(Button::Remove);
+                let place = layout.target_area(remove).unwrap();
+                click_in(&mut app, area, place.x + 1, place.y);
+                assert_eq!(count(&app), keys - removed);
+            }
+            age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        }
     }
 
     /// Every remappable Settings command does what its button does, in the

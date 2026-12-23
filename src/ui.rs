@@ -313,40 +313,29 @@ impl Control {
             _ => Some(Command::Activate),
         }
     }
-    /// A button that answers a dialog. The next question can have the same
-    /// button in the same place.
+    /// A button that answers a dialog. The next question, or the same one after
+    /// a refusal, can have it in the same place for something else.
     pub(crate) fn answers(self) -> bool {
-        matches!(
-            self,
-            Self::SettingsButton(settings_ui::Button::Remove)
-                | Self::CloseDiscardAll
-                | Self::CloseMoveAll
-                | Self::CloseSaveEach
-                | Self::CloseConfirm
-                | Self::CloseCancel
-                | Self::RecoveryOpen
-                | Self::RecoveryRetry
-                | Self::RecoveryDiscard
-                | Self::RecoveryErrorRetry
-                | Self::RecoveryErrorCancel
-                | Self::RetryRefresh
-                | Self::PickerOpen
-                | Self::PathSubmit
-                | Self::PathCancel
-                | Self::ConfirmSave
-                | Self::ConfirmDiscard
-                | Self::ConfirmCancel
-                | Self::FolderDeleteConfirm
-                | Self::FolderDeleteAnyway
-                | Self::FolderDeleteCancel
-                | Self::DetailsClose
-                | Self::DetailsCloseTab
-                | Self::SaveErrorAs
-                | Self::KeepEditing
-                | Self::OpenSavedVersion
-                | Self::KeepSeparateScratch
-                | Self::DiscardScratchEdits
-        )
+        use settings_ui::Button;
+        match self {
+            Self::SettingsButton(Button::Remove | Button::Back | Button::Discard)
+            | Self::MoveHere
+            | Self::GroupAdd
+            | Self::RetryRefresh
+            | Self::PickerOpen
+            | Self::PathSubmit
+            | Self::ConfirmSave
+            | Self::ConfirmDiscard
+            | Self::FolderDeleteAnyway
+            | Self::DetailsClose
+            | Self::DetailsCloseTab
+            | Self::KeepEditing
+            | Self::OpenSavedVersion
+            | Self::KeepSeparateScratch
+            | Self::DiscardScratchEdits => true,
+            Self::TabsButton(button) => button.places(),
+            _ => false,
+        }
     }
     /// Compact display labels fit the minimum 40×8 geometry.
     fn label(self) -> &'static str {
@@ -565,8 +554,18 @@ pub(crate) struct LayoutSnapshot {
 impl LayoutSnapshot {
     /// The layout of the editor or the dialog on the screen, which a context
     /// menu of a tab or group may partly cover.
-    pub(crate) fn surface(&self) -> &Self {
+    fn surface(&self) -> &Self {
         self.under.as_deref().unwrap_or(self)
+    }
+
+    /// The control that shows in a cell. Beside a context menu that is one a
+    /// click does not reach, because it closes the menu.
+    pub(crate) fn shown(&self, x: u16, y: u16) -> Option<Control> {
+        let covered = self
+            .overlay
+            .is_some_and(|area| area.contains((x, y).into()));
+        let layout = if covered { self } else { self.surface() };
+        layout.hit(x, y)
     }
 
     /// Keep the document as the layout before this one had it, when nothing

@@ -553,10 +553,7 @@ impl Clicks {
             .front()
             .filter(|(first, _)| first.kind == kind)?;
         let held = std::mem::replace(&mut self.held, dragged);
-        if held
-            && !dragged
-            && let Some((_, hold @ None)) = self.presses.back_mut()
-        {
+        if !dragged && let Some((_, hold @ None)) = self.presses.back_mut() {
             *hold = since;
         }
         if held || !quick || self.presses.len() < 3 {
@@ -1749,6 +1746,15 @@ mod tests {
             assert_eq!(report(hold, up, 5), None);
         }
         assert_eq!(report(120, up, 5), Some(50));
+        // The button of a click that moves is held until its release, too.
+        assert_eq!(report(500, down, 5), None);
+        assert_eq!(report(20, MouseEventKind::Drag(left), 6), None);
+        assert_eq!(report(50, up, 6), None);
+        for hold in [40, 30] {
+            assert_eq!(report(50, down, 5), None);
+            assert_eq!(report(hold, up, 5), None);
+        }
+        assert_eq!(report(120, up, 5), Some(70));
     }
 
     /// Legacy mouse release, shifted Unicode keys, and slow split UTF-8 cannot become stray text.

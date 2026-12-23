@@ -80,6 +80,17 @@ pub(crate) enum Button {
     ClosePinned,
 }
 
+impl Button {
+    /// It changes the placement of tabs, which another window can refuse.
+    pub(crate) fn places(self) -> bool {
+        use Button as B;
+        matches!(
+            self,
+            B::Pin | B::Unpin | B::Ungroup | B::UngroupAll | B::UnpinAll
+        )
+    }
+}
+
 /// What the pane's action buttons, or a context menu, act on.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target<'a> {
@@ -591,12 +602,7 @@ impl AppState {
             }
             // The pane shows a change only when it is made. Until then the same
             // button is there, and pressing it again would repeat the change.
-            Button::Pin
-            | Button::Unpin
-            | Button::Ungroup
-            | Button::UngroupAll
-            | Button::UnpinAll
-                if self.placing => {}
+            button if button.places() && self.placing => {}
             Button::Pin | Button::Unpin | Button::Ungroup => {
                 let to = if button == Button::Pin {
                     PlaceTo::Pinned
@@ -682,7 +688,11 @@ impl AppState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::app::{clicks::tests::age_last_click, groups::tests::*};
+    use crate::{
+        app::{clicks::tests::age_last_click, groups::tests::*},
+        editor::shared::NotPlaced,
+        recovery::catalog::registry::PlacementError,
+    };
     use ratatui::layout::Rect;
 
     pub(crate) fn pane(app: &AppState) -> &Pane {
@@ -1134,6 +1144,88 @@ pub(crate) mod tests {
         // A quick click beside it is on another button.
         click_in(&mut app, area, place.x + 4, place.y);
         assert_eq!(checks(&app), "");
+        // The second click can be on the edge of the pane beside the row.
+        let mut app = session("a b c", "a");
+        app.open_tabs();
+        let b = Control::TabsRow(row(&app, "b"));
+        let place = layout(&mut app, AREA).target_area(b).unwrap();
+        assert!(click(&mut app, place.right() - 1, place.y).is_none());
+        assert!(matches!(
+            click(&mut app, place.right(), place.y),
+            Some(Intent::Editor(Action::Switch(_)))
+        ));
+        // One on the next line is on the next row.
+        let mut app = session("a b c", "a");
+        app.open_tabs();
+        assert!(click(&mut app, place.x, place.y).is_none());
+        assert!(click(&mut app, place.x, place.y + 1).is_none());
+        assert_eq!(current_name(&app), "c");
+    }
+
+    /// Another window closed what a button was for, so its change is refused and
+    /// the button is there for the next row. The second click of a double-click
+    /// does not change that one. A later click does.
+    #[test]
+    fn a_double_click_changes_only_the_row_it_was_on() {
+        for (tabs, at, button, left) in [
+            ("a b c", "b", Button::Pin, "a c"),
+            ("*a *b c", "a", Button::Unpin, "*b c"),
+            ("D:a D:b c", "a", Button::Ungroup, "D:b c"),
+            ("D:a T:b c", "D", Button::UngroupAll, "T:b c"),
+            ("*a b c", "Pinned", Button::UnpinAll, "*b c"),
+        ] {
+            let mut app = session(tabs, "c");
+            open_at(&mut app, at);
+            let control = Control::TabsButton(button);
+            let gate = match click_on(&mut app, control) {
+                Some(Intent::Editor(Action::Placement(
+                    PlacementRequest::Place { gate, .. } | PlacementRequest::Dissolve { gate, .. },
+                ))) => gate.unwrap(),
+                intent => panic!("{button:?}: {intent:?}"),
+            };
+            update(&mut app, left);
+            let refusal = NotPlaced::Refused(PlacementError::Changed);
+            app.event(Event::Placed(gate, Err(refusal)));
+            for _ in 0..2 {
+                assert!(click_on(&mut app, control).is_none(), "{button:?}");
+            }
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            assert!(click_on(&mut app, control).is_some(), "{button:?}");
+        }
+    }
+
+    /// The second click on a row can be canceled by a change of the pane. It
+    /// was on the row, so a quick third one is not on the button that took the
+    /// row's place.
+    #[test]
+    fn a_canceled_second_click_was_on_its_row() {
+        let area = Rect::new(0, 0, 40, 8);
+        let mut app = session("*p x y", "x");
+        app.open_tabs();
+        layout(&mut app, area);
+        let p = row(&app, "p");
+        highlight(&mut app, p);
+        let x = Control::TabsRow(row(&app, "x"));
+        let place = layout(&mut app, area).target_area(x).unwrap();
+        let (column, line) = (place.right() - 4, place.y);
+        assert!(click_in(&mut app, area, column, line).is_none());
+        for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+            let mouse = MouseEvent {
+                kind: kind(MouseButton::Left),
+                column,
+                row: line,
+                modifiers: KeyModifiers::NONE,
+            };
+            let layout = layout(&mut app, area);
+            assert!(app.input(Input::Pointer(mouse), &layout).is_none());
+        }
+        let there = layout(&mut app, area).hit(column, line);
+        assert!(matches!(there, Some(Control::TabsButton(_))), "{there:?}");
+        for _ in 0..2 {
+            let taken = app.pointer_press;
+            assert!(click_in(&mut app, area, column, line).is_none());
+            assert_eq!(app.pointer_press, taken);
+        }
     }
 
     /// The change that a button makes can come while the next quick click holds

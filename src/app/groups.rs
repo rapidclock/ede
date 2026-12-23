@@ -494,7 +494,7 @@ impl AppState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::recovery::catalog::groups::NameError;
+    use crate::{app::clicks::tests::age_last_click, recovery::catalog::groups::NameError};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 
     pub(crate) const AREA: Rect = Rect::new(0, 0, 100, 26);
@@ -1471,6 +1471,29 @@ pub(crate) mod tests {
         // Another choice clears it.
         key(&mut app, KeyCode::Down);
         assert!(dialog_rows(&mut app, AREA)[6].contains("Gets a random color:"));
+    }
+
+    /// C8: the second click of a double-click on **Add Here** does not choose
+    /// the group that is highlighted in place of a deleted one. A later click
+    /// does.
+    #[test]
+    fn a_double_click_adds_only_to_the_group_it_was_on() {
+        let mut app = session("A:a B:b c", "c");
+        app.add_tab_to_group();
+        let deleted = group(&app, "A");
+        let (_, to, gate) = placed(click_on(&mut app, Control::GroupAdd));
+        assert_eq!(to, PlaceTo::Group(deleted));
+        // The dialog keeps its size and the button its place.
+        update(&mut app, "B:b C:a c");
+        let refusal = NotPlaced::Refused(PlacementError::TargetGone);
+        app.event(Event::Placed(gate.unwrap(), Err(refusal)));
+        assert_eq!(highlighted(&app), "B");
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::GroupAdd).is_none());
+        }
+        age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        let (_, to, _) = placed(click_on(&mut app, Control::GroupAdd));
+        assert_eq!(to, PlaceTo::Group(group(&app, "B")));
     }
 
     /// Pasted text goes into the name. Enter waits for the paste, and holds

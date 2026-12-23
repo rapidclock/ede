@@ -989,6 +989,55 @@ mod tests {
         assert_eq!(current(&app), Some(row(&app, "a")));
     }
 
+    /// C6: the second click of a double-click on **Move Here** does not move
+    /// what the group has become when the first one is refused. A later click
+    /// does.
+    #[test]
+    fn a_double_click_moves_only_the_group_it_was_on() {
+        let mut app = session(DOCS, "x");
+        choosing(&mut app);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c");
+        update(&mut app, "*p Docs:a Docs:b Docs:c Docs:x Text:d");
+        let changed = "Group changed in another window. Try again.";
+        app.event(Event::Moved(request.gate, Err(changed.into())));
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::MoveHere).is_none());
+            assert_eq!(move_error(&app), Some(changed));
+        }
+        age_last_click(&mut app, CLICK_INTERVAL * 2);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c x");
+    }
+
+    /// C10: **Back** leads to the pane, which can have its own **Back** in the
+    /// same place. A double-click closes the list alone.
+    #[test]
+    fn a_double_click_on_back_returns_to_the_pane() {
+        let back = Control::TabListBack;
+        let mut same = 0;
+        for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
+            let area = Rect::new(0, 0, width, height);
+            let mut app = session(DOCS, "x");
+            choosing(&mut app);
+            let place = layout(&mut app, area).target_area(back).unwrap();
+            let x = place.right() - 1;
+            assert!(click_in(&mut app, area, x, place.y).is_some());
+            let there = layout(&mut app, area).hit(x, place.y);
+            for _ in 0..2 {
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert_eq!(current(&app), Some(row(&app, "Docs")), "{area}");
+            }
+            if there == Some(back) {
+                same += 1;
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert!(app.modal.is_none(), "{area}");
+            }
+        }
+        assert!(same > 0);
+    }
+
     /// The second click of a double-click starts over when the group changed
     /// between the two, also when no tab came, went or changed its place.
     #[test]

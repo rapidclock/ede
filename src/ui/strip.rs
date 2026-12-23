@@ -2125,6 +2125,24 @@ mod tests {
             let tabs = app.screen.tabs.iter();
             app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
         }
+        // The name of a wider tab comes up there. Only a later click shows it.
+        let mut app = session("Session 1", "a.txt a-long-name.txt c.txt", "c.txt");
+        let [first, wide] = ["a.txt", "a-long-name.txt"].map(|name| tab(&app, name));
+        let shown = layout(&mut app, 80);
+        let x = shown.target_area(Control::TabClose(first)).unwrap().x;
+        assert!(click(&mut app, &shown, x, 0).is_some());
+        let tabs = app.screen.tabs.iter();
+        app.screen.tabs = tabs.filter(|tab| tab.id != first).cloned().collect();
+        let shown = layout(&mut app, 80);
+        assert_eq!(shown.hit(x, 0), Some(Control::Tab(wide)));
+        for _ in 0..2 {
+            assert!(click(&mut app, &shown, x, 0).is_none());
+        }
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        assert!(matches!(
+            click(&mut app, &shown, x, 0),
+            Some(Intent::Editor(Action::Switch(to))) if to == wide
+        ));
     }
 
     /// A click on a heading shows its tab. The strip moves when that makes the
