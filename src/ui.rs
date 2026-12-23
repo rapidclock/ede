@@ -324,6 +324,7 @@ impl Control {
             | Self::RetryRefresh
             | Self::PickerOpen
             | Self::PathSubmit
+            | Self::PathCancel
             | Self::ConfirmSave
             | Self::ConfirmDiscard
             | Self::FolderDeleteAnyway
@@ -554,18 +555,8 @@ pub(crate) struct LayoutSnapshot {
 impl LayoutSnapshot {
     /// The layout of the editor or the dialog on the screen, which a context
     /// menu of a tab or group may partly cover.
-    fn surface(&self) -> &Self {
+    pub(crate) fn surface(&self) -> &Self {
         self.under.as_deref().unwrap_or(self)
-    }
-
-    /// The control that shows in a cell. Beside a context menu that is one a
-    /// click does not reach, because it closes the menu.
-    pub(crate) fn shown(&self, x: u16, y: u16) -> Option<Control> {
-        let covered = self
-            .overlay
-            .is_some_and(|area| area.contains((x, y).into()));
-        let layout = if covered { self } else { self.surface() };
-        layout.hit(x, y)
     }
 
     /// Keep the document as the layout before this one had it, when nothing

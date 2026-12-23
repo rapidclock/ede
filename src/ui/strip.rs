@@ -2125,6 +2125,20 @@ mod tests {
             let tabs = app.screen.tabs.iter();
             app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
         }
+        // The next `×` can come up in the cell beside.
+        let mut app = session("Session 1", "aa bbb cc", "cc");
+        for name in ["aa", "bbb"] {
+            let closed = tab(&app, name);
+            let shown = layout(&mut app, 80);
+            let x = shown.target_area(Control::TabClose(closed)).unwrap().x;
+            assert_eq!(usize::from(x), 2 + name.len());
+            let intent = click(&mut app, &shown, x, 0);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(After::Close(it)))) if it == closed)
+            );
+            let tabs = app.screen.tabs.iter();
+            app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
+        }
         // The name of a wider tab comes up there. Only a later click shows it.
         let mut app = session("Session 1", "a.txt a-long-name.txt c.txt", "c.txt");
         let [first, wide] = ["a.txt", "a-long-name.txt"].map(|name| tab(&app, name));
@@ -2157,32 +2171,43 @@ mod tests {
         };
         let active = "a-pinned-tab-with-a-long-name.rs";
         let tabs = format!("*main *notes *all-the-things-to-do-today.txt *{active} *b.rs c d e");
-        let (mut moved, mut closing) = (0, 0);
-        for (width, x) in (60..=90).flat_map(|width| (0..width).map(move |x| (width, x))) {
-            let mut app = session("Session 1", &tabs, active);
-            let shown = layout(&mut app, width);
-            let Some(Control::Tab(tab)) = shown.hit(x, 0) else {
-                continue;
-            };
-            let intent = click(&mut app, &shown, x, 0);
-            assert!(matches!(intent, Some(Intent::Editor(Action::Switch(to))) if to == tab));
-            app.screen.tab = Some(tab);
-            let shown = layout(&mut app, width);
-            if shown.hit(x, 0) == Some(Control::Tab(tab)) {
-                continue;
-            }
-            moved += 1;
-            for _ in 0..3 {
+        let (mut moved, mut closing, mut closes) = (0, 0, 0);
+        let widths = (60..=90).step_by(3);
+        for (width, x) in widths.flat_map(|width: u16| (0..width).map(move |x| (width, x))) {
+            // The second click can be a cell off.
+            for second in x.saturating_sub(1)..=x + 1 {
+                let mut app = session("Session 1", &tabs, active);
+                let shown = layout(&mut app, width);
+                let Some(Control::Tab(tab)) = shown.hit(x, 0) else {
+                    continue;
+                };
+                let was = shown.hit(second, 0);
                 let intent = click(&mut app, &shown, x, 0);
-                assert!(intent.is_none(), "{width} {x} {intent:?}");
-            }
-            let later = crate::input::CLICK_INTERVAL * 2;
-            crate::app::clicks::tests::age_last_click(&mut app, later);
-            if let Some(Intent::Editor(Action::Guard(_))) = click(&mut app, &shown, x, 0) {
-                closing += 1;
+                assert!(matches!(intent, Some(Intent::Editor(Action::Switch(to))) if to == tab));
+                app.screen.tab = Some(tab);
+                let shown = layout(&mut app, width);
+                let is = shown.hit(second, 0);
+                if is == was {
+                    continue;
+                }
+                moved += 1;
+                let close = |control| matches!(control, Some(Control::TabClose(_)));
+                closes += usize::from(close(was) && close(is));
+                for _ in 0..3 {
+                    let intent = click(&mut app, &shown, second, 0);
+                    assert!(intent.is_none(), "{width} {x} {second} {intent:?}");
+                }
+                let later = crate::input::CLICK_INTERVAL * 2;
+                crate::app::clicks::tests::age_last_click(&mut app, later);
+                if let Some(Intent::Editor(Action::Guard(_))) = click(&mut app, &shown, second, 0) {
+                    closing += 1;
+                }
             }
         }
-        assert!(moved > closing && closing > 0, "{moved} {closing}");
+        assert!(
+            moved > closing && closing > 0 && closes > 0,
+            "{moved} {closing} {closes}"
+        );
     }
 
     /// Chips and the slot take the keyboard focus, dividers do not, and Enter

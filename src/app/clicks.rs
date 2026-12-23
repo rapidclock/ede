@@ -9,15 +9,8 @@
 use super::{AppState, Modal};
 use crate::ui::{Control, LayoutSnapshot};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use std::{mem::Discriminant, time::Instant};
-
-/// A window that covers a part of the screen. A click beside it closes it.
-#[derive(Clone, Copy, PartialEq)]
-enum Window {
-    /// A dialog or a menu.
-    Dialog,
-    Find,
-}
 
 /// The last press of the left button, and what the screen showed then.
 pub(super) struct LastPress {
@@ -25,11 +18,12 @@ pub(super) struct LastPress {
     y: u16,
     /// When the button last went down there, or up.
     pub(super) at: Instant,
-    /// Which dialog was open.
-    dialog: Option<Discriminant<Modal>>,
-    /// The open window that the press was beside.
-    beside: Option<Window>,
-    /// What was in the nine cells around the pointer, by row.
+    /// Whether Help was open, and which dialog.
+    dialog: (bool, Option<Discriminant<Modal>>),
+    /// The open dialog, menu or Find window, if the press was beside it.
+    beside: Option<Rect>,
+    /// What was in the nine cells around the pointer, by row. A context menu
+    /// that the press was beside is left out.
     around: [[Option<Control>; 3]; 3],
     /// It became a click, which acted.
     clicked: bool,
@@ -45,22 +39,37 @@ impl LastPress {
     fn is_same(&self, press: &Self) -> bool {
         let (row, column) = (press.y + 1 - self.y, press.x + 1 - self.x);
         let was = self.around[usize::from(row)][usize::from(column)];
-        let is = press.around[1][1];
-        // A click beside a window closes it. Only Find can still be there then: it
-        // stays while its search cannot be told to stop.
-        let stays = [self.beside, press.beside] == [Some(Window::Find); 2];
-        if self.clicked && self.beside.is_some() && !stays {
-            // The text and the folder panel were on the screen all along, but
-            // not the controls in the first row. Beside another window that is
-            // open now, a click would close that one too.
-            let shown = |is| is == Control::Content || AppState::folder_control(is);
-            return press.beside.is_none() && is.is_some_and(|is| was == Some(is) || shown(is));
+        let (first, is) = (self.around[1][1], press.around[1][1]);
+        // The divider follows the pointer, and a click does nothing to it.
+        if is == Some(Control::FolderDivider) && press.beside.is_none() {
+            return true;
         }
-        // The next question can have the same button in the same place.
-        let answered = self.clicked && self.around[1][1].is_some_and(Control::answers);
+        // A click beside a window closes it. Only Find, which is open without a
+        // dialog, can still be there then: it stays while its search cannot be
+        // told to stop.
+        let find = |press: &Self| press.beside.is_some() && press.dialog == (false, None);
+        let stays = find(self) && find(press);
+        if let Some(window) = self.beside.filter(|_| self.clicked && !stays) {
+            // The text and the folder panel were on the screen all along, but
+            // not what the window covered or the controls in the first row.
+            // Beside another window that is open now, a click would close that
+            // one too.
+            let covered = window.contains((press.x, press.y).into());
+            let shown = |is| is == Control::Content || AppState::folder_control(is);
+            return press.beside.is_none()
+                && !covered
+                && is.is_some_and(|is| was == Some(is) || shown(is));
+        }
+        // The next question can have the same button in the same place, and the
+        // buttons of the Tabs pane are for the row that was clicked last.
+        let row = matches!(first, Some(Control::TabsRow(_)));
+        let other = first.is_some_and(Control::answers)
+            || row && matches!(is, Some(Control::TabsButton(_)));
         // Quick clicks on a tab's `×` close one tab after another.
         let closes = |control| matches!(control, Some(Control::TabClose(_)));
-        self.dialog == press.dialog && !answered && (was == is || closes(was) && closes(is))
+        self.dialog == press.dialog
+            && !(self.clicked && other)
+            && (was == is || closes(first) && closes(is))
     }
 }
 
@@ -101,21 +110,20 @@ impl AppState {
 
     fn press(&self, mouse: &MouseEvent, layout: &LayoutSnapshot, at: Instant) -> LastPress {
         let (x, y) = (mouse.column, mouse.row);
-        let dialog = layout.overlay.map(|area| (area, Window::Dialog));
-        let window = dialog.or(layout.search_bounds().map(|area| (area, Window::Find)));
+        let window = layout.overlay.or(layout.search_bounds());
+        let beside = window.filter(|area| !area.contains((x, y).into()));
+        let shown = beside.map_or(layout, |_| layout.surface());
         let hit = |row: usize, column: usize| {
             let (x, y) = (usize::from(x) + column, usize::from(y) + row);
             let cell = |at: usize| u16::try_from(at.checked_sub(1)?).ok();
-            layout.shown(cell(x)?, cell(y)?)
+            shown.hit(cell(x)?, cell(y)?)
         };
         LastPress {
             x,
             y,
             at,
-            dialog: self.modal.as_ref().map(std::mem::discriminant),
-            beside: window
-                .filter(|(area, _)| !area.contains((x, y).into()))
-                .map(|(_, window)| window),
+            dialog: (self.help, self.modal.as_ref().map(std::mem::discriminant)),
+            beside,
             around: std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column))),
             clicked: false,
         }
@@ -140,11 +148,10 @@ pub(crate) mod tests {
         },
         command::Command,
         document::JobId,
-        editor::{Action, Event, NamedConflict, TabId},
+        editor::{Action, Event, NamedConflict, SaveResult, TabId},
         input::{CLICK_INTERVAL, Input},
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::layout::Rect;
     use std::time::Duration;
 
     const AREA: Rect = Rect::new(0, 0, 80, 24);
@@ -237,11 +244,16 @@ pub(crate) mod tests {
             Some(Control::DetailsClose),
             Some(Control::DetailsCloseTab),
             Some(Control::RetryRefresh),
+            // A save that failed.
+            Some(Control::PathCancel),
             // Beside the alert.
             None,
         ];
         for button in buttons {
-            for waiting in [true, false] {
+            // A failed save does not wait for the alert before it.
+            let save = button == Some(Control::PathCancel);
+            let waits: &[bool] = if save { &[false] } else { &[true, false] };
+            for &waiting in waits {
                 let mut app = session("a b c", "a");
                 app.screen.path = Some("/tmp/a".into());
                 for tab in std::sync::Arc::make_mut(&mut app.screen.tabs) {
@@ -249,7 +261,11 @@ pub(crate) mod tests {
                     tab.path_hint = Some("/tmp/file".into());
                 }
                 let alert = |app: &mut AppState, tab: u64| {
-                    let failed = Event::TabOpenFailed(TabId(tab), tab.to_string());
+                    let (id, text) = (TabId(tab), tab.to_string());
+                    let failed = match save {
+                        true => Event::Saved(id, SaveResult::Failed, text),
+                        false => Event::TabOpenFailed(id, text),
+                    };
                     assert!(app.event(failed).is_none());
                 };
                 alert(&mut app, 1);
@@ -260,7 +276,7 @@ pub(crate) mod tests {
                 let place = |button| shown.target_area(button).unwrap();
                 let (x, y) = button.map_or((0, 0), |button| (place(button).x + 1, place(button).y));
                 let shown = |app: &AppState| match &app.modal {
-                    Some(Modal::Details(text, _)) => text.clone(),
+                    Some(Modal::Details(text, _) | Modal::SaveError(text)) => text.clone(),
                     modal => format!("{modal:?}"),
                 };
                 // Whether the click dismissed the alert.
@@ -313,6 +329,47 @@ pub(crate) mod tests {
             });
             assert!(presses(&mut app, place.x, place.y), "{command:?}");
         }
+    }
+
+    /// Find is hidden while a dialog is open, and a click beside it closes it. A
+    /// double-click on the dialog's **Close** leaves it open, also when the
+    /// second click is a cell off.
+    #[test]
+    fn a_double_click_on_close_leaves_find_open() {
+        let mut beside = 0;
+        for (command, close) in [
+            (Command::Help, Control::HelpClose),
+            (Command::TabDetails, Control::DetailsClose),
+        ] {
+            for (width, height) in [(80, 24), (80, 20), (60, 14), (40, 8)] {
+                let area = Rect::new(0, 0, width, height);
+                let start = || {
+                    let mut app = with_text();
+                    app.search.open = true;
+                    open(&mut app, command);
+                    app
+                };
+                let place = layout(&mut start(), area).target_area(close).unwrap();
+                let ends = [place.x, place.right() - 1].map(|x| (x, place.y));
+                for (first, second) in ends
+                    .into_iter()
+                    .flat_map(|end| near(end).map(move |cell| (end, cell)))
+                {
+                    let mut app = start();
+                    assert!(click_in(&mut app, area, first.0, first.1).is_none());
+                    assert!(!is_open(&app));
+                    let find = layout(&mut app, area).search_bounds().unwrap();
+                    beside += usize::from(!find.contains(second.into()));
+                    let taken = app.pointer_press;
+                    assert!(click_in(&mut app, area, second.0, second.1).is_none());
+                    assert_eq!(
+                        app.pointer_press, taken,
+                        "{command:?} {area} {first:?} {second:?}"
+                    );
+                }
+            }
+        }
+        assert!(beside > 0);
     }
 
     /// The first row is blank while a dialog is open. A double-click there only
@@ -424,12 +481,9 @@ pub(crate) mod tests {
         };
         let menu = layout(&mut start(), area).overlay.unwrap();
         let covers = |(x, y): (u16, u16)| menu.contains((x, y).into());
-        let cells = |x: u16, y: u16| {
-            (y - 1..=y + 1).flat_map(move |y| (x - 1..=x + 1).map(move |x| (x, y)))
-        };
         let mut buttons = 0;
         for (x, y) in (1..area.height - 1).flat_map(|y| (1..area.width - 1).map(move |x| (x, y))) {
-            for second in cells(x, y).filter(|cell| !covers((x, y)) && covers(*cell)) {
+            for second in near((x, y)).filter(|cell| !covers((x, y)) && covers(*cell)) {
                 let mut app = start();
                 assert!(click_in(&mut app, area, x, y).is_none());
                 assert!(matches!(app.modal, Some(Modal::Tabs(_))));
@@ -540,6 +594,11 @@ pub(crate) mod tests {
             app.input(input, &shown);
             assert_eq!(presses(&mut app, close.x, close.y), ends, "{kind:?}");
         }
+    }
+
+    /// The cell and the eight around it.
+    pub(crate) fn near((x, y): (u16, u16)) -> impl Iterator<Item = (u16, u16)> {
+        (y - 1..=y + 1).flat_map(move |y| (x - 1..=x + 1).map(move |x| (x, y)))
     }
 
     /// A window with three tabs whose text is loaded.

@@ -3849,6 +3849,70 @@ mod tests {
         assert_eq!(selected(&app), "src");
     }
 
+    /// A menu can cover buttons of the panel. A click beside the menu closes it,
+    /// and a quick second one that is a cell off is not on what it covered.
+    #[test]
+    fn a_double_click_beside_a_menu_spares_the_panel_under_it() {
+        use crate::app::{clicks::tests::near, tab_menu::tests::right_click};
+        let root = fixture();
+        let mut buttons = 0;
+        for actions in [true, false] {
+            let start = || {
+                let mut app = folder_app(root.path(), None);
+                let (layout, _) = frame(&mut app, 80, 24);
+                if actions {
+                    app.command(Command::Menu, &layout);
+                } else {
+                    let tab = layout.target_area(Control::Tab(TabId(1))).unwrap();
+                    right_click(&mut app, Rect::new(0, 0, 80, 24), tab.x + 1, tab.y);
+                }
+                app
+            };
+            let menu = frame(&mut start(), 80, 24).0.overlay.unwrap();
+            let covers = |cell: (u16, u16)| menu.contains(cell.into());
+            for first in (1..22).flat_map(|y| (1..22).map(move |x| (x, y))) {
+                for second in near(first).filter(|cell| !covers(first) && covers(*cell)) {
+                    let mut app = start();
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    assert!(press(&mut app, &layout, first.0, first.1).is_none());
+                    assert!(app.modal.is_none());
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    let there = layout.hit(second.0, second.1);
+                    buttons += usize::from(matches!(
+                        there,
+                        Some(Control::FolderAction(_) | Control::FolderOptions)
+                    ));
+                    let taken = app.pointer_press;
+                    assert!(press(&mut app, &layout, second.0, second.1).is_none());
+                    assert_eq!(app.pointer_press, taken, "{first:?} {second:?} {there:?}");
+                }
+            }
+        }
+        assert!(buttons > 0);
+    }
+
+    /// A drag leaves the divider in another cell, where the next one can take
+    /// hold of it at once.
+    #[test]
+    fn the_divider_can_be_dragged_on_at_once() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        for _ in 0..3 {
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            let left = MouseButton::Left;
+            for (kind, x) in [
+                (MouseEventKind::Down(left), divider.x),
+                (MouseEventKind::Drag(left), divider.x + 1),
+                (MouseEventKind::Up(left), divider.x + 1),
+            ] {
+                mouse(&mut app, &layout, kind, x, divider.y);
+            }
+            let width = app.folder.as_ref().unwrap().effective_width(80);
+            assert_eq!(width, Some(divider.x + 1));
+        }
+    }
+
     /// F17. A row deeper than the panel is wide keeps its indicator and a
     /// clipped label: indentation stops short of the last cells.
     #[test]
