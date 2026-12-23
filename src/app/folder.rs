@@ -5151,6 +5151,31 @@ mod tests {
         assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
     }
 
+    /// The menu stays whole and inside a window that becomes smaller while it
+    /// is open, wherever in the panel it was opened.
+    #[test]
+    fn the_context_menu_stays_inside_a_smaller_window() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let tree = frame(&mut app, 80, 24).0.folder.unwrap().tree;
+        assert!(tree.height > 10);
+        for y in tree.y..tree.bottom() {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            right_click(&mut app, &layout, 6, y);
+            assert!(matches!(app.modal, Some(Modal::FolderMenu(_))), "{y}");
+            for (width, height) in [(80, 24), (72, 13), (40, 8), (120, 40)] {
+                let (layout, _) = frame(&mut app, width, height);
+                let menu = layout.overlay.unwrap();
+                assert_eq!(menu.intersection(layout.area), menu, "{y} {width}x{height}");
+                for item in 0..5 {
+                    let item = Control::FolderMenuItem(item);
+                    assert!(layout.contains(item), "{y} {width}x{height} {item:?}");
+                }
+            }
+        }
+    }
+
     /// The selected row is reverse video while the panel has focus, and
     /// white on a fixed dark grey (not dim reverse video) while it does not.
     #[test]

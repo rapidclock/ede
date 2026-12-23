@@ -9,13 +9,10 @@
 use super::*;
 use crate::{
     editor::session::GroupSummary,
-    recovery::{
-        catalog::{
-            Group,
-            groups::DisplayOrder,
-            registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
-        },
-        profile::transact_request,
+    recovery::catalog::{
+        Group,
+        groups::DisplayOrder,
+        registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -218,7 +215,7 @@ impl Coordinator {
                 let published = self.publish_placement(session, change)?;
                 let mut text = report.text(&published.groups, published.created);
                 if let Some(error) = published.unconfirmed {
-                    text = format!("{text}. Not confirmed on disk yet: {error}");
+                    text = unconfirmed_text(&text, &error);
                 }
                 Ok(text)
             });
@@ -384,13 +381,7 @@ impl Coordinator {
         let shared = self.shared.as_mut().expect("a session has a profile");
         let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
-            let unconfirmed = match transact_request(registry, request, change) {
-                Ok(_) => None,
-                // Every window reads the change already. The next publication
-                // resolves it before it does anything else.
-                Err(error) if registry.awaits_confirmation(request) => Some(error),
-                Err(error) => return Err(error),
-            };
+            let unconfirmed = transact_made(registry, request, change)?;
             // The change is made; if it cannot be read back now, the next
             // observation shows it.
             let view = registry.snapshot(Some(session), None).ok().flatten();
@@ -657,16 +648,12 @@ impl Coordinator {
             return;
         };
         let flags = collapsed.clone();
-        match shared.profile.call(move |registry| {
-            let request = Id::fresh()?;
-            let change = Change::GroupView { session, collapsed };
-            match transact_request(registry, request, change) {
-                // The next publication confirms it.
-                Err(_) if registry.awaits_confirmation(request) => Ok(()),
-                result => result.map(drop),
-            }
-        }) {
-            Ok(()) => groups.saved = flags.into_iter().collect(),
+        let change = Change::GroupView { session, collapsed };
+        match shared
+            .profile
+            .call(move |registry| transact_made(registry, Id::fresh()?, change))
+        {
+            Ok(_) => groups.saved = flags.into_iter().collect(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 groups.due = Some(Instant::now() + SAVE_DELAY);
             }
@@ -1016,11 +1003,28 @@ pub(in crate::editor::shared) mod tests {
     /// `more` syncs after that one, so the publication has to be resolved by
     /// its receipt.
     #[derive(Debug, Default)]
-    pub(in crate::editor::shared) struct FailSync {
+    pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
         /// The syncs that are still to fail.
         pub(in crate::editor::shared) left: AtomicUsize,
+    }
+
+    impl FailSync {
+        /// What a change says that the disk refuses to confirm twice in a row.
+        pub(in crate::editor) const OPEN: &str =
+            "Not confirmed on disk yet: injected directory sync failure";
+
+        /// Leave the next publication without the disk's confirmation.
+        pub(in crate::editor) fn arm(&self) {
+            self.more.store(1, Ordering::Release);
+            self.armed.store(true, Ordering::Release);
+        }
+
+        /// Whether a publication has met that since.
+        pub(in crate::editor) fn is_over(&self) -> bool {
+            !self.armed.load(Ordering::Acquire) && self.left.load(Ordering::Acquire) == 0
+        }
     }
 
     impl FaultInjector for FailSync {

@@ -88,10 +88,36 @@ pub(crate) fn transact(registry: &mut Registry, change: Change) -> io::Result<u6
     transact_request(registry, Id::fresh()?, change)
 }
 
+#[cfg(test)]
 pub(crate) fn transact_tab(registry: &mut Registry, change: TabChange) -> io::Result<Tab> {
+    let (tab, unconfirmed) = transact_tab_made(registry, change)?;
+    unconfirmed.map_or(Ok(tab), Err)
+}
+
+/// As [`transact_made`], with the row that the change built.
+pub(crate) fn transact_tab_made(
+    registry: &mut Registry,
+    change: TabChange,
+) -> io::Result<(Tab, Option<io::Error>)> {
     let request = Id::fresh()?;
-    transact_request(registry, request, Change::Tab(change))?;
-    registry.published_tab(request)
+    let unconfirmed = transact_made(registry, request, Change::Tab(change))?;
+    Ok((registry.published_tab(request)?, unconfirmed))
+}
+
+/// Publish `change`, and tell what is wrong when only the disk has not confirmed
+/// it. The catalog has it by then: every window reads it, the next publication
+/// confirms it, and making it again would find it made. A caller that took it
+/// for a failure would go on without what every other window sees.
+pub(crate) fn transact_made(
+    registry: &mut Registry,
+    request: Id,
+    change: Change,
+) -> io::Result<Option<io::Error>> {
+    match transact_request(registry, request, change) {
+        Ok(_) => Ok(None),
+        Err(error) if registry.awaits_confirmation(request) => Ok(Some(error)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Keep a checkpoint or Save As acknowledgement bound to its original intent.

@@ -248,9 +248,12 @@ impl Coordinator {
             self.scratch_conflict(id);
             return Ok(true);
         }
-        if let Some(id) = self
-            .tabs
+        let last = shared.checkpoint_turn;
+        let last = self.tabs.iter().position(|tab| Some(tab.id) == last);
+        let (before, after) = self.tabs.split_at(last.map_or(0, |index| index + 1));
+        if let Some(id) = after
             .iter()
+            .chain(before)
             .find(|tab| {
                 tab.shared.as_ref().is_some_and(|attached| {
                     attached.is_scratch()
@@ -265,6 +268,10 @@ impl Coordinator {
             })
             .map(|tab| tab.id)
         {
+            self.shared
+                .as_mut()
+                .expect("shared profile")
+                .checkpoint_turn = Some(id);
             self.start_checkpoint(id, CheckpointKind::Publish)?;
             return Ok(true);
         }
@@ -718,6 +725,88 @@ mod tests {
                     shared.checkpoint.is_none() && shared.checkpoint_ack.is_none()
                 })
         });
+    }
+
+    /// The disk refuses twice in a row to confirm that a scratch was closed. The
+    /// catalog has it all the same, so the tab goes and the user hears what is
+    /// open. A later scratch is stored, and Quit ends.
+    #[test]
+    fn a_close_that_stays_uncertain_holds_up_nothing() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let closed = local.tab.screen.tab.unwrap();
+        let entry = local.tabs.iter().find(|entry| entry.id == closed);
+        let label = entry.unwrap().label.clone();
+        inbox.try_iter().count();
+        fail.arm();
+        local.action(Action::RemoveTab(closed)).unwrap();
+        assert!(fail.is_over());
+        assert!(local.tabs.iter().all(|entry| entry.id != closed));
+        let told: Vec<_> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Notice(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [format!("Closed {label}. {}", FailSync::OPEN)]);
+
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let kept = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, kept);
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+        drop(local);
+        let (mut next, _inbox) = window(&options, false);
+        pump(&mut next, |next| next.tab.screen.document.is_some());
+        assert_eq!(contents(&mut next), "kept");
+        let rows = next.tabs.iter().filter(|entry| entry.shared.is_some());
+        assert_eq!(rows.count(), 1, "the closed one is gone");
+    }
+
+    /// Checkpoints take turns. A scratch that can't be stored does not keep the
+    /// others from it, and has its own turn also while they are typed in.
+    #[test]
+    fn a_failing_checkpoint_lets_the_others_go_on() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, _inbox) = window(&profile(&root), false);
+        hold_checkpoints(&mut local);
+        let mut scratch = |text: &str| {
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert(text.into())).unwrap();
+            local.tab.screen.tab.unwrap()
+        };
+        let (failing, kept) = (scratch("failing"), scratch("kept"));
+        // Its row is gone, and the window does not know.
+        let LoadAuthority(at, content) = attached(&local, failing).authority();
+        let profile = &local.shared.as_ref().unwrap().profile;
+        profile
+            .call(move |registry| {
+                transact(registry, Change::Tab(TabChange::Remove { at, content }))
+            })
+            .unwrap();
+        checkpointed(&mut local, kept);
+        assert!(attached(&local, failing).claim);
+
+        let message = |local: &Coordinator| local.state(failing).unwrap().screen.message.clone();
+        for _ in 0..3 {
+            local.state_mut(failing).unwrap().screen.message.clear();
+            pump(&mut local, |local| {
+                if !attached(local, kept).claim {
+                    local.action(Action::Insert("x".into())).unwrap();
+                }
+                message(local).starts_with("Scratch checkpoint failed: ")
+            });
+        }
     }
 
     /// Hold scratch checkpoints far in the future so the test decides when they run.

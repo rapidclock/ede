@@ -924,6 +924,7 @@ impl Coordinator {
             self.service.close(document);
         }
         let removed = self.tabs.remove(index);
+        self.retry_refused_rows();
         self.view_cancel
             .targets
             .lock()
@@ -1019,13 +1020,7 @@ impl Coordinator {
                     .map(|path| (t.id, path, None, Some(reopen), None));
             }
             if let Some(shared) = self.pending_shared_load(t) {
-                return Some((
-                    t.id,
-                    state.screen.path.clone().unwrap_or_default(),
-                    None,
-                    None,
-                    Some(shared),
-                ));
+                return Some((t.id, PathBuf::new(), None, None, Some(shared)));
             }
             if state.screen.loading && state.live.is_none() {
                 if let Some(scratch) = &state.scratch
@@ -1051,8 +1046,8 @@ impl Coordinator {
             }
             self.counter += 1;
             let request = if shared.is_some() {
-                match self.shared_restore(tab) {
-                    Ok(request) => request.unwrap_or_else(|| Request::Open(path.clone())),
+                match self.shared_load(tab) {
+                    Ok(request) => request,
                     Err(error) => {
                         self.shared_open_failed(tab, &error);
                         return Ok(true);

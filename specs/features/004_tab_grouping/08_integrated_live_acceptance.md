@@ -280,6 +280,29 @@ is what they do anyway: a click on a `×` that another window's change cancels,
 and a click whose press Ptyxis left out and that was held longer than the three
 before it.
 
+### Corrections after the second review of the whole feature
+
+Made after pull request 68 was merged, in `0.4.0-dev.10`. Two reviewers read the
+whole feature once more, and each let random actions run: one with two and three
+windows on one profile, on a disk that fails now and then, the other in one window
+with keys, clicks, changes by another window and sizes from 30×5 to 200×60. They
+found:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| A tab was closed and the disk refused twice to confirm that. The tab stayed although its row was gone, and could be neither stored nor closed again. No later scratch was stored, and Quit did not end | The tab goes, and the window says `Closed a. Not confirmed on disk yet: …` | `a_close_that_stays_uncertain_holds_up_nothing` |
+| One scratch that cannot be stored kept those behind it from being stored | Checkpoints take turns | `a_failing_checkpoint_lets_the_others_go_on` |
+| After the same double refusal, other changes counted as failed although every window had them: a tab that was opened, the cached copy of a download, **Save As** of a URL tab, and an overflow scratch that was opened, discarded or saved on its own | They are made, and the window says what is not confirmed yet | `a_tab_that_stays_uncertain_opens_once`, `a_local_copy_that_stays_uncertain_takes_the_tab`, `an_answer_that_stays_uncertain_is_made_and_reported`, `save_individually_restores_retained_and_reports_unloadable` |
+| Another window saved a scratch as a file. When this window did anything with the scratch before it had loaded the file, its tab stayed at `Could not open shared tab: No such file or directory` | The tab loads the file that its row names | `a_scratch_that_a_peer_saves_loads_its_file` |
+| A window whose memory for open tabs is used up had no room for a tab that another window opened. It then followed nothing of the session any more, and showed an alert each time it looked | It says once that not every tab of the session fits, follows everything else, and takes the tab in when there is room | `a_window_without_room_says_so_once_and_follows_the_rest` |
+| Tabs that Move All brought into the session on the screen were at the place of the window's own list until the next change | They are where every other window shows them | `move_all_into_the_shown_session_keeps_its_order` |
+| The key for the context menu opened the menu of the tab being left while another one came to the front | It does nothing until that one is there, like the other commands for the active tab | `the_command_opens_the_active_tabs_menu_below_its_heading` |
+| The context menu of the folder panel was partly outside a window that became smaller while it was open | It is whole and inside | `the_context_menu_stays_inside_a_smaller_window` |
+
+Each correction was switched off once, and its test failed. The reviewers' sequences
+that failed before pass now, and so do 173 new ones with two and three windows and
+56,000 random steps in one window.
+
 ## Decisions
 
 - **A running older window cannot save at all** (A16; amends decision 21).
@@ -297,7 +320,8 @@ before it.
 - **An unconfirmed change is not repeated.** Stage 02 has an uncertain
   publication resolved by its receipt before the window is answered. When the
   disk refuses that as well, the answer names both facts: the change is made,
-  and it is not confirmed yet.
+  and it is not confirmed yet. This holds for every change of the catalog, not
+  only for pins and groups.
 
 ## Validation record
 

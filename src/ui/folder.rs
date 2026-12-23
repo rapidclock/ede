@@ -236,11 +236,13 @@ pub(crate) fn menu_rect(area: Rect, menu: &Menu) -> Rect {
     let height = MENU_HEIGHT.min(area.height);
     let (x, y) = menu.anchor;
     let x = x.clamp(area.x, area.right() - width);
+    // The window can have become shorter since the menu opened.
+    let y = y.clamp(area.y, area.bottom() - 1);
     let y = if y + height > area.bottom() {
         // Open upward from the anchor when there is no room below.
         y.saturating_sub(height).max(area.y)
     } else {
-        y.max(area.y)
+        y
     };
     Rect::new(x, y, width, height)
 }

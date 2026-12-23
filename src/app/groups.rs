@@ -107,7 +107,7 @@ pub(super) fn beside(
 
 impl AppState {
     /// The active tab, unless another one is on its way to the front.
-    fn settled_tab(&self) -> Option<&TabSummary> {
+    pub(super) fn settled_tab(&self) -> Option<&TabSummary> {
         if self.switching.is_some() {
             return None;
         }
