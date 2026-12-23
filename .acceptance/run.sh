@@ -1,6 +1,7 @@
 # run.sh KIND STYLE NAME... : the shared scenarios in one real terminal
 export ACC_NATIVE=$1 ACC_STYLE=$2; shift 2
 pkill -x Terminal; pkill -x iTerm2; sleep 1; bash /tmp/acc/style.sh $ACC_STYLE
+echo "$(date -u +%FT%TZ) $(shasum -a 256 "$EDE_NEW" | cut -c1-16) $(sw_vers -productVersion)" >> $ACC_OUT/build.txt
 for n in "$@"; do
   # What one scenario left open must not stop the next one.
   [ $ACC_NATIVE = iTerm2 ] && { pkill -x iTerm2; sleep 1.5; }
