@@ -245,8 +245,8 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | tmux 3.4, Ubuntu 24.04 container, 120×30 unless noted | keys and SGR mouse reports sent to the pane | A1 to A16 |
 | Ptyxis 49.1 (VTE 0.80.3) of Ubuntu 25.10, on a virtual X11 display | real keyboard and mouse | A1 to A16; its window does not go below 44×15, so A2 stops at 44 columns and 40×8 is not possible |
 | GNOME Terminal 3.52 (light), xfce4-terminal (dark), xterm 390 (light), kitty 0.32.2 (dark) | real keyboard and mouse | A8, A15, chips and wheel, pane at 40×8 |
-| Terminal.app on macOS 26.7 (GitHub runner), dark | real keyboard and mouse | A2 to A7, A9 and A13 pass; the others are pending |
-| iTerm2 on macOS | real keyboard and mouse | Pending |
+| Terminal.app on macOS 15 and 26.7 (GitHub runners), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A13, A15, A16 |
+| iTerm2 3.7.10 on macOS 15 (GitHub runner), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A9, A11 to A13, A15; A10, A16 and the three full sessions of A1 are pending |
 
 | Check | Result |
 | --- | --- |
@@ -257,10 +257,10 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | A5 | Pass for all five routes; Find Next goes through three collapsed groups in display order. |
 | A6 | Pass at 120×30, 120×24 and 40×8. |
 | A7 | Pass. A mixed selection is refused with `Unpin or ungroup 2 tabs to move`. |
-| A8 | Pass. Shift+F10 opens the menu in tmux, xterm and kitty. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as the live acceptance of feature 003 found in Ptyxis; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
+| A8 | Pass. Shift+F10 opens the menu in tmux, xterm, kitty, iTerm2 and, since the correction above, Terminal.app. iTerm2 needs **Right click reported to apps** for the right-click, as the README says. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as the live acceptance of feature 003 found in Ptyxis; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
 | A9 | Pass. A full destination is refused with `Destination exceeds 150 open tabs`; a name collision reports `Moved group Docs to default as Docs (2)`; unsaved text and undo history move along. |
-| A10 | Pass. The other window shows a change after 0.02 to 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing (checked in tmux, since one keyboard cannot type in two windows at once). The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
-| A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. |
+| A10 | Pass. The other window shows a change after 0.02 to 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing (checked in tmux, Ptyxis and Terminal.app). The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
+| A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. On macOS the piped input had ended before Quit; its tab was a scratch by then and came back, pinned, as the README describes. |
 | A12 | Pass. `0.3.2` answers `Recovery profile at … is unusable: Unknown session record kind`, or `… Session has too many ordinary tabs` with 65 tabs, exits with status 1 and leaves every file byte-identical, for a pin, a group and a 65th tab alike. It opens the profile again once the pin is gone. A profile without pins and groups goes back and forth: `0.3.2` opens what `0.4.0` wrote, `0.4.0` opens it again, and `0.4.0` opens one that `0.3.2` wrote last, with its folder session, and pins in it. |
 | A13 | Pass with mouse capture off: clicks do nothing, and every action was reached from the Actions menu, bindings and the pane. |
 | A14 | Pass at 80 columns. |
