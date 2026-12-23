@@ -196,11 +196,14 @@ of stage 04, which had no pinned tabs.
 | Found | Now | Test |
 | --- | --- | --- |
 | A change to pins or groups that the disk did not confirm twice was reported as failed, although every window had it; a second try then said `Tabs changed in another window. Try again.` | The window shows it and says `Created Docs with b. Not confirmed on disk yet: …`. The next change confirms it first. | `a_change_that_stays_uncertain_is_shown_and_reported` |
-| Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place` |
+| The same for collapsed groups said `Collapsed groups were not saved`, though the catalog had them | They count as saved | the same test |
+| Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place`, `a_pinned_remote_tab_comes_back_pinned` |
 | A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
 | Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
 
-Each guard was broken on purpose once, and its test failed.
+A tab closed because of its section keeps that section through a Save As
+(`a_save_as_keeps_the_section_of_a_close`). Each guard was broken on purpose
+once, and its test failed.
 
 ## Decisions
 
@@ -293,7 +296,7 @@ percentile in milliseconds:
 
 Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
---locked` with `ulimit -Sn 256` pass (1,531 tests). @@CI@@
+--locked` with `ulimit -Sn 256` pass (1,532 tests). @@CI@@
 
 ### Requirement trace
 

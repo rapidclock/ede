@@ -1362,8 +1362,10 @@ mod tests {
             .collect()
     }
 
-    /// Tab grouping stage 08: a remote tab is pinned like a file, and is still
-    /// pinned when it comes back from its cached copy.
+    /// Tab grouping stage 08: a remote tab is pinned like a file, here by
+    /// another window. The window that has it follows with the cached copy that
+    /// it publishes, before it looks for changes. The tab is still pinned when
+    /// it comes back from that copy.
     #[test]
     fn a_pinned_remote_tab_comes_back_pinned() {
         use crate::{editor::shared::PlacementRequest, recovery::catalog::Placement};
@@ -1394,10 +1396,15 @@ mod tests {
             .add_stream(Source::Remote(Box::new(request)), true)
             .unwrap();
         let tab = first.tab.screen.tab.unwrap();
-        let request = PlacementRequest::TogglePin(tab);
-        first.action(Action::Placement(request)).unwrap();
-        wait(&mut first, "the download", |first| {
-            status(first, tab).is_some_and(|status| status.stopped)
+        let mut peer = shared_window(&options);
+        peer.summarize();
+        let there = peer.tab.screen.tabs[1].id;
+        let request = PlacementRequest::TogglePin(there);
+        peer.action(Action::Placement(request)).unwrap();
+        drop(peer);
+        assert!(!first.remote_cache_saved(tab));
+        wait(&mut first, "the cached copy", |first| {
+            first.remote_cache_saved(tab)
         });
         check(&mut first);
         first.guard(After::Quit).unwrap();

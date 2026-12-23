@@ -656,11 +656,16 @@ impl Coordinator {
             return;
         };
         let flags = collapsed.clone();
-        match shared
-            .profile
-            .call(move |registry| transact(registry, Change::GroupView { session, collapsed }))
-        {
-            Ok(_) => groups.saved = flags.into_iter().collect(),
+        match shared.profile.call(move |registry| {
+            let request = Id::fresh()?;
+            let change = Change::GroupView { session, collapsed };
+            match transact_request(registry, request, change) {
+                // The next publication confirms it.
+                Err(_) if registry.awaits_confirmation(request) => Ok(()),
+                result => result.map(drop),
+            }
+        }) {
+            Ok(()) => groups.saved = flags.into_iter().collect(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 groups.due = Some(Instant::now() + SAVE_DELAY);
             }
@@ -1587,6 +1592,15 @@ pub(in crate::editor::shared) mod tests {
         pin(&mut local, "a");
         assert_eq!(local.tab.screen.message, "Pinned a");
         assert_eq!(shown(&mut local), "*a Docs:b");
+
+        // The collapsed groups are saved, too, and nobody has to know more.
+        arm(1);
+        let docs = group(&mut local, "Docs").id;
+        collapse(&mut local, docs, true);
+        let message = local.tab.screen.message.clone();
+        elapse(&mut local);
+        assert_eq!(local.tab.screen.message, message);
+        assert_eq!(saved_flags(&local).0, [true]);
         quit(local);
         let mut again = window(&options);
         settle(&mut again, loaded);
@@ -1614,7 +1628,13 @@ pub(in crate::editor::shared) mod tests {
                 thread::sleep(Duration::from_millis(2));
             }
         };
-        for publish in [convert, checkpoint] {
+        let save_as: Publish = |local, _, root| {
+            let path = root.path().join("named");
+            local.action(Action::Save(Some(path.clone()))).unwrap();
+            saved(local);
+            assert_eq!(local.tab.screen.path, Some(path));
+        };
+        for publish in [convert, checkpoint, save_as] {
             let root = tempfile::tempdir().unwrap();
             let options = options(&root);
             let mut local = window(&options);
@@ -2471,6 +2491,39 @@ pub(in crate::editor::shared) mod tests {
         window.app.focus = Some(Control::ConfirmDiscard);
         window.command(Command::Activate, |_, _| {});
         assert_eq!(shown(&mut window.local), "a");
+    }
+
+    /// Stage 08: a scratch closed because it sits in a section is saved to a
+    /// file first. The section stays part of the close, which follows the tab
+    /// to its new row.
+    #[test]
+    fn a_save_as_keeps_the_section_of_a_close() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "a");
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        let guard = |local: &Coordinator| {
+            let guard = local.shared.as_ref().unwrap().close_guard.unwrap();
+            let row = local.tabs.iter().find(|entry| entry.id == guard.tab);
+            let row = row.unwrap().shared.as_ref().unwrap();
+            assert!(guard.authority == row.authority());
+            (guard.tab, guard.section, row.authority())
+        };
+        local
+            .guard_in_section(scratch, Placement::Ungrouped, None)
+            .unwrap();
+        let before = guard(&local);
+        assert_eq!(before.0, scratch);
+        assert_eq!(before.1, Some(Placement::Ungrouped));
+        let path = root.path().join("named");
+        local.action(Action::Save(Some(path.clone()))).unwrap();
+        saved(&mut local);
+        assert_eq!(local.tab.screen.path, Some(path));
+        let after = guard(&local);
+        assert_eq!((after.0, after.1), (before.0, before.1));
+        assert!(after.2 != before.2, "the tab has another row now");
     }
 
     /// C7: **Ungroup All** and **Unpin All** take every tab the section has in
