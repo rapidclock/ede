@@ -3849,6 +3849,26 @@ mod tests {
         assert_eq!(selected(&app), "src");
     }
 
+    /// A click on a row chooses what the buttons above the rows are for. The
+    /// second click of a double-click presses none of them, also when it is a
+    /// cell off.
+    #[test]
+    fn a_double_click_on_a_row_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let root = fixture();
+        let start = || folder_app(root.path(), None);
+        let mut spared = Vec::new();
+        for (width, height) in [(60, 10), (120, 10)] {
+            let area = Rect::new(0, 0, width, height);
+            let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+            spared.extend(spared_buttons(area, start, none));
+        }
+        for button in (0..4).map(Control::FolderAction) {
+            let pair = (Control::FolderRow(0), button);
+            assert!(spared.contains(&pair), "{button:?}");
+        }
+    }
+
     /// A menu can cover buttons of the panel. A click beside the menu closes it,
     /// and a quick second one that is a cell off is not on what it covered.
     #[test]

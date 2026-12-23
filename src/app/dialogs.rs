@@ -1560,6 +1560,41 @@ mod tests {
         assert_eq!(app.field_error.as_deref(), Some("picked is not a folder"));
     }
 
+    /// A click on a folder in the path goes there. The second click of a
+    /// double-click neither opens nor saves anything in it, also when it is a cell
+    /// off.
+    #[test]
+    fn a_double_click_on_the_path_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let area = Rect::new(0, 0, 60, 14);
+        let fixture = tempfile::tempdir().unwrap();
+        let answer = |app: &mut AppState, intent| {
+            run_picker(app, intent);
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            assert!(app.finish_picker(&layout).is_none());
+        };
+        for (mode, buttons) in [
+            (
+                picker::Mode::Open,
+                &[Control::PickerOpen, Control::PickerOpenFolder][..],
+            ),
+            (picker::Mode::Save, &[Control::PickerOpen]),
+        ] {
+            let start = || {
+                let mut app = AppState::new();
+                app.set_launch_directory(fixture.path().to_owned());
+                let intent = app.open_picker(mode, None, None);
+                answer(&mut app, intent);
+                app
+            };
+            let spared = spared_buttons(area, start, answer);
+            for button in buttons {
+                let pair = (Control::PathField, *button);
+                assert!(spared.contains(&pair), "{mode:?} {button:?}");
+            }
+        }
+    }
+
     /// **Open** on a folder shows what is in it. The second click of a
     /// double-click does not open the entry that comes up. A later click does.
     #[test]

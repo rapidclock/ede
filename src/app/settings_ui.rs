@@ -4173,13 +4173,9 @@ mod tests {
         }
     }
 
-    /// **Remove** goes on to the next shortcut. The second click of a
-    /// double-click does not remove that one too. A later click does.
-    #[test]
-    fn a_double_click_removes_one_shortcut() {
-        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
-        let area = Rect::new(0, 0, 80, 24);
-        let (mut app, _config) = remote_settings(area);
+    /// The page of a command to which three keys were added.
+    fn with_keys(area: Rect) -> AppState {
+        let mut app = remote_settings(area).0;
         let draft = app.settings_ui.as_mut().unwrap();
         draft.selected = GENERAL_ROWS;
         for chord in ["Ctrl+F7", "Ctrl+F8", "Ctrl+F9"] {
@@ -4187,6 +4183,16 @@ mod tests {
             draft.update_keys(Some((Operation::Add, chord))).unwrap();
         }
         app.switch_settings(Page::Binding);
+        app
+    }
+
+    /// **Remove** goes on to the next shortcut. The second click of a
+    /// double-click does not remove that one too. A later click does.
+    #[test]
+    fn a_double_click_removes_one_shortcut() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = with_keys(area);
         let count = |app: &AppState| {
             let draft = app.settings_ui.as_ref().unwrap();
             draft.revision.map.rows[draft.index()].keys().len()
@@ -4201,6 +4207,25 @@ mod tests {
                 assert_eq!(count(&app), keys - removed);
             }
             age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        }
+    }
+
+    /// **Prev** and **Next** choose the key that **Remove** is for. The second
+    /// click of a double-click on them does not remove it, also when it is a cell
+    /// off.
+    #[test]
+    fn a_double_click_on_a_step_to_a_shortcut_removes_none() {
+        let area = Rect::new(0, 0, 40, 8);
+        let start = || {
+            let mut app = with_keys(area);
+            app.settings_ui.as_mut().unwrap().chord = 1;
+            app
+        };
+        let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+        let spared = crate::app::clicks::tests::spared_buttons(area, start, none);
+        for step in [Button::PreviousKey, Button::NextKey] {
+            let pair = [step, Button::Remove].map(Control::SettingsButton);
+            assert!(spared.contains(&pair.into()), "{step:?}");
         }
     }
 

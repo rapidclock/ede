@@ -474,8 +474,7 @@ impl AppState {
     }
 
     /// Other input came after the last click.
-    pub(crate) fn forget_click(&mut self) {
-        self.last_press = None;
+    pub(super) fn forget_tabs_click(&mut self) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = None;
         }
@@ -690,7 +689,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         app::{
-            clicks::tests::{age_last_click, near},
+            clicks::tests::{age_last_click, spared_buttons},
             groups::tests::*,
         },
         editor::shared::NotPlaced,
@@ -1202,41 +1201,31 @@ pub(crate) mod tests {
     /// later click does.
     #[test]
     fn a_double_click_on_a_row_presses_no_button() {
-        let (mut buttons, mut pressed) = (0, 0);
-        for (width, height) in [(40, 8), (60, 12), (100, 12), (100, 26)] {
-            let area = Rect::new(0, 0, width, height);
-            let start = || {
-                let mut app = session("a b c d e f g h", "a");
-                app.open_tabs();
-                layout(&mut app, area);
-                app
-            };
-            let shown = layout(&mut start(), area);
-            let row = |(x, y)| matches!(shown.hit(x, y), Some(Control::TabsRow(_)));
-            let button = |(x, y)| matches!(shown.hit(x, y), Some(Control::TabsButton(_)));
-            let cells = (1..height - 1).flat_map(|y| (1..width - 1).map(move |x| (x, y)));
-            for first in cells.filter(|cell| row(*cell)) {
-                for second in near(first).filter(|cell| button(*cell)) {
-                    let mut app = start();
-                    assert!(click_in(&mut app, area, first.0, first.1).is_none());
-                    let there = layout(&mut app, area).hit(second.0, second.1);
-                    if there != shown.hit(second.0, second.1) {
-                        continue;
-                    }
-                    buttons += 1;
-                    for _ in 0..2 {
-                        let taken = app.pointer_press;
-                        assert!(click_in(&mut app, area, second.0, second.1).is_none());
-                        assert_eq!(app.pointer_press, taken, "{area} {first:?} {there:?}");
-                    }
-                    age_last_click(&mut app, CLICK_INTERVAL * 2);
-                    let taken = app.pointer_press;
-                    click_in(&mut app, area, second.0, second.1);
-                    pressed += usize::from(app.pointer_press != taken);
-                }
-            }
+        let start = || {
+            let mut app = session("a b c d e f g h", "a");
+            app.open_tabs();
+            app
+        };
+        let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+        for (width, height) in [(40, 8), (60, 12), (100, 12)] {
+            let spared = spared_buttons(Rect::new(0, 0, width, height), start, none);
+            let pane = |(first, _): &_| matches!(first, Control::TabsRow(_));
+            assert!(spared.iter().any(pane), "{width}x{height}");
         }
-        assert!(buttons > 0 && pressed == buttons, "{buttons} {pressed}");
+    }
+
+    /// Nothing else is chosen between quick clicks on a button, so each of them
+    /// counts.
+    #[test]
+    fn quick_clicks_turn_multi_select_on_and_off() {
+        let mut app = session("a b", "a");
+        app.open_tabs();
+        let button = Control::TabsButton(Button::MultiSelect);
+        let place = layout(&mut app, AREA).target_area(button).unwrap();
+        for on in [true, false, true] {
+            assert!(click_in(&mut app, AREA, place.x + 1, place.y).is_none());
+            assert_eq!(pane(&app).checked.is_some(), on);
+        }
     }
 
     /// The second click on a row can be canceled by a change of the pane. It

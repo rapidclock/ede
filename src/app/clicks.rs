@@ -7,8 +7,11 @@
 //! last one quickly and near it therefore acts only on what was there then.
 
 use super::{AppState, Modal};
-use crate::ui::{Control, LayoutSnapshot};
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crate::{
+    input::Input,
+    ui::{Control, LayoutSnapshot},
+};
+use crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::{mem::Discriminant, time::Instant};
 
@@ -18,8 +21,9 @@ pub(super) struct LastPress {
     y: u16,
     /// When the button last went down there, or up.
     pub(super) at: Instant,
-    /// Whether Help was open, and which dialog.
-    dialog: (bool, Option<Discriminant<Modal>>),
+    /// Whether the Find window was shown, and which dialog. Help hides Find, and
+    /// no other window has its buttons.
+    open: (bool, Option<Discriminant<Modal>>),
     /// The open dialog, menu or Find window, if the press was beside it.
     beside: Option<Rect>,
     /// What was in the nine cells around the pointer, by row. A context menu
@@ -43,7 +47,7 @@ impl LastPress {
         // A click beside a window closes it. Only Find, which is open without a
         // dialog, can still be there then: it stays while its search cannot be
         // told to stop.
-        let find = |press: &Self| press.beside.is_some() && press.dialog == (false, None);
+        let find = |press: &Self| press.beside.is_some() && press.open == (true, None);
         let stays = find(self) && find(press);
         if let Some(window) = self.beside.filter(|_| self.clicked && !stays) {
             // The text and the folder panel were on the screen all along, but
@@ -57,15 +61,14 @@ impl LastPress {
                 && is.is_some_and(|is| was == Some(is) || shown(is));
         }
         // The next question can have the same button in the same place, and the
-        // buttons of the Tabs pane are for the row that was clicked last.
-        let row = matches!(first, Some(Control::TabsRow(_)));
+        // buttons next to a list are for the row that was clicked last.
         let other = first.is_some_and(Control::answers)
-            || row && matches!(is, Some(Control::TabsButton(_)));
+            || first.is_some_and(Control::chooses) && is.is_some_and(Control::is_for_choice);
         // Quick clicks on a tab's `×` close one tab after another, and the
         // divider of the folder panel is where the last drag left it.
         let closes = |control| matches!(control, Some(Control::TabClose(_)));
         let moved = closes(first) && closes(is) || is == Some(Control::FolderDivider);
-        self.dialog == press.dialog && !(self.clicked && other) && (was == is || moved)
+        self.open == press.open && !(self.clicked && other) && (was == is || moved)
     }
 }
 
@@ -118,14 +121,40 @@ impl AppState {
             x,
             y,
             at,
-            dialog: (self.help, self.modal.as_ref().map(std::mem::discriminant)),
+            open: (
+                layout.search_bounds().is_some(),
+                self.modal.as_ref().map(std::mem::discriminant),
+            ),
             beside,
             around: std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column))),
             clicked: false,
         }
     }
 
-    /// The button was released where it went down, so the click acts now.
+    /// `input` is no mouse input. A key or a paste ends a double-click. What the
+    /// terminal reports by itself, such as the focus, can come in the middle of
+    /// one: the first click on a window often brings it to the front.
+    pub(super) fn end_double_click(&mut self, input: &Input) {
+        let by_itself = match input {
+            Input::Key(key) => key.kind == KeyEventKind::Release,
+            Input::FocusGained | Input::FocusLost | Input::Resize(..) => true,
+            Input::Notice(_) | Input::KeyboardSupported => true,
+            _ => false,
+        };
+        if !by_itself {
+            self.last_press = None;
+        }
+    }
+
+    /// A pause: the next click is no part of a double-click.
+    #[cfg(test)]
+    pub(crate) fn forget_click(&mut self) {
+        self.last_press = None;
+        self.forget_tabs_click();
+    }
+
+    /// The click acts now: the button was released where it went down, or what it
+    /// went down on does not wait for that.
     pub(super) fn click_completed(&mut self) {
         if let Some(last) = &mut self.last_press {
             last.clicked = true;
@@ -192,7 +221,13 @@ pub(crate) mod tests {
             let conflict = NamedConflict::sample(TabId(tab));
             app.modal = Some(Modal::ScratchConflict(conflict, "changed".into()));
         };
+        // Closing failed, as the recovery files could not be written.
+        let failed: Ask = |app, tab| {
+            let after = After::Close(TabId(tab));
+            app.event(Event::PersistenceFailed(TabId(tab), after, "full".into()));
+        };
         for (button, ask) in [
+            (Control::RecoveryErrorRetry, failed),
             (Control::ConfirmSave, unsaved),
             (Control::ConfirmDiscard, unsaved),
             (Control::ConfirmDiscard, uncertain),
@@ -208,7 +243,8 @@ pub(crate) mod tests {
             let click = |app: &mut AppState| match click_in(app, AREA, place.x + 1, place.y) {
                 Some(Intent::Editor(Action::Discard(After::Close(_), Some(job)))) => job.0,
                 Some(Intent::Editor(
-                    Action::SaveGuard(After::Close(tab), None)
+                    Action::Guard(After::Close(tab))
+                    | Action::SaveGuard(After::Close(tab), None)
                     | Action::Discard(After::Close(tab), None),
                 )) => tab.0,
                 Some(Intent::Editor(
@@ -363,6 +399,37 @@ pub(crate) mod tests {
                         "{command:?} {area} {first:?} {second:?}"
                     );
                 }
+            }
+        }
+        assert!(beside > 0);
+    }
+
+    /// The minimized Find is a line that opens its window. A click beside the
+    /// window closes it, but not the second one of a double-click on that line.
+    #[test]
+    fn a_double_click_on_the_minimized_find_keeps_it() {
+        let mut beside = 0;
+        for (width, height) in [(80, 24), (60, 14), (40, 8)] {
+            let area = Rect::new(0, 0, width, height);
+            let start = || {
+                let mut app = with_text();
+                app.search.open = true;
+                app.minimize_search();
+                app
+            };
+            let line = Control::Search(crate::app::search::RESTORE);
+            let place = layout(&mut start(), area).target_area(line).unwrap();
+            for (x, y) in near((place.x + 1, place.y)) {
+                let mut app = start();
+                assert!(click_in(&mut app, area, place.x + 1, place.y).is_none());
+                let find = layout(&mut app, area).search_bounds().unwrap();
+                beside += usize::from(!find.contains((x, y).into()));
+                let taken = app.pointer_press;
+                assert!(click_in(&mut app, area, x, y).is_none());
+                assert_eq!(app.pointer_press, taken, "{area} {x} {y}");
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                click_in(&mut app, area, x, y);
+                assert_ne!(app.pointer_press, taken, "{area} {x} {y}");
             }
         }
         assert!(beside > 0);
@@ -564,14 +631,35 @@ pub(crate) mod tests {
     }
 
     /// The wheel, another button or a key between two clicks makes the second a
-    /// click of its own, on whatever is there. A pointer that moves does not.
+    /// click of its own, on whatever is there. A pointer that moves does not, and
+    /// neither does what the terminal reports by itself.
     #[test]
     fn other_input_ends_a_double_click() {
-        for (kind, ends) in [
-            (Some(MouseEventKind::ScrollDown), true),
-            (Some(MouseEventKind::Down(MouseButton::Middle)), true),
-            (None, true),
-            (Some(MouseEventKind::Moved), false),
+        let key = |kind| {
+            let (code, none) = (KeyCode::Down, KeyModifiers::NONE);
+            Input::Key(KeyEvent::new_with_kind(code, none, kind))
+        };
+        let mouse = |kind| {
+            Input::Pointer(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        for (input, ends) in [
+            (mouse(MouseEventKind::ScrollDown), true),
+            (mouse(MouseEventKind::Down(MouseButton::Middle)), true),
+            (mouse(MouseEventKind::Moved), false),
+            (key(KeyEventKind::Press), true),
+            (key(KeyEventKind::Release), false),
+            (Input::Text("a".into()), true),
+            (Input::Command(Command::Copy), true),
+            (Input::FocusLost, false),
+            (Input::FocusGained, false),
+            (Input::Resize(AREA.width, AREA.height), false),
+            (Input::Notice("noted".into()), false),
+            (Input::KeyboardSupported, false),
         ] {
             let mut app = with_text();
             open(&mut app, Command::Help);
@@ -579,17 +667,51 @@ pub(crate) mod tests {
             let close = close.unwrap();
             assert!(presses(&mut app, close.x, close.y));
             let shown = layout(&mut app, AREA);
-            let mouse = |kind| MouseEvent {
-                kind,
-                column: close.x,
-                row: close.y,
-                modifiers: KeyModifiers::NONE,
-            };
-            let key = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-            let input = kind.map_or(Input::Key(key), |kind| Input::Pointer(mouse(kind)));
-            app.input(input, &shown);
-            assert_eq!(presses(&mut app, close.x, close.y), ends, "{kind:?}");
+            app.input(input.clone(), &shown);
+            assert_eq!(presses(&mut app, close.x, close.y), ends, "{input:?}");
         }
+    }
+
+    /// Click everything in the window of `start` that chooses what a button is
+    /// for, and then quickly such a button in the cells around it. That presses
+    /// nothing, and a later click there does. Returns what was clicked in each
+    /// case. `answer` gets what the first click asks for.
+    pub(crate) fn spared_buttons(
+        area: Rect,
+        start: impl Fn() -> AppState,
+        answer: impl Fn(&mut AppState, Option<Intent>),
+    ) -> Vec<(Control, Control)> {
+        let mut spared = Vec::new();
+        let shown = layout(&mut start(), area);
+        for first in (1..area.height - 1).flat_map(|y| (1..area.width - 1).map(move |x| (x, y))) {
+            let Some(choice) = shown.hit(first.0, first.1).filter(|is| is.chooses()) else {
+                continue;
+            };
+            for (x, y) in near(first) {
+                let button = shown.hit(x, y).filter(|is| is.is_for_choice());
+                if button.is_none() {
+                    continue;
+                }
+                let mut app = start();
+                let intent = click_in(&mut app, area, first.0, first.1);
+                answer(&mut app, intent);
+                if layout(&mut app, area).hit(x, y) != button {
+                    continue;
+                }
+                for late in [false, false, true] {
+                    if late {
+                        age_last_click(&mut app, CLICK_INTERVAL * 2);
+                    }
+                    let taken = app.pointer_press;
+                    let intent = click_in(&mut app, area, x, y);
+                    assert!(late || intent.is_none());
+                    let pressed = app.pointer_press != taken;
+                    assert_eq!(pressed, late, "{area} {first:?} {choice:?} {button:?}");
+                }
+                spared.push((choice, button.unwrap()));
+            }
+        }
+        spared
     }
 
     /// The cell and the eight around it.

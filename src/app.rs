@@ -2021,7 +2021,8 @@ impl AppState {
             self.chip_used = None;
         }
         if !matches!(input, Input::Pointer(_)) {
-            self.forget_click();
+            self.end_double_click(&input);
+            self.forget_tabs_click();
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
                 dialog.click = None;
             }
@@ -3486,6 +3487,10 @@ impl AppState {
             && !self.help
             && let Some(result) = self.folder_pointer(mouse, hit, layout)
         {
+            // The panel acts on the press.
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.click_completed();
+            }
             return result;
         }
         if matches!(self.modal, Some(Modal::Settings))

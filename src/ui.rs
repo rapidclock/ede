@@ -333,10 +333,48 @@ impl Control {
             | Self::KeepEditing
             | Self::OpenSavedVersion
             | Self::KeepSeparateScratch
-            | Self::DiscardScratchEdits => true,
+            | Self::DiscardScratchEdits
+            | Self::RecoveryErrorRetry => true,
             Self::TabsButton(button) => button.places(),
             _ => false,
         }
+    }
+    /// A click on it chooses what the buttons next to it are for: a row, a step
+    /// to another page or key, or a field that names a folder or a group.
+    pub(crate) fn chooses(self) -> bool {
+        use settings_ui::Button;
+        matches!(
+            self,
+            Self::TabsRow(_)
+                | Self::SessionRow(_)
+                | Self::SessionNext
+                | Self::RecoveryRow(_)
+                | Self::RecoveryPrevious
+                | Self::RecoveryNext
+                | Self::FolderRow(_)
+                | Self::PathField
+                | Self::GroupName
+                | Self::SettingsButton(Button::PreviousKey | Button::NextKey)
+        )
+    }
+    /// A button for what was chosen.
+    pub(crate) fn is_for_choice(self) -> bool {
+        matches!(
+            self,
+            Self::TabsButton(_)
+                | Self::SessionSwitch
+                | Self::SessionRename
+                | Self::SessionClose
+                | Self::MoveHere
+                | Self::RecoveryOpen
+                | Self::RecoveryRetry
+                | Self::RecoveryDiscard
+                | Self::FolderAction(_)
+                | Self::PickerOpen
+                | Self::PickerOpenFolder
+                | Self::GroupAdd
+                | Self::SettingsButton(settings_ui::Button::Remove)
+        )
     }
     /// Compact display labels fit the minimum 40×8 geometry.
     fn label(self) -> &'static str {

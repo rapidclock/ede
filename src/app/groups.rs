@@ -494,7 +494,10 @@ impl AppState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{app::clicks::tests::age_last_click, recovery::catalog::groups::NameError};
+    use crate::{
+        app::clicks::tests::{age_last_click, spared_buttons},
+        recovery::catalog::groups::NameError,
+    };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 
     pub(crate) const AREA: Rect = Rect::new(0, 0, 100, 26);
@@ -1471,6 +1474,25 @@ pub(crate) mod tests {
         // Another choice clears it.
         key(&mut app, KeyCode::Down);
         assert!(dialog_rows(&mut app, AREA)[6].contains("Gets a random color:"));
+    }
+
+    /// A click in the name field chooses a new group. The second click of a
+    /// double-click does not add to it, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_the_name_presses_no_button() {
+        let start = || {
+            let mut app = session("A:a B:b c", "c");
+            app.add_tab_to_group();
+            assert!(click_on(&mut app, Control::GroupName).is_none());
+            text(&mut app, "Notes");
+            let above = Control::GroupRow(group(&app, "A"));
+            assert!(click_on(&mut app, above).is_none());
+            app.forget_click();
+            app
+        };
+        let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+        let spared = spared_buttons(Rect::new(0, 0, 40, 8), start, none);
+        assert!(spared.contains(&(Control::GroupName, Control::GroupAdd)));
     }
 
     /// C8: the second click of a double-click on **Add Here** does not choose

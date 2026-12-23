@@ -436,7 +436,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::app::{
-        clicks::tests::age_last_click,
+        clicks::tests::{age_last_click, spared_buttons},
         groups::tests::{
             AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout,
             missed_click_in, session, update,
@@ -1048,6 +1048,49 @@ mod tests {
         update(&mut app, "Docs:a Text:b Text:c x");
         assert!(click_on(&mut app, target).is_none());
         assert!(click_on(&mut app, target).is_some());
+    }
+
+    /// A click on a session, or on the arrow to the next page, chooses what the
+    /// buttons below are for. The second click of a double-click presses none of
+    /// them, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_a_session_presses_no_button() {
+        let page = |first: usize| -> Arc<[SessionRow]> {
+            let rows = first..first + 9;
+            rows.map(|n| session_row(&n.to_string(), false)).collect()
+        };
+        let mut spared = Vec::new();
+        for (moving, more) in [(false, false), (true, false), (false, true)] {
+            let start = || {
+                let mut app = session(DOCS, "x");
+                let tabs = || Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)]);
+                let moving = moving.then(tabs);
+                app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                    moving,
+                    ..Default::default()
+                })));
+                app.sessions_reply(page(1), more.then(Cursor::sample));
+                app
+            };
+            for (width, height) in [(40, 8), (45, 9), (80, 8)] {
+                let area = Rect::new(0, 0, width, height);
+                spared.extend(spared_buttons(area, start, |app, intent| {
+                    if let Some(Intent::Editor(Action::ListSessions(Some(_)))) = intent {
+                        app.sessions_reply(page(10), None);
+                    }
+                }));
+            }
+        }
+        for button in [
+            Control::SessionSwitch,
+            Control::SessionRename,
+            Control::SessionClose,
+            Control::MoveHere,
+        ] {
+            let beside = |pair: &_| matches!(pair, (Control::SessionRow(_), is) if *is == button);
+            assert!(spared.iter().any(beside), "{button:?}");
+        }
+        assert!(spared.contains(&(Control::SessionNext, Control::SessionRename)));
     }
 
     /// The first click on **Move to Session** opens the list, and the second
