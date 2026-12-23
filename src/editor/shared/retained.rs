@@ -96,12 +96,12 @@ impl Coordinator {
     ) -> Result<(), Error> {
         let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        let (_, unconfirmed) = shared.profile.call(move |registry| {
+        // The list that follows reads the catalog, which confirms the change.
+        shared.profile.call(move |registry| {
             let change = Change::Tab(TabChange::Remove { at, content });
-            transact_made(registry, Id::fresh()?, change)
+            transact_made(registry, Id::fresh()?, change).map(drop)
         })?;
         shared.refresh_after_publication();
-        self.tell_unconfirmed("Discarded the scratch", unconfirmed);
         self.list_shared_recovery(generation, None, false)
     }
 }
@@ -233,7 +233,8 @@ mod tests {
     }
 
     /// What the disk does not confirm is made all the same: a scratch that is
-    /// opened or discarded leaves the page, and the user hears what is open.
+    /// opened or discarded leaves the page. The user hears what is open then;
+    /// the list that follows a discard has confirmed it.
     #[test]
     fn an_answer_that_stays_uncertain_is_made_and_reported() {
         use crate::editor::shared::tests::FailSync;
@@ -245,13 +246,14 @@ mod tests {
         };
         let (mut local, inbox) = window(&options, true);
         let session = local.session_scope().unwrap();
-        for done in ["Opened the scratch", "Discarded the scratch"] {
+        let opened = format!("Opened the scratch. {}", FailSync::OPEN);
+        for (open, expected) in [(true, vec![opened]), (false, Vec::new())] {
             let scratch = retained_scratch(&options, session, "");
             local.list_shared_recovery(9, None, false).unwrap();
             assert_eq!(page(&inbox, 9).rows.len(), 1);
             let tabs = local.tabs.len();
             fail.arm();
-            if done.starts_with("Opened") {
+            if open {
                 local.open_shared_retained(9, scratch).unwrap();
                 assert_eq!(local.tabs.len(), tabs + 1);
                 assert_eq!(local.tab.screen.tab, local.tabs.last().map(|tab| tab.id));
@@ -269,7 +271,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(told, [format!("{done}. {}", FailSync::OPEN)]);
+            assert_eq!(told, expected);
             assert_eq!(left, Some(0));
         }
     }

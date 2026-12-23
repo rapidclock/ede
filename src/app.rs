@@ -151,8 +151,11 @@ pub(crate) struct TabCloseBatch {
     /// The tab that **Close Tabs to the Left** or **Right** was chosen for. It
     /// is shown when the window's own tab is closed.
     beside: Option<TabId>,
-    /// How many removals were asked for and not refused.
-    closed: usize,
+    /// The tabs whose removal was asked for and not refused.
+    closed: Vec<TabId>,
+    /// The tabs that another window keeps open, with their names. The batch
+    /// goes on without them and tells of them at its end.
+    kept: Vec<(TabId, String)>,
 }
 
 impl TabCloseBatch {
@@ -173,7 +176,8 @@ impl TabCloseBatch {
             pane,
             from_menu: false,
             beside: None,
-            closed: 0,
+            closed: Vec::new(),
+            kept: Vec::new(),
         };
         Some((batch, first))
     }
@@ -194,6 +198,26 @@ impl TabCloseBatch {
             Some(_) => pane.clone(),
             None => pane.stopped_at(tab, self.section),
         }))
+    }
+
+    /// Why some of the tabs are still open, when another window keeps them.
+    fn kept_text(&self) -> Option<String> {
+        const NAMED: usize = 3;
+        let names: Vec<_> = self.kept.iter().map(|(_, name)| name.as_str()).collect();
+        let (named, more) = names.split_at(names.len().min(NAMED));
+        let named = named.join(", ");
+        Some(match (names.len(), more.len()) {
+            (0, _) => return None,
+            (1, _) => {
+                format!("Another window keeps {named} open. Save or close it in that window.")
+            }
+            (count, 0) => format!(
+                "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+            ),
+            (count, more) => format!(
+                "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+            ),
+        })
     }
 }
 
@@ -1254,10 +1278,24 @@ impl AppState {
                 }
                 return self.event(Event::Failure(message));
             }
+            Event::RemoveKept { tab, name, reason } => {
+                let batch = self.tab_close.as_mut().filter(|batch| batch.total > 1);
+                let Some(batch) = batch.filter(|batch| batch.closed.contains(&tab)) else {
+                    self.message(&reason);
+                    return self.event(Event::RemoveFailed(tab, reason));
+                };
+                batch.closed.retain(|closed| *closed != tab);
+                batch.kept.push((tab, name));
+                if batch.removing == Some(tab) {
+                    self.finish_tab_close();
+                }
+            }
             Event::RemoveSkipped(tab, open) => {
                 if let Some(batch) = &mut self.tab_close {
                     // A stream tab is gone as soon as its prompt is answered.
-                    batch.closed = batch.closed.saturating_sub(open.into());
+                    if open {
+                        batch.closed.retain(|closed| *closed != tab);
+                    }
                     if batch.removing == Some(tab) {
                         self.finish_tab_close();
                     }
@@ -1492,7 +1530,7 @@ impl AppState {
         let Some(mut batch) = batch else {
             return remove;
         };
-        batch.closed += usize::from(authorized);
+        batch.closed.extend(authorized.then_some(tab));
         let tabs = &self.screen.tabs;
         let next = std::iter::from_fn(|| batch.remaining.pop_front())
             .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
@@ -1542,19 +1580,32 @@ impl AppState {
 
     /// The last tab of a batch was closed or skipped. Close Tabs to the Left
     /// and Right say how many they closed. A section's batch says when that is
-    /// none, because another window put them all elsewhere.
+    /// none, because another window put them all elsewhere. A batch without the
+    /// tabs that another window keeps ends as one that stopped at the first.
     fn finish_tab_close(&mut self) {
         self.guard_return = None;
         let Some(batch) = self.tab_close.take() else {
             return;
         };
-        match batch.closed {
+        match batch.closed.len() {
             _ if batch.section.is_none() => {}
-            0 => self.message(groups::TABS_CHANGED),
+            0 if batch.kept.is_empty() => self.message(groups::TABS_CHANGED),
+            0 => {}
             _ if batch.beside.is_none() => {}
             1 => self.message("Closed 1 tab"),
             closed => self.message(&format!("Closed {closed} tabs")),
         }
+        let Some((&(kept, _), text)) = batch.kept.first().zip(batch.kept_text()) else {
+            return;
+        };
+        if self.guard_request.is_some() {
+            // The user is closing something else by now, which goes on.
+            self.message(&text);
+            return;
+        }
+        self.guard_return = batch.surface(kept);
+        self.tab_close = Some(batch);
+        self.event(Event::Failure(text));
     }
 
     fn next_quit_tab(&mut self) -> Option<Intent> {
@@ -6256,7 +6307,8 @@ mod coverage_tests {
             pane: None,
             from_menu: false,
             beside: None,
-            closed: 1,
+            closed: vec![TabId(2)],
+            kept: Vec::new(),
         };
         let mut app = two_tabs();
         app.tab_close = Some(batch());

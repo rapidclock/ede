@@ -106,15 +106,16 @@ pub(crate) fn transact_tab_made(
     Ok((registry.published_tab(request)?, unconfirmed))
 }
 
-/// As [`transact_made`], for a new session. Returns its ID.
+/// Publish a new session and return its ID. One that only the disk has not
+/// confirmed is made: attaching to it reads the catalog, which confirms it.
 pub(crate) fn create_session(
     registry: &mut Registry,
     name: String,
     folder: Option<PathBuf>,
-) -> io::Result<(Id, Option<io::Error>)> {
+) -> io::Result<Id> {
     let change = Change::Create { name, folder };
-    let (generation, unconfirmed) = transact_made(registry, Id::fresh()?, change)?;
-    Ok((registry.created_at(generation)?, unconfirmed))
+    let (generation, _) = transact_made(registry, Id::fresh()?, change)?;
+    registry.created_at(generation)
 }
 
 /// Publish `change` as the generation returned, and tell what is wrong when only

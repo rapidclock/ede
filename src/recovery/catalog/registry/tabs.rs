@@ -1,8 +1,8 @@
 //! Membership and content transactions for active profile sessions.
 
 use super::{
-    Group, Placement, Reader, Record, Registry, Session, SessionUpdate, Tab, TabUpdate, Update,
-    instance_is_live, invalid,
+    Group, KeptElsewhere, Placement, Reader, Record, Registry, Session, SessionUpdate, Tab,
+    TabUpdate, Update, closing::read_elsewhere, instance_is_live, invalid,
 };
 use crate::{
     document::{ByteOffset, Cancellation, IoPoint, Snapshot},
@@ -489,10 +489,7 @@ impl Registry {
                     && matches!(change, TabChange::Remove { .. })
                     && instance_is_live(&self.options.root.join("instances"), *owner)?
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        super::closing::captured_elsewhere(label),
-                    ));
+                    return Err(KeptElsewhere::error(read_elsewhere(label)));
                 }
                 self.check_peer_work(at.id, true)?;
                 let mut session = require_session(path, at.session)?;
@@ -899,7 +896,7 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
             refused.to_string(),
-            "Another window is capturing Stdin. Stop it in that window."
+            "Another window has the text of Stdin. Close it in that window."
         );
         transact(&mut owner, first()).unwrap();
         drop(owner);

@@ -49,6 +49,33 @@ impl fmt::Display for ChooseAgain {
 
 impl error::Error for ChooseAgain {}
 
+/// Why a tab stays open although it was to be closed: another window has work in
+/// it, or text that no other window has.
+///
+/// It is carried inside an [`io::Error`] as [`ChooseAgain`] is, so that a close
+/// of several tabs can go on with the others.
+#[derive(Debug)]
+pub(crate) struct KeptElsewhere(String);
+
+impl KeptElsewhere {
+    pub(super) fn error(message: impl Into<String>) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, Self(message.into()))
+    }
+
+    /// Whether `error` says that another window keeps the tab.
+    pub(crate) fn matches(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for KeptElsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl error::Error for KeptElsewhere {}
+
 /// Bound the rows a single close examines in memory, including retained scratches.
 const MAX_CLOSE_ROWS: usize = 4096;
 
@@ -65,10 +92,10 @@ pub(crate) struct CloseSurvey {
     pub(crate) blockers: Vec<String>,
 }
 
-/// Why a stream tab stays while the window that reads it runs: only that window
-/// has what was read.
-pub(super) fn captured_elsewhere(label: &str) -> String {
-    format!("Another window is capturing {label}. Stop it in that window.")
+/// Why the tab of a stream, a followed file or a URL stays while the window that
+/// opened it runs: only that window has what was read.
+pub(super) fn read_elsewhere(label: &str) -> String {
+    format!("Another window has the text of {label}. Close it in that window.")
 }
 
 /// The exact state the user approved. Any difference at commit refuses the close.
@@ -136,7 +163,7 @@ impl Registry {
                 && *owner != self.instance
                 && instance_is_live(&instances, *owner)?
             {
-                blockers.push(captured_elsewhere(label));
+                blockers.push(read_elsewhere(label));
             }
         }
         Ok(CloseSurvey {
@@ -188,13 +215,13 @@ impl Registry {
                 return Err(io::Error::other("Finish saving before closing the session"));
             }
             self.check_peer_work(row.id, true)?;
-            if let TabKind::Stream { owner, .. } = row.kind
-                && owner != self.instance
-                && instance_is_live(&instances, owner)?
+            if let TabKind::Stream { owner, label, .. } = &row.kind
+                && *owner != self.instance
+                && instance_is_live(&instances, *owner)?
             {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "Another window is capturing a stream in this session",
+                    read_elsewhere(label),
                 ));
             }
         }

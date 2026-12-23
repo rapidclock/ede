@@ -356,7 +356,9 @@ themes; double-click timing.
 - **Close Group and Close Pinned** also skip a tab that another window takes out
   of the section during the batch, as Close Tabs to the Left and Right do.
 - **A close that stops** highlights the tab it stopped at or, with Multi Select
-  on, puts the keyboard there. For a section it highlights the section's row.
+  on, puts the keyboard there. For a section it highlights the section's row. So
+  does one that ends without the tabs that another window keeps, with the first
+  of them (stage 08).
 
 ### Placement and renaming
 

@@ -219,6 +219,9 @@ followed files and downloads to stop and remove their working files under
 `TMPDIR`; one still blocked reading, such as a stalled download, may leave its
 folder behind.
 
+As with a live tab, other windows of the session show a remote tab without its
+text, and cannot close it while the window that opened it is running.
+
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
 its subdomains (`example.com` allows `api.example.com`, not
@@ -289,8 +292,9 @@ column under the pointer. Suspend is under **Menu → Help** and in the Help pan
 Resume with the shell's `fg` command.
 
 The status row at the bottom says what became of an action, or why nothing
-happened, and keeps saying it until your next key or click or until the tab has
-something new to report. Otherwise it shows the state of the tab, such as `Ready`.
+happened, and keeps saying it at least until your next key or click, unless the
+tab has something new to report. Otherwise it shows the state of the tab, such as
+`Ready`.
 
 A session holds up to 150 tabs. Each tab uses four of the files a process may have
 open; when the system's hard limit is too low for another tab, that tab reports
@@ -351,7 +355,8 @@ works like a click.
 side of the active tab, but only in its own part of the strip: from a grouped
 tab, tabs of the same group, and otherwise ungrouped tabs. Pinned tabs are never
 closed this way. Unsaved tabs ask first, as they do when you close tabs from the
-Tabs pane.
+Tabs pane. A tab stays open while another window has unsaved work in it or reads
+it as a live tab; ede closes the others and then names it.
 
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells, and group names to 8, before any tab is
@@ -448,8 +453,8 @@ to `default`. Cancel is selected initially. A session with scratches offers:
   that session lacks room for the whole set, nothing moves and you can pick another.
 
 Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
-work, a running save, or a live stream in another window blocks the close until
-it is resolved there. Other windows viewing the session switch to `default`
+work, a running save, or a live or remote tab in another window blocks the close
+until it is resolved there. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
 

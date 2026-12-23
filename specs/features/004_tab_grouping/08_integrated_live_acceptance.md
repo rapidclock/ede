@@ -308,19 +308,33 @@ which this release loses text that `0.3.2` keeps, and:
 
 | Found | Now | Test |
 | --- | --- | --- |
-| The double refusal of the disk still counted as a failure after **Save As** of a scratch, **New Session**, **Open Folder**, a rename, a switch of sessions and a start with a file. After the Save As, nothing in the window was stored until that tab was saved again; New Session gave a second session when it was tried again | They are made, once, and the window says what is not confirmed yet | `a_save_as_that_stays_uncertain_holds_up_nothing`, `a_session_change_that_stays_uncertain_is_made` |
+| The double refusal of the disk still counted as a failure after **Save As** of a scratch, **New Session**, **Open Folder**, a rename, a switch of sessions and a start with a file. After the Save As, nothing in the window was stored until that tab was saved again; New Session gave a second session when it was tried again | They are made, and the window says what is not confirmed yet. A new session needs no such word: attaching to it reads the catalog, which confirms it | `a_save_as_that_stays_uncertain_holds_up_nothing`, `a_session_change_that_stays_uncertain_is_made` |
 | A tab whose close failed between the catalog and the window's own state file stayed without a row, and could not be closed again | It is closed | `a_close_does_not_depend_on_the_windows_state_file` |
-| Any window could close a running Stdin tab of another window without a question, and its text was gone, as in `0.3.2` | Only the window that reads a stream closes its tab, as for **Close Session**; the others say `Another window is capturing Stdin. Stop it in that window.` | `a_live_stream_is_closed_in_its_own_window`, `a_stream_row_is_removed_by_its_window` |
-| A tab that had no room in a window came only when a tab of that window went, not when memory came free otherwise | The window looks each time it looks at the catalog | `a_window_without_room_says_so_once_and_follows_the_rest` |
+| Any window could close a running Stdin tab of another window without a question, and its text was gone, as in `0.3.2` | Only the window that reads a stream closes its tab, as for **Close Session**; the others say `Another window has the text of Stdin. Close it in that window.` This holds for a followed file and a URL tab as well | `a_live_stream_is_closed_in_its_own_window`, `a_stream_row_is_removed_by_its_window` |
+| A tab that had no room in a window came only when a tab of that window went, not when memory came free otherwise | It comes as soon as there is room | `a_window_without_room_says_so_once_and_follows_the_rest` |
 | `Pinned a.txt` and the other results of pins, groups and group moves were messages of the shown tab. In a followed file they went within a tenth of a second; in another one they stayed after they had stopped being true | They are notices as in stage 09, and stay until the next key or click | `a_notice_outlasts_the_updates_of_a_followed_file`, `the_report_outlasts_a_load` |
 | News that came during a paste or a wait for a save was lost when a routine message followed it before the row was free, although stage 09 says otherwise | It is shown afterwards | `news_without_a_frame_is_shown_after_all` |
 | Three tests failed when the machine stood still for a moment | They wait for what they need | `search_window_jumps_to_another_unsaved_tab`, `tab_strip_closes_inactive_tab_by_id`, `a_refused_save_of_collapsed_groups_is_retried` |
 
-One observation is left as it is, the same in `0.3.2`: a save that fails while the
-Tabs pane is open is told in the status row and by the marks `*!`, but not by the
-dialog that it has otherwise.
+One more reviewer read these corrections. None of them lost a text or a tab, and:
 
-Each correction in both tables was switched off once, and its test failed.
+| Found | Now | Test |
+| --- | --- | --- |
+| A window without room for a tab of the session read the whole catalog four times a second to see whether it had room by then, and without a pause while **Sessions** was open | It reads the catalog when there is room | `a_window_without_room_says_so_once_and_follows_the_rest` |
+| Closing several tabs stopped at one that another window keeps, by its unsaved work or as its stream. The next try stopped there at once and closed nothing | The others are closed, and an alert says what is still open: `Another window keeps 2 tabs open: Stdin, c. Save or close them in that window.` | `a_batch_goes_on_past_what_another_window_keeps`, `a_batch_names_the_tabs_that_another_window_keeps` |
+| Why a pin had failed stayed the message of the shown tab. It came back after the pin had worked, with the next key. The same went for groups, other sessions and a close | It is told in an alert and, until the next key or click, in the status row | `a_refused_change_is_not_the_message_of_a_tab` |
+| `Not confirmed on disk yet` was said although the window had read the catalog since, which confirms it. After a **Save As** during which the user typed on it was not said | It is said when it is true | `a_session_change_that_stays_uncertain_is_made`, `a_change_that_stays_uncertain_is_shown_and_reported`, `an_answer_that_stays_uncertain_is_made_and_reported`, `a_save_as_that_stays_uncertain_says_so_after_typing` |
+| The full-session test passed when the first highlighting of every tab came too late | One tab in ten may need a second try | `a_full_session_of_highlighted_tabs_keeps_foreground_budget` |
+
+Two observations are left as they are, the same in `0.3.2`:
+
+- A save that fails while the Tabs pane is open is told in the status row and by
+  the marks `*!`, but not by the dialog that it has otherwise.
+- When the disk refuses even more often in a row, New Session and Open Folder can
+  fail after the session was created, and the same refusal can keep the window
+  from taking it back. An empty session then stays in the list.
+
+Each correction in these tables was switched off once, and its test failed.
 
 ## Decisions
 

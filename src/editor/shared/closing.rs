@@ -1051,8 +1051,8 @@ pub(in crate::editor) mod tests {
             faults: Some(fail.clone()),
             ..profile(&root)
         };
-        let created = format!("Created the session. {}", FailSync::OPEN);
-        // `ede FILE` starts in a session of its own.
+        // `ede FILE` starts in a session of its own. Attaching to a new session
+        // reads the catalog, which confirms it.
         let mut local = coordinator(OpenOptions::default());
         let (events, inbox) = sync_channel(256);
         local.events = events;
@@ -1060,7 +1060,7 @@ pub(in crate::editor) mod tests {
         fail.arm();
         local.attach_startup(true, None).unwrap();
         assert!(fail.is_over());
-        assert_eq!(notices(&inbox), [&*created]);
+        assert_eq!(notices(&inbox), [""; 0]);
         let labels = |local: &Coordinator| {
             let labels: Vec<_> = sessions(local).iter().map(Session::label).collect();
             labels
@@ -1072,14 +1072,14 @@ pub(in crate::editor) mod tests {
         fail.arm();
         local.action(Action::NewSession("Work".into())).unwrap();
         assert!(fail.is_over());
-        assert_eq!(notices(&inbox), [&*created]);
+        assert_eq!(notices(&inbox), [""; 0]);
         assert_eq!(shown(&local), "Work");
         let folder = root.path().join("project");
         fs::create_dir(&folder).unwrap();
         fail.arm();
         local.action(Action::OpenFolder(folder)).unwrap();
         assert!(fail.is_over());
-        assert_eq!(notices(&inbox), [&*created]);
+        assert_eq!(notices(&inbox), [""; 0]);
         assert_eq!(shown(&local), "project");
         assert_eq!(sessions(&local).len(), 4);
 

@@ -610,11 +610,7 @@ impl Coordinator {
         if scope.is_none() && self.stranded() {
             return Err(Error::Busy);
         }
-        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
-            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
-        }
-        let metadata = self.service.reserve_tab(TAB_CHARGE)?;
-        let path_charge = path.as_ref().map(|p| self.reserve_path(p)).transpose()?;
+        let (metadata, path_charge) = self.reserve_room(path.as_deref(), scope)?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
         let label = path.as_ref().map_or_else(
@@ -699,6 +695,21 @@ impl Coordinator {
             self.cache = Checkpoints::default();
         }
         Ok(())
+    }
+
+    /// Memory for one more tab in `scope` and for its path, or why there is no
+    /// room for it.
+    pub(super) fn reserve_room(
+        &self,
+        path: Option<&Path>,
+        scope: Option<crate::recovery::Id>,
+    ) -> Result<(document::Permit, Option<document::Permit>), Error> {
+        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
+            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
+        }
+        let tab = self.service.reserve_tab(TAB_CHARGE)?;
+        let path = path.map(|path| self.reserve_path(path)).transpose()?;
+        Ok((tab, path))
     }
 
     pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
@@ -1636,6 +1647,7 @@ impl Coordinator {
             return Ok(());
         };
         let result = match &pending.settlement {
+            // What the caller does next reads the catalog, which confirms it.
             SaveSettlement::ConfirmedCopy(path) => self
                 .confirm_shared_save_as(id, pending.reservation, path)
                 .map(drop),
@@ -1764,6 +1776,7 @@ impl Coordinator {
             self.yield_refresh_for_edit(id)?;
         }
         self.refresh_tab(id, completion.document)?;
+        let mut unconfirmed = None;
         if let Some(reservation) = saving.reservation {
             if result == SaveResult::Saved {
                 let path = self
@@ -1772,11 +1785,9 @@ impl Coordinator {
                     .ok_or(Error::StaleRevision)?;
                 match self.confirm_shared_save_as(id, reservation, &path) {
                     Ok(None) => {}
-                    Ok(Some(error)) => {
-                        message = format!(
-                            "Saved {}. Not confirmed on disk yet that the session has it: {error}",
-                            crate::text::safe(&path.to_string_lossy())
-                        );
+                    Ok(error) => {
+                        message = format!("Saved {}", crate::text::safe(&path.to_string_lossy()));
+                        unconfirmed = error;
                     }
                     Err(error) => {
                         result = SaveResult::Uncertain;
@@ -1810,6 +1821,11 @@ impl Coordinator {
             && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
+        }
+        if let Some(error) = unconfirmed {
+            message.push_str(&format!(
+                ". Not confirmed on disk yet that the session has it: {error}"
+            ));
         }
         if let Some(pending) = pending {
             message.push('.');

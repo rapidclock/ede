@@ -1,6 +1,8 @@
 //! Process-backed presence and work guards for profile catalog transactions.
 
-use super::{Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs};
+use super::{
+    KeptElsewhere, Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs,
+};
 use crate::document::Cancellation;
 use crate::recovery::{Id, catalog::TabKind, lock_file, private_open};
 use std::{
@@ -327,10 +329,7 @@ impl Registry {
     pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
         self.check_peer_claims(|claim| {
             if claim.at.id == id && (claim.transition.is_some() || (exclusive && claim.dirty)) {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Another window has work in this tab",
-                ))
+                Err(KeptElsewhere::error("Another window has work in this tab"))
             } else {
                 Ok(())
             }

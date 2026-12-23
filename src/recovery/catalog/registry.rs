@@ -17,7 +17,7 @@ use std::{
 use unicase::UniCase;
 
 mod closing;
-pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
+pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
 mod maintenance;
 mod movement;

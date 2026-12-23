@@ -206,9 +206,9 @@ pub(super) struct Shared {
     /// Notice to show once a window that lost its closed session attaches `default`.
     /// Set while that attach is being retried with backoff.
     fallback: Option<String>,
-    /// Whether the viewed session has a tab that this window had no room for.
-    /// The user has been told then.
-    crowded: bool,
+    /// A tab of the viewed session that this window had no room for, by its path
+    /// if it has one. The user has been told then.
+    crowded: Option<Option<PathBuf>>,
     /// Tests only: an error the next reconcile of an observed catalog view
     /// returns before it changes anything.
     #[cfg(test)]
@@ -258,7 +258,7 @@ impl Shared {
             closing: None,
             close_counter: 0,
             fallback: None,
-            crowded: false,
+            crowded: None,
             #[cfg(test)]
             reconcile_fault: None,
             #[cfg(test)]
@@ -347,17 +347,13 @@ impl Coordinator {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let (target, unconfirmed) = if explicit || folder.is_some() {
-            let (id, unconfirmed) = shared
-                .profile
-                .call(move |registry| create_session(registry, String::new(), folder))?;
-            (Some(id), unconfirmed)
+        let target = if explicit || folder.is_some() {
+            let create = move |registry: &mut _| create_session(registry, String::new(), folder);
+            Some(shared.profile.call(create)?)
         } else {
-            (None, None)
+            None
         };
-        self.attach_retrying(target)?;
-        self.tell_unconfirmed("Created the session", unconfirmed);
-        Ok(())
+        self.attach_retrying(target)
     }
 
     pub(super) fn list_sessions(
@@ -444,14 +440,12 @@ impl Coordinator {
     fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
         self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
-        let (id, unconfirmed) = shared
+        let id = shared
             .profile
             .call(move |registry| create_session(registry, name, folder))?;
         let result = self.attach_retrying(Some(id));
         if result.is_err() {
             self.discard_created(id);
-        } else {
-            self.tell_unconfirmed("Created the session", unconfirmed);
         }
         result
     }
@@ -696,6 +690,18 @@ impl Coordinator {
         shared.refresh_after_publication();
         self.tell_unconfirmed("Opened a tab", unconfirmed);
         Ok(())
+    }
+
+    /// The name of a tab in every window: a stream that another window reads has
+    /// a longer label in this one.
+    pub(super) fn shared_name(&self, tab: TabId) -> String {
+        let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
+            return String::new();
+        };
+        match entry.shared.as_ref().map(|attached| &attached.row.kind) {
+            Some(TabKind::Stream { label, .. }) => label.clone(),
+            _ => entry.label.to_string(),
+        }
     }
 
     /// Tell the user when something is `done` and only the disk's confirmation
@@ -1316,9 +1322,9 @@ impl Coordinator {
                 TabKind::Named { path, .. } => Some(path.clone()),
                 _ => None,
             };
-            match self.admit_tab(path) {
+            match self.admit_tab(path.clone()) {
                 Ok(id) => self.configure_shared_row(id, row, true)?,
-                Err(error @ Error::ResourceLimit(_)) => refused = Some(error),
+                Err(error @ Error::ResourceLimit(_)) => refused = Some((path, error)),
                 Err(error) => return Err(error),
             }
         }
@@ -1327,18 +1333,37 @@ impl Coordinator {
         self.adopt_groups(session, &view.groups);
         self.arrange(session, &standing);
         if let Some(shared) = &mut self.shared {
-            // Without a generation the next look reads the session again, and
-            // finds out whether there is room by then.
-            shared.generation = refused.is_none().then_some(view.generation);
+            shared.generation = Some(view.generation);
             shared.selected = Some(view.session);
-            let told = std::mem::replace(&mut shared.crowded, refused.is_some());
-            if let Some(error) = refused.filter(|_| !told) {
-                self.event(Event::Notice(format!(
-                    "Not every tab of this session fits in this window: {error}"
-                )));
+            let told = shared.crowded.take().is_some();
+            if let Some((path, error)) = refused {
+                shared.crowded = Some(path);
+                if !told {
+                    self.event(Event::Notice(format!(
+                        "Not every tab of this session fits in this window: {error}"
+                    )));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Follow the session again once there is room for a tab that had none. The
+    /// catalog does not tell that, and reading it again and again only to find
+    /// out would keep the disk busy for as long as the window is full.
+    fn retry_crowded(&mut self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        if let Some(path) = &shared.crowded
+            && shared.generation.is_some()
+            && self
+                .reserve_room(path.as_deref(), self.session_scope())
+                .is_ok()
+            && let Some(shared) = &mut self.shared
+        {
+            shared.refresh_after_publication();
+        }
     }
 
     /// Keep the peer's private caret and history on a pure membership change.
@@ -1526,6 +1551,7 @@ impl Coordinator {
             changed = true;
         }
         self.poll_collapsed();
+        self.retry_crowded();
         let scope = self.session_scope();
         let has_streams = self.tabs.iter().any(|tab| {
             tab.scope == scope
@@ -2014,6 +2040,20 @@ pub(in crate::editor) mod tests {
         }
     }
 
+    /// Counts how often the disk is asked to confirm the catalog, which every
+    /// full look at it does.
+    #[derive(Debug, Default)]
+    struct CountSyncs(std::sync::atomic::AtomicUsize);
+
+    impl crate::document::FaultInjector for CountSyncs {
+        fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
+            if point == crate::document::IoPoint::DirectorySync {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+    }
+
     /// A window that has no room for a tab another one opened says so once, and
     /// goes on following the rest. The tab comes as soon as there is room.
     #[test]
@@ -2021,7 +2061,11 @@ pub(in crate::editor) mod tests {
         use super::placement::tests::{loaded, open, options, pin, shown};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
-        let mut local = window(&options);
+        let syncs = Arc::new(CountSyncs::default());
+        let mut local = window(&Options {
+            faults: Some(syncs.clone()),
+            ..options.clone()
+        });
         open(&mut local, &root, "ab");
         let mut peer = window(&options);
         settle(&mut peer, loaded);
@@ -2075,6 +2119,16 @@ pub(in crate::editor) mod tests {
         pin(&mut peer, "c");
         follow(&mut local, "*b *a *c");
         assert_eq!(told(), [notice], "it is full again");
+        // While nothing changes it reads nothing, also with the list of
+        // sessions open, which follows every look at the catalog.
+        local.action(Action::ListSessions(None)).unwrap();
+        let before = syncs.0.load(Ordering::Acquire);
+        let start = Instant::now();
+        while start.elapsed() < 2 * POLL {
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(syncs.0.load(Ordering::Acquire), before);
         // Nothing in the session tells that there is room now.
         held.clear();
         follow(&mut local, "*b *a *c d");
@@ -2096,7 +2150,7 @@ pub(in crate::editor) mod tests {
         let refused = peer.action(Action::RemoveTab(there)).unwrap_err();
         assert_eq!(
             refused.to_string(),
-            "Another window is capturing Stdin. Stop it in that window."
+            "Another window has the text of Stdin. Close it in that window."
         );
         assert_eq!(shown(&mut peer), "a Stdin (another window)");
         owner.shared.as_mut().unwrap().refresh_after_publication();

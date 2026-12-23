@@ -20,7 +20,7 @@ mod rename;
 pub(crate) use rename::Rename;
 
 /// Another window closed, moved or placed every tab that a command was about.
-pub(super) const TABS_CHANGED: &str = "Tabs changed in another window.";
+pub(crate) const TABS_CHANGED: &str = "Tabs changed in another window.";
 
 /// The dialog to return to and the control that had its focus, or `None` for
 /// the editor.
@@ -1673,5 +1673,86 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Some(Modal::Details(..))));
         key(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none() && app.tab_close.is_none());
+    }
+
+    /// Stage 08: a batch goes on without the tabs that another window keeps, and
+    /// names them at its end, up to three of them.
+    #[test]
+    fn a_batch_names_the_tabs_that_another_window_keeps() {
+        // Close the tabs right of `a`, of which another window keeps `kept`.
+        let close = |tabs: &str, kept: &str, meanwhile: fn(&mut AppState)| {
+            let mut app = session(tabs, "a");
+            app.screen.message = "Ready".into();
+            from_menu(&mut app, Command::CloseTabsToRight);
+            let names: Vec<_> = tabs.split(' ').collect();
+            for (index, name) in names.iter().enumerate().skip(1) {
+                let tab = TabId(index as u64 + 1);
+                app.expect_guard_for(tab.0, After::Close(tab));
+                app.event(Event::Guard(tab.0, After::Close(tab), false));
+                if name == names.last().unwrap() {
+                    meanwhile(&mut app);
+                }
+                if kept.contains(name) {
+                    app.event(Event::RemoveKept {
+                        tab,
+                        name: name.to_string(),
+                        reason: "why".into(),
+                    });
+                }
+            }
+            let left = names[1..].iter().filter(|name| kept.contains(**name));
+            let left: Vec<_> = ["a"].iter().chain(left).copied().collect();
+            // The screen keeps the numbers of the tabs that are left.
+            let mut screen = app.screen.clone();
+            screen.tabs = screen
+                .tabs
+                .iter()
+                .filter(|tab| left.contains(&&*tab.label))
+                .cloned()
+                .collect();
+            app.update(screen, false);
+            app
+        };
+        for (tabs, kept, count, expected) in [
+            (
+                "a b c",
+                "b",
+                "Closed 1 tab",
+                "Another window keeps b open. Save or close it in that window.",
+            ),
+            (
+                "a b c d e",
+                "bde",
+                "Closed 1 tab",
+                "Another window keeps 3 tabs open: b, d, e. Save or close them in that window.",
+            ),
+            (
+                "a b c d e f",
+                "bcdef",
+                "Ready",
+                "Another window keeps 5 tabs open: b, c, d and 2 more. \
+                 Save or close them in that window.",
+            ),
+        ] {
+            let mut app = close(tabs, kept, |_| {});
+            let Some(Modal::Details(text, None)) = &app.modal else {
+                panic!("no alert: {:?}", app.modal);
+            };
+            assert_eq!(text, expected);
+            assert_eq!(app.status.text(), count);
+            assert!(app.tab_close.is_none());
+            key(&mut app, KeyCode::Esc);
+            assert!(app.modal.is_none());
+            assert_eq!(app.focus, Some(Control::Content));
+        }
+
+        // A close that the user has begun by then goes on.
+        let app = close("a b c", "b", |app| app.expect_guard(9));
+        assert!(app.modal.is_none() && app.tab_close.is_none());
+        assert_eq!(app.guard_request, Some(9));
+        assert_eq!(
+            app.status.text(),
+            "Another window keeps b open. Save or close it in that window."
+        );
     }
 }

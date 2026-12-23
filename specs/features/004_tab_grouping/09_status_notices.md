@@ -71,8 +71,10 @@ mechanism for all of them.
    severity. The message of a tab that comes to the front is no news: it was
    there before. What the editor has to say about the session, and not about the
    tab that shows, it therefore gives the window as a notice: that the session
-   was closed or `default` could not be shown, what became of a pin, a group or a
-   group move, and what the disk has not confirmed.
+   was closed or `default` could not be shown; what became of a pin, a group, a
+   group move, another session or a tab that was to be closed, also when it
+   failed; and what the disk has not confirmed, which only **Save As** tells with
+   the save.
 4. **A newer notice replaces an older one.** Progress does not: that of a
    delete changes its own notice, and once something else has the row, only
    the result takes it back. News that no frame has shown is not lost, whether a

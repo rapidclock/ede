@@ -9271,13 +9271,14 @@ fn place_tabs(process: &mut PtyChild, pins: usize, groups: usize) {
     }
 }
 
-/// Wait until the heading of Markdown tab `index` is colored.
+/// Wait until the heading of Markdown tab `index` is colored. Returns whether it
+/// took a second try.
 ///
 /// The analysis of a tab has 250 ms of real time, and a tab that missed them
 /// stays plain. A busy machine can stand still for that long, so such a tab
 /// gets one more try, as a user would give it. Nothing else does.
 #[track_caller]
-fn expect_highlighted_heading(process: &mut PtyChild, index: usize) {
+fn expect_highlighted_heading(process: &mut PtyChild, index: usize) -> bool {
     let mut first_try = true;
     let mut deadline = Instant::now() + support::timeout() / 10;
     loop {
@@ -9285,7 +9286,7 @@ fn expect_highlighted_heading(process: &mut PtyChild, index: usize) {
         let screen = process.parser.screen();
         let heading = screen.cell(2, 2 + DOCUMENT_GUTTER).unwrap();
         if heading.fgcolor() == vt100::Color::Idx(13) {
-            return;
+            return !first_try;
         }
         if Instant::now() >= deadline {
             let screen = screen.contents();
@@ -9310,7 +9311,7 @@ fn expect_highlighted_heading(process: &mut PtyChild, index: usize) {
 
 /// Open a full session of Markdown files, pin the first `pins` tabs, put ten
 /// tabs in each of `groups` groups, and walk over every tab: each must show
-/// and highlight in time.
+/// and highlight in time. A few may take a second try.
 fn full_session_keeps_budget(pins: usize, groups: usize) {
     let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
@@ -9331,9 +9332,15 @@ fn full_session_keeps_budget(pins: usize, groups: usize) {
             process.send(b"\x1b[19~");
         }
     }
+    let mut late = 0;
     for index in 0..ede::TAB_LIMIT {
         process.expect_body(&format!("# Heading {index:03}"), support::timeout());
-        expect_highlighted_heading(&mut process, index);
+        late += usize::from(expect_highlighted_heading(&mut process, index));
+        assert!(
+            late <= ede::TAB_LIMIT / 10,
+            "{late} of {} tabs were highlighted too late",
+            index + 1
+        );
         if index < ede::TAB_LIMIT - 1 {
             process.send(b"\x1b[19~");
         }

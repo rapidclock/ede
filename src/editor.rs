@@ -10,6 +10,7 @@ use crate::{
         OpenProgress, Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageService,
         TextRange,
     },
+    recovery::catalog::registry::KeptElsewhere,
     spool::Spool,
     syntax,
     text::{
@@ -406,7 +407,35 @@ pub(crate) enum ClickSelection {
     Word,
     Line,
 }
+
+/// What an action is about, which decides where a failure of it is told.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Subject {
+    /// The tab that shows. The failure is its message.
+    Tab,
+    /// The session. The tab that shows would still tell of the failure after the
+    /// action has worked.
+    Session,
+    /// The tab that is to be closed. It need not be the one that shows.
+    Closing(TabId),
+}
+
 impl Action {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::RemoveTab(tab) => Subject::Closing(*tab),
+            Self::Placement(_)
+            | Self::CollapseGroup { .. }
+            | Self::ListSessions(_)
+            | Self::SelectSession(_)
+            | Self::NewSession(_)
+            | Self::OpenFolder(_)
+            | Self::RenameSession(..)
+            | Self::SaveFolderPanel(..) => Subject::Session,
+            _ => Subject::Tab,
+        }
+    }
+
     /// Input that can move the original caret or change which document owns it.
     pub(crate) fn invalidates_clipboard_target(&self) -> bool {
         match self {
@@ -578,6 +607,12 @@ pub(crate) enum Event {
     Saved(TabId, SaveResult, String),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
+    /// This tab was to be closed, and another window keeps it.
+    RemoveKept {
+        tab: TabId,
+        name: String,
+        reason: String,
+    },
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
     /// What became of the window rather than of a tab, for the status row. The
@@ -1416,10 +1451,7 @@ impl Coordinator {
                     // Move the admitted payload; cloning would retain an extra
                     // uncharged String while the active envelope still owns it.
                     let action = std::mem::replace(&mut envelope.action, Action::ClearSelection);
-                    let removing = match action {
-                        Action::RemoveTab(tab) => Some(tab),
-                        _ => None,
-                    };
+                    let subject = action.subject();
                     let result = if envelope.reject_read_only {
                         Err(Error::ReadOnly)
                     } else {
@@ -1428,18 +1460,7 @@ impl Coordinator {
                     let closed = matches!(result, Err(Error::Closed));
                     self.acknowledged = envelope.sequence;
                     if let Err(error) = result {
-                        self.tab.screen.message = if self.tab.pending_edit.is_some() {
-                            format!("Edit committed; caret lookup pending: {error}")
-                        } else {
-                            error.to_string()
-                        };
-                        if !matches!(error, Error::Cancelled | Error::ReadOnly) {
-                            let message = self.tab.screen.message.clone();
-                            self.event(match removing {
-                                Some(tab) => Event::RemoveFailed(tab, message),
-                                None => Event::Failure(message),
-                            });
-                        }
+                        self.report_failure(subject, &error);
                     }
                     let storage_available = self.poll_background();
                     self.publish();
@@ -1512,6 +1533,35 @@ impl Coordinator {
             *slot = Some(self.tab.screen.clone());
         }
     }
+    /// Tell why an action failed, in the status row and in an alert.
+    fn report_failure(&mut self, subject: Subject, error: &Error) {
+        let mut message = error.to_string();
+        if let Subject::Closing(tab) = subject
+            && matches!(error, Error::Io(error) if KeptElsewhere::matches(error))
+        {
+            return self.event(Event::RemoveKept {
+                tab,
+                name: self.shared_name(tab),
+                reason: message,
+            });
+        }
+        if subject == Subject::Tab {
+            if self.tab.pending_edit.is_some() {
+                message = format!("Edit committed; caret lookup pending: {message}");
+            }
+            self.tab.screen.message.clone_from(&message);
+        } else {
+            self.event(Event::Notice(message.clone()));
+        }
+        if matches!(error, Error::Cancelled | Error::ReadOnly) {
+            return;
+        }
+        self.event(match subject {
+            Subject::Closing(tab) => Event::RemoveFailed(tab, message),
+            Subject::Tab | Subject::Session => Event::Failure(message),
+        });
+    }
+
     /// Send rare control events with bounded backpressure and shutdown cancellation.
     fn event(&self, mut event: Event) {
         loop {

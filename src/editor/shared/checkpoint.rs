@@ -835,6 +835,39 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    /// Typing on while the file is saved takes nothing from what is said about
+    /// the disk.
+    #[test]
+    fn a_save_as_that_stays_uncertain_says_so_after_typing() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, tab);
+        let path = root.path().join("saved.txt");
+        fail.arm();
+        local.action(Action::Save(Some(path.clone()))).unwrap();
+        local.action(Action::Insert(" and more".into())).unwrap();
+        pump(&mut local, |local| {
+            local.saving.is_none() && local.completed_save.is_none()
+        });
+        assert!(fail.is_over());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
+        assert_eq!(contents(&mut local), "text and more");
+        assert_eq!(
+            local.tab.screen.message,
+            "Saved captured revision; newer edits unsaved. Not confirmed on disk yet \
+             that the session has it: injected directory sync failure"
+        );
+    }
+
     /// After the catalog has taken a change, the window's own state file is not
     /// writable: a directory is in its place.
     #[derive(Debug, Default)]
