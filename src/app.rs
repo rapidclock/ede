@@ -487,7 +487,7 @@ pub(crate) struct AppState {
     /// Remaining work of a request to close several tabs.
     pub(crate) tab_close: Option<TabCloseBatch>,
     /// What the window itself wrote to the status row (see [`notice`]).
-    notice: Option<StatusMessage>,
+    notices: notice::Notices,
     /// A placement change sent from the Tabs pane is not on the screen yet.
     placing: bool,
     last_press: Option<clicks::LastPress>,
@@ -593,7 +593,7 @@ impl AppState {
             guard_return: None,
             error_return: None,
             tab_close: None,
-            notice: None,
+            notices: Default::default(),
             placing: false,
             last_press: None,
             click_interval: CLICK_INTERVAL,
@@ -1052,26 +1052,6 @@ impl AppState {
         }
     }
 
-    /// Record display-safe bounded status and schedule a redraw. The next
-    /// screen rewrites it; what the window itself has to say goes through
-    /// [`Self::show_notice`].
-    pub fn notify(&mut self, message: StatusMessage) {
-        if self.status != message {
-            self.status = message;
-            self.dirty = true;
-        }
-    }
-
-    /// Keep export completion pending until it can be painted in the status row.
-    pub(crate) fn present_export_feedback(&mut self) {
-        if self.paste.is_none()
-            && !self.guard_waiting()
-            && let Some(feedback) = self.export_feedback.take()
-        {
-            self.show_notice(feedback);
-        }
-    }
-
     /// Install the latest prepared viewport; an Arc shares drawing and pointer geometry.
     pub fn update(&mut self, mut screen: Screen, pending: bool) {
         let viewport = |screen: &Screen| {
@@ -1150,9 +1130,7 @@ impl AppState {
         {
             self.ignored_input = None;
         }
-        self.yield_notice(&screen);
-        let status = self.screen_status(&screen);
-        self.notify(status);
+        self.update_status(&screen);
         self.sync_search_selection(&screen.search.rows);
         let tabs = |screen: &Screen| {
             let tabs = screen.tabs.iter().map(|tab| (tab.id, tab.placement));
@@ -1192,7 +1170,7 @@ impl AppState {
             return None;
         }
         match event {
-            Event::ProfileUnavailable(message) => self.message(&message),
+            Event::ProfileUnavailable(message) | Event::Notice(message) => self.message(&message),
             Event::MoveWaiting(gate, error) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog
@@ -1376,8 +1354,9 @@ impl AppState {
                     .guard_after
                     .is_some_and(|after| after.target().or(self.screen.tab) == Some(tab));
                 // The shown tab's own message tells it too, and that may have
-                // gone on to something newer before this event was read.
-                if self.screen.tab != Some(tab) || self.switching.is_some() {
+                // gone on to something newer before this event was read. A tab
+                // that is about to close takes its message along.
+                if self.screen.tab != Some(tab) || self.switching.is_some() || guarded {
                     self.message(&message);
                 }
                 if matches!(
@@ -2420,20 +2399,21 @@ impl AppState {
     /// Retain the delivery outcome when the coordinator republishes the same action.
     pub(crate) fn report_clipboard(&mut self, sequence: u64, message: impl Into<String>) {
         let source = &self.screen.message;
+        let noticed = self.notices.shown().is_some();
         if Some(sequence) != self.screen.clipboard_sequence
             || !matches!(source.as_str(), COPIED_INTERNALLY | CUT_INTERNALLY)
-            || self.status.text() != source
+            || (!noticed && self.status.text() != source)
         {
             return;
         }
-        let message = message.into();
+        // Behind a notice, the outcome waits until that ends.
         self.clipboard_feedback = Some(ClipboardFeedback {
             sequence,
             tab: self.screen.tab,
             source: source.clone(),
-            message: message.clone(),
+            message: message.into(),
         });
-        self.notify(StatusMessage::new(Severity::Info, &message));
+        self.refresh_status();
     }
 
     /// Clipboard delivery has room for the complete outcome even at 40 columns.
@@ -4227,7 +4207,7 @@ impl AppState {
         {
             return warning;
         }
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = self.notices.shown() {
             return notice.clone();
         }
         let message = self
@@ -4259,8 +4239,7 @@ impl AppState {
     fn report_ignored_input(&mut self) {
         if self.screen.loading || self.switching.is_some() {
             self.ignored_input = Some(self.screen.tab);
-            let status = self.screen_status(&self.screen);
-            self.notify(status);
+            self.refresh_status();
         }
     }
     /// Keep field failures visible even when a background screen updates the status row.

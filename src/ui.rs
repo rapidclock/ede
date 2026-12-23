@@ -5534,7 +5534,7 @@ mod tests {
         use std::sync::Arc;
 
         fn set_status(app: &mut AppState, severity: Severity, message: &str) {
-            app.notify(StatusMessage::new(severity, message));
+            app.show_notice(StatusMessage::new(severity, message));
         }
 
         let mut failures = Vec::new();

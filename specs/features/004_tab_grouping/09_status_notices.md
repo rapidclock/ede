@@ -43,42 +43,57 @@ mechanism for all of them.
 1. **A notice stays** through published screens, until one of rules 2 to 4
    ends it. The row then shows the editor's current message.
 2. **Deliberate input ends it**: a key press or repeat, typed text, a command,
-   a paste, a mouse button going down, or the wheel. What only completes or
-   accompanies an earlier input does not: a key or button release, a drag,
-   pointer movement, a change of focus, a resize.
+   the start of a paste, a mouse button going down, or the wheel. What only
+   completes or accompanies an earlier input does not: a key or button release,
+   the end of a paste, a drag, pointer movement, a change of focus, a resize.
 3. **News from the editor replaces it at once.** News is a message of the
-   active tab that differs from the one published before, unless it is
-   routine. These are routine, because they change by themselves and ask
-   nothing of the user:
+   active tab that differs from its last news, unless it is routine. These are
+   routine, because they change by themselves and ask nothing of the user:
    - everything while the tab loads, and `Ready`;
    - the state of a live tab: `Following | … bytes`, `Remote | Checked …`, but
      not the first report that the source or a check failed;
-   - progress in bytes of a refresh from disk, and `Saving`;
-   - `Scratch checkpoint retained`;
+   - a clean tab that takes the new contents of its file or of another window:
+     `Changed on disk; refreshing`, the progress in bytes, `Refreshed from
+     disk`, `Disk baseline updated`, `Refreshed from session`. Edits that a
+     change on disk leaves behind, and undo history that it costs, are news;
+   - `Saving`, `Scratch checkpoint retained` and the progress of a delete;
    - what the row says while no tab is shown: `No open tabs`,
      `Docs collapsed · 3 tabs`.
 
-   The message of a tab that comes to the front is not news either: it was
-   there before.
-4. **A newer notice replaces an older one.**
-5. **Order in the row.** As before, a paste being received, a wait for a save
-   and a clipboard outcome have the row to themselves, and the warning of a
-   name edit outside the opened folder stays until the edit ends. A notice
-   comes next, then the editor's message.
+   Routine messages in between do not make the same news new again, except
+   `Ready`, which says that it is over. News with the text of the notice leaves
+   the notice, and its severity. The message of a tab that comes to the front
+   is no news either: it was there before. What the editor has to say when it
+   changes the tab by itself, because the session was closed or `default` could
+   not be shown, it therefore gives the window as a notice.
+4. **A newer notice replaces an older one.** Progress does not: that of a
+   delete changes its own notice, and once something else has the row, only
+   the result takes it back. News that came just before a notice, so that no
+   frame has shown it, is not lost: it follows the notice.
+5. **Order in the row.** As before, a paste being received and a wait for a
+   save have the row to themselves, and the warning of a name edit outside the
+   opened folder stays until the edit ends. A notice comes next. Then comes the
+   editor's message, with the clipboard outcome or `Input ignored until Ready`
+   that belongs to it. What a notice covers is kept, and shows after it.
 6. **Severity.** A warning keeps its `Warning:` prefix for as long as it shows.
 7. **No exceptions.** Everything the window writes to the row by itself is a
-   notice: refusals and results of the folder panel, saves of a tab that is not
-   shown, Close Session, tab and group commands, line numbers, Follow, Poll and
-   Refresh, paste, mouse capture, exports, field errors, and the `Busy` and
-   `Suspension unavailable` warnings. A save of the shown tab is told by that
-   tab's own message.
+   notice: refusals and results of the folder panel, Close Session, tab and
+   group commands, line numbers, Follow, Poll and Refresh, paste, mouse
+   capture, exports, field errors, and the `Busy` and `Suspension unavailable`
+   warnings. So is the save of a tab that is not shown, or that closes after
+   it. Any other save of the shown tab is told by that tab's own message. One
+   function writes the row, from the state that these rules describe.
 
 The rule of the issue, that any changed message replaces a notice, would not
 have fixed its own example: a followed file reports a new number of bytes with
 every update. Hence the routine messages in rule 3.
 
-Consequence: a notice can stay after it stopped being true, for example `Wait
-for the delete to finish.`, until the next key.
+Consequence: a notice can stay after it stopped being true, for example `Busy:
+retry closing Find/Replace`, until the next key.
+
+Not part of this stage: a refusal by the editor itself, such as `Document is
+read-only` after typing into a followed file, is a message of the tab, and the
+tab's next update still replaces it.
 
 ## Checks
 
@@ -86,11 +101,11 @@ for the delete to finish.`, until the next key.
 | --- | --- |
 | N1 | A notice stays through screens that repeat the message, and each kind of routine message in rule 3. |
 | N2 | Each input of rule 2 ends it and shows the editor's message; each of the others leaves it. |
-| N3 | News replaces it; so does a second notice. The other tab's message does not when a tab comes to the front. |
+| N3 | News replaces it, once; so does a second notice. The other tab's message does not when a tab comes to the front, but a session closed elsewhere does. News that no frame has shown follows the notice. |
 | N4 | Each writer in rule 7 goes through the mechanism; none writes to the row directly. |
 | N5 | The outside-folder warning, the paste, wait and clipboard states keep their place. A warning keeps its prefix. |
 | N6 | The notices of line numbers and tab commands behave as their own tests require. |
-| N7 | In a terminal, the reproduction above shows the notice until the next key while the followed file keeps growing. |
+| N7 | In a terminal, the reproduction above shows the notice until the next key while the followed file keeps growing. So does a notice over a file that is opened as usual and changes on disk, and over a scratch that another window types into. |
 | N8 | `folder_panel_explains_loops_and_broken_links` passes without its retries, 300 times in a row under load. |
 
 ## Validation record

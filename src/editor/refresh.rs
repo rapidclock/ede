@@ -3,6 +3,9 @@
 use super::*;
 use std::{io, time::Instant};
 
+/// What the row says until a clean tab has its file's new contents.
+const REFRESHING: &str = "Changed on disk; refreshing";
+
 /// Each tab retains its observed version, stability check, and bounded retry state.
 #[derive(Default)]
 pub(super) struct Watch {
@@ -308,7 +311,7 @@ impl Coordinator {
                                     if state.screen.modified {
                                         "Changed on disk; local edits preserved"
                                     } else {
-                                        "Changed on disk; refreshing"
+                                        REFRESHING
                                     }
                                     .into(),
                                 );
@@ -319,8 +322,12 @@ impl Coordinator {
                             watch.confirmed = false;
                         }
                     }
-                    if let Some(warning) = &watch.warning {
-                        state.screen.message = warning.clone();
+                    match watch.warning.clone() {
+                        Some(warning) if warning == REFRESHING => {
+                            state.screen.report_routine(warning);
+                        }
+                        Some(warning) => state.screen.message = warning,
+                        None => {}
                     }
                     changed = true;
                 }
@@ -593,14 +600,14 @@ impl Coordinator {
         state.preferred = view.preferred;
         state.watch = Watch::default();
         state.screen.view = None;
-        state.screen.message = if report.undo_reset {
-            "Refreshed from disk; previous contents exceeded the undo limit"
+        if report.undo_reset {
+            state.screen.message =
+                "Refreshed from disk; previous contents exceeded the undo limit".into();
         } else if report.changed {
-            "Refreshed from disk"
+            state.screen.report_routine("Refreshed from disk");
         } else {
-            "Disk baseline updated"
+            state.screen.report_routine("Disk baseline updated");
         }
-        .into();
         if report.changed {
             if report.undo_reset {
                 state.undo_views.clear();
@@ -996,6 +1003,41 @@ mod tests {
         shutdown(worker);
     }
 
+    /// A clean tab that is about to take the file's new contents asks nothing
+    /// of the user, so a notice of the window stays. A tab with edits does.
+    #[test]
+    fn a_disk_change_is_news_only_for_a_tab_with_edits() {
+        for (edits, message) in [
+            (false, "Changed on disk; refreshing"),
+            (true, "Changed on disk; local edits preserved"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("named");
+            std::fs::write(&path, "original").unwrap();
+            let (mut worker, _events) = coordinator(root.path(), None);
+            worker.open_and_switch(&path).unwrap();
+            if edits {
+                worker.action(Action::Insert("typed ".into())).unwrap();
+            }
+            std::fs::write(&path, "changed on disk").unwrap();
+            let target = Target {
+                tab: worker.tab.screen.tab.unwrap(),
+                document: worker.document().unwrap(),
+                path: path.clone(),
+            };
+            let result = Ok(document::observe(&path).unwrap());
+            let (sender, inbox) = mpsc::sync_channel(1);
+            let monitor = worker.monitor.as_mut().unwrap();
+            monitor.inbox = inbox;
+            monitor.due = Instant::now() + Duration::from_secs(3600);
+            sender.send(vec![Observation { target, result }]).unwrap();
+            worker.poll_refreshes().unwrap();
+            assert_eq!(worker.tab.screen.message, message);
+            assert_eq!(worker.tab.screen.is_routine(), !edits);
+            shutdown(worker);
+        }
+    }
+
     /// View history is pruned with storage history, and a budget reset clears it.
     #[test]
     fn refresh_keeps_view_history_aligned_with_pruned_and_reset_storage() {
@@ -1012,6 +1054,7 @@ mod tests {
             worker.install_refresh(tab, document, candidate).unwrap();
         }
         assert_eq!(worker.tab.screen.message, "Refreshed from disk");
+        assert!(worker.tab.screen.is_routine());
         assert_eq!(worker.tab.undo_views.undoable(), 1);
         std::fs::write(&path, "x".repeat(70 << 10)).unwrap();
         let candidate = prepared(&mut worker, document);
@@ -1023,6 +1066,7 @@ mod tests {
             worker.tab.screen.message,
             "Refreshed from disk; previous contents exceeded the undo limit"
         );
+        assert!(!worker.tab.screen.is_routine(), "undo is lost");
         assert_eq!(worker.tab.undo_views.undoable(), 0);
         shutdown(worker);
     }
@@ -1050,6 +1094,7 @@ mod tests {
         let candidate = prepared(&mut worker, document);
         worker.install_refresh(tab, document, candidate).unwrap();
         assert_eq!(worker.tab.screen.message, "Disk baseline updated");
+        assert!(worker.tab.screen.is_routine());
         assert_eq!(worker.tab.undo_views.undoable(), 0);
         // The caret on the last line; the file shrinks to one short line.
         worker

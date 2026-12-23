@@ -1289,7 +1289,7 @@ impl AppState {
             field: NameField::new("", 0..0),
             error: None,
             request: None,
-            warning: outside.clone(),
+            warning: outside,
             location,
         });
         panel.sync_draft();
@@ -1299,9 +1299,7 @@ impl AppState {
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
-        if let Some(warning) = outside {
-            self.notify(warning);
-        }
+        self.refresh_status();
     }
 
     /// Whether the name field that was just opened has a row to show it.
@@ -1372,7 +1370,7 @@ impl AppState {
             field: NameField::new(&shown, selected),
             error: None,
             request: None,
-            warning: outside.clone(),
+            warning: outside,
             location,
         });
         panel.sync_draft();
@@ -1382,9 +1380,7 @@ impl AppState {
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
-        if let Some(warning) = outside {
-            self.notify(warning);
-        }
+        self.refresh_status();
     }
 
     /// Start Delete for `target` (the menu's), or for the selected row: open
@@ -1582,11 +1578,12 @@ impl AppState {
                     self.folder.as_ref().and_then(|p| p.deleting.as_ref())
                     && *running == id
                 {
+                    let start = format!("Deleting {name}…");
                     let text = format!(
-                        "Deleting {name}… {deleted} {} deleted",
+                        "{start} {deleted} {} deleted",
                         if deleted == 1 { "item" } else { "items" }
                     );
-                    self.message(&text);
+                    self.continue_notice(&start, &text);
                 }
             }
             DeleteReply::Done(result) => {
@@ -1738,12 +1735,9 @@ impl AppState {
                     "The folder changed while the name was edited. Press Enter to continue.".into()
                 }
             });
-            let warning = edit.warning.clone();
             panel.sync_draft();
             self.dirty = true;
-            if let Some(warning) = warning {
-                self.notify(warning);
-            }
+            self.refresh_status();
             return None;
         }
         let location = edit.location.clone();
@@ -5569,6 +5563,7 @@ mod tests {
         ));
         assert!(app.modal.is_none());
         assert_eq!(app.status.text(), "Wait for main.rs to finish saving.");
+        assert_eq!(app.status.severity, Severity::Warning);
         assert!(root.path().join("src").exists());
     }
 
@@ -5670,22 +5665,25 @@ mod tests {
         let renaming = format!("Renaming outside proj: {}", real.join("docs").display());
         assert_eq!(app.status.text(), renaming);
         // The editor's next screen carries the tab's own message; the
-        // warning stays while the name is edited, then the tab's returns.
+        // warning stays while the name is edited, also before a notice.
+        // Then the notice shows, and the tab's message after that.
         let mut screen = app.screen.clone();
         screen.message = "Ready".into();
         app.update(screen.clone(), false);
         assert_eq!(app.status.text(), renaming);
+        app.message("b.txt — Saved");
+        assert_eq!(app.status.text(), renaming);
         app.folder.as_mut().unwrap().edit = None;
         app.update(screen, false);
+        assert_eq!(app.status.text(), "b.txt — Saved");
+        app.end_notice();
         assert_eq!(app.status.text(), "Ready");
-        app.status = StatusMessage::new(Severity::Info, "");
         app.folder_begin_new(None, false);
         assert_eq!(
             app.status.text(),
             format!("Creating outside proj: {}", real.join("docs").display())
         );
         app.folder.as_mut().unwrap().edit = None;
-        app.status = StatusMessage::new(Severity::Info, "");
 
         // The link itself, and an entry inside the folder: no warning.
         for entry in ["ext", "inner"] {
@@ -5695,7 +5693,7 @@ mod tests {
             assert!(delete_dialog(&app).outside.is_none(), "{entry}");
             app.modal = None;
             app.folder_begin_rename(None);
-            assert_eq!(app.status.text(), "", "{entry}");
+            assert_eq!(app.status.text(), app.screen.message, "{entry}");
             app.folder.as_mut().unwrap().edit = None;
         }
     }
@@ -5727,10 +5725,10 @@ mod tests {
             std::os::unix::fs::symlink("../outside", root.join("alias")).unwrap();
         };
 
-        app.status = StatusMessage::new(Severity::Info, "");
         select_entry(&mut app, "alias/notes.txt");
         app.folder_begin_rename(None);
-        assert_eq!(app.status.text(), "", "inside the folder: no warning");
+        let message = app.screen.message.clone();
+        assert_eq!(app.status.text(), message, "inside the folder: no warning");
         retarget();
         let (layout, _) = frame(&mut app, 80, 24);
         type_text(&mut app, &layout, "renamed");
@@ -5760,10 +5758,9 @@ mod tests {
         // New File the same way: the field opened for `alias` inside.
         fs::remove_file(root.join("alias")).unwrap();
         std::os::unix::fs::symlink("inside", root.join("alias")).unwrap();
-        app.status = StatusMessage::new(Severity::Info, "");
         select_entry(&mut app, "alias");
         app.folder_begin_new(None, false);
-        assert_eq!(app.status.text(), "");
+        assert_eq!(app.status.text(), message);
         retarget();
         let (layout, _) = frame(&mut app, 80, 24);
         type_text(&mut app, &layout, "extra.txt");
@@ -5877,14 +5874,21 @@ mod tests {
             request.id,
             DeleteReply::Started,
         ));
-        // While it runs, other panel changes wait.
+        let progress = |app: &mut AppState, deleted| {
+            let reply = DeleteReply::Progress(deleted);
+            app.event(crate::editor::Event::FolderDelete(request.id, reply));
+            app.status.text().to_owned()
+        };
+        assert_eq!(progress(&mut app, 1), "Deleting src… 1 item deleted");
+        assert_eq!(progress(&mut app, 3), "Deleting src… 3 items deleted");
+        // While it runs, other panel changes wait. Progress leaves the reason,
+        // and does not take the row back after the next key either: the editor
+        // reports it there.
         app.folder_begin_rename(None);
         assert_eq!(app.status.text(), WAIT_FOR_DELETE);
-        app.event(crate::editor::Event::FolderDelete(
-            request.id,
-            DeleteReply::Progress(3),
-        ));
-        assert_eq!(app.status.text(), "Deleting src… 3 items deleted");
+        assert_eq!(progress(&mut app, 4), WAIT_FOR_DELETE);
+        app.end_notice();
+        assert_eq!(progress(&mut app, 5), app.screen.message);
         fs::remove_dir_all(root.path().join("src")).unwrap();
         app.event(crate::editor::Event::FolderDelete(
             request.id,
@@ -6277,6 +6281,7 @@ mod tests {
         app.input(Input::Command(Command::NewFolderFile), &layout);
         assert!(draft(&app).is_none());
         assert!(app.status.text().starts_with("Folder not found: "));
+        assert_eq!(app.status.severity, Severity::Warning);
         key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
         assert!(app.modal.is_none());
         key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);

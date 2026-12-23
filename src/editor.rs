@@ -563,6 +563,7 @@ pub(crate) enum Event {
     CloseCommitting(u64),
     /// A published close is waiting for its sync to be confirmed.
     CloseWaiting(u64, String),
+    /// A session was closed, with what the status row says about it, or not.
     Closed(u64, Result<String, shared::CloseFailure>),
     Exported(String),
     StreamGuard(u64, After, String),
@@ -579,6 +580,9 @@ pub(crate) enum Event {
     RemoveFailed(TabId, String),
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
+    /// What became of the window rather than of a tab, for the status row. The
+    /// message of a tab that comes to the front with it would be no news.
+    Notice(String),
     Failure(String),
     OpenFailed(String),
     /// A tab that stays open, marked `!`, failed to load: the message and
@@ -666,30 +670,28 @@ pub(crate) struct Screen {
 impl Screen {
     /// Say how things stand: a live tab's state, progress, an empty window.
     ///
-    /// Such a message changes by itself and asks nothing of the user, so it is
-    /// no news (see [`Self::has_news_after`]).
+    /// Such a message changes by itself and asks nothing of the user, so a
+    /// notice of the window stays before it (see [`Self::is_routine`]).
     pub(crate) fn report_routine(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.routine.clone_from(&self.message);
     }
 
-    /// Whether `message` has something to tell that `shown`, the screen before,
-    /// had not. News takes the status row from a window's own notice.
-    ///
-    /// The message of another tab was there before, and progress and other
-    /// [routine](Self::report_routine) reports are no news. A live tab's report
-    /// is when the tab has just failed.
-    pub(crate) fn has_news_after(&self, shown: &Self) -> bool {
-        if self.tab != shown.tab
-            || self.loading
-            || self.message == shown.message
-            || self.message == READY
-        {
-            return false;
-        }
+    /// Whether `message` tells the user nothing to act on or to know.
+    pub(crate) fn is_routine(&self) -> bool {
+        self.loading || self.is_ready() || self.message == self.routine
+    }
+
+    /// Whether the tab is usable and has nothing to report.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.loading && self.message == READY
+    }
+
+    /// Whether the source of a live tab, or its latest check, has failed since
+    /// `last`, in a new way.
+    pub(crate) fn has_failed_since(&self, last: &Self) -> bool {
         let failure = |screen: &Self| Some(screen.stream.as_ref()?.failure()?.to_owned());
-        self.message != self.routine
-            || failure(self).is_some_and(|reason| failure(shown) != Some(reason))
+        failure(self).is_some_and(|reason| failure(last) != Some(reason))
     }
 
     /// The name Auto language detection uses; see [`syntax::Choice::detection_path`].
@@ -3841,6 +3843,7 @@ mod tests {
             wait(&mut local, |local| {
                 local.tab.screen.message == "Refreshed from session"
             });
+            assert!(local.tab.screen.is_routine());
             assert_eq!(contents(&mut local), "peer");
             local.action(Action::Command(Command::Undo)).unwrap();
             assert_eq!(contents(&mut local), "base");
@@ -3934,6 +3937,7 @@ mod tests {
             assert!(Instant::now() < deadline, "peer refresh did not complete");
             thread::sleep(Duration::from_millis(2));
         }
+        assert!(local.tab.screen.is_routine());
         local
             .action(Action::Discard(After::Close(tab), None))
             .unwrap();

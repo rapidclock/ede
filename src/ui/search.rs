@@ -781,7 +781,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             for (replace, title) in [(false, "Find"), (true, "Find & Replace")] {
                 let mut app = AppState::new();
-                app.notify(crate::status::StatusMessage::new(
+                app.show_notice(crate::status::StatusMessage::new(
                     crate::status::Severity::Info,
                     "Ready",
                 ));

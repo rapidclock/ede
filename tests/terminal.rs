@@ -4110,6 +4110,97 @@ fn a_notice_outlasts_the_updates_of_a_followed_file() {
     assert!(process.wait().success());
 }
 
+/// Issue 56, for a file that is opened as usual: `Changed on disk; refreshing`
+/// and `Refreshed from disk` leave a notice, also when they were said before.
+#[test]
+fn a_notice_outlasts_the_refresh_of_a_changed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let log = folder.join("app.log");
+    std::fs::write(&log, "line 0\n").unwrap();
+    std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> loop → loop");
+    process.expect("- app.log");
+    process.send(b"\x14\x1b[B\r");
+    process.expect_body("line 0", support::timeout());
+    process.expect_status("Ready");
+    let mut file = File::options().append(true).open(&log).unwrap();
+    writeln!(file, "line 1").unwrap();
+    process.expect_body("line 1", support::timeout());
+    process.expect_status("Refreshed from disk");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    for line in 2..=3 {
+        writeln!(file, "line {line}").unwrap();
+        process.expect_body(&format!("line {line}"), support::timeout());
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with line {line}: {}",
+            process.parser.screen().contents()
+        );
+    }
+    process.send(b"\x1b[A");
+    process.expect_status("Refreshed from disk");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
+/// What another window types into a shared scratch leaves a notice. That it
+/// closed the session replaces it: the text here is gone.
+#[test]
+fn a_notice_outlasts_a_peers_typing_but_not_its_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        let none = std::iter::empty::<&str>();
+        PtyChild::editor_with_state(Some("xterm-256color"), none, Some(&profile))
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Work\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"one ");
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    // A tab in `default`, so that another tab comes to the front.
+    peer.new_scratch();
+    peer.choose_session("Work");
+    peer.expect_body("one", support::timeout());
+    editor.send(b"two ");
+    peer.expect_body("two", support::timeout());
+    // Ctrl+T without a folder.
+    peer.send(b"\x14");
+    peer.expect_status("Not a folder session.");
+    for word in ["three ", "four "] {
+        editor.send(word.as_bytes());
+        peer.expect_body(word, support::timeout());
+        assert!(
+            peer.status_contains("Not a folder session."),
+            "the notice went with {word}: {}",
+            peer.parser.screen().contents()
+        );
+    }
+    editor.open_sessions();
+    editor.click_label("[Close Session]", 1);
+    editor.expect("Close Work");
+    editor.click_label("[Discard All]", 1);
+    editor.click_label("[Confirm]", 1);
+    editor.expect_status("Closed Work");
+    peer.expect_status("Work was closed. Switched to default.");
+    for mut process in [peer, editor] {
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    }
+}
+
 /// K06: with --, a leading dash is part of the filename even in safe mode.
 #[test]
 fn safe_config_opens_literal_dash_prefixed_path() {

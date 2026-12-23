@@ -783,11 +783,15 @@ fn draw(
     rendered: &mut Option<u64>,
     last_draw: &mut Option<Duration>,
 ) -> io::Result<()> {
-    if layout.area.width >= 40 && layout.area.height >= 8 {
+    let supported = layout.area.width >= 40 && layout.area.height >= 8;
+    if supported {
         app.present_export_feedback();
     }
     host.draw(app, layout)?;
     app.dirty = false;
+    if supported {
+        app.status_drawn();
+    }
     *rendered = Some(layout.generation);
     *last_draw = Some(host.now());
     Ok(())
@@ -1088,7 +1092,7 @@ mod tests {
                 let screen = app.screen.clone();
                 app.update(screen, false);
                 let message = "Busy: input rejected; retry when ready";
-                assert_eq!(app.status.text(), message);
+                assert_eq!(app.status, StatusMessage::new(Severity::Warning, message));
             }
         }
         editor.shutdown().unwrap().join().unwrap();
@@ -1416,6 +1420,12 @@ mod tests {
             let mut host = Fake::new(Vec::new());
             if suspending {
                 suspend(&mut host, &mut app, Some(&editor)).unwrap();
+                app.update(app.screen.clone(), false);
+                let unavailable = "Suspension unavailable in this session";
+                assert_eq!(
+                    app.status,
+                    StatusMessage::new(Severity::Warning, unavailable)
+                );
             } else {
                 if enabled {
                     apply(&mut app, &mut editor, false);
@@ -1680,7 +1690,7 @@ mod tests {
         assert!(!app.reports_clipboard());
 
         app.update(copied, false);
-        app.notify(StatusMessage::new(
+        app.show_notice(StatusMessage::new(
             Severity::Info,
             "Saved before clipboard delivery",
         ));
@@ -2575,6 +2585,10 @@ mod tests {
             effect(intent, &mut host, &mut app, Some(&mut editor), None).unwrap();
             assert_eq!(app.search.open, !admitted);
             if !admitted {
+                // The next screen leaves the reason in the row.
+                app.update(app.screen.clone(), false);
+                let busy = "Busy: retry closing Find/Replace";
+                assert_eq!(app.status, StatusMessage::new(Severity::Warning, busy));
                 release_entry();
             }
         }

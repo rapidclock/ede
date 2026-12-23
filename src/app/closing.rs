@@ -353,8 +353,8 @@ impl AppState {
         if !ours {
             // A close that was already publishing completes even if its
             // surface went away; never let the user believe it was canceled.
-            if let Ok(label) = result {
-                self.message(&format!("Closed {label}"));
+            if let Ok(outcome) = result {
+                self.message(&outcome);
                 self.dirty = true;
             }
             return;
@@ -362,13 +362,13 @@ impl AppState {
         self.dirty = true;
         self.capture = None;
         match result {
-            Ok(label) => {
+            Ok(outcome) => {
                 self.abort_guard();
                 self.close_plan = None;
                 self.close_progress = None;
                 self.modal = None;
                 self.focus = Some(Control::Content);
-                self.message(&format!("Closed {label}"));
+                self.message(&outcome);
             }
             Err(CloseFailure {
                 message: error,
@@ -829,10 +829,10 @@ mod tests {
         app.event(Event::CloseWaiting(9, "Retrying close sync: disk".into()));
         let text = rendered(&mut app);
         assert!(text.contains("Retrying close sync"), "{text}");
-        app.event(Event::Closed(9, Ok("Work".into())));
+        app.event(Event::Closed(9, Ok("Closed Work".into())));
         assert!(app.modal.is_none());
         // A late success for a surface that is gone is still reported.
-        app.event(Event::Closed(4, Ok("Other".into())));
+        app.event(Event::Closed(4, Ok("Closed Other".into())));
         assert!(
             app.status.text().contains("Closed Other"),
             "{:?}",

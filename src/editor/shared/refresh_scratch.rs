@@ -101,7 +101,7 @@ impl Coordinator {
             Ok(()) => {
                 self.acknowledge_shared_open(tab);
                 if let Some(state) = self.state_mut(tab) {
-                    state.screen.message = "Refreshed from session".into();
+                    state.screen.report_routine("Refreshed from session");
                     state.screen.loading = false;
                     state.screen.preview = None;
                 }
