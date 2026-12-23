@@ -2155,10 +2155,11 @@ pub(in crate::editor) mod tests {
         settle(&mut peer, loaded);
         let places = take_places(&local);
 
-        // The last one has a path that needs far more room than the first.
+        // The last one has a path that needs more room than the first. macOS
+        // takes no path of 1,024 bytes or more.
         open(&mut peer, &root, "b");
         let mut long = root.path().to_owned();
-        long.extend(vec!["x".repeat(200); 12]);
+        long.extend(vec!["x".repeat(200); 3]);
         fs::create_dir_all(&long).unwrap();
         long.push("c");
         fs::write(&long, "c\n").unwrap();
@@ -2170,7 +2171,7 @@ pub(in crate::editor) mod tests {
         assert_eq!(shown(&mut local), "a");
 
         // Now there are places for both, and memory for the short path alone.
-        let short = 4096 + 8 * 1000;
+        let short = 4096 + 8 * 400;
         let (free, _) = local.service.headroom();
         let memory = local.service.reserve_interaction(free - short).unwrap();
         drop(places);

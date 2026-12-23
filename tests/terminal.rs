@@ -908,9 +908,11 @@ fn saving_a_remote_tab_switches_it_to_the_local_copy() {
     process.expect_status("Saved local copy as copy.rs");
     process.expect_absent("[Poll:");
     assert_eq!(std::fs::read(&copy).unwrap(), b"fn main() {}\n");
-    process.expect_status("Ln 1, Col 1");
+    // Only the loaded copy names its line endings.
+    process.expect_status("LF │ Rust");
     process.send(b"x");
     process.expect_body("xfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 2");
     process.send(b"\x13");
     process.expect_status("Saved");
     process.send(b"\x11");
@@ -1427,6 +1429,7 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_absent("Close —");
     process.click_label_until("×", "Close —");
     process.expect("one.txt");
+    process.expect(">Cancel<");
     process.send(b"\r");
     process.expect_absent("Save your changes before continuing?");
     process.expect_body("second document", support::timeout());
@@ -1484,6 +1487,8 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\r");
     process.expect_absent("Save As (new path)");
     process.expect_body("active body", support::timeout());
+    process.expect_active_tab("other");
+    process.expect_absent("Untitled");
     process.expect_status("Col 2");
     assert_eq!(std::fs::read(destination).unwrap(), b"parked content");
     assert_eq!(std::fs::read(other).unwrap(), b"active body");
@@ -1725,7 +1730,7 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
     process.send(b"\x17");
     process.expect("Unsaved changes");
     process.send(b"\t\t\r");
-    process.expect_absent("Untitled 1");
+    process.expect_active_tab("copy.TS");
     show_language("Language: JSON (Manual)", &mut process);
 
     assert_eq!(std::fs::read(&saved).unwrap(), b"source text\n");
@@ -2083,6 +2088,8 @@ struct PtyChild {
     parser: vt100::Parser,
     keep_alive: bool,
     restored: Option<Termios>,
+    /// When a lone Escape was sent, if nothing has followed it.
+    escaped: Option<Instant>,
 }
 
 impl PtyChild {
@@ -2162,6 +2169,7 @@ impl PtyChild {
             parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
+            escaped: None,
         }
     }
 
@@ -2251,9 +2259,10 @@ impl PtyChild {
         loop {
             self.drain();
             let screen = self.parser.screen().contents();
-            if screen
-                .lines()
-                .any(|row| row.contains("Quit — ") && row.contains(filename))
+            // The answers are below the question, and drawn after it.
+            let mut rows = screen.lines();
+            if rows.any(|row| row.contains("Quit — ") && row.contains(filename))
+                && rows.any(|row| row.contains("Cancel"))
             {
                 return;
             }
@@ -2687,10 +2696,19 @@ impl PtyChild {
     /// Send actual bytes a conventional terminal would transmit, once the
     /// visible frame no longer shows the initial settings load running (see
     /// [`Self::await_settings`]).
+    ///
+    /// ede waits 40 ms for what follows an Escape, and a key within that time
+    /// is one with Alt. A test can be that fast: a frame comes in pieces, above
+    /// all on macOS, so what it waits for can seem to be there, or to be gone,
+    /// before ede has answered.
     #[track_caller]
     fn send(&mut self, bytes: &[u8]) {
         self.await_settings();
+        if let Some(escaped) = self.escaped.take() {
+            thread::sleep(Duration::from_millis(100).saturating_sub(escaped.elapsed()));
+        }
         self.reply(bytes);
+        self.escaped = bytes.ends_with(b"\x1b").then(Instant::now);
     }
 
     /// Answer a terminal query at once, as the terminal itself does. ede
@@ -10057,6 +10075,7 @@ fn syntax_color_yields_to_selection_and_current_match() {
     syntax_color(&mut process, 2, 7, vt100::Color::Idx(13));
     process.send(b"\x01");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(15));
+    syntax_color(&mut process, 2, 7, vt100::Color::Idx(15));
     assert_eq!(
         process
             .parser
@@ -10466,7 +10485,8 @@ fn move_tabs_quit_guards_only_parked_file() {
     editor.send(b"\x11");
     editor.expect_quit_confirmation("parked.txt");
     editor.send(b"\r");
-    editor.expect_absent("Unsaved changes");
+    // The buttons are in the last row of the prompt.
+    editor.expect_absent("[Save]");
     assert_eq!(std::fs::read(&file).unwrap(), b"original");
     editor.send(b"\x11");
     editor.expect_quit_confirmation("parked.txt");
@@ -10562,6 +10582,7 @@ fn move_tabs_private_comparison_rejected() {
     editor.click_label("[Tabs]", 1);
     // On its own it is not offered a move, so check a scratch as well.
     editor.expect("      [Details] [Close]│");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
     editor.expect_absent(" Selected: ");
     editor.send(b"\x0e");
@@ -10647,6 +10668,7 @@ fn close_session_compact_save_individually_moves_peer() {
     editor.open_sessions();
     editor.expect("> default");
     // Only the permanent default remains, so Close is unavailable.
+    editor.expect("[Switch]");
     editor.expect_absent("[Close]");
     editor.send(b"\x1b");
     editor.expect_absent("[Switch]");

@@ -337,6 +337,7 @@ The last reviewer read these, again without a loss of text or of a tab, and:
 | Of several tabs that had no room in a window, only the last was tried again | The one that needs the least room is the first to come | `the_smallest_missing_tab_comes_first` |
 | After an overflow scratch was discarded the disk refused the list that follows, too. Only that was said | The window also says that the scratch is discarded | `a_discard_is_told_when_the_list_after_it_fails` |
 | An edit was made, but where its caret goes could not be read. Quit did not end then, as in `0.3.2` | It reads that once more, and ends | `an_edit_without_its_caret_is_stored` |
+| A terminal test failed on macOS now and then. A frame comes in pieces there, and the test took a part of it for the whole: its next key followed an Escape within 40 ms, which makes it that key with Alt | The tests keep a key apart from an Escape, and eight wait for the last row of what they read. The terminal tests also pass when the screen arrives in random pieces | `move_tabs_private_comparison_rejected` |
 
 Two observations are left as they are; `0.3.2` has them too:
 
