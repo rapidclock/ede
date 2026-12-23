@@ -47,7 +47,7 @@ class B:
     def size(w): l, t, r, b = B.bounds(w); return r - l, b - t
     @staticmethod
     def title(w):
-        l, t, r, _ = B.bounds(w); p = ((l + r) / 2, t + 8)
+        l, t, r, _ = B.bounds(w); p = (r - 90 if KIND == 'iTerm2' else r - 30, t + 10)
         B.ev(Q.kCGEventLeftMouseDown, p, 0); B.ev(Q.kCGEventLeftMouseUp, p, 0); time.sleep(.3)
     asked = 0
     @staticmethod
@@ -67,7 +67,9 @@ class B:
         for _ in range(4):
             if windows()[0][0] == w.id: break
             B.ctl(w, "\x1b[5t"); time.sleep(.5)
-        else: raise RuntimeError("cannot raise the window")
+            # The right end of its title shows beside the other window.
+            if windows()[0][0] != w.id: B.title(w)
+        else: raise RuntimeError(f"cannot raise the window {w.id}: {windows()}")
         # A raised window takes the keyboard with a click on its title.
         B.title(w); B.last = w
     @staticmethod
