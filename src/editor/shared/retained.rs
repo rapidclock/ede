@@ -315,6 +315,7 @@ mod tests {
             let told = local.action(discard).unwrap_err();
             assert!(fail.is_over());
             assert_eq!(told.to_string(), format!("Discarded the scratch. {open}"));
+            assert_eq!(inbox.try_iter().count(), 0, "it is told once");
             local.list_shared_recovery(9, None, false).unwrap();
             assert_eq!(page(&inbox, 9).rows.len(), 0);
         }

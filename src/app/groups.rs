@@ -1794,36 +1794,61 @@ pub(crate) mod tests {
             assert_eq!(app.status.text(), told);
             assert_eq!(app.tab_close.map(|batch| batch.position), Some(1));
         }
+
+        // Close Tab once more before the answer: both answers name one tab.
+        let mut app = close("a b", "b", |app| {
+            app.expect_guard_for(9, After::Close(TabId(2)));
+        });
+        app.event(Event::Guard(9, After::Close(TabId(2)), false));
+        app.event(Event::RemoveKept {
+            tab: TabId(2),
+            name: "b".into(),
+            reason: "why".into(),
+        });
+        assert!(app.modal.is_none() && app.guard_request.is_none());
+        assert_eq!(app.status.text(), ONE);
+    }
+
+    /// Close Tab in the Actions menu does nothing while no tab is shown. A later
+    /// Cancel does not go back to the menu then.
+    #[test]
+    fn a_close_without_a_tab_has_no_way_back_to_the_menu() {
+        let mut app = session("Docs:a Docs:b", "");
+        assert!(from_menu(&mut app, Command::CloseTab).is_none());
+        app.expect_guard_for(5, After::Quit);
+        app.event(Event::Guard(5, After::Quit, true));
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
     /// A batch that stops at a question or an error still says which tabs it has
     /// left to another window.
     #[test]
     fn a_stopped_batch_names_the_tabs_that_another_window_keeps() {
-        /// The screen with the same failure can come after the event.
-        fn fail(app: &mut AppState, event: Event) {
-            app.event(event);
-            let mut screen = app.screen.clone();
-            screen.message = "why".into();
-            app.update(screen, false);
-        }
+        const OLD: &str = "Changed on disk; local edits preserved";
         let stops: [fn(&mut AppState) -> bool; 3] = [
             |app| {
                 key(app, KeyCode::Esc);
                 app.modal.is_none()
             },
             |app| {
-                let failed = SaveResult::Failed;
-                fail(app, Event::Saved(TabId(3), failed, "why".into()));
+                app.event(Event::Saved(TabId(3), SaveResult::Failed, "why".into()));
                 matches!(&app.modal, Some(Modal::SaveError(text)) if text == "why")
             },
             |app| {
-                fail(app, Event::Failure("why".into()));
+                app.event(Event::Failure("why".into()));
                 matches!(&app.modal, Some(Modal::Details(text, None)) if text == "why")
             },
         ];
-        for stop in stops {
+        for (stop, shown) in stops
+            .into_iter()
+            .flat_map(|stop| [(stop, false), (stop, true)])
+        {
             let mut app = session("a b c d", "a");
+            let mut screen = app.screen.clone();
+            screen.message = OLD.into();
+            app.update(screen.clone(), false);
             from_menu(&mut app, Command::CloseTabsToRight);
             for (tab, modified) in [(TabId(2), false), (TabId(3), true)] {
                 app.expect_guard_for(tab.0, After::Close(tab));
@@ -1837,10 +1862,19 @@ pub(crate) mod tests {
             assert!(matches!(app.modal, Some(Modal::Confirm(..))));
             assert!(stop(&mut app), "{:?}", app.modal);
             assert!(app.guard_request.is_none() && app.tab_close.is_none());
-            assert_eq!(
-                app.status.text(),
-                "Another window keeps b open. Save or close it in that window."
-            );
+            let told = "Another window keeps b open. Save or close it in that window.";
+            assert_eq!(app.status.text(), told);
+            // The next screen tells the failure too when it is one of the shown
+            // tab. That tab can also come back to what it told before.
+            if shown && app.modal.is_some() {
+                screen.message = "why".into();
+            } else {
+                screen.report_routine("Scratch checkpoint retained");
+                app.update(screen.clone(), false);
+                screen.message = OLD.into();
+            }
+            app.update(screen, false);
+            assert_eq!(app.status.text(), told);
         }
     }
 }

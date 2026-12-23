@@ -52,6 +52,9 @@ pub(super) struct Notices {
     news: Option<News>,
     /// The last news of the shown tab. Saying it again is no news.
     told: String,
+    /// What an event told, which the message of the shown tab can tell too. That
+    /// is no news either.
+    heard: String,
 }
 
 /// News of the shown tab on its way to the user.
@@ -86,18 +89,20 @@ impl Notices {
         if last.tab != next.tab {
             self.news = None;
             self.told.clone_from(&next.message);
+            self.heard.clear();
             return;
         }
         if next.is_ready() {
             // Whatever it was is over.
             self.news = None;
             self.told.clear();
+            self.heard.clear();
         }
         let routine = next.is_routine();
         let news = if routine {
             next.has_failed_since(last)
         } else {
-            next.message != self.told && next.message != last.message
+            ![&self.told, &self.heard, &last.message].contains(&&next.message)
         };
         if news || !routine {
             self.told.clone_from(&next.message);
@@ -159,10 +164,10 @@ impl AppState {
         notice.is_some_and(|notice| notice.text() == text.text())
     }
 
-    /// The editor said `message` by an event. A screen that says it too is no
+    /// The editor told `message` by an event. A screen that tells it too is no
     /// news.
     pub(super) fn heard(&mut self, message: &str) {
-        self.notices.told = message.into();
+        self.notices.heard = message.into();
     }
 
     /// Replace the notice that began with `start`. Once the user has gone on

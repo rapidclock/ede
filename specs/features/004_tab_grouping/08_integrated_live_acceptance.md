@@ -328,14 +328,14 @@ again. No text and no tab was lost, and:
 | The full-session test passed when the first highlighting of every tab came too late | One tab in ten may need a second try | `a_full_session_of_highlighted_tabs_keeps_foreground_budget` |
 | When the disk did not confirm the file of a **Save As**, the scratch it came from was stored again and again until it was saved once more, and after **Discard** Quit did not end, as in `0.3.2` | It is stored when its text has changed | `a_scratch_with_an_uncertain_save_as_is_stored_once` |
 
-Two more reviewers read these, one after the other, again without a loss of text
-or of a tab, and:
+Three more reviewers read these, one after the other, again without a loss of
+text or of a tab, and:
 
 | Found | Now | Test |
 | --- | --- | --- |
 | When closing several tabs stopped at a question or an error, nothing said which tabs another window keeps | The status row names them, and the error, which has an alert, does not take their place | `a_stopped_batch_names_the_tabs_that_another_window_keeps`, `refused_batch_removal_does_not_guard_the_next_tab` |
 | A Quit or another close that began before the answer to the last close was stopped when another window keeps that tab, and an open dialog went away | They stay, and the status row names the tabs that are still open, with those of the closes before | `a_batch_names_the_tabs_that_another_window_keeps`, `a_close_that_fails_during_a_move_is_told_once` |
-| When the user opened and closed **Help** before the answer to a close from the Tabs pane, the next Cancel opened the pane | It goes back to where the user was | `a_close_that_is_over_has_no_way_back_to_the_pane` |
+| When the user opened and closed **Help** before the answer to a close from the Tabs pane, the next Cancel opened the pane. After **Close Tab** in the **Actions** menu while no tab was shown it opened the menu | It goes back to where the user was | `a_close_that_is_over_has_no_way_back_to_the_pane`, `a_close_without_a_tab_has_no_way_back_to_the_menu` |
 | Of several tabs that had no room in a window, only the last was tried again | The window tries again as soon as it has room for the smallest of them | `the_smallest_missing_tab_comes_first` |
 | An overflow scratch was discarded, and the disk refused the list that follows. Only that was said, and as the message of the shown tab | The alert says first that the scratch is discarded | `a_discard_is_told_when_the_list_after_it_fails` |
 | An edit of a scratch was made, but where its caret goes could not be read. The scratch was stored again and again until it was, and Quit did not end, as in `0.3.2` | It is stored once, and Quit ends. In the next window the caret is where it was before the edit | `an_edit_without_its_caret_is_stored` |

@@ -1623,7 +1623,12 @@ impl AppState {
         if !self.names_kept() {
             self.kept.clear();
         }
-        self.kept.extend(kept);
+        for (tab, name) in kept {
+            // A second Close Tab before the answer has an answer of its own.
+            if self.kept.iter().all(|(named, _)| *named != tab) {
+                self.kept.push((tab, name));
+            }
+        }
         if let Some(text) = kept_text(&self.kept) {
             self.message(&text);
         }
@@ -3117,7 +3122,11 @@ impl AppState {
                 return None;
             }
             let from_menu = self.modal.take();
-            if matches!(command, Command::CloseTab | Command::Quit) && self.switching.is_none() {
+            let closes = match command {
+                Command::CloseTab => self.screen.tab.is_some(),
+                _ => command == Command::Quit,
+            };
+            if closes && self.switching.is_none() {
                 self.guard_return = from_menu;
                 self.guard_focus = self.focus;
             }
