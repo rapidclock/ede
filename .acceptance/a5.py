@@ -17,7 +17,7 @@ fold(); print(w.strip())
 tabs(w); w.click("r002.rs",row0=2); w.wait("Selected: r002.rs"); w.key("Enter"); body(2); w.settle(.2); ok("A5 Tabs pane", "Docs ▸" in w.strip() and "Build 2 ▾" in w.strip(), w.strip()[:60])
 fold(); w.raw(ctrl("o")); w.wait("Open file"); time.sleep(.2); w.click("Path",dx=8); w.key(*["BS"]*60); w.raw(f"{R}/files/r004.rs"); time.sleep(.3); w.key("Enter"); body(4); w.settle(.2); ok("A5 Open of an open file", "Build ▸" in w.strip() and "Docs 2 ▾" in w.strip(), w.strip()[:60]); 
 # search result from another tab
-fold(); w.raw(ctrl("f")); w.wait("Find:"); w.raw("needle"); w.settle(.2); w.click("Options"); w.settle(.2); w.click("[Current tab]"); w.settle(.2); w.click("[Find]"); w.settle(.4);
+fold(); w.raw(ctrl("f")); w.wait("Find:"); w.raw("needle"); w.settle(.2); w.click("Options"); w.settle(.2); time.sleep(.5); w.click("[Current tab]"); w.settle(.2); w.click("[Find]"); w.settle(.4);
 s=w.screen(); rows=[l[60:] for l in s if re.search(r"r00\d\.rs",l) and "│" in l[58:62]]; print(rows)
 print("strip after Find:", w.strip())
 # Find Next walks on and wraps into collapsed groups
