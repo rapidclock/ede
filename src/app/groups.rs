@@ -106,22 +106,6 @@ pub(super) fn beside(
 }
 
 impl AppState {
-    /// Show `text` in the status row until the next deliberate input. Unlike a
-    /// message, it is not replaced when the editor publishes another screen.
-    pub(super) fn tab_notice(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        self.message(&text);
-        self.tab_notice = Some(text);
-    }
-
-    /// Release the status row to ordinary messages.
-    pub(super) fn clear_tab_notice(&mut self) {
-        if self.tab_notice.take().is_some() {
-            let status = self.screen_status(&self.screen);
-            self.notify(status);
-        }
-    }
-
     /// The active tab, unless another one is on its way to the front.
     fn settled_tab(&self) -> Option<&TabSummary> {
         if self.switching.is_some() {
@@ -136,7 +120,7 @@ impl AppState {
     fn placeable_tab(&mut self) -> Option<TabSummary> {
         let tab = self.settled_tab()?.clone();
         if self.screen.session.is_none() {
-            self.tab_notice(NEEDS_SESSION);
+            self.message(NEEDS_SESSION);
             return None;
         }
         Some(tab)
@@ -148,10 +132,10 @@ impl AppState {
             return;
         };
         if !tab.shared {
-            self.tab_notice(PlacementError::Private.to_string());
+            self.message(&PlacementError::Private.to_string());
         } else if tab.placement == Placement::Pinned {
             let name = Tabs::One(tab.label.to_string());
-            self.tab_notice(PlacementError::Pinned(name).to_string());
+            self.message(&PlacementError::Pinned(name).to_string());
         } else {
             self.open_group_chooser(vec![tab.id], None);
         }
@@ -161,11 +145,11 @@ impl AppState {
     pub(super) fn remove_tab_from_group(&mut self) -> Option<Intent> {
         let tab = self.placeable_tab()?;
         if !tab.shared {
-            self.tab_notice(PlacementError::Private.to_string());
+            self.message(&PlacementError::Private.to_string());
             return None;
         }
         if !matches!(tab.placement, Placement::Group(_)) {
-            self.tab_notice(format!("{} is not in a group.", tab.label));
+            self.message(&format!("{} is not in a group.", tab.label));
             return None;
         }
         Some(Intent::Editor(Action::Placement(PlacementRequest::Place {
@@ -180,7 +164,7 @@ impl AppState {
     pub(super) fn collapse_tab_group(&mut self) -> Option<Intent> {
         let tab = self.placeable_tab()?;
         let Placement::Group(id) = tab.placement else {
-            self.tab_notice(format!("{} is not in a group.", tab.label));
+            self.message(&format!("{} is not in a group.", tab.label));
             return None;
         };
         let session = self.screen.session.as_ref()?.id;
@@ -210,12 +194,12 @@ impl AppState {
     pub(super) fn close_tabs_beside(&mut self, left: bool) -> Option<Intent> {
         let target = self.settled_tab()?.id;
         let Some((_, tabs)) = beside(&self.screen, target, left) else {
-            self.tab_notice("Close Tabs to the Left and Right do not apply to pinned tabs.");
+            self.message("Close Tabs to the Left and Right do not apply to pinned tabs.");
             return None;
         };
         if tabs.is_empty() {
             let side = if left { "left" } else { "right" };
-            self.tab_notice(format!("No tabs to close on the {side}."));
+            self.message(&format!("No tabs to close on the {side}."));
             return None;
         }
         self.close_beside(target, left, None)
@@ -288,7 +272,7 @@ impl AppState {
         });
         if dialog.tabs.is_empty() {
             self.close_group_chooser();
-            self.tab_notice(TABS_CHANGED);
+            self.message(TABS_CHANGED);
         } else {
             dialog.list(listed(&self.screen.groups, tabs, &dialog.tabs));
         }
@@ -353,7 +337,7 @@ impl AppState {
             _ => {
                 if let Err(error) = result {
                     self.placing = false;
-                    self.tab_notice(error.to_string());
+                    self.message(&error.to_string());
                 }
             }
         }

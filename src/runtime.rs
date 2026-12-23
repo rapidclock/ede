@@ -343,7 +343,7 @@ fn event_loop_impl(
             let Some(message) = inbox.pop() else {
                 break;
             };
-            app.notify(message);
+            app.show_notice(message);
         }
         if let Some(bridge) = editor.as_deref()
             && let Some(transfer) = bridge.take_clipboard(app.screen.acknowledged)
@@ -591,7 +591,7 @@ fn effect(
             }) {
                 app.close_search();
             } else {
-                app.notify(StatusMessage::new(
+                app.show_notice(StatusMessage::new(
                     Severity::Warning,
                     "Busy: retry closing Find/Replace",
                 ));
@@ -730,7 +730,7 @@ fn effect(
                     } else {
                         app.event(crate::editor::Event::Failure(message.into()));
                     }
-                    app.notify(StatusMessage::new(Severity::Warning, message));
+                    app.show_notice(StatusMessage::new(Severity::Warning, message));
                 }
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
@@ -817,7 +817,7 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
         );
         app.dirty = true;
     } else {
-        app.notify(StatusMessage::new(
+        app.show_notice(StatusMessage::new(
             Severity::Warning,
             "Suspension unavailable in this session",
         ));
@@ -2243,7 +2243,8 @@ mod tests {
         }
     }
 
-    /// Export feedback waits for a usable footer and survives intervening worker screens.
+    /// Export feedback waits for a usable footer, survives the worker's screens
+    /// and stays until the next key.
     #[test]
     fn export_feedback_reaches_the_first_supported_frame() {
         for subsequent_status in ["Following | Incomplete capture", "Reloaded from disk"] {
@@ -2255,6 +2256,7 @@ mod tests {
             let small = LayoutSnapshot::new(Rect::new(0, 0, 39, 7), false, 1);
             let ready = LayoutSnapshot::new(Rect::new(0, 0, 40, 8), false, 2);
             let mut screen = app.screen.clone();
+            screen.loading = false;
             screen.message = subsequent_status.into();
 
             app.event(crate::editor::Event::Exported(outcome.into()));
@@ -2266,6 +2268,8 @@ mod tests {
 
             app.update(screen, false);
             draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), outcome);
+            app.input(Input::Text("x".into()), &ready);
             assert_eq!(app.status.text(), subsequent_status);
         }
     }
@@ -2702,8 +2706,10 @@ mod tests {
             stop.store(true, Ordering::Release);
             producer.join().unwrap();
             assert_eq!(exit.code, if quit { 0 } else { 143 });
+            // The key that quits also ends the notice.
+            let shown = if quit { &app.screen.message } else { "flood " };
             assert!(
-                app.status.text().starts_with("flood "),
+                app.status.text().starts_with(shown),
                 "{}",
                 app.status.text()
             );

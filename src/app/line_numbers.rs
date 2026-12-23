@@ -23,9 +23,6 @@ pub(crate) struct LineNumbers {
     waiting: bool,
     /// The state a running toggle save writes.
     saving: Option<bool>,
-    /// The toggle's latest message. Editor updates rewrite the status row,
-    /// so it is kept until the next deliberate input.
-    notice: Option<String>,
 }
 
 /// `Line numbers on` or `Line numbers off`.
@@ -73,20 +70,6 @@ impl AppState {
             message.to_owned()
         };
         self.message(&text);
-        self.line_numbers.notice = Some(text);
-    }
-
-    /// The toggle's message while it still holds the status row.
-    pub(crate) fn line_numbers_notice(&self) -> Option<&str> {
-        self.line_numbers.notice.as_deref()
-    }
-
-    /// Release the status row to ordinary messages.
-    pub(crate) fn clear_line_numbers_notice(&mut self) {
-        if self.line_numbers.notice.take().is_some() {
-            let status = self.screen_status(&self.screen);
-            self.notify(status);
-        }
     }
 
     /// `toggle_line_numbers`: flip this window now, then save the new state.
@@ -232,31 +215,28 @@ mod tests {
         assert!(app.line_numbers_shown());
         app.toggle_line_numbers();
         assert!(!app.line_numbers_shown(), "flipped before the save");
-        assert_eq!(app.line_numbers_notice(), Some("Line numbers off"));
+        assert_eq!(app.status.text(), "Line numbers off");
         settle(&mut app);
-        assert_eq!(app.line_numbers_notice(), Some("Line numbers off (saved)"));
+        assert_eq!(app.status.text(), "Line numbers off (saved)");
         assert!(file(config.path()).contains("line_numbers = false"));
         assert!(file(config.path()).contains("# mine"));
         assert_eq!(app.window_line_numbers(), None, "the saved value matches");
         app.toggle_line_numbers();
         settle(&mut app);
         assert!(app.line_numbers_shown());
-        assert_eq!(app.line_numbers_notice(), Some("Line numbers on (saved)"));
+        assert_eq!(app.status.text(), "Line numbers on (saved)");
         assert!(!file(config.path()).contains("line_numbers"));
         // A document too narrow for the gutter says so.
         app.document_columns = 22;
         app.toggle_line_numbers();
         app.toggle_line_numbers();
         settle(&mut app);
-        assert_eq!(
-            app.line_numbers_notice(),
-            Some("Line numbers on (saved) · too narrow")
-        );
+        assert_eq!(app.status.text(), "Line numbers on (saved) · too narrow");
         app.document_columns = 80;
         // The next deliberate input releases the status row.
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), &app, 1);
         app.input(Input::Command(Command::Help), &layout);
-        assert_eq!(app.line_numbers_notice(), None);
+        assert_eq!(app.status.text(), app.screen.message);
     }
 
     /// A6: read-only settings and a missing base keep the change in the
@@ -268,8 +248,8 @@ mod tests {
         app.toggle_line_numbers();
         assert!(!app.line_numbers_shown());
         assert_eq!(
-            app.line_numbers_notice(),
-            Some("Line numbers off · not saved (read-only)")
+            app.status.text(),
+            "Line numbers off · not saved (read-only)"
         );
         assert_eq!(app.window_line_numbers(), Some(false));
 
@@ -279,8 +259,8 @@ mod tests {
         // No settings read happened: there is no verified base.
         app.toggle_line_numbers();
         assert_eq!(
-            app.line_numbers_notice(),
-            Some("Line numbers off · unsaved (see Settings)")
+            app.status.text(),
+            "Line numbers off · unsaved (see Settings)"
         );
         assert_eq!(
             app.settings.diagnostic.as_deref(),
@@ -312,7 +292,7 @@ mod tests {
         app.settings.starting = false;
         settle(&mut app);
         assert!(file(config.path()).contains("line_numbers = false"));
-        assert_eq!(app.line_numbers_notice(), Some("Line numbers off (saved)"));
+        assert_eq!(app.status.text(), "Line numbers off (saved)");
         assert_eq!(app.window_line_numbers(), None);
         // An even number of toggles while held writes nothing at all: the
         // file is not even replaced.
@@ -357,7 +337,7 @@ mod tests {
         let saved = file(config.path());
         assert!(saved.contains("line_numbers = false"), "{saved}");
         assert!(saved.contains("checkpoint_interval_seconds = 9"), "{saved}");
-        assert_eq!(app.line_numbers_notice(), Some("Line numbers off (saved)"));
+        assert_eq!(app.status.text(), "Line numbers off (saved)");
     }
 
     /// A6: after a failed save the window keeps its state through reloads
@@ -375,8 +355,8 @@ mod tests {
         app.toggle_line_numbers();
         settle(&mut app);
         assert_eq!(
-            app.line_numbers_notice(),
-            Some("Line numbers on · unsaved (see Settings)")
+            app.status.text(),
+            "Line numbers on · unsaved (see Settings)"
         );
         assert!(app.line_numbers_shown());
         assert_eq!(app.window_line_numbers(), Some(true));

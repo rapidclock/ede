@@ -288,7 +288,7 @@ impl Coordinator {
                             if let Some(warning) = watch.warning.take()
                                 && state.screen.message == warning
                             {
-                                state.screen.message = "Ready".into();
+                                state.screen.message = READY.into();
                             }
                         }
                         Ok(observed) => {
@@ -333,7 +333,7 @@ impl Coordinator {
                     .and_then(|mut slot| slot.take())
                 && let Some(state) = self.state_mut(preparing.tab)
             {
-                state.screen.message = format!(
+                state.screen.report_routine(format!(
                     "Refresh {} {}/{} bytes",
                     if progress.importing {
                         "import"
@@ -342,7 +342,7 @@ impl Coordinator {
                     },
                     progress.completed,
                     progress.total
-                );
+                ));
                 changed = true;
             }
             if monitor.preparing.as_ref().is_some_and(|preparing| {
@@ -959,7 +959,11 @@ mod tests {
             cancel: Cancellation::default(),
             worker: None,
             ready: Some(prepared),
-            progress: Arc::new(Mutex::new(None)),
+            progress: Arc::new(Mutex::new(Some(document::RefreshProgress {
+                importing: false,
+                completed: 4,
+                total: 9,
+            }))),
         });
         std::fs::write(&path, "version B").unwrap();
         sender
@@ -973,6 +977,8 @@ mod tests {
             }])
             .unwrap();
         worker.poll_refreshes().unwrap();
+        assert_eq!(worker.tab.screen.message, "Refresh preparation 4/9 bytes");
+        assert_eq!(worker.tab.screen.routine, worker.tab.screen.message);
         assert_eq!(
             worker
                 .snapshot()

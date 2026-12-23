@@ -32,6 +32,7 @@ pub(crate) mod folder;
 pub(crate) mod groups;
 mod line_numbers;
 pub(crate) mod menu;
+mod notice;
 pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
@@ -485,8 +486,8 @@ pub(crate) struct AppState {
     error_return: Option<(tabs::Pane, Control)>,
     /// Remaining work of a request to close several tabs.
     pub(crate) tab_close: Option<TabCloseBatch>,
-    /// A tab command's message, kept until the next deliberate input.
-    tab_notice: Option<String>,
+    /// What the window itself wrote to the status row (see [`notice`]).
+    notice: Option<StatusMessage>,
     /// A placement change sent from the Tabs pane is not on the screen yet.
     placing: bool,
     last_press: Option<clicks::LastPress>,
@@ -592,7 +593,7 @@ impl AppState {
             guard_return: None,
             error_return: None,
             tab_close: None,
-            tab_notice: None,
+            notice: None,
             placing: false,
             last_press: None,
             click_interval: CLICK_INTERVAL,
@@ -1051,7 +1052,9 @@ impl AppState {
         }
     }
 
-    /// Record display-safe bounded status and schedule a redraw.
+    /// Record display-safe bounded status and schedule a redraw. The next
+    /// screen rewrites it; what the window itself has to say goes through
+    /// [`Self::show_notice`].
     pub fn notify(&mut self, message: StatusMessage) {
         if self.status != message {
             self.status = message;
@@ -1065,7 +1068,7 @@ impl AppState {
             && !self.guard_waiting()
             && let Some(feedback) = self.export_feedback.take()
         {
-            self.notify(feedback);
+            self.show_notice(feedback);
         }
     }
 
@@ -1147,6 +1150,7 @@ impl AppState {
         {
             self.ignored_input = None;
         }
+        self.yield_notice(&screen);
         let status = self.screen_status(&screen);
         self.notify(status);
         self.sync_search_selection(&screen.search.rows);
@@ -1371,7 +1375,11 @@ impl AppState {
                 let guarded = self
                     .guard_after
                     .is_some_and(|after| after.target().or(self.screen.tab) == Some(tab));
-                self.message(&message);
+                // The shown tab's own message tells it too, and that may have
+                // gone on to something newer before this event was read.
+                if self.screen.tab != Some(tab) || self.switching.is_some() {
+                    self.message(&message);
+                }
                 if matches!(
                     result,
                     SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
@@ -1563,10 +1571,10 @@ impl AppState {
         };
         match batch.closed {
             _ if batch.section.is_none() => {}
-            0 => self.tab_notice(groups::TABS_CHANGED),
+            0 => self.message(groups::TABS_CHANGED),
             _ if batch.beside.is_none() => {}
-            1 => self.tab_notice("Closed 1 tab"),
-            closed => self.tab_notice(format!("Closed {closed} tabs")),
+            1 => self.message("Closed 1 tab"),
+            closed => self.message(&format!("Closed {closed} tabs")),
         }
     }
 
@@ -1990,14 +1998,8 @@ impl AppState {
             self.pointer_cell = (mouse.column, mouse.row);
         }
         let focused = self.editor_focused();
-        // A toggle's notice stays until the next deliberate input.
-        if matches!(
-            input,
-            Input::Key(_) | Input::Text(_) | Input::Command(_) | Input::Paste(_)
-        ) || matches!(&input, Input::Pointer(mouse) if !matches!(mouse.kind, MouseEventKind::Moved))
-        {
-            self.clear_line_numbers_notice();
-            self.clear_tab_notice();
+        if notice::is_deliberate(&input) {
+            self.end_notice();
         }
         if matches!(input, Input::FocusLost) {
             self.revoke_clipboard_target();
@@ -4212,9 +4214,10 @@ impl AppState {
     }
     /// The status row for `screen`. A folder name edit outside the opened
     /// folder keeps its warning until the edit ends. Otherwise the row shows
-    /// the clipboard outcome reported for the tab's message, or the message
-    /// itself, through [`Self::input_status`]. Every path that redraws the
-    /// row from the published screen uses this, so they show the same text.
+    /// the window's own [`notice`], then the clipboard outcome reported for the
+    /// tab's message, or the message itself, through [`Self::input_status`].
+    /// Every path that redraws the row from the published screen uses this, so
+    /// they show the same text.
     pub(crate) fn screen_status(&self, screen: &Screen) -> StatusMessage {
         if let Some(warning) = self
             .folder
@@ -4224,11 +4227,8 @@ impl AppState {
         {
             return warning;
         }
-        if let Some(notice) = self.line_numbers_notice() {
-            return StatusMessage::new(Severity::Info, notice);
-        }
-        if let Some(notice) = &self.tab_notice {
-            return StatusMessage::new(Severity::Info, notice);
+        if let Some(notice) = &self.notice {
+            return notice.clone();
         }
         let message = self
             .clipboard_feedback
@@ -4262,9 +4262,6 @@ impl AppState {
             let status = self.screen_status(&self.screen);
             self.notify(status);
         }
-    }
-    fn message(&mut self, text: &str) {
-        self.notify(StatusMessage::new(Severity::Info, text));
     }
     /// Keep field failures visible even when a background screen updates the status row.
     fn field_message(&mut self, text: &str) {

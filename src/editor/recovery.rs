@@ -628,7 +628,7 @@ impl Coordinator {
                             current.retry = None;
                             current.warning = None;
                             state.attention = false;
-                            state.screen.message = "Scratch checkpoint retained".into();
+                            state.screen.report_routine("Scratch checkpoint retained");
                         }
                     }
                     (
@@ -1197,6 +1197,8 @@ pub(super) mod tests {
         poll_until(&mut worker, |worker| {
             worker.tab.scratch.as_ref().unwrap().retained.is_some()
         });
+        assert_eq!(worker.tab.screen.message, "Scratch checkpoint retained");
+        assert_eq!(worker.tab.screen.routine, worker.tab.screen.message);
         assert_eq!(
             worker.tab.scratch.as_ref().unwrap().retained.unwrap().0,
             first

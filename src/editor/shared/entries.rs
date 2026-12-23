@@ -890,6 +890,8 @@ pub(in crate::editor::shared) mod tests {
         local.action(Action::Insert("y".into())).unwrap();
         local.action(Action::Save(None)).unwrap();
         assert!(local.saving.is_some() || !local.saves.is_empty());
+        assert_eq!(local.tab.screen.message, "Saving");
+        assert_eq!(local.tab.screen.routine, "Saving");
         assert_eq!(
             local.rename_entry(&file, OsStr::new("d.txt")),
             Err("Wait for c.txt to finish saving.".into())

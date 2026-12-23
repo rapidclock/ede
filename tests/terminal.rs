@@ -1435,8 +1435,11 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.click_label("×", 1);
     process.expect("Close —");
     process.send(b"\t\r");
-    process.expect_absent("one.txt");
+    // The outcome stays on the status row after the tab is gone.
+    process.expect_status("one.txt — Saved");
+    process.expect_absent("×│two.txt");
     assert!(!has_tab_divider(&process));
+    process.expect_status("one.txt — Saved");
     process.expect_body("second document", support::timeout());
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"edited first document");
@@ -2479,40 +2482,6 @@ impl PtyChild {
         }
     }
 
-    /// Press `keys` until the status row shows `text`.
-    ///
-    /// Use this only for a side-effect-free key whose notice is local to the
-    /// window, such as Save As on a read-only tab. Any editor publication, for
-    /// example from another window's background work, replaces such a notice on
-    /// the next frame, so a single press can be overwritten before it is read.
-    #[track_caller]
-    fn press_until_status(&mut self, keys: &[u8], text: &str) {
-        let deadline = support::deadline();
-        loop {
-            self.send(keys);
-            let retry = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < retry {
-                self.drain();
-                if self
-                    .parser
-                    .screen()
-                    .rows(0, ALL_COLUMNS)
-                    .last()
-                    .unwrap()
-                    .contains(text)
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                Instant::now() < deadline,
-                "missing status {text:?}: {}",
-                self.parser.screen().contents()
-            );
-        }
-    }
-
     /// Whether the status row, after reading pending output, holds `text`.
     fn status_contains(&mut self, text: &str) -> bool {
         self.drain();
@@ -2522,30 +2491,6 @@ impl PtyChild {
             .last()
             .unwrap()
             .contains(text)
-    }
-
-    /// Wait until zero-based screen `row` starts with a selected (inverse)
-    /// cell, as the folder panel draws its focused selection.
-    #[track_caller]
-    fn expect_selected_row(&mut self, row: u16) {
-        let deadline = support::deadline();
-        loop {
-            self.drain();
-            if self
-                .parser
-                .screen()
-                .cell(row, 0)
-                .is_some_and(|cell| cell.inverse())
-            {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "row {row} was never selected: {}",
-                self.parser.screen().contents()
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     /// A resize can draw the new chrome before its document view becomes ready.
@@ -4129,6 +4074,40 @@ fn safe_config_follow_uses_ordinary_stream_guards() {
     assert!(process.wait().success());
     process.assert_restored();
     assert_eq!(std::fs::read(source).unwrap(), bytes);
+}
+
+/// N7: why a key was refused stays on the status row while the followed file
+/// grows, which updates the row's byte count each time, and goes with the
+/// next key.
+#[test]
+fn a_notice_outlasts_the_updates_of_a_followed_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("app.log");
+    std::fs::write(&source, "line 0\n").unwrap();
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), source.as_os_str()],
+    );
+    process.expect_status("Waiting for more · 7 bytes");
+    // Ctrl+S: a followed file is read-only.
+    process.send(b"\x13");
+    process.expect_status("Document is read-only");
+    let mut log = File::options().append(true).open(&source).unwrap();
+    for line in 1..=3 {
+        writeln!(log, "line {line}").unwrap();
+        process.expect_body(&format!("line {line}"), support::timeout());
+        assert!(
+            process.status_contains("Document is read-only"),
+            "the notice went with line {line}: {}",
+            process.parser.screen().contents()
+        );
+    }
+    process.send(b"\x1b[D");
+    process.expect_status("Waiting for more · 28 bytes");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
 }
 
 /// K06: with --, a leading dash is part of the filename even in safe mode.
@@ -5736,8 +5715,9 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.click_label("[Open Saved Version]", 1);
     second.expect_body("shared first base", support::timeout());
     second.expect_status("Ready");
-    // F4, Save As. Its notice is local and the peer may publish right after it.
-    second.press_until_status(b"\x1bOS", "Document is read-only");
+    // F4, Save As.
+    second.send(b"\x1bOS");
+    second.expect_status("Document is read-only");
     second.send(b"\x1b[18~");
     second.expect_body("second shared base", support::timeout());
     second.send(b"\x13");
@@ -11275,40 +11255,14 @@ fn folder_panel_explains_loops_and_broken_links() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> loop → loop");
     process.expect("- broken →");
-    // These notices are the window's own, and any screen the editor
-    // publishes replaces them; during startup it can publish just after a
-    // key. So each step waits for the selection it acts on, and repeats
-    // only what has no other effect.
-    //
-    // Ctrl+T (a toggle, so pressed once) focuses the panel on the first
-    // row, the loop; Enter does not expand it and says why.
-    process.send(b"\x14");
-    process.expect_selected_row(4);
-    process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
+    // Ctrl+T focuses the panel on the first row, the loop; Enter does not
+    // expand it and says why.
+    process.send(b"\x14\r");
+    process.expect_status("loop leads back to a folder above it.");
     process.expect("> loop → loop");
-    // Selecting the broken link says where it pointed. Up and Down again
-    // select it anew if a publication replaced that notice.
+    // Selecting the broken link says where it pointed.
     process.send(b"\x1b[B");
-    process.expect_selected_row(5);
-    let deadline = support::deadline();
-    loop {
-        let retry = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < retry && !process.status_contains("Broken link to missing.txt") {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if process.status_contains("Broken link to missing.txt") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "selecting the broken link never explained it: {}",
-            process.parser.screen().contents()
-        );
-        process.send(b"\x1b[A");
-        process.expect_selected_row(4);
-        process.send(b"\x1b[B");
-        process.expect_selected_row(5);
-    }
+    process.expect_status("Broken link to missing.txt");
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();

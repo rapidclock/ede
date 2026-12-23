@@ -77,7 +77,7 @@ impl Coordinator {
         let mut empty = TabState::default();
         empty.screen.loading = false;
         empty.idle = self.idle_message();
-        empty.screen.message.clone_from(&empty.idle);
+        empty.screen.report_routine(empty.idle.clone());
         empty
     }
 
@@ -186,7 +186,7 @@ impl Coordinator {
             return Ok(false);
         }
         if self.tab.screen.message == self.tab.idle {
-            self.tab.screen.message.clone_from(&idle);
+            self.tab.screen.report_routine(idle.clone());
         }
         self.tab.idle = idle;
         Ok(true)
@@ -793,6 +793,7 @@ mod tests {
             assert!(!local.tab.screen.loading);
             assert!(local.tab.screen.document.is_none());
             assert_eq!(local.tab.screen.message, message);
+            assert_eq!(local.tab.screen.routine, message);
             assert!(collapsed(local).iter().all(|collapsed| *collapsed));
         };
         check(&mut local, "Build collapsed · 3 tabs");

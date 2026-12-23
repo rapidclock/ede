@@ -1228,7 +1228,7 @@ impl AppState {
         let Some(message) = self.folder.as_ref().and_then(Panel::root_message) else {
             return false;
         };
-        self.notify(StatusMessage::new(Severity::Warning, &message));
+        self.show_notice(StatusMessage::new(Severity::Warning, &message));
         true
     }
 
@@ -1564,7 +1564,7 @@ impl AppState {
             }
             DeleteReply::Refused(reason) if current => {
                 self.folder_delete_close();
-                self.notify(StatusMessage::new(Severity::Warning, &reason));
+                self.show_notice(StatusMessage::new(Severity::Warning, &reason));
             }
             DeleteReply::Started if current => {
                 let Some(Modal::FolderDelete(dialog)) = &self.modal else {
@@ -1631,7 +1631,7 @@ impl AppState {
                         for folder in listed {
                             panel.relist(&folder);
                         }
-                        self.notify(StatusMessage::new(Severity::Warning, &reason));
+                        self.show_notice(StatusMessage::new(Severity::Warning, &reason));
                     }
                 }
             }

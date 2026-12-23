@@ -223,7 +223,7 @@ impl Coordinator {
                 (set, _) = Selections::normalized(&all, primary);
                 set.whole_word = true;
                 if kind != Occurrence::All {
-                    return self.select_occurrences(set, "Ready", Reveal::Caret);
+                    return self.select_occurrences(set, READY, Reveal::Caret);
                 }
             } else if set.primary.selection().is_empty() {
                 self.tab.screen.message = "No word at caret".into();
@@ -325,11 +325,7 @@ impl Coordinator {
         });
         let (mut set, _) = Selections::normalized(&all, all.len() - 1);
         set.whole_word = whole_word;
-        let message = if wrapped {
-            "Wrapped to the top"
-        } else {
-            "Ready"
-        };
+        let message = if wrapped { "Wrapped to the top" } else { READY };
         self.select_occurrences(
             set,
             message,

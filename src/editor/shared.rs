@@ -1145,7 +1145,7 @@ impl Coordinator {
         state.screen.message = match state.loaded_message.take() {
             Some(message) => message,
             None if old.is_some() => "Refreshed from session".into(),
-            None => "Ready".into(),
+            None => READY.into(),
         };
         self.acknowledge_shared_open(id);
         // A rename this window observed while the open was under way: the

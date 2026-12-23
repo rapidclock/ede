@@ -113,6 +113,8 @@ impl ClipboardTransfer {
 /// exit, so a blocked source still cannot hold the exit.
 const CAPTURE_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// The message of a tab with nothing to report.
+pub(crate) const READY: &str = "Ready";
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
@@ -651,13 +653,45 @@ pub(crate) struct Screen {
     pub path: Option<PathBuf>,
     pub modified: bool,
     pub loading: bool,
+    /// What the status row says for this tab.
     pub message: String,
+    /// The last message set by [`Self::report_routine`]. While it equals
+    /// `message`, there is no news.
+    routine: String,
     pub acknowledged: u64,
     /// The Copy/Cut responsible for a retained clipboard status, independent of layout ACKs.
     pub clipboard_sequence: Option<u64>,
     pub pointer_press: Option<u64>,
 }
 impl Screen {
+    /// Say how things stand: a live tab's state, progress, an empty window.
+    ///
+    /// Such a message changes by itself and asks nothing of the user, so it is
+    /// no news (see [`Self::has_news_after`]).
+    pub(crate) fn report_routine(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clone_from(&self.message);
+    }
+
+    /// Whether `message` has something to tell that `shown`, the screen before,
+    /// had not. News takes the status row from a window's own notice.
+    ///
+    /// The message of another tab was there before, and progress and other
+    /// [routine](Self::report_routine) reports are no news. A live tab's report
+    /// is when the tab has just failed.
+    pub(crate) fn has_news_after(&self, shown: &Self) -> bool {
+        if self.tab != shown.tab
+            || self.loading
+            || self.message == shown.message
+            || self.message == READY
+        {
+            return false;
+        }
+        let failure = |screen: &Self| Some(screen.stream.as_ref()?.failure()?.to_owned());
+        self.message != self.routine
+            || failure(self).is_some_and(|reason| failure(shown) != Some(reason))
+    }
+
     /// The name Auto language detection uses; see [`syntax::Choice::detection_path`].
     pub(crate) fn detection_path(&self, config: &syntax::Config) -> Option<&Path> {
         let remote = self
@@ -705,6 +739,7 @@ impl Default for Screen {
             modified: false,
             loading: true,
             message: "Preparing document".into(),
+            routine: String::new(),
             acknowledged: 0,
             clipboard_sequence: None,
             pointer_press: None,
@@ -1517,7 +1552,7 @@ impl Coordinator {
                 job.cancel();
             }
             while let Some(progress) = job.take_progress() {
-                self.tab.screen.message = match progress {
+                let message = match progress {
                     OpenProgress::Preview { text, raw_bytes } => {
                         self.tab.screen.preview = Some(text);
                         format!("Loading {raw_bytes} bytes (read-only preview)")
@@ -1526,6 +1561,7 @@ impl Coordinator {
                         format!("Preparing {completed}/{total} bytes")
                     }
                 };
+                self.tab.screen.report_routine(message);
                 self.publish();
             }
             if let Some(completion) = self.service.try_recv()? {
@@ -2063,7 +2099,7 @@ impl Coordinator {
             self.tab.screen.message = if history_pruned > 0 {
                 format!("History pruned: {history_pruned} undo entries")
             } else {
-                "Ready".into()
+                READY.into()
             };
             self.tab.preferred = None;
             self.tab.preferred_all.clear();
