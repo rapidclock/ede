@@ -244,7 +244,8 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | tmux 3.4, Ubuntu 24.04 container, 120×30 unless noted | keys and SGR mouse reports sent to the pane | A1 to A16 |
 | Ptyxis 49.1 (VTE 0.80.3) of Ubuntu 25.10, on a virtual X11 display | real keyboard and mouse | A1 to A16; its window does not go below 44×15, so A2 stops at 44 columns and 40×8 is not possible |
 | GNOME Terminal 3.52 (light), xfce4-terminal (dark), xterm 390 (light), kitty 0.32.2 (dark) | real keyboard and mouse | A8, A15, chips and wheel, pane at 40×8 |
-| Terminal.app and iTerm2 on macOS | real keyboard and mouse | Pending |
+| Terminal.app on macOS 26.7 (GitHub runner), dark | real keyboard and mouse | A2 to A7, A9 and A13 pass; the others are pending |
+| iTerm2 on macOS | real keyboard and mouse | Pending |
 
 | Check | Result |
 | --- | --- |
@@ -293,7 +294,10 @@ percentile in milliseconds:
 - The other window shows a change after 24 ms at the earliest and 274 ms at the
   latest: its 250 ms poll and less than 25 ms for the change and its display.
 - The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
-  well. @@MACPANE@@
+  well. Six runs of each version in turn on another such runner, 64 tabs, gave
+  the same ranges for switching, typing and scrolling. Opening the Tabs pane
+  took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians); the cause is being
+  looked for.
 - Processor time, from the kernel's scheduler statistics in the Linux container,
   at 64 tabs without pins or groups, `0.4.0` against `0.3.2`, two runs where two
   numbers are given: opening and closing the Tabs pane 2.3 and 1.8 ms against 1.9
@@ -308,7 +312,8 @@ percentile in milliseconds:
 
 Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
---locked` with `ulimit -Sn 256` pass (1,532 tests). @@CI@@
+--locked` with `ulimit -Sn 256` pass (1,532 tests). The CI
+results are pending.
 
 ### Requirement trace
 
