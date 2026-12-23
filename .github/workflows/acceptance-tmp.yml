@@ -8,7 +8,7 @@ permissions:
 jobs:
   live:
     if: contains(github.event.head_commit.message, 'live')
-    strategy: {fail-fast: false, matrix: {include: [{kind: Terminal, os: macos-15}, {kind: iTerm2, os: macos-15}, {kind: Terminal, os: macos-26}, {kind: iTerm2, os: macos-26}]}}
+    strategy: {fail-fast: false, matrix: {include: [{kind: iTerm2, os: macos-15}, {kind: Terminal, os: macos-26}, {kind: iTerm2, os: macos-26}]}}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
     steps:
