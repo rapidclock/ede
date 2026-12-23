@@ -37,7 +37,9 @@ class B:
         else:
             subprocess.run(["screencapture", "-x", f"{os.path.dirname(w.log)}/{KIND}-noopen.png"]); raise RuntimeError(f"no window: {windows()} {before}")
         w.id = new[0]; k = B.n % 2; B.n += 1
-        B.ctl(w, f"\x1b[3;{8 + 60 * k};{34 + 90 * k}t"); B.last = w; time.sleep(.5)
+        # The second window is that much further to the right, so that the place
+        # where title() clicks shows beside the first one, too.
+        B.ctl(w, f"\x1b[3;{8 + (140 if KIND == 'iTerm2' else 60) * k};{34 + 90 * k}t"); B.last = w; time.sleep(.5)
     @staticmethod
     def bounds(w):
         for i, (l, t, wd, h) in windows():
