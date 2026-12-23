@@ -3648,9 +3648,11 @@ fn render_actions(
     );
 }
 
-/// Highlighted list rows share one look in Sessions, the chooser and Tabs.
+/// Highlighted list rows share one look in Sessions, the chooser and Tabs. The
+/// text is black like that of the group chips: iTerm2 brightens bold text in one
+/// of the first eight colors, which makes gray of their black.
 const HIGHLIGHT_STYLE: Style = Style::new()
-    .fg(Color::Black)
+    .fg(Color::Indexed(16))
     .bg(Color::Cyan)
     .add_modifier(Modifier::BOLD);
 

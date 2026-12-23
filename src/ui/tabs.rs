@@ -671,7 +671,7 @@ mod tests {
         }
         assert_eq!(style("a", 8), dim, "the active tab's note");
         // The bar covers its row to both ends.
-        let bar = (Color::Black, Color::Cyan, Modifier::BOLD);
+        let bar = (Color::Indexed(16), Color::Cyan, Modifier::BOLD);
         assert_eq!(
             (style("x", 0), style("x", 1), style("x", 69)),
             (bar, bar, bar)

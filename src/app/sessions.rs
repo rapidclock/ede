@@ -531,7 +531,8 @@ mod tests {
             );
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
-            assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
+            let bar = (Color::Cyan, Color::Indexed(16));
+            assert_eq!((cell.bg, cell.fg), bar, "row bar");
             for pair in [
                 Control::SessionList,
                 Control::SessionBack,
@@ -754,7 +755,7 @@ mod tests {
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!(
                 (cell.bg, cell.fg),
-                (Color::Cyan, Color::Black),
+                (Color::Cyan, Color::Indexed(16)),
                 "chooser row bar"
             );
             assert_eq!(
