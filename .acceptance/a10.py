@@ -8,20 +8,18 @@ sclick(b,"r010.rs"); body(b,10); b.ready(); b.raw("typing "); b.wait("typing"); 
 cur=lambda w: w.tm("display-message","-p","#{cursor_x},#{cursor_y}").stdout.strip()
 c0=cur(b)
 def both(what, f, cond):
-    f(); t=time.time()
-    while time.time()-t<5:
-        if cond(b.strip()): break
-        time.sleep(.01)
-    el=time.time()-t
-    if not cond(b.strip()):
-        # The change can be scrolled out of view there.
-        b.wheel(60,1,False,40); b.settle(.2)
+    s0=b.strip(); f(); t=time.time()
+    # A change that lands left or right of the view shows by the headings and counts that it moves.
+    while time.time()-t<5 and not cond(b.strip()) and b.strip()==s0: time.sleep(.01)
+    el=time.time()-t; view=cond(b.strip())
+    if not view: b.settle(.2); view=cond(b.strip())
+    if not view: b.wheel(60,1,False,40); b.settle(.2)
     ok(f"A10 {what} shows in the other window", cond(b.strip()), f"{el:.2f}s  {b.strip()[:80]}")
     ok(f"A10 {what}: caret, text", "typing // needle 010" in b.text() and cur(b)==c0, cur(b))
 body(a,1); a.ready()
 b.wheel(40,1,False,12); 
 both("pin", lambda: pin(a), lambda s: "▪r001.rs║" in s)
-a.key("F8"); body(a,2); a.settle(.2)
+a.key("F8"); body(a,2); a.settle(.2); b.wheel(60,1,False,40); b.settle(.2)  # a view that the new group changes
 both("group", lambda: group(a,"Docs"), lambda s: "Docs ▸" in s)
 a.key("F8"); body(a,3); a.settle(.2); group(a,"Docs"); a.settle(.2); a.key("F8"); body(a,4); a.settle(.2); group(a,"Build"); a.settle(.2)
 b.settle(.3); sclick(b,"Docs ▸"); b.wait("Docs 2 ▾"); ok("A10 collapsed only there", "Docs ▸" in a.strip()); c0=cur(b)
@@ -42,12 +40,12 @@ both("move", move, lambda s: "r006" not in s and "r007" in s)
 # type in b while a pins
 import threading
 a.settle(.2); sclick(a,"r008.rs"); body(a,8); a.settle(.2); b.key("Home"); 
-# One keyboard: type in b right after each change in a, which arrives meanwhile.
-for part in ("abcd","efgh","ijkl","mnop","qrst","uvwxyz"):
-    a.raw(alt("p")); time.sleep(.05)
-    for ch in part: b.raw(ch); time.sleep(.06)
-    time.sleep(.3)
-b.settle(.3); b.show(0,7); ok("A10 typing during peer pins loses nothing", "abcdefghijklmnopqrstuvwxyz" in b.text())
+one=threading.Lock()  # a real keyboard is in one window at a time
+def send(w,s):
+    with one: w.raw(s)
+th=threading.Thread(target=lambda: [ (send(a,alt("p")), time.sleep(.15)) for _ in range(6)]); th.start()
+for ch in "abcdefghijklmnopqrstuvwxyz": send(b,ch); time.sleep(.03)
+th.join(); b.settle(.3); b.show(0,7); ok("A10 typing during peer pins loses nothing", "abcdefghijklmnopqrstuvwxyz" in b.text())
 # different collapsed groups, quit both, relaunch
 a.settle(.3); print("a:",a.strip()); 
 scroll_to(a,"Build ▸"); a.click("Build ▸"); a.wait("Build 1 ▾"); a.settle(.2); print("a:",a.strip()); print("b:",b.strip())

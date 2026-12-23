@@ -28,7 +28,7 @@ class B:
     def open(w, sh):
         before = {i for i, _ in windows()}
         c = sh[:-3] + ".command"; open(c, "w").write(f"#!/bin/sh\nexec sh {sh}\n"); os.chmod(c, 0o755)
-        subprocess.run(["open", "-a", "Terminal" if KIND == "Terminal" else "iTerm", c], check=True)
+        subprocess.run(["open", "-a", "Terminal" if KIND == "Terminal" else "/Applications/iTerm.app", c], check=True)
         end = time.time() + 40
         while time.time() < end:
             new = [i for i, _ in windows() if i not in before]

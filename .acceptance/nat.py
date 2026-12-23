@@ -11,8 +11,8 @@ SEQ = {"\x1b[18~": "F7", "\x1b[19~": "F8", "\x1bOQ": "F2", "\x1bOS": "F4", "\x1b
        "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1b[H": "Home", "\x1b[F": "End", "\x1b[6~": "PgDn", "\x1b[5~": "PgUp",
        "\x1b[Z": "S-Tab", "\t": "Tab", "\r": "Enter", "\x1b": "Esc", "\x7f": "BS", " ": "Space"}
 # macOS terminals do not send Alt as Meta by default: other keys there.
-MACALT = {"p": "C-p", "g": "C-k", "u": "C-u", "r": "C-r", "c": "F9", "l": "F10", "m": "F3"}
-MACNAME = {"p": "Ctrl+P", "g": "Ctrl+K", "u": "Ctrl+U", "r": "Ctrl+R", "c": "F9", "l": "F10", "m": "F3"}
+MACALT = {"p": "C-p", "g": "C-k", "u": "C-u", "r": "C-r", "c": "F9", "l": "F10", "m": "F3", "x": "F12"}
+MACNAME = {"p": "Ctrl+P", "g": "Ctrl+K", "u": "Ctrl+U", "r": "Ctrl+R", "c": "F9", "l": "F10", "m": "F3", "x": "F12"}
 def q(a): return "'" + a.replace("'", "'\\''") + "'"
 def tokens(s):
     i = 0
