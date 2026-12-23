@@ -300,8 +300,14 @@ percentile in milliseconds:
 - The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
   well. Six runs of each version in turn on another such runner, 64 tabs, gave
   the same ranges for switching, typing and scrolling. Opening the Tabs pane
-  took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians); the cause is being
-  looked for.
+  took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians), which was
+  investigated. macOS hands a program's output over in pieces of 1 KiB, and the
+  benchmark sleeps for a millisecond between two looks, which lasts 5 to 10 ms on
+  that runner. The pane now fills the window, so its frame is about a tenth
+  longer and can need one look more. A reader that waits for the output, as a
+  terminal does, had the whole frame after 23 to 28 ms from either version (three
+  runs of 60 each), and both used 14 ms of processor time to open and close the
+  pane.
 - Processor time, from the kernel's scheduler statistics in the Linux container,
   at 64 tabs without pins or groups, this stage against `0.3.2`, two runs where two
   numbers are given: opening and closing the Tabs pane 2.3 and 1.8 ms against 1.9
