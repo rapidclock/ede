@@ -49,8 +49,20 @@ class B:
     def title(w):
         l, t, r, _ = B.bounds(w); p = ((l + r) / 2, t + 8)
         B.ev(Q.kCGEventLeftMouseDown, p, 0); B.ev(Q.kCGEventLeftMouseUp, p, 0); time.sleep(.3)
+    asked = 0
+    @staticmethod
+    def prompt():
+        """Refuse a permission that macOS asks for: its window takes all input."""
+        if time.time() - B.asked < .7: return
+        B.asked = time.time()
+        for i in Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly, Q.kCGNullWindowID):
+            b = i["kCGWindowBounds"]
+            if i.get("kCGWindowOwnerName") in ("UserNotificationCenter", "UserNotificationCenterAgent", "CoreServicesUIAgent") and b["Height"] > 120:
+                p = b["X"] + .27 * b["Width"], b["Y"] + .87 * b["Height"]; print("(prompt refused)", dict(b))
+                B.ev(Q.kCGEventMouseMoved, p, 0); time.sleep(.2); B.ev(Q.kCGEventLeftMouseDown, p, 0); time.sleep(.05); B.ev(Q.kCGEventLeftMouseUp, p, 0); time.sleep(.6); B.last = None
     @staticmethod
     def front(w):
+        B.prompt()
         if B.last is w: return
         for _ in range(4):
             if windows()[0][0] == w.id: break
