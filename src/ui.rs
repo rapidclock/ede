@@ -562,7 +562,7 @@ impl LayoutSnapshot {
     /// the tab labels, which change while other tabs load. Every other
     /// signature input, the terminal size, and the generation-independent
     /// geometry checks stay with the caller. Use this together with an exact
-    /// target comparison before keeping a pointer press across the change.
+    /// target comparison before keeping a press on a control across the change.
     pub(crate) fn only_background_changed(&self, next: &Self) -> bool {
         if self.area != next.area {
             return false;

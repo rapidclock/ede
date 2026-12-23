@@ -8,7 +8,7 @@ use crate::{
         NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
-    input::{CLICK_INTERVAL, Input},
+    input::{CLICK_HOLD, CLICK_INTERVAL, Input, QUICK_CLICK},
     picker,
     recovery::catalog::Placement,
     settings::{self, ClipboardMode, Context},
@@ -491,6 +491,13 @@ pub(crate) struct AppState {
     /// The last click on a button of the Tabs pane, which may have opened
     /// something else.
     button_click: Option<tabs::Click>,
+    /// How long before the press at hand the last click may be for the two to
+    /// be a double-click.
+    click_interval: Duration,
+    /// The cell of the latest mouse report.
+    pointer_cell: (u16, u16),
+    /// When something else came up in that cell.
+    target_changed: Option<Instant>,
     /// The scrolled tab strip position, if any.
     tab_strip: Option<TabStrip>,
     /// Counts editor actions refused as busy, so a sequence can stop at one.
@@ -589,6 +596,9 @@ impl AppState {
             tab_notice: None,
             placing: false,
             button_click: None,
+            click_interval: CLICK_INTERVAL,
+            pointer_cell: (0, 0),
+            target_changed: None,
             tab_strip: None,
             editor_rejections: 0,
             quit_remaining: None,
@@ -986,8 +996,8 @@ impl AppState {
     /// startup finishing or another tab loading between press and release.
     ///
     /// The press on a control survives only while it keeps its exact cells and
-    /// the press point still hits it. The text never moves for such a change,
-    /// and what is outside a dialog or a menu is so wherever that moves.
+    /// the press point still hits it. The text never moves for such a change. A
+    /// menu can, but its release shows whether that is still outside.
     pub(crate) fn preserve_unchanged_press(
         &mut self,
         previous: &LayoutSnapshot,
@@ -1005,6 +1015,14 @@ impl AppState {
             }
         {
             capture.generation = next.generation;
+        }
+    }
+
+    /// Note when something else comes up under the pointer.
+    pub(crate) fn follow_target(&mut self, previous: &LayoutSnapshot, next: &LayoutSnapshot) {
+        let (x, y) = self.pointer_cell;
+        if previous.hit(x, y) != next.hit(x, y) {
+            self.target_changed = Some(Instant::now());
         }
     }
 
@@ -1957,13 +1975,23 @@ impl AppState {
     }
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        self.click_interval = CLICK_INTERVAL;
         let input = match input {
             Input::MissedPress(press) => {
-                self.renew_click(&press);
+                // What came up under the pointer so late was probably not there
+                // yet when the button went down.
+                let changed = self.target_changed;
+                if changed.is_some_and(|at| at.elapsed() < CLICK_HOLD) {
+                    return None;
+                }
+                self.click_interval = QUICK_CLICK;
                 Input::Pointer(press)
             }
             input => input,
         };
+        if let Input::Pointer(mouse) = &input {
+            self.pointer_cell = (mouse.column, mouse.row);
+        }
         let focused = self.editor_focused();
         // A toggle's notice stays until the next deliberate input.
         if matches!(
@@ -4427,6 +4455,12 @@ pub(crate) mod tests {
         app.screen.view = Some(Arc::new(view));
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         (app, layout)
+    }
+
+    /// When something else came up under the pointer, to make it older or
+    /// newer.
+    pub(crate) fn target_changed(app: &mut AppState) -> &mut Option<Instant> {
+        &mut app.target_changed
     }
 
     /// A1/A2: the configured modified click is the add-caret click; every

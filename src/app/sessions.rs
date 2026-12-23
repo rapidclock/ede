@@ -1001,16 +1001,16 @@ mod tests {
     }
 
     /// The first click on **Move to Session** opens the list, and the second
-    /// one of a double-click is then over something else. In a small window
-    /// that can be **Move Here**. It chooses nothing, and neither does a later
-    /// click below the last session.
+    /// one of a double-click is then over something else. That can be **Move
+    /// Here**, also when it is a cell beside the first. It chooses nothing, and
+    /// neither does a later click below the last session.
     #[test]
     fn only_a_choice_moves_the_group() {
         let asked = |app: &AppState| match &app.modal {
             Some(Modal::Sessions(dialog)) => dialog.pending.is_some(),
             modal => panic!("the list closed: {modal:?}"),
         };
-        let (mut buttons, mut blanks) = (0, 0);
+        let (mut buttons, mut beside, mut blanks) = (0, 0, 0);
         for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
             let area = Rect::new(0, 0, width, height);
             for (name, end) in [("Docs", false), ("Docs", true), ("x", false), ("x", true)] {
@@ -1024,7 +1024,10 @@ mod tests {
                 app.sessions_reply(vec![target.clone()].into(), None);
                 let below = layout(&mut app, area).hit(at.0, at.1);
                 buttons += usize::from(below == Some(Control::MoveHere));
-                for _ in 0..2 {
+                for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 0)] {
+                    let at = (at.0.strict_add_signed(dx), at.1.strict_add_signed(dy));
+                    let there = layout(&mut app, area).hit(at.0, at.1);
+                    beside += usize::from(dy != 0 && there == Some(Control::MoveHere));
                     assert!(click_in(&mut app, area, at.0, at.1).is_none());
                     assert!(!asked(&app), "{width}x{height} {name}");
                 }
@@ -1051,7 +1054,8 @@ mod tests {
                 assert_eq!(request.group.is_some(), name == "Docs");
             }
         }
-        assert!(buttons > 0 && blanks > 0, "{buttons} {blanks}");
+        let seen = [buttons, beside, blanks];
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
     }
 
     /// The reason for a refusal has as many rows as it needs, and the sessions

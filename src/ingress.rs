@@ -3,7 +3,11 @@
 //! Crossterm's complete-string paste event is deliberately bypassed. One reader
 //! thread owns stdin, parses keys/mouse/protocol replies, and stages paste bytes
 //! directly to a private file. Bounded queues apply backpressure to the terminal.
-use crate::{document::Cancellation, input::Input, spool::Spool};
+use crate::{
+    document::Cancellation,
+    input::{Input, QUICK_CLICK},
+    spool::Spool,
+};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -503,17 +507,14 @@ struct Clicks {
     /// The latest presses that were reported, up to three of one button, each
     /// quickly after the one before.
     presses: VecDeque<MouseEvent>,
-    /// When the button went down last, reported or not.
+    /// When the button went down last. For a press that was left out, this is
+    /// when that became known.
     at: Option<Instant>,
     /// The button is down.
     held: bool,
     /// The cell of the latest report.
     cell: (u16, u16),
 }
-
-/// The time in which one quick click follows another. GNOME can be set to allow
-/// a second between two presses, and the release comes a while after its press.
-const QUICK_CLICK: Duration = Duration::from_secs(2);
 
 impl Clicks {
     /// Follow a mouse report. Returns the press that belongs before it when a
@@ -1581,7 +1582,7 @@ mod tests {
         // releases that follow without a press.
         type Click = (MouseButton, (u16, u16), u64);
         let quick = |cell| (left, cell, 400);
-        let cases: [(&str, Vec<Click>, Vec<Click>, bool); 15] = [
+        let cases: [(&str, Vec<Click>, Vec<Click>, bool); 16] = [
             ("three", vec![quick(here); 3], vec![quick(here)], true),
             (
                 "a pause before them",
@@ -1619,6 +1620,12 @@ mod tests {
                 "around a corner of four cells",
                 vec![quick(here), quick((6, 5)), quick((5, 4))],
                 vec![quick((6, 4)), quick((4, 5)), quick(here)],
+                true,
+            ),
+            (
+                "on both sides of the first",
+                vec![quick(here), quick(here), quick((4, 5))],
+                vec![quick((6, 5)), quick((5, 6))],
                 true,
             ),
             (

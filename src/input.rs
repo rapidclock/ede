@@ -7,6 +7,14 @@ use std::{sync::Arc, time::Duration};
 /// Maximum interval between completed clicks in the editor or picker.
 pub(crate) const CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
+/// The time in which the terminal can report another quick click after the one
+/// before. GNOME can be set to allow a second between two presses, and the
+/// release comes a while after its press.
+pub(crate) const QUICK_CLICK: Duration = Duration::from_secs(2);
+
+/// The time for which a click usually holds the button down.
+pub(crate) const CLICK_HOLD: Duration = Duration::from_millis(100);
+
 /// Owned application input. Paste payloads are private disk files, never giant strings.
 #[derive(Clone, Debug)]
 pub(crate) enum Input {
@@ -15,7 +23,8 @@ pub(crate) enum Input {
     Text(String),
     Pointer(MouseEvent),
     /// A press that the terminal counted as one more quick click and left out.
-    /// It is known from what followed it, so later than it happened.
+    /// It is known from its release, or from a move with the button down, so
+    /// later than it happened.
     MissedPress(MouseEvent),
     Paste(Arc<Spool>),
     PasteStarted(Cancellation),

@@ -18,7 +18,6 @@ use crate::{
         Action,
         shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
     },
-    input::CLICK_INTERVAL,
     recovery::{
         Id,
         catalog::{FolderPanel, folder},
@@ -2612,6 +2611,7 @@ impl AppState {
             _ => {}
         }
         let panel = self.folder.as_mut()?;
+        let interval = self.click_interval;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
@@ -2699,7 +2699,7 @@ impl AppState {
                         *previous == index
                             && *shown == entry
                             && *y == mouse.row
-                            && now.duration_since(*at) <= CLICK_INTERVAL
+                            && now.duration_since(*at) <= interval
                     });
                 if double {
                     panel.click = None;
@@ -3802,6 +3802,33 @@ mod tests {
             matches!(&intent, Some(Intent::Editor(Action::Open(path))) if *path == root.path().join("docs/child.txt")),
             "{intent:?}"
         );
+    }
+
+    /// A press that the terminal left out is known only when the button is up
+    /// again. It completes a double-click all the same.
+    #[test]
+    fn a_missed_press_completes_a_double_click() {
+        use crate::input::{CLICK_INTERVAL, Input};
+        let root = fixture();
+        for (input, opens) in [
+            (Input::Pointer as fn(MouseEvent) -> Input, false),
+            (Input::MissedPress, true),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let y = row_y(&layout, 3);
+            assert!(press(&mut app, &layout, 4, y).is_none());
+            let click = app.folder.as_mut().unwrap().click.as_mut().unwrap();
+            click.3 -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+            let down = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let intent = app.input(input(down), &layout);
+            assert_eq!(intent.is_some(), opens, "{intent:?}");
+        }
     }
 
     /// F17. A row deeper than the panel is wide keeps its indicator and a
