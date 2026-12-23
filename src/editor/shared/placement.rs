@@ -1027,6 +1027,8 @@ pub(in crate::editor::shared) mod tests {
     pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
+        /// The syncs after the publication that succeed before any fails.
+        pub(in crate::editor::shared) passes: AtomicUsize,
         /// The syncs that are still to fail.
         pub(in crate::editor::shared) left: AtomicUsize,
     }
@@ -1056,6 +1058,11 @@ pub(in crate::editor::shared) mod tests {
             }
             let left = self.left.load(Ordering::Acquire);
             if point == IoPoint::DirectorySync && left > 0 {
+                let passes = self.passes.load(Ordering::Acquire);
+                if passes > 0 {
+                    self.passes.store(passes - 1, Ordering::Release);
+                    return Ok(());
+                }
                 self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }

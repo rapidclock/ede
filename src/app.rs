@@ -508,6 +508,8 @@ pub(crate) struct AppState {
     error_return: Option<(tabs::Pane, Control)>,
     /// Remaining work of a request to close several tabs.
     pub(crate) tab_close: Option<TabCloseBatch>,
+    /// The tabs that the status row last named as kept by another window.
+    kept: Vec<(TabId, String)>,
     /// What the window itself wrote to the status row (see [`notice`]).
     notices: notice::Notices,
     /// A placement change sent from the Tabs pane is not on the screen yet.
@@ -615,6 +617,7 @@ impl AppState {
             guard_return: None,
             error_return: None,
             tab_close: None,
+            kept: Vec::new(),
             notices: Default::default(),
             placing: false,
             last_press: None,
@@ -1221,9 +1224,7 @@ impl AppState {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
                     let had_guard = self.guard_request.is_some();
-                    self.keep_error_return();
-                    self.abort_guard();
-                    self.guard_return = None;
+                    self.stop_guard(&message);
                     self.help = false;
                     self.capture = None;
                     self.modal = Some(Modal::ScratchConflict(conflict, message));
@@ -1240,9 +1241,7 @@ impl AppState {
             }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
-                self.keep_error_return();
-                self.abort_guard();
-                self.guard_return = None;
+                self.stop_guard(&message);
                 self.save_error_tab = Some(tab);
                 self.persistence_retry = after;
                 self.help = false;
@@ -1277,15 +1276,18 @@ impl AppState {
                 let next = self.event(Event::Failure(message));
                 // A dialog that shows the failure itself leaves the batch open.
                 self.forget_tab_close();
-                self.guard_return = None;
                 return next;
             }
             Event::RemoveKept { tab, name, reason } => {
                 let batch = self.tab_close.as_mut().filter(|batch| batch.total > 1);
                 let Some(batch) = batch.filter(|batch| batch.closed.contains(&tab)) else {
-                    if self.guard_request.is_some() {
-                        // The user is closing something else by now, which goes on.
-                        self.tell_kept(&[(tab, name)]);
+                    if self.has_moved_on() || self.names_kept() {
+                        let last = |batch: &TabCloseBatch| batch.removing == Some(tab);
+                        if self.tab_close.as_ref().is_some_and(last) {
+                            self.forget_tab_close();
+                        }
+                        // A batch that is over can have left other tabs before.
+                        self.tell_kept(vec![(tab, name)]);
                         return None;
                     }
                     self.message(&reason);
@@ -1318,9 +1320,7 @@ impl AppState {
             }
             Event::Failure(message) => {
                 let guarded = self.guard_request.is_some();
-                self.keep_error_return();
-                self.abort_guard();
-                self.guard_return = None;
+                self.stop_guard(&message);
                 self.field_paste = None;
                 self.field_submit = None;
                 self.search_submit_field = None;
@@ -1411,9 +1411,7 @@ impl AppState {
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
                     let had_guard = self.guard_request.is_some();
-                    self.keep_error_return();
-                    self.abort_guard();
-                    self.guard_return = None;
+                    self.stop_guard(&message);
                     self.save_error_tab = Some(tab);
                     self.capture = None;
                     self.help = false;
@@ -1504,7 +1502,6 @@ impl AppState {
             .is_some_and(|batch| batch.removing.is_some())
         {
             self.forget_tab_close();
-            self.guard_return = None;
         }
         self.expect_guard(sequence);
         self.guard_after = Some(after);
@@ -1532,7 +1529,6 @@ impl AppState {
             .take()
             .filter(|batch| batch.removing.is_none());
         self.abort_guard();
-        self.guard_return = None;
         let remove = authorized.then_some(Intent::Editor(Action::RemoveTab(tab)));
         let Some(mut batch) = batch else {
             return remove;
@@ -1604,9 +1600,8 @@ impl AppState {
             closed => self.message(&format!("Closed {closed} tabs")),
         }
         let kept = std::mem::take(&mut batch.kept);
-        if self.guard_request.is_some() || self.modal.is_some() || self.help {
-            // The user is doing something else by now, which goes on.
-            self.tell_kept(&kept);
+        if self.has_moved_on() {
+            self.tell_kept(kept);
             return;
         }
         if let Some((&(first, _), text)) = kept.first().zip(kept_text(&kept)) {
@@ -1616,17 +1611,35 @@ impl AppState {
         }
     }
 
-    /// Name the tabs that another window keeps open, in the status row.
-    fn tell_kept(&mut self, kept: &[(TabId, String)]) {
-        if let Some(text) = kept_text(kept) {
+    /// Whether the user is doing something else by now, which an answer to an
+    /// earlier close must leave as it is.
+    fn has_moved_on(&self) -> bool {
+        self.guard_request.is_some() || self.modal.is_some() || self.help
+    }
+
+    /// Name the tabs that another window keeps open, in the status row. Those
+    /// that it names already stay in it.
+    fn tell_kept(&mut self, kept: Vec<(TabId, String)>) {
+        if !self.names_kept() {
+            self.kept.clear();
+        }
+        self.kept.extend(kept);
+        if let Some(text) = kept_text(&self.kept) {
             self.message(&text);
         }
     }
 
-    /// Give up the rest of a batch of closes, if there is one.
+    /// Whether the status row names tabs that another window keeps open.
+    pub(crate) fn names_kept(&self) -> bool {
+        kept_text(&self.kept).is_some_and(|text| self.is_notice(&text))
+    }
+
+    /// Give up the rest of a batch of closes, if there is one, and the way back
+    /// to where it began.
     fn forget_tab_close(&mut self) {
+        self.guard_return = None;
         if let Some(batch) = self.tab_close.take() {
-            self.tell_kept(&batch.kept);
+            self.tell_kept(batch.kept);
         }
     }
 
@@ -1835,10 +1848,23 @@ impl AppState {
     }
 
     fn restore_guard_surface(&mut self) {
+        let back = self.guard_return.take();
         self.abort_guard();
-        self.modal = self.guard_return.take();
+        self.modal = back;
         self.follow_tabs();
     }
+
+    /// Stop what is under way at a failure, which an alert is about to tell. The
+    /// message of its tab tells it too, and must not end the names of the tabs
+    /// that another window keeps.
+    fn stop_guard(&mut self, message: &str) {
+        self.keep_error_return();
+        self.abort_guard();
+        if self.names_kept() {
+            self.heard(message);
+        }
+    }
+
     /// Clear pending field input before creating a new modal.
     fn reset_path_field(&mut self) {
         self.field_generation = self.field_generation.wrapping_add(1);

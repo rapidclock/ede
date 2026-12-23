@@ -113,7 +113,8 @@ impl Coordinator {
     }
 
     /// Whether the catalog has the text that this scratch has now. The claim can
-    /// stay on for all that: a Save As that nobody has confirmed holds it.
+    /// stay on for all that: a Save As that nobody has confirmed holds it, and so
+    /// does an edit that waits for its caret.
     fn is_stored(&self, id: TabId) -> bool {
         let stored = self
             .tabs
@@ -121,7 +122,7 @@ impl Coordinator {
             .find(|tab| tab.id == id)
             .and_then(|tab| tab.shared.as_ref()?.acknowledged);
         self.state(id)
-            .is_some_and(|state| state.pending_edit.is_none())
+            .is_some_and(|state| state.pending_edit.as_ref().is_none_or(|edit| edit.known))
             && stored
                 .zip(self.shared_mark(id))
                 .is_some_and(|(stored, now)| stored.same_content(now))
@@ -312,6 +313,11 @@ impl Coordinator {
     }
 
     fn start_checkpoint(&mut self, id: TabId, kind: CheckpointKind) -> Result<(), Error> {
+        // The mark has to be that of the text which is stored.
+        let pending = self.state(id).filter(|state| state.pending_edit.is_some());
+        if let Some(document) = pending.and_then(|state| state.screen.document) {
+            self.refresh_tab(id, document)?;
+        }
         let mark = self.shared_mark(id).ok_or(Error::Busy)?;
         let tab = self
             .tabs
@@ -911,43 +917,66 @@ mod tests {
     }
 
     /// An edit is made, but where its caret goes could not be read. The new text
-    /// is stored all the same, and Quit ends.
+    /// is stored all the same, and Quit ends, whichever tab is shown.
     #[test]
     fn an_edit_without_its_caret_is_stored() {
         use crate::{document::TextRange, editor::CommittedEdit};
-        let root = tempfile::tempdir().unwrap();
-        let options = profile(&root);
-        let (mut local, _inbox) = window(&options, false);
-        local.action(Action::New).unwrap();
-        local.action(Action::Insert("text".into())).unwrap();
-        let tab = local.tab.screen.tab.unwrap();
-        pump(&mut local, |local| local.is_stored(tab));
-        let stored = attached(&local, tab).content();
+        for (parked, looked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let options = profile(&root);
+            let (mut local, _inbox) = window(&options, false);
+            local.action(Action::New).unwrap();
+            let other = local.tab.screen.tab.unwrap();
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert("text".into())).unwrap();
+            let tab = local.tab.screen.tab.unwrap();
+            pump(&mut local, |local| local.is_stored(tab));
+            let row = attached(&local, tab).row.id;
+            let stored = attached(&local, tab).content();
 
-        local.admit_shared_edit(tab).unwrap();
-        let edit = Request::Replace {
-            document: local.document().unwrap(),
-            expected: local.tab.info.as_ref().unwrap().revision,
-            range: TextRange::new(0, 0).unwrap(),
-            text: "X".into(),
-        };
-        local.call(edit).unwrap();
-        local.tab.pending_edit = Some(CommittedEdit {
-            before: local.tab.screen.position.into(),
-            endpoints: vec![1],
-            primary: 0,
-            history_pruned: 0,
-        });
-        pump(&mut local, |local| attached(local, tab).content() != stored);
-        local.action(Action::FinishQuit).unwrap();
-        pump(&mut local, |local| local.quit_ready);
-        drop(local);
+            local.admit_shared_edit(tab).unwrap();
+            let edit = Request::Replace {
+                document: local.document().unwrap(),
+                expected: local.tab.info.as_ref().unwrap().revision,
+                range: TextRange::new(0, 0).unwrap(),
+                text: "X".into(),
+            };
+            local.call(edit).unwrap();
+            local.tab.pending_edit = Some(CommittedEdit {
+                known: false,
+                before: local.tab.screen.position.into(),
+                endpoints: vec![1],
+                primary: 0,
+                history_pruned: 0,
+            });
+            if looked {
+                local.cancel.cancel();
+                local.reconcile_edit().unwrap_err();
+                local.begin();
+            }
+            if parked {
+                local.action(Action::Switch(other)).unwrap();
+            }
+            pump(&mut local, |local| attached(local, tab).content() != stored);
+            local.action(Action::FinishQuit).unwrap();
+            pump(&mut local, |local| local.quit_ready);
+            assert!(local.state(tab).unwrap().pending_edit.is_some());
+            drop(local);
 
-        let (mut next, _inbox) = window(&options, false);
-        pump(&mut next, |next| {
-            next.tab.screen.document.is_some() && !next.tab.screen.loading
-        });
-        assert_eq!(contents(&mut next), "Xtext");
+            let (mut next, _inbox) = window(&options, false);
+            let loaded = |next: &mut Coordinator| {
+                next.tab.screen.document.is_some() && !next.tab.screen.loading
+            };
+            pump(&mut next, loaded);
+            let edited = next.tabs.iter().find(|entry| {
+                let attached = entry.shared.as_ref();
+                attached.is_some_and(|attached| attached.row.id == row)
+            });
+            let edited = edited.unwrap().id;
+            next.action(Action::Switch(edited)).unwrap();
+            pump(&mut next, loaded);
+            assert_eq!(contents(&mut next), "Xtext");
+        }
     }
 
     /// Typing on while the file is saved takes nothing from what is said about

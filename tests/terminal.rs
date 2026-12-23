@@ -1731,6 +1731,7 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
     process.expect("Unsaved changes");
     process.send(b"\t\t\r");
     process.expect_active_tab("copy.TS");
+    process.expect_absent("Untitled 1");
     show_language("Language: JSON (Manual)", &mut process);
 
     assert_eq!(std::fs::read(&saved).unwrap(), b"source text\n");

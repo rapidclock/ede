@@ -152,6 +152,19 @@ impl AppState {
         self.refresh_status();
     }
 
+    /// Whether the window's own notice is `text`.
+    pub(super) fn is_notice(&self, text: &str) -> bool {
+        let text = StatusMessage::new(Severity::Info, text);
+        let notice = self.notices.notice.as_ref();
+        notice.is_some_and(|notice| notice.text() == text.text())
+    }
+
+    /// The editor said `message` by an event. A screen that says it too is no
+    /// news.
+    pub(super) fn heard(&mut self, message: &str) {
+        self.notices.told = message.into();
+    }
+
     /// Replace the notice that began with `start`. Once the user has gone on
     /// from it, or something newer has the row, `text` stays unsaid.
     pub(super) fn continue_notice(&mut self, start: &str, text: &str) {

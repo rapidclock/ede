@@ -431,7 +431,10 @@ impl Action {
             | Self::NewSession(_)
             | Self::OpenFolder(_)
             | Self::RenameSession(..)
-            | Self::SaveFolderPanel(..) => Subject::Session,
+            | Self::SaveFolderPanel(..)
+            | Self::RecoveryPage { .. }
+            | Self::OpenRetained { .. }
+            | Self::DiscardRetained { .. } => Subject::Session,
             _ => Subject::Tab,
         }
     }
@@ -801,6 +804,8 @@ struct QueueBudget {
 }
 /// A committed transaction whose caret lookup must survive transient read failure/cancellation.
 struct CommittedEdit {
+    /// The tab's `info` is from after this edit.
+    known: bool,
     /// The selection set the edit started from, for Undo.
     before: Selections,
     /// Where each selection's caret belongs in the new revision, in document
@@ -2129,6 +2134,7 @@ impl Coordinator {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.tab.pending_edit = Some(CommittedEdit {
+                    known: false,
                     before,
                     endpoints,
                     primary,
@@ -2653,8 +2659,6 @@ impl Coordinator {
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
-                // An edit whose caret is not known counts as not stored yet.
-                let _ = self.reconcile_edit();
                 if self.shared.is_some() {
                     self.begin_shared_quit(self.active_sequence);
                 } else if self.retention.is_some() {
@@ -4864,6 +4868,7 @@ mod tests {
         assert!(matches!(response, Response::Changed { .. }));
         worker.tab.screen.view = None;
         worker.tab.pending_edit = Some(CommittedEdit {
+            known: false,
             before: before.into(),
             endpoints: vec![1],
             primary: 0,

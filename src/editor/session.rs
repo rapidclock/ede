@@ -2081,7 +2081,7 @@ impl Coordinator {
         false
     }
 
-    fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
+    pub(super) fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
         let info = self.read_info(document)?;
         let config = self.syntax.config();
         if let Some(state) = self.state_mut(id) {
@@ -2155,6 +2155,9 @@ impl TabState {
         self.screen.modified =
             info.dirty && (info.path.is_some() || info.len != 0 || self.uncertain.is_some());
         self.info = Some(info);
+        if let Some(edit) = &mut self.pending_edit {
+            edit.known = true;
+        }
         // A tab whose document is in hand is no longer a failed open.
         self.open_failed = false;
     }

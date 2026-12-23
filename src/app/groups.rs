@@ -1747,55 +1747,78 @@ pub(crate) mod tests {
         }
 
         // What the user has begun before the last answer goes on, be the last
-        // tab the one that is kept or not. The status row tells it then.
-        for kept in ["b", "c"] {
-            let told =
-                format!("Another window keeps {kept} open. Save or close it in that window.");
+        // tab one that is kept or not. The status row tells it then.
+        const ONE: &str = "Another window keeps b open. Save or close it in that window.";
+        const BOTH: &str =
+            "Another window keeps 2 tabs open: b, c. Save or close them in that window.";
+        let last = ONE.replace(" b ", " c ");
+        for (tabs, kept, told) in [
+            ("a b", "b", ONE),
+            ("a b c", "b", ONE),
+            ("a b c", "c", &last),
+            ("a b c", "bc", BOTH),
+        ] {
             let quit: fn(&mut AppState) = |app| app.expect_guard_for(9, After::Quit);
             let close_session: fn(&mut AppState) = |app| app.expect_guard(9);
             for begin in [quit, close_session] {
-                let app = close("a b c", kept, begin);
+                let app = close(tabs, kept, begin);
                 assert!(app.modal.is_none() && app.tab_close.is_none());
                 assert_eq!(app.guard_request, Some(9));
                 assert_eq!(app.status.text(), told);
             }
 
-            let app = close("a b c", kept, |app| {
+            let app = close(tabs, kept, |app| {
                 app.modal = Some(Modal::OpenUrl("mine".into()));
             });
             assert!(matches!(&app.modal, Some(Modal::OpenUrl(text)) if text == "mine"));
             assert!(app.tab_close.is_none());
             assert_eq!(app.status.text(), told);
 
-            let app = close("a b c", kept, |app| app.help = true);
+            let app = close(tabs, kept, |app| app.help = true);
             assert!(app.help && app.modal.is_none() && app.tab_close.is_none());
             assert_eq!(app.status.text(), told);
         }
-        let app = close("a b c", "b", |app| {
-            from_menu(app, Command::CloseTabsToRight);
-        });
-        assert_eq!(app.tab_close.map(|batch| batch.position), Some(1));
-        assert_eq!(
-            app.status.text(),
-            "Another window keeps b open. Save or close it in that window."
-        );
+        for (kept, told) in [("b", ONE), ("bc", BOTH)] {
+            let app = close("a b c", kept, |app| {
+                key(app, KeyCode::F(1));
+                assert!(app.help);
+                key(app, KeyCode::Esc);
+            });
+            assert!(!app.help && app.modal.is_none() && app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+
+            let app = close("a b c", kept, |app| {
+                from_menu(app, Command::CloseTabsToRight);
+            });
+            assert!(app.modal.is_none());
+            assert_eq!(app.status.text(), told);
+            assert_eq!(app.tab_close.map(|batch| batch.position), Some(1));
+        }
     }
 
     /// A batch that stops at a question or an error still says which tabs it has
     /// left to another window.
     #[test]
     fn a_stopped_batch_names_the_tabs_that_another_window_keeps() {
+        /// The screen with the same failure can come after the event.
+        fn fail(app: &mut AppState, event: Event) {
+            app.event(event);
+            let mut screen = app.screen.clone();
+            screen.message = "why".into();
+            app.update(screen, false);
+        }
         let stops: [fn(&mut AppState) -> bool; 3] = [
             |app| {
                 key(app, KeyCode::Esc);
                 app.modal.is_none()
             },
             |app| {
-                app.event(Event::Saved(TabId(3), SaveResult::Failed, "why".into()));
+                let failed = SaveResult::Failed;
+                fail(app, Event::Saved(TabId(3), failed, "why".into()));
                 matches!(&app.modal, Some(Modal::SaveError(text)) if text == "why")
             },
             |app| {
-                app.event(Event::Failure("why".into()));
+                fail(app, Event::Failure("why".into()));
                 matches!(&app.modal, Some(Modal::Details(text, None)) if text == "why")
             },
         ];
