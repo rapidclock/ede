@@ -29,13 +29,26 @@ pub(super) struct Watch {
     retry: Option<Instant>,
     failures: u8,
     pub(super) warning: Option<String>,
+    /// That the last save is uncertain. A warning about the file, which may be
+    /// that save's own, does not take its place in the row.
+    pub(super) uncertain: Option<String>,
 }
 
 struct Target {
     tab: TabId,
     document: DocumentId,
     path: PathBuf,
+    /// The version of the file that the tab had when it asked.
+    known: Option<document::FileObservation>,
 }
+
+impl TabState {
+    /// The version of its file that the tab last read or saved.
+    fn known_file(&self) -> Option<document::FileObservation> {
+        self.info.as_ref()?.file_observation.clone()
+    }
+}
+
 struct Observation {
     target: Target,
     result: Result<document::FileObservation, String>,
@@ -71,6 +84,8 @@ struct Preparing {
     worker: Option<JoinHandle<Result<PreparedStage, Error>>>,
     ready: Option<document::PreparedRefresh>,
     progress: Arc<Mutex<Option<document::RefreshProgress>>>,
+    /// The progress that the row was last given.
+    said: Option<String>,
 }
 
 /// One metadata worker and one preparation/mapping worker, with bounded retained state.
@@ -268,6 +283,18 @@ impl Coordinator {
             if let Ok(observations) = monitor.inbox.try_recv() {
                 monitor.probing = false;
                 for observation in observations {
+                    // A save changes the file before the tab knows the new
+                    // version. What is seen until then, or was seen before a
+                    // save or refresh that has ended, may be its own. What
+                    // still differs is found by the next look.
+                    let tab = observation.target.tab;
+                    if self.saving_for(tab)
+                        || self
+                            .state(tab)
+                            .is_some_and(|state| state.known_file() != observation.target.known)
+                    {
+                        continue;
+                    }
                     if let Some(preparing) = monitor
                         .preparing
                         .as_ref()
@@ -337,13 +364,16 @@ impl Coordinator {
                             watch.confirmed = false;
                         }
                     }
-                    if let Some(warning) = &watch.warning {
+                    if let Some(warning) = &watch.warning
+                        && watch.uncertain.as_ref() != Some(&state.screen.message)
+                    {
                         warn(&mut state.screen, warning, before.as_deref());
                     }
                     changed = true;
                 }
             }
-            if let Some(preparing) = &monitor.preparing
+            if let Some(preparing) = &mut monitor.preparing
+                && self.refresh_eligible(preparing)
                 && let Some(progress) = preparing
                     .progress
                     .lock()
@@ -351,7 +381,7 @@ impl Coordinator {
                     .and_then(|mut slot| slot.take())
                 && let Some(state) = self.state_mut(preparing.tab)
             {
-                state.screen.report_routine(format!(
+                let said = format!(
                     "Refresh {} {}/{} bytes",
                     if progress.importing {
                         "import"
@@ -360,7 +390,9 @@ impl Coordinator {
                     },
                     progress.completed,
                     progress.total
-                ));
+                );
+                state.screen.report_routine(said.as_str());
+                preparing.said = Some(said);
                 changed = true;
             }
             if monitor.preparing.as_ref().is_some_and(|preparing| {
@@ -371,6 +403,7 @@ impl Coordinator {
                         .is_some_and(JoinHandle::is_finished)
             }) {
                 let mut preparing = monitor.preparing.take().ok_or(Error::CorruptStorage)?;
+                let (tab, said) = (preparing.tab, preparing.said.clone());
                 let stage = if let Some(ready) = preparing.ready.take() {
                     Ok(PreparedStage::Root(ready))
                 } else {
@@ -444,6 +477,16 @@ impl Coordinator {
                         Err(error) => self.refresh_failed(preparing.tab, error),
                     }
                 }
+                // A refresh that was given up leaves no progress in the row.
+                if monitor.preparing.is_none()
+                    && let Some(state) = self.state_mut(tab)
+                    && said.is_some_and(|said| state.screen.message == said)
+                {
+                    match state.watch.warning.clone() {
+                        Some(warning) => state.screen.report_routine(warning),
+                        None => state.screen.message = READY.into(),
+                    }
+                }
                 changed = true;
             }
             if !monitor.probing && Instant::now() >= monitor.due {
@@ -462,6 +505,7 @@ impl Coordinator {
                             tab: tab.id,
                             document: state.screen.document?,
                             path: state.screen.path.clone()?,
+                            known: state.known_file(),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -555,6 +599,7 @@ impl Coordinator {
                         worker: Some(worker),
                         ready: None,
                         progress,
+                        said: None,
                     });
                     monitor.cursor = index + 1;
                     break;
@@ -745,6 +790,306 @@ mod tests {
                 .text(),
             "paste original"
         );
+        shutdown(worker);
+    }
+
+    /// Holds a save once at `point`, until the test says how it goes on.
+    #[derive(Debug)]
+    struct Hold {
+        point: document::IoPoint,
+        entered: SyncSender<()>,
+        release: Mutex<Option<Receiver<io::Result<()>>>>,
+    }
+
+    impl document::FaultInjector for Hold {
+        fn check(&self, point: document::IoPoint) -> io::Result<()> {
+            if point != self.point {
+                return Ok(());
+            }
+            let Some(release) = self.release.lock().unwrap().take() else {
+                return Ok(());
+            };
+            self.entered.send(()).map_err(io::Error::other)?;
+            release
+                .recv_timeout(crate::test_support::timeout())
+                .map_err(io::Error::other)?
+        }
+    }
+
+    /// Open `path` in a window that stops its first save at `point`.
+    fn holding(
+        root: &Path,
+        path: &Path,
+        point: document::IoPoint,
+    ) -> (Coordinator, Receiver<()>, SyncSender<io::Result<()>>) {
+        let (entered, held) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let (mut worker, _events) = crate::editor::recovery::tests::coordinator_with_storage(
+            root,
+            None,
+            Some(Arc::new(Hold {
+                point,
+                entered,
+                release: Mutex::new(Some(blocked)),
+            })),
+        );
+        worker.open_and_switch(path).unwrap();
+        (worker, held, release)
+    }
+
+    /// Run the window until its save has ended.
+    fn finish_save(worker: &mut Coordinator) {
+        let deadline = crate::test_support::deadline();
+        while worker.saving.is_some() {
+            assert!(worker.poll_background());
+            let message = &worker.tab.screen.message;
+            assert!(!message.starts_with("Refresh "), "{message}");
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Look at the files of all tabs, and take in what was seen.
+    fn look(worker: &mut Coordinator) {
+        let deadline = crate::test_support::deadline();
+        worker.monitor.as_mut().unwrap().due = Instant::now();
+        while !worker.monitor.as_ref().unwrap().probing {
+            assert!(Instant::now() < deadline);
+            worker.poll_refreshes().unwrap();
+        }
+        while worker.monitor.as_ref().unwrap().probing {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+            worker.poll_refreshes().unwrap();
+        }
+    }
+
+    /// Look until a change on disk would count as stable.
+    fn look_twice(worker: &mut Coordinator) {
+        look(worker);
+        thread::sleep(Duration::from_millis(260));
+        look(worker);
+    }
+
+    /// A refresh of the shown tab that reports progress until it is cancelled.
+    fn endless(worker: &mut Coordinator, path: &Path) {
+        let observation = document::observe(path).unwrap();
+        worker.tab.watch.observed = Some(observation.clone());
+        worker.tab.watch.confirmed = true;
+        let cancel = Cancellation::default();
+        let running = cancel.clone();
+        let progress = Arc::new(Mutex::new(None));
+        let updates = progress.clone();
+        let monitor = worker.monitor.as_mut().unwrap();
+        monitor.due = Instant::now() + Duration::from_secs(3600);
+        monitor.preparing = Some(Preparing {
+            tab: worker.tab.screen.tab.unwrap(),
+            document: worker.tab.screen.document.unwrap(),
+            path: path.into(),
+            revision: worker.tab.info.as_ref().unwrap().revision,
+            observation,
+            cancel,
+            worker: Some(thread::spawn(move || {
+                while !running.is_cancelled() {
+                    *updates.lock().unwrap() = Some(document::RefreshProgress {
+                        importing: false,
+                        completed: 4,
+                        total: 9,
+                    });
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(Error::Cancelled)
+            })),
+            ready: None,
+            progress,
+            said: None,
+        });
+        let deadline = crate::test_support::deadline();
+        while worker.tab.screen.message != "Refresh preparation 4/9 bytes" {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+            worker.poll_refreshes().unwrap();
+        }
+        assert!(worker.tab.screen.is_routine());
+    }
+
+    /// Run the window until no refresh is under way.
+    fn end_refresh(worker: &mut Coordinator) {
+        let deadline = crate::test_support::deadline();
+        while worker.monitor.as_ref().unwrap().preparing.is_some() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+            worker.poll_refreshes().unwrap();
+        }
+    }
+
+    /// A save puts its file in place and only then verifies it. On a slow disk
+    /// the monitor sees that file before the tab knows it, which is no change
+    /// by another program: `Saved` stays, and nothing is read again.
+    #[test]
+    fn a_slow_save_is_no_change_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, held, release) = holding(root.path(), &path, document::IoPoint::Verify);
+        let tab = worker.tab.screen.tab.unwrap();
+        let before = document::observe(&path).unwrap();
+        worker.action(Action::Insert("new ".into())).unwrap();
+        worker.queue_save(tab, None).unwrap();
+        held.recv_timeout(crate::test_support::timeout()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text");
+        look_twice(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saving");
+        assert!(worker.tab.watch.warning.is_none());
+        release.send(Ok(())).unwrap();
+        finish_save(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        // A look from before the save that is told after it.
+        let (sender, inbox) = mpsc::sync_channel(1);
+        let monitor = worker.monitor.as_mut().unwrap();
+        let current = std::mem::replace(&mut monitor.inbox, inbox);
+        sender
+            .send(vec![Observation {
+                target: Target {
+                    tab,
+                    document: worker.tab.screen.document.unwrap(),
+                    path: path.clone(),
+                    known: Some(before.clone()),
+                },
+                result: Ok(before),
+            }])
+            .unwrap();
+        worker.poll_refreshes().unwrap();
+        assert_eq!(worker.tab.screen.message, "Saved");
+        worker.monitor.as_mut().unwrap().inbox = current;
+        look_twice(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        assert!(worker.monitor.as_ref().unwrap().preparing.is_none());
+        // Another program's change still counts.
+        std::fs::write(&path, "changed outside").unwrap();
+        look(&mut worker);
+        assert_eq!(worker.tab.screen.message, REFRESHING);
+        shutdown(worker);
+    }
+
+    /// What another program writes during a save that fails is found after it.
+    #[test]
+    fn a_change_during_a_failed_save_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, held, release) = holding(root.path(), &path, document::IoPoint::Publish);
+        let tab = worker.tab.screen.tab.unwrap();
+        worker.queue_save(tab, None).unwrap();
+        held.recv_timeout(crate::test_support::timeout()).unwrap();
+        std::fs::write(&path, "changed outside").unwrap();
+        look_twice(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saving");
+        release.send(Err(io::Error::other("no space"))).unwrap();
+        finish_save(&mut worker);
+        let message = &worker.tab.screen.message;
+        assert!(message.starts_with("Save failed: "), "{message}");
+        look_twice(&mut worker);
+        end_refresh(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Refreshed from disk");
+        assert_eq!(
+            crate::editor::tests::contents(&mut worker),
+            "changed outside"
+        );
+        shutdown(worker);
+    }
+
+    /// An uncertain save leaves a file that the tab does not know. The monitor
+    /// says so only once something else has taken the place of that message.
+    #[test]
+    fn an_uncertain_save_keeps_its_message() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, held, release) = holding(root.path(), &path, document::IoPoint::Verify);
+        let tab = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Insert("new ".into())).unwrap();
+        worker.queue_save(tab, None).unwrap();
+        held.recv_timeout(crate::test_support::timeout()).unwrap();
+        release.send(Err(io::Error::other("read error"))).unwrap();
+        finish_save(&mut worker);
+        let message = worker.tab.screen.message.clone();
+        assert!(message.contains("save is uncertain"), "{message}");
+        look_twice(&mut worker);
+        assert_eq!(worker.tab.screen.message, message);
+        let warning = "Changed on disk; local edits preserved";
+        assert_eq!(worker.tab.watch.warning.as_deref(), Some(warning));
+        worker.action(Action::Insert("more ".into())).unwrap();
+        look(&mut worker);
+        assert_eq!(worker.tab.screen.message, warning);
+        shutdown(worker);
+    }
+
+    /// Save As leaves the changed file behind, and with it what was seen of it.
+    #[test]
+    fn save_as_forgets_the_change_of_the_old_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        worker.action(Action::Insert("new ".into())).unwrap();
+        std::fs::write(&path, "changed outside").unwrap();
+        look_twice(&mut worker);
+        assert!(worker.tab.watch.confirmed);
+        worker
+            .queue_save(tab, Some(root.path().join("other")))
+            .unwrap();
+        finish_save(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        assert!(worker.tab.watch.warning.is_none());
+        worker.poll_refreshes().unwrap();
+        assert!(worker.monitor.as_ref().unwrap().preparing.is_none());
+        look_twice(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        shutdown(worker);
+    }
+
+    /// So does a Save As while the old file is being read again: the refresh
+    /// says nothing more, and ends.
+    #[test]
+    fn save_as_ends_a_refresh_of_the_old_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        endless(&mut worker, &path);
+        worker
+            .queue_save(tab, Some(root.path().join("other")))
+            .unwrap();
+        finish_save(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        end_refresh(&mut worker);
+        assert_eq!(worker.tab.screen.message, "Saved");
+        shutdown(worker);
+    }
+
+    /// A refresh that is given up takes its progress out of the row.
+    #[test]
+    fn progress_ends_with_its_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        for (warning, after) in [(None, READY), (Some(REFRESHING), REFRESHING)] {
+            endless(&mut worker, &path);
+            worker.tab.watch.confirmed = false;
+            worker.tab.watch.warning = warning.map(Into::into);
+            let monitor = worker.monitor.as_ref().unwrap();
+            monitor.preparing.as_ref().unwrap().cancel.cancel();
+            end_refresh(&mut worker);
+            assert_eq!(worker.tab.screen.message, after);
+            assert!(worker.tab.screen.is_routine());
+        }
         shutdown(worker);
     }
 
@@ -982,6 +1327,7 @@ mod tests {
                 completed: 4,
                 total: 9,
             }))),
+            said: None,
         });
         std::fs::write(&path, "version B").unwrap();
         sender
@@ -990,13 +1336,14 @@ mod tests {
                     tab,
                     document,
                     path: path.clone(),
+                    known: worker.tab.known_file(),
                 },
                 result: Ok(document::observe(&path).unwrap()),
             }])
             .unwrap();
         worker.poll_refreshes().unwrap();
-        assert_eq!(worker.tab.screen.message, "Refresh preparation 4/9 bytes");
-        assert_eq!(worker.tab.screen.routine, worker.tab.screen.message);
+        assert_eq!(worker.tab.screen.message, REFRESHING);
+        assert!(worker.tab.screen.is_routine());
         assert_eq!(
             worker
                 .snapshot()
@@ -1036,6 +1383,7 @@ mod tests {
                     tab: worker.tab.screen.tab.unwrap(),
                     document: worker.document().unwrap(),
                     path: path.clone(),
+                    known: worker.tab.known_file(),
                 };
                 let result = Ok(document::observe(&path).unwrap());
                 let (sender, inbox) = mpsc::sync_channel(1);

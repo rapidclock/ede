@@ -1624,6 +1624,7 @@ impl Coordinator {
                 SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
             ) || state.uncertain.is_some();
             state.screen.message.clone_from(&message);
+            state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
         }
         self.event(Event::Saved(id, result, message));
     }
@@ -1753,10 +1754,20 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(id) {
             match result {
-                SaveResult::Saved => state.uncertain = None,
+                SaveResult::Saved => {
+                    state.uncertain = None;
+                    // The tab has the file it just wrote. What was seen of the
+                    // file before, or of another path, is over.
+                    if saving.intent.copy.is_none() {
+                        state.watch = Watch::default();
+                    }
+                }
                 SaveResult::Uncertain => state.uncertain = Some(completion.job),
                 _ => {}
             }
+        }
+        if result == SaveResult::Saved && saving.intent.copy.is_none() {
+            self.yield_refresh_for_edit(id)?;
         }
         self.refresh_tab(id, completion.document)?;
         if let Some(reservation) = saving.reservation {

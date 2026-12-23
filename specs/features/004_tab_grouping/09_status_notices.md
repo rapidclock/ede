@@ -91,6 +91,21 @@ mechanism for all of them.
    front: it closes after the save, or a switch to another tab is under way.
    Any other save of the shown tab is told by that tab's own message. One
    function writes the row, from the state that these rules describe.
+8. **A save is no change on disk.** A save puts the new file in place and then
+   verifies it, which takes seconds for a large file on a slow disk. What the
+   disk monitor sees of the file meanwhile, or saw before the save ended, is
+   not told: what still differs after the save is found by the next look, a
+   second later. A finished save also ends what was seen before it, of the
+   same path or, after Save As, of the old one, and a refresh that this had
+   started. So `Saved` stays. After an uncertain save the file can differ
+   because of that save, so a warning about the file waits until something else
+   has replaced the message that the save is uncertain. A refresh that is given
+   up takes its progress out of the row.
+
+Rule 8 is a second defect, as old as the first. The search benchmarks of CI met
+it on slow machines: the row went from `Saving` to `Changed on disk; local
+edits preserved`, `ede` read the whole file again, and the row then stood at
+`Refresh preparation 1073741864/1073741864 bytes`. The saved file was right.
 
 The rule of the issue, that any changed message replaces a notice, would not
 have fixed its own example: a followed file reports a new number of bytes with
@@ -115,6 +130,7 @@ tab's next update still replaces it.
 | N6 | The notices of line numbers and tab commands behave as their own tests require. |
 | N7 | In a terminal, the reproduction above shows the notice until the next key while the followed file keeps growing. So does a notice over a file that is opened as usual and changes on disk, and over a scratch that another window types into. |
 | N8 | `folder_panel_explains_loops_and_broken_links` passes without its retries, 300 times in a row under load. |
+| N9 | While a save verifies its file, and after it, the monitor reports no change, reads nothing again and leaves `Saved`. So it does after a Save As during a refresh. A change by another program after the save, or during one that fails, is still found. An uncertain save keeps its message. The progress of a refresh that is given up goes. |
 
 ## Validation record
 
@@ -130,10 +146,13 @@ Status: implemented on `stage/status_notices` at `0.4.0-dev.9`.
 | N6 | Pass. Their tests now read the row, not the fields that this stage removed. |
 | N7 | Pass, in tmux 3.4 with the release build: the reason stayed for the 5 seconds watched while the file grew every 0.1 s, and the next key showed the bytes again. Release 0.3.2 loses it after 0.05 s in the same script. The other two cases are `a_notice_outlasts_the_refresh_of_a_changed_file` and `a_notice_outlasts_a_peers_typing_but_not_its_close`, in a pseudoterminal. |
 | N8 | Pass, 300 of 300 with six at a time on four cores. |
+| N9 | Pass. `a_slow_save_is_no_change_on_disk`, `save_as_forgets_the_change_of_the_old_file`, `save_as_ends_a_refresh_of_the_old_file`, `an_uncertain_save_keeps_its_message`, `progress_ends_with_its_refresh`, which failed before the correction, and `a_change_during_a_failed_save_is_found`. |
 
 The live scenarios of stage 08 give the same results in tmux with this stage.
 
 An independent review read the stage three times. It found that a notice could
 hide that another window had closed the session, that refreshes from disk still
 counted as news, and that what came during a paste, a wait or a name edit
-outside the folder could go unseen. All of it is corrected, with tests.
+outside the folder could go unseen. All of it is corrected, with tests. A
+review of rule 8 found no way to miss another program's change; the Save As
+during a refresh and the uncertain save come from it.
