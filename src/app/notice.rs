@@ -13,17 +13,22 @@ use crate::{
     input::Input,
     status::{Severity, StatusMessage},
 };
-use crossterm::event::{KeyEventKind, MouseEventKind};
+use crossterm::event::{KeyEventKind, MouseButton, MouseEventKind};
 
 /// Whether `input` is something the user does on purpose, and so ends a
 /// notice. The end of a press or of a paste, a drag and a pointer movement
-/// belong to an earlier input, which may just have caused the notice.
+/// belong to an earlier input, which may just have caused the notice. So can
+/// a press of the left button, as the second one of a double-click:
+/// [`AppState::pointer`] ends the notice once the press acts.
 pub(super) fn is_deliberate(input: &Input) -> bool {
     match input {
         Input::Key(key) => key.kind != KeyEventKind::Release,
-        Input::Pointer(mouse) | Input::MissedPress(mouse) => !matches!(
+        Input::Pointer(mouse) | Input::MissedPress(mouse, _) => !matches!(
             mouse.kind,
-            MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Up(_)
+                | MouseEventKind::Drag(_)
+                | MouseEventKind::Moved
         ),
         Input::Command(_) | Input::Text(_) | Input::PasteStarted(_) => true,
         Input::Paste(_)
@@ -229,6 +234,12 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::{
+        app::{
+            Modal,
+            groups::tests::{click_in, layout, session},
+            menu,
+        },
+        command::Command,
         document::Cancellation,
         editor::{After, Event, StreamStatus, TabId},
         ui::{Control, LayoutSnapshot},
@@ -575,6 +586,30 @@ mod tests {
             };
             assert_eq!(app.status.text(), shown, "{name}");
         }
+    }
+
+    /// N2: the second click of a double-click on a menu item acts on nothing, so
+    /// what the first one had to say stays. The next click ends it.
+    #[test]
+    fn a_double_click_keeps_the_notice_of_the_first_click() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = session("a b", "b");
+        let mut menu = menu::Menu::default();
+        let tabs = menu::GROUPS.iter().position(|(name, _)| *name == "Tabs");
+        menu.select(tabs.unwrap());
+        let commands = menu.commands();
+        let right = |row: &Command| *row == Command::CloseTabsToRight;
+        let item = Control::MenuItem(commands.iter().position(right).unwrap());
+        app.modal = Some(Modal::Menu(menu));
+        let place = layout(&mut app, area).target_area(item).unwrap();
+        for _ in 0..2 {
+            assert!(click_in(&mut app, area, place.x + 1, place.y).is_none());
+            assert!(app.modal.is_none());
+            assert_eq!(app.status.text(), "No tabs to close on the right.");
+        }
+        app.forget_click();
+        click_in(&mut app, area, place.x + 1, place.y);
+        assert_eq!(app.status.text(), app.screen.message);
     }
 
     /// N2, N5: a notice that came while a paste had the row shows after it. The

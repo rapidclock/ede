@@ -47,6 +47,8 @@ mechanism for all of them.
    the start of a paste, a mouse button going down, or the wheel. What only
    completes or accompanies an earlier input does not: a key or button release,
    the end of a paste, a drag, pointer movement, a change of focus, a resize.
+   Neither does a press that acts on nothing, as the second one of a
+   double-click whose first click closed a menu and caused the notice.
 3. **News from the editor replaces it at once.** News is a message of the
    active tab that differs from its last news, unless it is routine. These are
    routine, because they change by themselves and ask nothing of the user:
@@ -121,7 +123,7 @@ Status: implemented on `stage/status_notices` at `0.4.0-dev.9`.
 | Check | Result |
 | --- | --- |
 | N1 | Pass. `a_notice_stays_while_the_editor_repeats_itself`, `a_notice_outlasts_routine_messages`; the tests of the disk monitor, shared refresh, checkpoints, saves, deletes and the empty window check that each message is routine at its source. |
-| N2 | Pass. `only_deliberate_input_ends_a_notice`, `a_covered_notice_is_not_ended`, `a_notice_waits_for_the_end_of_a_paste`. |
+| N2 | Pass. `only_deliberate_input_ends_a_notice`, `a_covered_notice_is_not_ended`, `a_notice_waits_for_the_end_of_a_paste`, `a_double_click_keeps_the_notice_of_the_first_click`. |
 | N3 | Pass. `news_replaces_a_notice`, `news_is_told_once`, `a_disk_change_is_news_only_for_a_tab_with_edits`, `another_notice_replaces_it_and_another_tab_does_not`, `the_editor_can_give_a_notice`, `a_close_reports_what_the_row_says`, `unseen_news_follows_the_notice`, `covered_news_can_be_over`, `only_a_visible_status_row_shows_news`. |
 | N4 | Pass. `write_status` is private to the module and the only code that sets the row outside tests. |
 | N5 | Pass. `changes_outside_the_folder_name_the_real_path`, `the_outside_warning_ends_with_the_edit`, `a_clipboard_outcome_waits_behind_a_notice`, `news_with_the_same_text_keeps_the_notice`; the warnings of refused and failed deletes, a missing folder, a full queue and suspension are checked with their severity. |

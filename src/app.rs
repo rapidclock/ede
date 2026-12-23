@@ -3394,6 +3394,9 @@ impl AppState {
         if self.repeats_click(&mouse, layout) {
             return None;
         }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.end_notice();
+        }
         if matches!(self.modal, Some(Modal::TabMenu(_))) {
             return self.tab_menu_pointer(&mouse, layout);
         }
