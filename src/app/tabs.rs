@@ -170,14 +170,14 @@ pub(crate) struct Pane {
 /// The last click on a row or a button, to recognize a double-click.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Click {
-    control: Control,
+    pub(super) control: Control,
     x: u16,
     y: u16,
-    at: Instant,
+    pub(super) at: Instant,
 }
 
 impl Click {
-    fn new(control: Control, mouse: &MouseEvent) -> Self {
+    pub(super) fn new(control: Control, mouse: &MouseEvent) -> Self {
         Self {
             control,
             x: mouse.column,
@@ -193,7 +193,12 @@ impl Click {
         self.y == mouse.row && (row || self.x.abs_diff(mouse.column) <= 1)
     }
 
-    fn is_recent(&self, interval: Duration) -> bool {
+    /// The mouse is where this click was or a cell beside it, in any direction.
+    pub(super) fn is_near(&self, mouse: &MouseEvent) -> bool {
+        self.x.abs_diff(mouse.column) <= 1 && self.y.abs_diff(mouse.row) <= 1
+    }
+
+    pub(super) fn is_recent(&self, interval: Duration) -> bool {
         self.at.elapsed() <= interval
     }
 }
@@ -477,63 +482,33 @@ impl AppState {
     }
 
     /// Forget the last click, unless `mouse` presses or releases the same
-    /// control in the same place.
+    /// control in the same place. A button counts the press as well, since a
+    /// change of the pane can cancel it.
     pub(super) fn keep_tabs_click(&mut self, hit: Option<Control>, mouse: &MouseEvent) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             let same = |click: &Click| hit == Some(click.control) && click.is_at(mouse);
             pane.click = pane.click.filter(same);
+            if let Some(click) = &mut pane.click
+                && matches!(click.control, Control::TabsButton(_))
+            {
+                click.at = Instant::now();
+            }
         }
     }
 
     /// Other input came after the last click.
     pub(super) fn forget_tabs_click(&mut self) {
-        self.button_click = None;
+        self.last_click = None;
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = None;
         }
-    }
-
-    /// Remember a completed click on an item of a context menu, which runs
-    /// next.
-    pub(super) fn menu_item_click(&mut self, item: tab_menu::Item, mouse: &MouseEvent) {
-        self.button_click = Some(Click::new(Control::TabMenuItem(item), mouse));
     }
 
     /// Remember a completed click on a button, which is pressed next.
     pub(super) fn tabs_button_click(&mut self, button: Button, mouse: &MouseEvent) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = Some(Click::new(Control::TabsButton(button), mouse));
-            self.button_click = pane.click;
         }
-    }
-
-    /// Whether `mouse` presses what a button of the pane or an item of a
-    /// context menu opened or uncovered, as the second click of a double-click
-    /// on that button or item. It is not meant for whatever came up under the
-    /// pointer, which can be a button such as Move Here. Nor is any further
-    /// click that follows as quickly.
-    pub(super) fn repeats_click(&mut self, mouse: &MouseEvent) -> bool {
-        let MouseEventKind::Down(button) = mouse.kind else {
-            return false;
-        };
-        if button != MouseButton::Left {
-            self.button_click = None;
-            return false;
-        }
-        // The pointer can move a little, also out of the button's row.
-        let near =
-            |click: &Click| click.x.abs_diff(mouse.column) <= 1 && click.y.abs_diff(mouse.row) <= 1;
-        let interval = self.click_interval;
-        self.button_click = self
-            .button_click
-            .filter(|click| near(click) && click.is_recent(interval));
-        // While the pane is open it knows a double-click on its own buttons.
-        let in_pane = matches!(self.modal, Some(Modal::Tabs(_)));
-        let repeated = self.button_click.as_mut().filter(|click| {
-            let button = matches!(click.control, Control::TabsButton(_));
-            !(in_pane && button)
-        });
-        repeated.map(|click| click.at = Instant::now()).is_some()
     }
 
     /// Space, wherever the focus is: turn Multi Select on if it is off, and
@@ -754,9 +729,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Make the last click on a button of the pane `age` old.
-    pub(crate) fn age_button_click(app: &mut AppState, age: std::time::Duration) {
-        app.button_click.as_mut().unwrap().at = Instant::now() - age;
+    /// Make the last click on a control `age` old.
+    pub(crate) fn age_last_click(app: &mut AppState, age: std::time::Duration) {
+        app.last_click.as_mut().unwrap().0.at = Instant::now() - age;
     }
 
     /// The highlighted or, with Multi Select on, the keyboard's row.
@@ -1197,6 +1172,50 @@ pub(crate) mod tests {
         assert_eq!(checks(&app), "");
     }
 
+    /// The change that a button makes can come while the next quick click holds
+    /// the button down, which cancels that click. The one after it is on the
+    /// same button all the same, and not on what took its place.
+    #[test]
+    fn a_canceled_click_keeps_the_next_one_on_its_button() {
+        let mut app = session("Docs:a Docs:b c d", "c");
+        open_at(&mut app, "Docs");
+        let control = Control::TabsButton(Button::UngroupAll);
+        let place = layout(&mut app, AREA).target_area(control).unwrap();
+        let (x, y) = (place.x + 1, place.y);
+        let send = |app: &mut AppState, kind| {
+            let mouse = MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let layout = layout(app, AREA);
+            app.input(Input::Pointer(mouse), &layout)
+        };
+        let left = MouseButton::Left;
+        assert!(click(&mut app, x, y).is_some());
+        // Each click is in time after the one before it, but not after the
+        // first.
+        let wait = |app: &mut AppState| {
+            let Some(Modal::Tabs(pane)) = &mut app.modal else {
+                panic!("the pane closed");
+            };
+            let click = pane.click.as_mut().expect("the button is remembered");
+            click.at -= CLICK_INTERVAL * 2 / 3;
+        };
+        wait(&mut app);
+        assert!(send(&mut app, MouseEventKind::Down(left)).is_none());
+        update(&mut app, "a b c d");
+        assert!(send(&mut app, MouseEventKind::Up(left)).is_none());
+        let there = layout(&mut app, AREA).hit(x, y);
+        assert!(matches!(there, Some(Control::TabsButton(button)) if button != Button::UngroupAll));
+        for _ in 0..2 {
+            wait(&mut app);
+            assert!(click(&mut app, x, y).is_none());
+            assert!(matches!(app.modal, Some(Modal::Tabs(_))));
+        }
+    }
+
     /// Quick clicks at the place of a button that opened something do not reach
     /// it, however many there are, also when the pointer moves a little. A
     /// later click does, and so does one at another place, or after a key or a
@@ -1220,6 +1239,7 @@ pub(crate) mod tests {
             taken
         };
         let press_at = |app: &mut AppState, area, x, y| press_as(app, area, x, y, Input::Pointer);
+        let missed = |mouse| Input::MissedPress(mouse, Instant::now());
         let later = CLICK_INTERVAL + std::time::Duration::from_millis(1);
         for (name, button) in [
             ("Docs", Button::Move),
@@ -1250,20 +1270,20 @@ pub(crate) mod tests {
                 };
                 let (mut app, x, y) = start();
                 let shown = dialog_rows(&mut app, area);
-                age_button_click(&mut app, std::time::Duration::ZERO);
+                age_last_click(&mut app, std::time::Duration::ZERO);
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (-1, -1)] {
                     // Each one comes in time after the one before it, but not
                     // after the first.
-                    app.button_click.as_mut().unwrap().at -= CLICK_INTERVAL / 2;
+                    app.last_click.as_mut().unwrap().0.at -= CLICK_INTERVAL / 2;
                     let (x, y) = (x.strict_add_signed(dx), y.strict_add_signed(dy));
                     assert!(!press_at(&mut app, area, x, y), "{button:?} {area}");
                 }
                 // One whose press the terminal left out is as quick, although
                 // it is known only from its release.
-                age_button_click(&mut app, later);
-                assert!(!press_as(&mut app, area, x, y, Input::MissedPress));
+                age_last_click(&mut app, later);
+                assert!(!press_as(&mut app, area, x, y, missed));
                 assert_eq!(dialog_rows(&mut app, area), shown);
-                age_button_click(&mut app, later);
+                age_last_click(&mut app, later);
                 let there = takes(&mut app, x, y);
                 assert_eq!(press_at(&mut app, area, x, y), there, "{button:?} {area}");
 

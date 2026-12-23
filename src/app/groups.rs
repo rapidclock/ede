@@ -648,7 +648,8 @@ pub(crate) mod tests {
         x: u16,
         y: u16,
     ) -> Option<Intent> {
-        click_with(app, area, x, y, Input::MissedPress)
+        let missed = |mouse| Input::MissedPress(mouse, Instant::now());
+        click_with(app, area, x, y, missed)
     }
 
     fn click_with(

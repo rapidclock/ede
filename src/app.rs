@@ -8,7 +8,7 @@ use crate::{
         NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
-    input::{CLICK_HOLD, CLICK_INTERVAL, Input, QUICK_CLICK},
+    input::{CLICK_INTERVAL, Input, QUICK_CLICK},
     picker,
     recovery::catalog::Placement,
     settings::{self, ClipboardMode, Context},
@@ -294,6 +294,15 @@ struct Capture {
     click: bool,
 }
 
+/// What the user is asked: which dialog is open and, where one dialog asks
+/// about one thing after another, which of them it asks about.
+#[derive(Clone, Copy, PartialEq)]
+struct Question {
+    help: bool,
+    dialog: Option<std::mem::Discriminant<Modal>>,
+    part: u64,
+}
+
 /// The Save As submission a press on Save saw. A redraw before the release keeps
 /// the press only while the dialog would still submit exactly this field.
 struct SavePress {
@@ -488,9 +497,8 @@ pub(crate) struct AppState {
     tab_notice: Option<String>,
     /// A placement change sent from the Tabs pane is not on the screen yet.
     placing: bool,
-    /// The last click on a button of the Tabs pane, which may have opened
-    /// something else.
-    button_click: Option<tabs::Click>,
+    /// The last click on a control, and what was asked at that moment.
+    last_click: Option<(tabs::Click, Question)>,
     /// How long before the press at hand the last click may be for the two to
     /// be a double-click.
     click_interval: Duration,
@@ -595,7 +603,7 @@ impl AppState {
             tab_close: None,
             tab_notice: None,
             placing: false,
-            button_click: None,
+            last_click: None,
             click_interval: CLICK_INTERVAL,
             pointer_cell: (0, 0),
             target_changed: None,
@@ -1977,11 +1985,9 @@ impl AppState {
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         self.click_interval = CLICK_INTERVAL;
         let input = match input {
-            Input::MissedPress(press) => {
-                // What came up under the pointer so late was probably not there
-                // yet when the button went down.
-                let changed = self.target_changed;
-                if changed.is_some_and(|at| at.elapsed() < CLICK_HOLD) {
+            Input::MissedPress(press, at) => {
+                // It was not meant for what came up under the pointer since.
+                if self.target_changed.is_some_and(|changed| changed > at) {
                     return None;
                 }
                 self.click_interval = QUICK_CLICK;
@@ -2137,7 +2143,7 @@ impl AppState {
                 }
                 None
             }
-            Input::Pointer(mouse) | Input::MissedPress(mouse) => self.pointer(mouse, layout),
+            Input::Pointer(mouse) | Input::MissedPress(mouse, _) => self.pointer(mouse, layout),
             Input::Paste(paste) => {
                 self.dirty = true;
                 if self.paste.is_none() {
@@ -3397,6 +3403,65 @@ impl AppState {
         }
     }
 
+    /// What the dialog on the screen asks.
+    fn question(&self) -> Question {
+        let modal = self.modal.as_ref();
+        let part = match modal {
+            Some(Modal::Confirm(after, _)) => after.target().map_or(0, |tab| tab.0),
+            Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) => {
+                conflict.tab.0
+            }
+            Some(Modal::CloseSession(dialog)) => dialog.stage as u64,
+            Some(Modal::FolderDelete(dialog)) => {
+                u64::from(matches!(dialog.stage, folder::delete::Stage::Unsaved(_)))
+            }
+            _ => 0,
+        };
+        Question {
+            help: self.help,
+            dialog: modal.map(std::mem::discriminant),
+            part,
+        }
+    }
+
+    /// Remember a completed click on `control`, which acts next.
+    fn remember_click(&mut self, control: Control, mouse: &MouseEvent) {
+        self.last_click = Some((tabs::Click::new(control, mouse), self.question()));
+    }
+
+    /// Whether `mouse` presses what the last click opened, uncovered or moved
+    /// there, as the second click of a double-click. That is not meant for
+    /// whatever came up under the pointer, such as the Confirm button of the
+    /// next question or, where the tab strip moved, a tab's `×`. Nor is any
+    /// further click that follows as quickly.
+    fn repeats_click(&mut self, mouse: &MouseEvent, layout: &LayoutSnapshot) -> bool {
+        let MouseEventKind::Down(button) = mouse.kind else {
+            return false;
+        };
+        let interval = self.click_interval;
+        self.last_click = self.last_click.take().filter(|(click, _)| {
+            button == MouseButton::Left && click.is_near(mouse) && click.is_recent(interval)
+        });
+        let question = self.question();
+        let Some((click, asked)) = &mut self.last_click else {
+            return false;
+        };
+        let same = match click.control {
+            // The slot of the left arrow stays empty when it goes.
+            Control::TabStripNext | Control::TabGroup(_) => {
+                layout.hit(mouse.column, mouse.row) == Some(click.control)
+            }
+            // The next alert has the same buttons.
+            Control::DetailsClose | Control::DetailsCloseTab => false,
+            _ => true,
+        };
+        if same && *asked == question {
+            return false;
+        }
+        click.at = Instant::now();
+        true
+    }
+
     /// Press captures the text/control surface; dragging cannot activate other controls.
     fn pointer(&mut self, mouse: MouseEvent, layout: &LayoutSnapshot) -> Option<Intent> {
         if !self.mouse_capture {
@@ -3411,7 +3476,7 @@ impl AppState {
             MouseEventKind::Moved | MouseEventKind::Drag(_) => None,
             _ => self.menu_press.take(),
         };
-        if self.repeats_click(&mouse) {
+        if self.repeats_click(&mouse, layout) {
             return None;
         }
         if matches!(self.modal, Some(Modal::TabMenu(_))) {
@@ -3437,14 +3502,19 @@ impl AppState {
                 mouse.kind,
                 MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
             );
+            let release = matches!(mouse.kind, MouseEventKind::Up(_));
+            let press = self
+                .capture
+                .filter(|press| press.generation == layout.generation);
             let valid = left
-                && match mouse.kind {
-                    MouseEventKind::Up(_) => self.capture.is_some_and(|c| {
-                        hit == Some(c.control) && c.generation == layout.generation
-                    }),
-                    _ => self.capture.is_none(),
+                && match release {
+                    true => press.is_some_and(|press| hit == Some(press.control)),
+                    false => self.capture.is_none(),
                 };
-            self.keep_tabs_click(hit.filter(|_| valid), &mouse);
+            // The release of a press that a new layout canceled changes nothing.
+            if !release || press.is_some() {
+                self.keep_tabs_click(hit.filter(|_| valid), &mouse);
+            }
             if let Some(Modal::Sessions(dialog)) = &mut self.modal
                 && (!valid
                     || dialog.click.is_some_and(|(id, line, _)| {
@@ -3759,6 +3829,7 @@ impl AppState {
                         if capture.control == Control::PaneOutside {
                             return self.dismiss_outside(layout);
                         }
+                        self.remember_click(capture.control, &mouse);
                         match capture.control {
                             Control::SearchSurface => return None,
                             Control::Search(search::MINIMIZE) => {
@@ -5227,6 +5298,151 @@ pub(crate) mod tests {
             Some(Intent::Editor(Action::Switch(tab))) if tab == selected
         ));
     }
+    /// The next tab is asked about at the same place. A double-click answers
+    /// for the first tab alone, and a later click for the next.
+    #[test]
+    fn a_double_click_answers_one_question() {
+        use crate::app::{
+            groups::tests::{click_in, layout, session},
+            tabs::tests::age_last_click,
+        };
+        type Ask = fn(&mut AppState, u64);
+        let unsaved: Ask = |app, tab| {
+            app.expect_guard_for(tab, After::Close(TabId(tab)));
+            app.event(Event::Guard(tab, After::Close(TabId(tab)), true));
+        };
+        let changed: Ask = |app, tab| {
+            let conflict = NamedConflict::sample(TabId(tab));
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into()));
+        };
+        let scratch: Ask = |app, tab| {
+            let conflict = NamedConflict::sample(TabId(tab));
+            app.modal = Some(Modal::ScratchConflict(conflict, "changed".into()));
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        for (button, ask) in [
+            (Control::ConfirmSave, unsaved),
+            (Control::ConfirmDiscard, unsaved),
+            (Control::OpenSavedVersion, changed),
+            (Control::DiscardScratchEdits, scratch),
+        ] {
+            let mut app = session("a b c", "a");
+            ask(&mut app, 1);
+            let place = layout(&mut app, area).target_area(button).unwrap();
+            let click = |app: &mut AppState| match click_in(app, area, place.x + 1, place.y) {
+                Some(Intent::Editor(
+                    Action::SaveGuard(After::Close(tab), None)
+                    | Action::Discard(After::Close(tab), None),
+                )) => tab.0,
+                Some(Intent::Editor(
+                    Action::OpenSavedVersion(conflict) | Action::DiscardScratchEdits(conflict),
+                )) => conflict.tab.0,
+                intent => {
+                    assert!(intent.is_none(), "{intent:?}");
+                    0
+                }
+            };
+            assert_eq!(click(&mut app), 1, "{button:?}");
+            ask(&mut app, 2);
+            for _ in 0..3 {
+                assert_eq!(click(&mut app), 0, "{button:?}");
+                assert!(app.modal.is_some() && !app.guard_busy);
+            }
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            assert_eq!(click(&mut app), 2, "{button:?}");
+        }
+    }
+
+    /// The second click of a double-click on a dialog's **Close** is not on the
+    /// text behind it, but a later click is.
+    #[test]
+    fn a_double_click_on_close_leaves_the_text_alone() {
+        use crate::app::{
+            groups::tests::{click_in, layout, session},
+            tabs::tests::age_last_click,
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        for (command, close) in [
+            (Command::Help, Control::HelpClose),
+            (Command::TabDetails, Control::DetailsClose),
+        ] {
+            let mut app = session("a b c", "a");
+            app.screen.document = Some(crate::document::DocumentId(1));
+            let shown = layout(&mut app, area);
+            assert!(app.command(command, &shown).is_none());
+            let place = layout(&mut app, area).target_area(close).unwrap();
+            let click = |app: &mut AppState| {
+                let taken = app.pointer_press;
+                assert!(click_in(app, area, place.x, place.y).is_none());
+                app.pointer_press != taken
+            };
+            assert!(click(&mut app));
+            assert!(app.modal.is_none() && !app.help, "{command:?}");
+            let there = layout(&mut app, area).hit(place.x, place.y);
+            assert_eq!(there, Some(Control::Content));
+            for _ in 0..3 {
+                assert!(!click(&mut app), "{command:?}");
+            }
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            assert!(click(&mut app), "{command:?}");
+        }
+    }
+
+    /// One alert follows another. A double-click on **Close Tab** closes the
+    /// tab that the first is about, and one on **Dismiss** dismisses only that
+    /// one, whether the next one was waiting or came after the click.
+    #[test]
+    fn a_double_click_answers_one_alert() {
+        use crate::app::{
+            groups::tests::{click_in, layout, session},
+            tabs::tests::age_last_click,
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        for button in [Control::DetailsClose, Control::DetailsCloseTab] {
+            for waiting in [true, false] {
+                let mut app = session("a b c", "a");
+                for tab in std::sync::Arc::make_mut(&mut app.screen.tabs) {
+                    tab.attention = true;
+                }
+                let alert = |app: &mut AppState, tab: u64| {
+                    let failed = Event::TabOpenFailed(TabId(tab), tab.to_string());
+                    assert!(app.event(failed).is_none());
+                };
+                alert(&mut app, 1);
+                if waiting {
+                    alert(&mut app, 2);
+                }
+                let place = layout(&mut app, area).target_area(button).unwrap();
+                let click = |app: &mut AppState| match click_in(app, area, place.x + 1, place.y) {
+                    Some(Intent::Editor(Action::Guard(After::Close(tab)))) => Some(tab.0),
+                    intent => {
+                        assert!(intent.is_none(), "{intent:?}");
+                        None
+                    }
+                };
+                let closed = |tab| (button == Control::DetailsCloseTab).then_some(tab);
+                let shown = |app: &AppState| match &app.modal {
+                    Some(Modal::Details(text, _)) => text.clone(),
+                    modal => format!("{modal:?}"),
+                };
+                assert_eq!(shown(&app), "1");
+                assert_eq!(click(&mut app), closed(1));
+                app.guard_request = None;
+                match waiting {
+                    true => app.show_open_error(),
+                    false => alert(&mut app, 2),
+                }
+                for _ in 0..3 {
+                    assert_eq!(shown(&app), "2", "{button:?}");
+                    assert_eq!(click(&mut app), None, "{button:?}");
+                }
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert_eq!(click(&mut app), closed(2), "{button:?}");
+                assert_ne!(shown(&app), "2");
+            }
+        }
+    }
+
     /// Ingress rejection remains visible if an earlier paste finishes before the next frame.
     #[test]
     fn paste_rejection_survives_a_worker_update() {

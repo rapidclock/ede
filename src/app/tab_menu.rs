@@ -350,7 +350,7 @@ impl AppState {
         }
         match press.control {
             Control::TabMenuItem(item) => {
-                self.menu_item_click(item, mouse);
+                self.remember_click(press.control, mouse);
                 self.run_menu_item(item, layout)
             }
             _ => {

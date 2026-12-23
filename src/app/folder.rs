@@ -3812,7 +3812,7 @@ mod tests {
         let root = fixture();
         for (input, opens) in [
             (Input::Pointer as fn(MouseEvent) -> Input, false),
-            (Input::MissedPress, true),
+            (|press| Input::MissedPress(press, Instant::now()), true),
         ] {
             let mut app = folder_app(root.path(), None);
             let (layout, _) = frame(&mut app, 80, 24);
@@ -5241,6 +5241,61 @@ mod tests {
             DeleteReply::Done(Ok(1)),
         ));
         settle(app);
+    }
+
+    /// A double-click asks no more than one question, wherever the next one has
+    /// its button: Delete can be where the Actions menu's item was, and Delete
+    /// Anyway is where Delete was. A later click presses it.
+    #[test]
+    fn a_double_click_on_delete_only_asks() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        settle(&mut app);
+        select_entry(&mut app, "src");
+        let draw = |app: &mut AppState| frame(app, 80, 16).0;
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let confirm = draw(&mut app).target_area(Control::FolderDeleteConfirm);
+        let at = confirm.map(|area| (area.x + 1, area.y)).unwrap();
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        let command = |(category, (_, commands)): (_, &(_, &[Command]))| {
+            let mut commands = commands.iter();
+            let row = commands.position(|command| *command == Command::DeleteFolderEntry)?;
+            Some((category, row))
+        };
+        let mut categories = crate::app::menu::GROUPS.iter().enumerate();
+        let (category, row) = categories.find_map(command).unwrap();
+        app.modal = Some(Modal::Menu(crate::app::menu::Menu {
+            category,
+            row,
+            commands_focused: true,
+        }));
+        let layout = draw(&mut app);
+        assert_eq!(layout.hit(at.0, at.1), Some(Control::MenuItem(row)));
+        let later = crate::input::CLICK_INTERVAL * 2;
+        let click = |app: &mut AppState| {
+            let layout = draw(app);
+            press(app, &layout, at.0, at.1)
+        };
+        assert!(click(&mut app).is_none());
+        wait_ready(&mut app);
+        assert!(draw(&mut app).contains(Control::FolderDeleteConfirm));
+        assert!(click(&mut app).is_none());
+        crate::app::tabs::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(vec![main_rs()]),
+        ));
+        let there = draw(&mut app).hit(at.0, at.1);
+        assert_eq!(there, Some(Control::FolderDeleteAnyway));
+        assert!(click(&mut app).is_none());
+        crate::app::tabs::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        assert_eq!(request.confirmed, Some(vec![main_rs().path]));
     }
 
     /// D1. Delete by key, menu and button: the confirmation counts a

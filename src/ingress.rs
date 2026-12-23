@@ -488,7 +488,7 @@ impl Parser {
                     _ => None,
                 };
                 press
-                    .map(Input::MissedPress)
+                    .map(|(press, at)| Input::MissedPress(press, at))
                     .into_iter()
                     .chain([input])
                     .collect()
@@ -505,8 +505,8 @@ impl Parser {
 #[derive(Default)]
 struct Clicks {
     /// The latest presses that were reported, up to three of one button, each
-    /// quickly after the one before.
-    presses: VecDeque<MouseEvent>,
+    /// quickly after the one before, and how long they held it down.
+    presses: VecDeque<(MouseEvent, Option<Duration>)>,
     /// When the button went down last. For a press that was left out, this is
     /// when that became known.
     at: Option<Instant>,
@@ -518,20 +518,24 @@ struct Clicks {
 
 impl Clicks {
     /// Follow a mouse report. Returns the press that belongs before it when a
-    /// release, or a move with the button down, shows that one was left out.
-    fn missing_press(&mut self, report: &MouseEvent, now: Instant) -> Option<MouseEvent> {
+    /// release, or a move with the button down, shows that one was left out,
+    /// and when the button went down if it was held like the clicks before.
+    fn missing_press(
+        &mut self,
+        report: &MouseEvent,
+        now: Instant,
+    ) -> Option<(MouseEvent, Instant)> {
         let cell = (report.column, report.row);
         let before = std::mem::replace(&mut self.cell, cell);
-        let quick = self
-            .at
-            .is_some_and(|at| now.duration_since(at) < QUICK_CLICK);
+        let since = self.at.map(|at| now.duration_since(at));
+        let quick = since.is_some_and(|since| since < QUICK_CLICK);
         let (button, dragged) = match report.kind {
             MouseEventKind::Down(_) => {
                 let last = self.presses.back();
-                if !quick || last.is_some_and(|last| last.kind != report.kind) {
+                if !quick || last.is_some_and(|(last, _)| last.kind != report.kind) {
                     self.presses.clear();
                 }
-                self.presses.push_back(*report);
+                self.presses.push_back((*report, None));
                 if self.presses.len() > 3 {
                     self.presses.pop_front();
                 }
@@ -544,8 +548,18 @@ impl Clicks {
             _ => return None,
         };
         let kind = MouseEventKind::Down(button);
-        let first = self.presses.front().filter(|first| first.kind == kind)?;
-        if std::mem::replace(&mut self.held, dragged) || !quick || self.presses.len() < 3 {
+        let (first, _) = *self
+            .presses
+            .front()
+            .filter(|(first, _)| first.kind == kind)?;
+        let held = std::mem::replace(&mut self.held, dragged);
+        if held
+            && !dragged
+            && let Some((_, hold @ None)) = self.presses.back_mut()
+        {
+            *hold = since;
+        }
+        if held || !quick || self.presses.len() < 3 {
             return None;
         }
         // The pointer left the cell of the press with the button down, or not
@@ -553,16 +567,19 @@ impl Clicks {
         let (column, row) = if dragged { before } else { cell };
         let near = |x: u16, y: u16| first.column.abs_diff(x) <= 1 && first.row.abs_diff(y) <= 1;
         let mut others = self.presses.iter();
-        if !near(column, row) || !others.all(|press| near(press.column, press.row)) {
+        if !near(column, row) || !others.all(|(press, _)| near(press.column, press.row)) {
             return None;
         }
         self.at = Some(now);
-        Some(MouseEvent {
+        let press = MouseEvent {
             kind,
             column,
             row,
             modifiers: report.modifiers,
-        })
+        };
+        // The longest is the safe one: what came up after the press is spared.
+        let hold = self.presses.iter().filter_map(|(_, hold)| *hold).max();
+        Some((press, now - hold.unwrap_or_default()))
     }
 }
 impl Paste {
@@ -1529,7 +1546,7 @@ mod tests {
             let events = feed(&mut parser, bytes).into_iter();
             let report = |event| match event {
                 Input::Pointer(mouse) => (false, mouse.kind, mouse.column, mouse.row),
-                Input::MissedPress(mouse) => (true, mouse.kind, mouse.column, mouse.row),
+                Input::MissedPress(mouse, _) => (true, mouse.kind, mouse.column, mouse.row),
                 _ => panic!("not a mouse report"),
             };
             events.map(report).collect()
@@ -1688,11 +1705,49 @@ mod tests {
                 let down = report(MouseEventKind::Down(button), cell, modifiers);
                 assert_eq!(
                     state.missing_press(&up, now),
-                    completed.then_some(down),
+                    completed.then_some((down, now)),
                     "{name}: {cell:?}"
                 );
             }
         }
+    }
+
+    /// A press that was left out is dated by the three clicks before it: as long
+    /// before its release as the longest of them held the button.
+    #[test]
+    fn a_missed_press_is_dated_by_the_clicks_before() {
+        let left = MouseButton::Left;
+        let (down, up) = (MouseEventKind::Down(left), MouseEventKind::Up(left));
+        let mut clicks = Clicks::default();
+        let mut now = Instant::now();
+        // The time in milliseconds from the press that was left out until the
+        // report, which comes `wait` after the one before it.
+        let mut report = |wait, kind, column| {
+            now += Duration::from_millis(wait);
+            let mouse = MouseEvent {
+                kind,
+                column,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            let press = clicks.missing_press(&mouse, now);
+            press.map(|(_, at)| (now - at).as_millis())
+        };
+        for hold in [300, 70, 90, 60] {
+            assert_eq!(report(50, down, 5), None);
+            assert_eq!(report(hold, up, 5), None);
+        }
+        assert_eq!(report(120, up, 5), Some(90));
+        // A move out of the cell shows a press too. How long that one holds the
+        // button is not a click's time.
+        assert_eq!(report(120, MouseEventKind::Drag(left), 6), Some(90));
+        assert_eq!(report(500, up, 6), None);
+        assert_eq!(report(120, up, 5), Some(90));
+        for hold in [40, 50, 30] {
+            assert_eq!(report(50, down, 5), None);
+            assert_eq!(report(hold, up, 5), None);
+        }
+        assert_eq!(report(120, up, 5), Some(50));
     }
 
     /// Legacy mouse release, shifted Unicode keys, and slow split UTF-8 cannot become stray text.

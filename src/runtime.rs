@@ -434,7 +434,7 @@ fn event_loop_impl(
             continue;
         }
         // Coalesced resize/overlay changes must reach the screen before pointer hit-testing.
-        if matches!(input, Input::Pointer(_) | Input::MissedPress(_))
+        if matches!(input, Input::Pointer(_) | Input::MissedPress(..))
             && (app.dirty || rendered_generation != Some(layout.generation))
         {
             draw(host, app, &layout, &mut rendered_generation, &mut last_draw)?;
@@ -1986,15 +1986,14 @@ mod tests {
     }
 
     /// A press that the terminal left out becomes known with its release. What
-    /// came up under the pointer shortly before that was probably not there
-    /// when the button went down, so nothing is done to it. The arrow at the
-    /// end of the strip is the same one after each step.
+    /// came up under the pointer after the button went down is left alone, but
+    /// not what was there before. The arrow at the end of the strip is the same
+    /// one after each step.
     #[test]
     fn a_missed_press_spares_what_came_up_just_before() {
         use crate::{
             app::{Modal, tests::target_changed},
             editor::{TabId, TabSummary},
-            input::CLICK_HOLD,
             ui::Control,
         };
         use crossterm::event::MouseButton::Left;
@@ -2016,18 +2015,16 @@ mod tests {
                 };
                 let place = layout.target_area(target).unwrap();
                 let at = (place.x, place.bottom() - 1);
-                let send = |app: &mut AppState, layout: &_, input: fn(_) -> Input, kind| {
-                    let (column, row) = at;
-                    let modifiers = KeyModifiers::NONE;
-                    let mouse = MouseEvent {
-                        kind,
-                        column,
-                        row,
-                        modifiers,
-                    };
-                    app.input(input(mouse), layout)
+                let mouse = |kind| MouseEvent {
+                    kind,
+                    column: at.0,
+                    row: at.1,
+                    modifiers: KeyModifiers::NONE,
                 };
-                send(&mut app, &layout, Input::Pointer, MouseEventKind::Moved);
+                // The click before it is all that tells where the pointer is.
+                for kind in [MouseEventKind::Down(Left), MouseEventKind::Up(Left)] {
+                    app.input(Input::Pointer(mouse(kind)), &layout);
+                }
                 match change {
                     "closed" => {
                         let tabs = app.screen.tabs.iter();
@@ -2035,28 +2032,22 @@ mod tests {
                         app.screen.tabs = others.cloned().collect();
                     }
                     "menu" => _ = app.input(Input::Command(Command::TabContextMenu), &layout),
-                    "scrolled" => {
-                        for kind in [MouseEventKind::Down(Left), MouseEventKind::Up(Left)] {
-                            send(&mut app, &layout, Input::Pointer, kind);
-                        }
-                    }
                     _ => {}
                 }
                 reconcile_layout(area, &mut app, &mut layout);
                 let changed = target_changed(&mut app);
                 let other = !matches!(change, "none" | "scrolled");
                 assert_eq!(changed.is_some(), other, "{change}");
-                // While the button was down, or before that.
-                let now = Instant::now();
-                *changed = changed.map(|_| match recent {
-                    true => now + Duration::from_secs(60),
-                    false => now - CLICK_HOLD,
-                });
+                let changed = changed.unwrap_or_else(Instant::now);
+                let pressed = match recent {
+                    true => changed - Duration::from_millis(1),
+                    false => changed,
+                };
                 let first = app.strip_first();
-                let down = MouseEventKind::Down(Left);
-                assert!(send(&mut app, &layout, Input::MissedPress, down).is_none());
-                let up = MouseEventKind::Up(Left);
-                let intent = send(&mut app, &layout, Input::Pointer, up);
+                let press = Input::MissedPress(mouse(MouseEventKind::Down(Left)), pressed);
+                assert!(app.input(press, &layout).is_none());
+                let release = Input::Pointer(mouse(MouseEventKind::Up(Left)));
+                let intent = app.input(release, &layout);
                 let acted = match change {
                     "menu" => !matches!(app.modal, Some(Modal::TabMenu(_))),
                     "scrolled" => app.strip_first() != first,
@@ -2599,7 +2590,10 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         };
-        for press in [Input::Pointer(press), Input::MissedPress(press)] {
+        for press in [
+            Input::Pointer(press),
+            Input::MissedPress(press, std::time::Instant::now()),
+        ] {
             let mut host = Fake::new(vec![Input::Resize(40, 8), press]);
             // Before the next frame is due.
             host.terminate_at = Duration::from_millis(1);
