@@ -129,7 +129,9 @@ While the dialog is open it follows the session:
   progress such as `Close 2 of 5`; Cancel stops there and that tab and the
   later ones stay open; a failed save shows its error and stops. A tab that
   another window keeps, by its unsaved work or as its live or remote tab, stays
-  open and does not stop the others; an alert names it at the end (stage 08).
+  open and does not stop the others. An alert names it at the end; when the
+  batch stops before, or the user has begun something else by then, the status
+  row does (stage 08).
 - **Moved meanwhile.** The tabs to close are fixed when the batch begins,
   and each tab's placement is checked again at its turn. A tab that another
   window moved out of the target's section after the batch began (pinned,

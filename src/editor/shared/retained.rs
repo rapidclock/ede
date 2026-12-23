@@ -96,13 +96,18 @@ impl Coordinator {
     ) -> Result<(), Error> {
         let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        // The list that follows reads the catalog, which confirms the change.
-        shared.profile.call(move |registry| {
+        let (_, unconfirmed) = shared.profile.call(move |registry| {
             let change = Change::Tab(TabChange::Remove { at, content });
-            transact_made(registry, Id::fresh()?, change).map(drop)
+            transact_made(registry, Id::fresh()?, change)
         })?;
         shared.refresh_after_publication();
-        self.list_shared_recovery(generation, None, false)
+        // The list reads the catalog, which confirms the change.
+        let listed = self.list_shared_recovery(generation, None, false);
+        self.tell_unconfirmed(
+            "Discarded the scratch",
+            unconfirmed.filter(|_| listed.is_err()),
+        );
+        listed
     }
 }
 
@@ -274,5 +279,38 @@ mod tests {
             assert_eq!(told, expected);
             assert_eq!(left, Some(0));
         }
+    }
+
+    /// The list that follows a discard would confirm it, but fails too. The user
+    /// hears that the scratch is gone all the same.
+    #[test]
+    fn a_discard_is_told_when_the_list_after_it_fails() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let scratch = retained_scratch(&options, session, "");
+        local.list_shared_recovery(9, None, false).unwrap();
+        assert_eq!(page(&inbox, 9).rows.len(), 1);
+        // Once more than the discard itself.
+        fail.arm();
+        fail.more.store(2, Ordering::Release);
+        local.discard_shared_retained(9, scratch).unwrap_err();
+        assert!(fail.is_over());
+        let told: Vec<_> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Notice(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [format!("Discarded the scratch. {}", FailSync::OPEN)]);
+        local.list_shared_recovery(9, None, false).unwrap();
+        assert_eq!(page(&inbox, 9).rows.len(), 0);
     }
 }

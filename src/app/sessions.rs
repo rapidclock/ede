@@ -1305,4 +1305,38 @@ mod tests {
             "outside a move a failure is shown on its own"
         );
     }
+
+    /// The answer to the last close comes while the user chooses where to move
+    /// tabs. The chooser says it, and nothing is said again when the tab goes.
+    #[test]
+    fn a_close_that_fails_during_a_move_is_told_once() {
+        use crate::editor::After;
+        let tab = TabId(2);
+        let failed = Event::RemoveFailed(tab, "why".into());
+        let kept = Event::RemoveKept {
+            tab,
+            name: "b".into(),
+            reason: "why".into(),
+        };
+        for answer in [failed, kept] {
+            let mut app = session("a b", "a");
+            open_at(&mut app, "b");
+            press(&mut app, tabs::Button::Close);
+            app.expect_guard_for(2, After::Close(tab));
+            app.event(Event::Guard(2, After::Close(tab), false));
+            app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)])),
+                ..Default::default()
+            })));
+            app.event(answer);
+            assert!(app.tab_close.is_none() && app.guard_return.is_none());
+            let row = app.status.text().to_owned();
+            app.update(follow(&app, "a"), false);
+            assert_eq!(app.status.text(), row);
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("the chooser closed: {:?}", app.modal);
+            };
+            assert_eq!(dialog.error.as_deref(), Some("why"));
+        }
+    }
 }

@@ -1746,13 +1746,78 @@ pub(crate) mod tests {
             assert_eq!(app.focus, Some(Control::Content));
         }
 
-        // A close that the user has begun by then goes on.
-        let app = close("a b c", "b", |app| app.expect_guard(9));
-        assert!(app.modal.is_none() && app.tab_close.is_none());
-        assert_eq!(app.guard_request, Some(9));
+        // What the user has begun before the last answer goes on, be the last
+        // tab the one that is kept or not. The status row tells it then.
+        for kept in ["b", "c"] {
+            let told =
+                format!("Another window keeps {kept} open. Save or close it in that window.");
+            let quit: fn(&mut AppState) = |app| app.expect_guard_for(9, After::Quit);
+            let close_session: fn(&mut AppState) = |app| app.expect_guard(9);
+            for begin in [quit, close_session] {
+                let app = close("a b c", kept, begin);
+                assert!(app.modal.is_none() && app.tab_close.is_none());
+                assert_eq!(app.guard_request, Some(9));
+                assert_eq!(app.status.text(), told);
+            }
+
+            let app = close("a b c", kept, |app| {
+                app.modal = Some(Modal::OpenUrl("mine".into()));
+            });
+            assert!(matches!(&app.modal, Some(Modal::OpenUrl(text)) if text == "mine"));
+            assert!(app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+
+            let app = close("a b c", kept, |app| app.help = true);
+            assert!(app.help && app.modal.is_none() && app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+        }
+        let app = close("a b c", "b", |app| {
+            from_menu(app, Command::CloseTabsToRight);
+        });
+        assert_eq!(app.tab_close.map(|batch| batch.position), Some(1));
         assert_eq!(
             app.status.text(),
             "Another window keeps b open. Save or close it in that window."
         );
+    }
+
+    /// A batch that stops at a question or an error still says which tabs it has
+    /// left to another window.
+    #[test]
+    fn a_stopped_batch_names_the_tabs_that_another_window_keeps() {
+        let stops: [fn(&mut AppState) -> bool; 3] = [
+            |app| {
+                key(app, KeyCode::Esc);
+                app.modal.is_none()
+            },
+            |app| {
+                app.event(Event::Saved(TabId(3), SaveResult::Failed, "why".into()));
+                matches!(&app.modal, Some(Modal::SaveError(text)) if text == "why")
+            },
+            |app| {
+                app.event(Event::Failure("why".into()));
+                matches!(&app.modal, Some(Modal::Details(text, None)) if text == "why")
+            },
+        ];
+        for stop in stops {
+            let mut app = session("a b c d", "a");
+            from_menu(&mut app, Command::CloseTabsToRight);
+            for (tab, modified) in [(TabId(2), false), (TabId(3), true)] {
+                app.expect_guard_for(tab.0, After::Close(tab));
+                app.event(Event::Guard(tab.0, After::Close(tab), modified));
+            }
+            app.event(Event::RemoveKept {
+                tab: TabId(2),
+                name: "b".into(),
+                reason: "why".into(),
+            });
+            assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+            assert!(stop(&mut app), "{:?}", app.modal);
+            assert!(app.guard_request.is_none() && app.tab_close.is_none());
+            assert_eq!(
+                app.status.text(),
+                "Another window keeps b open. Save or close it in that window."
+            );
+        }
     }
 }

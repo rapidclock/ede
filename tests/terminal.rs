@@ -2544,7 +2544,8 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "active tab {label:?} missing: {strip}"
+                "active tab {label:?} missing: {}",
+                screen.contents()
             );
             thread::sleep(Duration::from_millis(2));
         }

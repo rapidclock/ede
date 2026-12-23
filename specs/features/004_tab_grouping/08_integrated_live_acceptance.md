@@ -328,6 +328,16 @@ again. No text and no tab was lost, and:
 | The full-session test passed when the first highlighting of every tab came too late | One tab in ten may need a second try | `a_full_session_of_highlighted_tabs_keeps_foreground_budget` |
 | When the disk did not confirm the file of a **Save As**, the scratch it came from was stored again and again until it was saved once more, and after **Discard** Quit did not end, as in `0.3.2` | It is stored when its text has changed | `a_scratch_with_an_uncertain_save_as_is_stored_once` |
 
+The last reviewer read these, again without a loss of text or of a tab, and:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| When closing several tabs stopped at a question or an error, nothing said which tabs another window keeps | The status row says it | `a_stopped_batch_names_the_tabs_that_another_window_keeps` |
+| A Quit or another close that began before the last of several tabs was answered for was stopped when another window keeps that one, and an open dialog went away | They stay, and the status row says it | `a_batch_names_the_tabs_that_another_window_keeps`, `a_close_that_fails_during_a_move_is_told_once` |
+| Of several tabs that had no room in a window, only the last was tried again | The one that needs the least room is the first to come | `the_smallest_missing_tab_comes_first` |
+| After an overflow scratch was discarded the disk refused the list that follows, too. Only that was said | The window also says that the scratch is discarded | `a_discard_is_told_when_the_list_after_it_fails` |
+| An edit was made, but where its caret goes could not be read. Quit did not end then, as in `0.3.2` | It reads that once more, and ends | `an_edit_without_its_caret_is_stored` |
+
 Two observations are left as they are; `0.3.2` has them too:
 
 - A save that fails while the Tabs pane is open is told in the status row and by

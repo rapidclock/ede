@@ -207,7 +207,8 @@ pub(super) struct Shared {
     /// Set while that attach is being retried with backoff.
     fallback: Option<String>,
     /// A tab of the viewed session that this window had no room for, by its path
-    /// if it has one. The user has been told then.
+    /// if it has one. Of several it is the one that needs the least room. The
+    /// user has been told then.
     crowded: Option<Option<PathBuf>>,
     /// Tests only: an error the next reconcile of an observed catalog view
     /// returns before it changes anything.
@@ -692,8 +693,8 @@ impl Coordinator {
         Ok(())
     }
 
-    /// The name of a tab in every window: a stream that another window reads has
-    /// a longer label in this one.
+    /// The name that the window which keeps a tab has for it, too: a stream that
+    /// another window reads has a longer label in this one.
     pub(super) fn shared_name(&self, tab: TabId) -> String {
         let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
             return String::new();
@@ -1306,7 +1307,7 @@ impl Coordinator {
         let session = view.session.id;
         self.reconcile_departures(&view)?;
         self.make_room_for_shared(&view)?;
-        let mut refused = None;
+        let mut refused = Vec::new();
         let standing = self.standing(session, staged);
         for row in view.tabs {
             let existing = self
@@ -1324,7 +1325,7 @@ impl Coordinator {
             };
             match self.admit_tab(path.clone()) {
                 Ok(id) => self.configure_shared_row(id, row, true)?,
-                Err(error @ Error::ResourceLimit(_)) => refused = Some((path, error)),
+                Err(error @ Error::ResourceLimit(_)) => refused.push((path, error)),
                 Err(error) => return Err(error),
             }
         }
@@ -1336,7 +1337,11 @@ impl Coordinator {
             shared.generation = Some(view.generation);
             shared.selected = Some(view.session);
             let told = shared.crowded.take().is_some();
-            if let Some((path, error)) = refused {
+            // The one with the shortest path, if any, is the first to fit.
+            let next = refused
+                .into_iter()
+                .min_by_key(|(path, _)| path.as_ref().map(|path| path.as_os_str().len()));
+            if let Some((path, error)) = next {
                 shared.crowded = Some(path);
                 if !told {
                     self.event(Event::Notice(format!(
@@ -2054,11 +2059,31 @@ pub(in crate::editor) mod tests {
         }
     }
 
+    /// Run `local` until it shows the tabs `expected`.
+    fn follow(local: &mut Coordinator, expected: &str) {
+        let deadline = crate::test_support::deadline();
+        loop {
+            let now = super::placement::tests::shown(local);
+            if now == expected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{now}");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Reserve all that is left for open tabs.
+    fn take_places(local: &Coordinator) -> Vec<crate::document::Permit> {
+        let charge = crate::editor::session::TAB_CHARGE;
+        std::iter::from_fn(|| local.service.reserve_tab(charge).ok()).collect()
+    }
+
     /// A window that has no room for a tab another one opened says so once, and
     /// goes on following the rest. The tab comes as soon as there is room.
     #[test]
     fn a_window_without_room_says_so_once_and_follows_the_rest() {
-        use super::placement::tests::{loaded, open, options, pin, shown};
+        use super::placement::tests::{loaded, open, options, pin};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
         let syncs = Arc::new(CountSyncs::default());
@@ -2073,25 +2098,7 @@ pub(in crate::editor) mod tests {
         local.events = events;
         // Like a comparison, this tab has no row.
         let private = local.admit_tab(None).unwrap();
-        let mut held = Vec::new();
-        while let Ok(permit) = local
-            .service
-            .reserve_tab(crate::editor::session::TAB_CHARGE)
-        {
-            held.push(permit);
-        }
-        let follow = |local: &mut Coordinator, expected: &str| {
-            let deadline = crate::test_support::deadline();
-            loop {
-                let now = shown(local);
-                if now == expected {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "{now}");
-                local.poll_background();
-                thread::sleep(Duration::from_millis(5));
-            }
-        };
+        let held = take_places(&local);
         let told = || {
             inbox
                 .try_iter()
@@ -2130,9 +2137,46 @@ pub(in crate::editor) mod tests {
         }
         assert_eq!(syncs.0.load(Ordering::Acquire), before);
         // Nothing in the session tells that there is room now.
-        held.clear();
+        drop(held);
         follow(&mut local, "*b *a *c d");
         assert_eq!(told(), [""; 0]);
+    }
+
+    /// Of several tabs that a window has no room for, each comes as soon as there
+    /// is enough for it, whatever the others need.
+    #[test]
+    fn the_smallest_missing_tab_comes_first() {
+        use super::placement::tests::{loaded, open, options, shown};
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "a");
+        let mut peer = window(&options);
+        settle(&mut peer, loaded);
+        let places = take_places(&local);
+
+        // The last one has a path that needs far more room than the first.
+        open(&mut peer, &root, "b");
+        let mut long = root.path().to_owned();
+        long.extend(vec!["x".repeat(200); 12]);
+        fs::create_dir_all(&long).unwrap();
+        long.push("c");
+        fs::write(&long, "c\n").unwrap();
+        peer.open_and_switch(&long).unwrap();
+        settle(&mut peer, loaded);
+        settle(&mut local, |local| {
+            local.shared.as_ref().unwrap().crowded.is_some()
+        });
+        assert_eq!(shown(&mut local), "a");
+
+        // Now there are places for both, and memory for the short path alone.
+        let short = 4096 + 8 * 1000;
+        let (free, _) = local.service.headroom();
+        let memory = local.service.reserve_interaction(free - short).unwrap();
+        drop(places);
+        follow(&mut local, "a b");
+        drop(memory);
+        follow(&mut local, "a b c");
     }
 
     /// Only the window that reads a stream has its text, so no other window can

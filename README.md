@@ -356,7 +356,7 @@ side of the active tab, but only in its own part of the strip: from a grouped
 tab, tabs of the same group, and otherwise ungrouped tabs. Pinned tabs are never
 closed this way. Unsaved tabs ask first, as they do when you close tabs from the
 Tabs pane. A tab stays open while another window has unsaved work in it or reads
-it as a live tab; ede closes the others and then names it.
+it as a live or remote tab; ede closes the others and then names it.
 
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells, and group names to 8, before any tab is

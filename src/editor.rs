@@ -2653,6 +2653,8 @@ impl Coordinator {
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
+                // An edit whose caret is not known counts as not stored yet.
+                let _ = self.reconcile_edit();
                 if self.shared.is_some() {
                     self.begin_shared_quit(self.active_sequence);
                 } else if self.retention.is_some() {

@@ -910,6 +910,46 @@ mod tests {
         pump(&mut local, |local| local.quit_ready);
     }
 
+    /// An edit is made, but where its caret goes could not be read. The new text
+    /// is stored all the same, and Quit ends.
+    #[test]
+    fn an_edit_without_its_caret_is_stored() {
+        use crate::{document::TextRange, editor::CommittedEdit};
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        pump(&mut local, |local| local.is_stored(tab));
+        let stored = attached(&local, tab).content();
+
+        local.admit_shared_edit(tab).unwrap();
+        let edit = Request::Replace {
+            document: local.document().unwrap(),
+            expected: local.tab.info.as_ref().unwrap().revision,
+            range: TextRange::new(0, 0).unwrap(),
+            text: "X".into(),
+        };
+        local.call(edit).unwrap();
+        local.tab.pending_edit = Some(CommittedEdit {
+            before: local.tab.screen.position.into(),
+            endpoints: vec![1],
+            primary: 0,
+            history_pruned: 0,
+        });
+        pump(&mut local, |local| attached(local, tab).content() != stored);
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+        drop(local);
+
+        let (mut next, _inbox) = window(&options, false);
+        pump(&mut next, |next| {
+            next.tab.screen.document.is_some() && !next.tab.screen.loading
+        });
+        assert_eq!(contents(&mut next), "Xtext");
+    }
+
     /// Typing on while the file is saved takes nothing from what is said about
     /// the disk.
     #[test]

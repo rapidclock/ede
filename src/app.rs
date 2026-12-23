@@ -154,7 +154,7 @@ pub(crate) struct TabCloseBatch {
     /// The tabs whose removal was asked for and not refused.
     closed: Vec<TabId>,
     /// The tabs that another window keeps open, with their names. The batch
-    /// goes on without them and tells of them at its end.
+    /// goes on without them and tells of them when it is over.
     kept: Vec<(TabId, String)>,
 }
 
@@ -199,26 +199,24 @@ impl TabCloseBatch {
             None => pane.stopped_at(tab, self.section),
         }))
     }
+}
 
-    /// Why some of the tabs are still open, when another window keeps them.
-    fn kept_text(&self) -> Option<String> {
-        const NAMED: usize = 3;
-        let names: Vec<_> = self.kept.iter().map(|(_, name)| name.as_str()).collect();
-        let (named, more) = names.split_at(names.len().min(NAMED));
-        let named = named.join(", ");
-        Some(match (names.len(), more.len()) {
-            (0, _) => return None,
-            (1, _) => {
-                format!("Another window keeps {named} open. Save or close it in that window.")
-            }
-            (count, 0) => format!(
-                "Another window keeps {count} tabs open: {named}. Save or close them in that window."
-            ),
-            (count, more) => format!(
-                "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
-            ),
-        })
-    }
+/// Why these tabs are still open, if there are any: another window keeps them.
+fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
+    const NAMED: usize = 3;
+    let names: Vec<_> = kept.iter().map(|(_, name)| name.as_str()).collect();
+    let (named, more) = names.split_at(names.len().min(NAMED));
+    let named = named.join(", ");
+    Some(match (names.len(), more.len()) {
+        (0, _) => return None,
+        (1, _) => format!("Another window keeps {named} open. Save or close it in that window."),
+        (count, 0) => format!(
+            "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+        ),
+        (count, more) => format!(
+            "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+        ),
+    })
 }
 
 /// Where the user scrolled the tab strip to.
@@ -1276,11 +1274,20 @@ impl AppState {
                 if let Some(batch) = &self.tab_close {
                     self.guard_return = batch.surface(tab);
                 }
-                return self.event(Event::Failure(message));
+                let next = self.event(Event::Failure(message));
+                // A dialog that shows the failure itself leaves the batch open.
+                self.forget_tab_close();
+                self.guard_return = None;
+                return next;
             }
             Event::RemoveKept { tab, name, reason } => {
                 let batch = self.tab_close.as_mut().filter(|batch| batch.total > 1);
                 let Some(batch) = batch.filter(|batch| batch.closed.contains(&tab)) else {
+                    if self.guard_request.is_some() {
+                        // The user is closing something else by now, which goes on.
+                        self.tell_kept(&[(tab, name)]);
+                        return None;
+                    }
                     self.message(&reason);
                     return self.event(Event::RemoveFailed(tab, reason));
                 };
@@ -1496,7 +1503,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|batch| batch.removing.is_some())
         {
-            self.tab_close = None;
+            self.forget_tab_close();
             self.guard_return = None;
         }
         self.expect_guard(sequence);
@@ -1569,6 +1576,7 @@ impl AppState {
 
     /// Begin a batch with its `first` tab.
     fn begin_tab_close(&mut self, batch: TabCloseBatch, first: TabId) -> Intent {
+        self.forget_tab_close();
         self.modal = None;
         self.guard_return = batch.surface(first);
         let guard = Intent::Editor(batch.guard(first));
@@ -1584,7 +1592,7 @@ impl AppState {
     /// tabs that another window keeps ends as one that stopped at the first.
     fn finish_tab_close(&mut self) {
         self.guard_return = None;
-        let Some(batch) = self.tab_close.take() else {
+        let Some(mut batch) = self.tab_close.take() else {
             return;
         };
         match batch.closed.len() {
@@ -1595,17 +1603,31 @@ impl AppState {
             1 => self.message("Closed 1 tab"),
             closed => self.message(&format!("Closed {closed} tabs")),
         }
-        let Some((&(kept, _), text)) = batch.kept.first().zip(batch.kept_text()) else {
-            return;
-        };
-        if self.guard_request.is_some() {
-            // The user is closing something else by now, which goes on.
-            self.message(&text);
+        let kept = std::mem::take(&mut batch.kept);
+        if self.guard_request.is_some() || self.modal.is_some() || self.help {
+            // The user is doing something else by now, which goes on.
+            self.tell_kept(&kept);
             return;
         }
-        self.guard_return = batch.surface(kept);
-        self.tab_close = Some(batch);
-        self.event(Event::Failure(text));
+        if let Some((&(first, _), text)) = kept.first().zip(kept_text(&kept)) {
+            self.guard_return = batch.surface(first);
+            self.tab_close = Some(batch);
+            self.event(Event::Failure(text));
+        }
+    }
+
+    /// Name the tabs that another window keeps open, in the status row.
+    fn tell_kept(&mut self, kept: &[(TabId, String)]) {
+        if let Some(text) = kept_text(kept) {
+            self.message(&text);
+        }
+    }
+
+    /// Give up the rest of a batch of closes, if there is one.
+    fn forget_tab_close(&mut self) {
+        if let Some(batch) = self.tab_close.take() {
+            self.tell_kept(&batch.kept);
+        }
     }
 
     fn next_quit_tab(&mut self) -> Option<Intent> {
@@ -1629,7 +1651,7 @@ impl AppState {
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
-        self.tab_close = None;
+        self.forget_tab_close();
         self.focus = self.guard_focus.take().or(self.focus);
     }
 
