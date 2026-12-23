@@ -110,7 +110,8 @@ confirm C5 fails.
   pointer. The second click of a double-click on it could press Move Here, or
   count as a click outside. That click, and each one that follows as quickly,
   now does nothing. This goes for every dialog that a button of the Tabs pane
-  opens.
+  opens, and since [stage 08](08_integrated_live_acceptance.md) for whatever a
+  click brings up under the pointer.
 - **Clicks below the last session** chose the highlighted one, here and in the
   Sessions pane. They now only move the focus to the list.
 - **Long refusals.** `Group changed in another window. Try again.` is wider than

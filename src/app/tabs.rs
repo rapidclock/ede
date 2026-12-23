@@ -167,40 +167,13 @@ pub(crate) struct Pane {
     click: Option<Click>,
 }
 
-/// The last click on a row or a button, to recognize a double-click.
+/// The last click on a row, to recognize a double-click.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Click {
-    pub(super) control: Control,
-    x: u16,
+struct Click {
+    row: Row,
+    /// The line of the screen that it was on.
     y: u16,
-    pub(super) at: Instant,
-}
-
-impl Click {
-    pub(super) fn new(control: Control, mouse: &MouseEvent) -> Self {
-        Self {
-            control,
-            x: mouse.column,
-            y: mouse.row,
-            at: Instant::now(),
-        }
-    }
-
-    /// The mouse is still where this click was: anywhere on a row's line, but
-    /// for a button, which has others beside it, within a cell.
-    fn is_at(&self, mouse: &MouseEvent) -> bool {
-        let row = matches!(self.control, Control::TabsRow(_));
-        self.y == mouse.row && (row || self.x.abs_diff(mouse.column) <= 1)
-    }
-
-    /// The mouse is where this click was or a cell beside it, in any direction.
-    pub(super) fn is_near(&self, mouse: &MouseEvent) -> bool {
-        self.x.abs_diff(mouse.column) <= 1 && self.y.abs_diff(mouse.row) <= 1
-    }
-
-    pub(super) fn is_recent(&self, interval: Duration) -> bool {
-        self.at.elapsed() <= interval
-    }
+    at: Instant,
 }
 
 impl Pane {
@@ -270,10 +243,7 @@ impl Pane {
         if let Some(checked) = &mut self.checked {
             checked.retain(|id| rows.contains(&Row::Tab(*id)));
         }
-        self.click = self.click.filter(|click| match click.control {
-            Control::TabsRow(row) => rows.contains(&row),
-            _ => true,
-        });
+        self.click = self.click.filter(|click| rows.contains(&click.row));
         self.rows = rows;
     }
 
@@ -463,51 +433,40 @@ impl AppState {
         }
     }
 
-    /// What the second click of a double-click is on: the same as the first
-    /// one, also when that changed the pane so that something else is under the
-    /// pointer now. In a small window that can be a button.
+    /// The row that the second click of a double-click is on: the same as the
+    /// first one, also when that changed the pane so that something else is
+    /// under the pointer now. In a small window that can be a button.
     pub(super) fn tabs_second_click(&self, mouse: &MouseEvent) -> Option<Control> {
         let Some(Modal::Tabs(pane)) = &self.modal else {
             return None;
         };
-        let click = pane.click.filter(|click| click.is_at(mouse))?;
+        let click = pane.click.filter(|click| click.y == mouse.row)?;
+        let row = Control::TabsRow(click.row);
         let second = match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => click.is_recent(self.click_interval),
+            MouseEventKind::Down(MouseButton::Left) => click.at.elapsed() <= self.click_interval,
             MouseEventKind::Up(MouseButton::Left) => self
                 .capture
-                .is_some_and(|press| press.control == click.control && press.y == click.y),
+                .is_some_and(|press| press.control == row && press.y == click.y),
             _ => false,
         };
-        second.then_some(click.control)
+        second.then_some(row)
     }
 
-    /// Forget the last click, unless `mouse` presses or releases the same
-    /// control in the same place. A button counts the press as well, since a
-    /// change of the pane can cancel it.
+    /// Forget the last click, unless `mouse` presses or releases the same row
+    /// on the same line.
     pub(super) fn keep_tabs_click(&mut self, hit: Option<Control>, mouse: &MouseEvent) {
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
-            let same = |click: &Click| hit == Some(click.control) && click.is_at(mouse);
-            pane.click = pane.click.filter(same);
-            if let Some(click) = &mut pane.click
-                && matches!(click.control, Control::TabsButton(_))
-            {
-                click.at = Instant::now();
-            }
+            pane.click = pane
+                .click
+                .filter(|click| hit == Some(Control::TabsRow(click.row)) && click.y == mouse.row);
         }
     }
 
     /// Other input came after the last click.
-    pub(super) fn forget_tabs_click(&mut self) {
-        self.last_click = None;
+    pub(crate) fn forget_click(&mut self) {
+        self.last_press = None;
         if let Some(Modal::Tabs(pane)) = &mut self.modal {
             pane.click = None;
-        }
-    }
-
-    /// Remember a completed click on a button, which is pressed next.
-    pub(super) fn tabs_button_click(&mut self, button: Button, mouse: &MouseEvent) {
-        if let Some(Modal::Tabs(pane)) = &mut self.modal {
-            pane.click = Some(Click::new(Control::TabsButton(button), mouse));
         }
     }
 
@@ -531,12 +490,16 @@ impl AppState {
         self.focus = Some(Control::TabList);
         self.dirty = true;
         pane.current = Some(row);
-        let click = Click::new(Control::TabsRow(row), mouse);
+        let click = Click {
+            row,
+            y: mouse.row,
+            at: Instant::now(),
+        };
         // Whatever else was clicked or pressed before is forgotten by now.
         let double = pane
             .click
             .replace(click)
-            .is_some_and(|first| first.is_recent(CLICK_INTERVAL));
+            .is_some_and(|first| first.at.elapsed() <= CLICK_INTERVAL);
         if double || pane.multi_select() {
             self.choose_tabs_row()
         } else {
@@ -719,7 +682,7 @@ impl AppState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::app::groups::tests::*;
+    use crate::app::{clicks::tests::age_last_click, groups::tests::*};
     use ratatui::layout::Rect;
 
     pub(crate) fn pane(app: &AppState) -> &Pane {
@@ -727,11 +690,6 @@ pub(crate) mod tests {
             Some(Modal::Tabs(pane)) => pane,
             modal => panic!("the Tabs pane is not open: {modal:?}"),
         }
-    }
-
-    /// Make the last click on a control `age` old.
-    pub(crate) fn age_last_click(app: &mut AppState, age: std::time::Duration) {
-        app.last_click.as_mut().unwrap().0.at = Instant::now() - age;
     }
 
     /// The highlighted or, with Multi Select on, the keyboard's row.
@@ -782,7 +740,7 @@ pub(crate) mod tests {
     pub(crate) fn open_at(app: &mut AppState, name: &str) {
         app.open_tabs();
         click_row(app, name);
-        app.forget_tabs_click();
+        app.forget_click();
     }
 
     fn click_row(app: &mut AppState, name: &str) -> Option<Intent> {
@@ -1113,6 +1071,7 @@ pub(crate) mod tests {
                     };
                     let click = pane.click.as_mut().unwrap();
                     click.at -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+                    age_last_click(&mut app, CLICK_INTERVAL * 2);
                 }
                 if late && !missed {
                     // Too late for a double-click, so it is on what is there.
@@ -1142,15 +1101,20 @@ pub(crate) mod tests {
                 }
             }
         }
-        // The row that was clicked is gone, so the next click is a first one.
-        let mut app = session("a b", "b");
-        open_at(&mut app, "b");
-        assert!(click_row(&mut app, "a").is_none());
-        update(&mut app, "b");
+        // The row that was clicked is gone. A quick second click is not on the
+        // one that took its place, and a later one is a first click.
+        let mut app = session("a b c", "b");
+        open_at(&mut app, "c");
         assert!(click_row(&mut app, "b").is_none());
-        assert_eq!(current_name(&app), "b");
+        update(&mut app, "a c");
+        for _ in 0..2 {
+            assert!(click_row(&mut app, "c").is_none());
+        }
+        age_last_click(&mut app, CLICK_INTERVAL * 2);
+        assert!(click_row(&mut app, "c").is_none());
+        assert_eq!(current_name(&app), "c");
         assert!(matches!(
-            click_row(&mut app, "b"),
+            click_row(&mut app, "c"),
             Some(Intent::Editor(Action::Switch(_)))
         ));
         // Select All is followed by Clear Selection in the same place.
@@ -1197,11 +1161,7 @@ pub(crate) mod tests {
         // Each click is in time after the one before it, but not after the
         // first.
         let wait = |app: &mut AppState| {
-            let Some(Modal::Tabs(pane)) = &mut app.modal else {
-                panic!("the pane closed");
-            };
-            let click = pane.click.as_mut().expect("the button is remembered");
-            click.at -= CLICK_INTERVAL * 2 / 3;
+            app.last_press.as_mut().unwrap().at -= CLICK_INTERVAL * 2 / 3;
         };
         wait(&mut app);
         assert!(send(&mut app, MouseEventKind::Down(left)).is_none());
@@ -1274,7 +1234,7 @@ pub(crate) mod tests {
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (-1, -1)] {
                     // Each one comes in time after the one before it, but not
                     // after the first.
-                    app.last_click.as_mut().unwrap().0.at -= CLICK_INTERVAL / 2;
+                    app.last_press.as_mut().unwrap().at -= CLICK_INTERVAL / 2;
                     let (x, y) = (x.strict_add_signed(dx), y.strict_add_signed(dy));
                     assert!(!press_at(&mut app, area, x, y), "{button:?} {area}");
                 }

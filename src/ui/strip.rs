@@ -2101,7 +2101,7 @@ mod tests {
                     assert!(intent.is_none(), "{width} {target} {intent:?}");
                     assert_eq!(app.strip_first(), first);
                 }
-                crate::app::tabs::tests::age_last_click(&mut app, later);
+                crate::app::clicks::tests::age_last_click(&mut app, later);
                 match click(&mut app, &shown, x, 0) {
                     Some(Intent::Editor(Action::Switch(to))) if to == tab => switching += 1,
                     Some(Intent::Editor(Action::Guard(After::Close(it)))) if it == tab => {
@@ -2125,6 +2125,46 @@ mod tests {
             let tabs = app.screen.tabs.iter();
             app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
         }
+    }
+
+    /// A click on a heading shows its tab. The strip moves when that makes the
+    /// pinned area narrower. The second click of a double-click does nothing to
+    /// what is there then, such as a `×`, but a later click does.
+    #[test]
+    fn a_double_click_on_a_heading_closes_nothing() {
+        let layout = |app: &mut AppState, width| {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, 12), app, 1);
+            app.sync_layout(&layout);
+            layout
+        };
+        let active = "a-pinned-tab-with-a-long-name.rs";
+        let tabs = format!("*main *notes *all-the-things-to-do-today.txt *{active} *b.rs c d e");
+        let (mut moved, mut closing) = (0, 0);
+        for (width, x) in (60..=90).flat_map(|width| (0..width).map(move |x| (width, x))) {
+            let mut app = session("Session 1", &tabs, active);
+            let shown = layout(&mut app, width);
+            let Some(Control::Tab(tab)) = shown.hit(x, 0) else {
+                continue;
+            };
+            let intent = click(&mut app, &shown, x, 0);
+            assert!(matches!(intent, Some(Intent::Editor(Action::Switch(to))) if to == tab));
+            app.screen.tab = Some(tab);
+            let shown = layout(&mut app, width);
+            if shown.hit(x, 0) == Some(Control::Tab(tab)) {
+                continue;
+            }
+            moved += 1;
+            for _ in 0..3 {
+                let intent = click(&mut app, &shown, x, 0);
+                assert!(intent.is_none(), "{width} {x} {intent:?}");
+            }
+            let later = crate::input::CLICK_INTERVAL * 2;
+            crate::app::clicks::tests::age_last_click(&mut app, later);
+            if let Some(Intent::Editor(Action::Guard(_))) = click(&mut app, &shown, x, 0) {
+                closing += 1;
+            }
+        }
+        assert!(moved > closing && closing > 0, "{moved} {closing}");
     }
 
     /// Chips and the slot take the keyboard focus, dividers do not, and Enter

@@ -436,11 +436,12 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::app::{
+        clicks::tests::age_last_click,
         groups::tests::{
             AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout,
             missed_click_in, session, update,
         },
-        tabs::tests::{age_last_click, current, open_at, press, row},
+        tabs::tests::{current, open_at, press, row},
     };
     use ratatui::layout::Rect;
 

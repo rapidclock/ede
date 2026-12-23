@@ -710,8 +710,8 @@ mod tests {
     fn a_double_click_does_not_confirm_discard_all() {
         use crate::{
             app::{
+                clicks::tests::age_last_click,
                 groups::tests::{click_in, layout, missed_click_in},
-                tabs::tests::age_last_click,
             },
             input::CLICK_INTERVAL,
         };

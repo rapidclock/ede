@@ -313,6 +313,41 @@ impl Control {
             _ => Some(Command::Activate),
         }
     }
+    /// A button that answers a dialog. The next question can have the same
+    /// button in the same place.
+    pub(crate) fn answers(self) -> bool {
+        matches!(
+            self,
+            Self::SettingsButton(settings_ui::Button::Remove)
+                | Self::CloseDiscardAll
+                | Self::CloseMoveAll
+                | Self::CloseSaveEach
+                | Self::CloseConfirm
+                | Self::CloseCancel
+                | Self::RecoveryOpen
+                | Self::RecoveryRetry
+                | Self::RecoveryDiscard
+                | Self::RecoveryErrorRetry
+                | Self::RecoveryErrorCancel
+                | Self::RetryRefresh
+                | Self::PickerOpen
+                | Self::PathSubmit
+                | Self::PathCancel
+                | Self::ConfirmSave
+                | Self::ConfirmDiscard
+                | Self::ConfirmCancel
+                | Self::FolderDeleteConfirm
+                | Self::FolderDeleteAnyway
+                | Self::FolderDeleteCancel
+                | Self::DetailsClose
+                | Self::DetailsCloseTab
+                | Self::SaveErrorAs
+                | Self::KeepEditing
+                | Self::OpenSavedVersion
+                | Self::KeepSeparateScratch
+                | Self::DiscardScratchEdits
+        )
+    }
     /// Compact display labels fit the minimum 40×8 geometry.
     fn label(self) -> &'static str {
         match self {
@@ -530,7 +565,7 @@ pub(crate) struct LayoutSnapshot {
 impl LayoutSnapshot {
     /// The layout of the editor or the dialog on the screen, which a context
     /// menu of a tab or group may partly cover.
-    fn surface(&self) -> &Self {
+    pub(crate) fn surface(&self) -> &Self {
         self.under.as_deref().unwrap_or(self)
     }
 
@@ -5989,8 +6024,10 @@ mod tests {
     }
 
     /// Click a control anywhere on screen and return what it asks for.
+    /// A click on `control` that is no part of a double-click.
     fn press_control(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> String {
         let area = layout.target_area(control).expect("visible control");
+        app.forget_click();
         let mut intent = None;
         for kind in [
             MouseEventKind::Down(MouseButton::Left),

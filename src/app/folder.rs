@@ -5245,7 +5245,8 @@ mod tests {
 
     /// A double-click asks no more than one question, wherever the next one has
     /// its button: Delete can be where the Actions menu's item was, and Delete
-    /// Anyway is where Delete was. A later click presses it.
+    /// Anyway is where Delete was, and there again when more files have unsaved
+    /// edits by then. A later click presses it.
     #[test]
     fn a_double_click_on_delete_only_asks() {
         let root = fixture();
@@ -5284,7 +5285,7 @@ mod tests {
         wait_ready(&mut app);
         assert!(draw(&mut app).contains(Control::FolderDeleteConfirm));
         assert!(click(&mut app).is_none());
-        crate::app::tabs::tests::age_last_click(&mut app, later);
+        crate::app::clicks::tests::age_last_click(&mut app, later);
         let request = sent_delete(click(&mut app));
         app.event(crate::editor::Event::FolderDelete(
             request.id,
@@ -5293,9 +5294,26 @@ mod tests {
         let there = draw(&mut app).hit(at.0, at.1);
         assert_eq!(there, Some(Control::FolderDeleteAnyway));
         assert!(click(&mut app).is_none());
-        crate::app::tabs::tests::age_last_click(&mut app, later);
+        crate::app::clicks::tests::age_last_click(&mut app, later);
         let request = sent_delete(click(&mut app));
         assert_eq!(request.confirmed, Some(vec![main_rs().path]));
+        // Another window has edited one more file by now.
+        let new_rs = crate::editor::shared::UnsavedFile {
+            path: "/p/src/new.rs".into(),
+            label: "new.rs in src".into(),
+        };
+        let more = vec![main_rs(), new_rs];
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(more.clone()),
+        ));
+        for _ in 0..3 {
+            assert!(click(&mut app).is_none());
+        }
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        let paths = more.into_iter().map(|file| file.path).collect();
+        assert_eq!(request.confirmed, Some(paths));
     }
 
     /// D1. Delete by key, menu and button: the confirmation counts a

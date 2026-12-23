@@ -4080,6 +4080,90 @@ mod tests {
         )
     }
 
+    /// A button or a row can bring up another page, with other buttons and rows
+    /// in its place. The second click of a double-click changes nothing there,
+    /// and neither do further quick clicks. A later click does.
+    #[test]
+    fn a_double_click_spares_what_comes_up_in_settings() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let chord: Chord = "Ctrl+F7".parse().unwrap();
+        let keys = |draft: &mut Draft, page| {
+            draft.selected = GENERAL_ROWS;
+            draft.update_keys(Some((Operation::Add, chord))).unwrap();
+            draft.return_page = Page::Binding;
+            draft.page = page;
+        };
+        let typed = |draft: &mut Draft, page| {
+            keys(draft, page);
+            draft.field = "F10".into();
+        };
+        type Prepare<'a> = &'a dyn Fn(&mut Draft);
+        let pages: [(&str, Prepare); 8] = [
+            ("list", &|draft| draft.toggle_default_line_ending()),
+            ("remote", &|draft| {
+                draft.selected = General::MaxRedirects.index();
+            }),
+            ("binding", &|draft| keys(draft, Page::Binding)),
+            ("add", &|draft| typed(draft, Page::Edit(Operation::Add))),
+            ("capture", &|draft| {
+                keys(draft, Page::Capture(Operation::Add));
+            }),
+            ("preview", &|draft| {
+                keys(draft, Page::Preview(Operation::Add, "F10".parse().unwrap()));
+            }),
+            ("discard", &|draft| {
+                keys(draft, Page::Confirm(Confirmation::Discard));
+            }),
+            ("exit", &|draft| {
+                keys(draft, Page::Confirm(Confirmation::Exit));
+            }),
+        ];
+        let state = |app: &AppState| match app.modal {
+            Some(Modal::Settings) => fingerprint(app),
+            _ => "closed".into(),
+        };
+        let mut hazards = std::collections::BTreeSet::new();
+        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+            for (page, prepare) in pages {
+                let start = || {
+                    let (mut app, config) = remote_settings(area);
+                    prepare(app.settings_ui.as_mut().unwrap());
+                    app.sync_layout(&LayoutSnapshot::for_app(area, &app, 1));
+                    (app, config)
+                };
+                let shown = LayoutSnapshot::for_app(area, &start().0, 1);
+                let cells = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
+                for (x, y) in cells {
+                    // The first and last cells of each control.
+                    let control = shown.hit(x, y);
+                    let beside = [x.checked_sub(1), Some(x + 1)];
+                    if control.is_none()
+                        || beside.map(|x| x.and_then(|x| shown.hit(x, y))) == [control; 2]
+                    {
+                        continue;
+                    }
+                    let (mut app, _config) = start();
+                    click_in(&mut app, area, x, y);
+                    let first = state(&app);
+                    let there = LayoutSnapshot::for_app(area, &app, 1).hit(x, y);
+                    if there == control {
+                        continue;
+                    }
+                    for _ in 0..3 {
+                        click_in(&mut app, area, x, y);
+                        assert_eq!(state(&app), first, "{area} {page} {control:?} {there:?}");
+                    }
+                    age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+                    click_in(&mut app, area, x, y);
+                    if state(&app) != first {
+                        hazards.insert(format!("{page} {control:?} {there:?}"));
+                    }
+                }
+            }
+        }
+        assert!(hazards.len() > 30, "{hazards:#?}");
+    }
+
     /// Every remappable Settings command does what its button does, in the
     /// state where that button is offered.
     #[test]

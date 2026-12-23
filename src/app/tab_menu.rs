@@ -348,11 +348,9 @@ impl AppState {
         if press.generation != layout.generation || hit != Some(press.control) {
             return None;
         }
+        self.click_completed();
         match press.control {
-            Control::TabMenuItem(item) => {
-                self.remember_click(press.control, mouse);
-                self.run_menu_item(item, layout)
-            }
+            Control::TabMenuItem(item) => self.run_menu_item(item, layout),
             _ => {
                 self.close_tab_menu();
                 None

@@ -577,7 +577,8 @@ impl Clicks {
             row,
             modifiers: report.modifiers,
         };
-        // The longest is the safe one: what came up after the press is spared.
+        // The longest is the safest guess: what came up after the press is to
+        // be spared.
         let hold = self.presses.iter().filter_map(|(_, hold)| *hold).max();
         Some((press, now - hold.unwrap_or_default()))
     }

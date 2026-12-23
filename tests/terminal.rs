@@ -496,7 +496,10 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.send(b"\x1b[200~apple \x1b[201~");
     process.expect_body("apple right", support::timeout());
     process.send(b"\x06");
-    process.click_label("Options", 1);
+    // The scope comes up there, and the second click does not change it.
+    process.click_label("Options", 2);
+    process.expect("[Current tab]");
+    process.end_double_click();
     process.click_label("[Current tab]", 1);
     process.click_label("Find:", 1);
     process.send(b"apple\r");
@@ -1412,10 +1415,15 @@ fn tab_strip_closes_inactive_tab_by_id() {
     let column = unicode_width::UnicodeWidthStr::width(&strip[..first_close]) + 1;
     process.send(b"\x1bOQ");
     process.expect("Actions (wheel/arrows)");
-    process.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
+    // The first row is blank beside the menu. The first click closes the menu,
+    // and the second one does not close the tab that is back by then.
+    let click = format!("\x1b[<0;{column};1M\x1b[<0;{column};1m");
+    process.send(click.repeat(2).as_bytes());
     process.expect_absent("Actions (wheel/arrows)");
     process.expect("one.txt");
     process.expect_status("Col 3");
+    process.end_double_click();
+    process.expect_absent("Close —");
     process.click_label("×", 1);
     process.expect("Close —");
     process.expect("one.txt");
@@ -2661,6 +2669,11 @@ impl PtyChild {
         let (row, column) = self.label_position(label);
         let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
         self.send(click.repeat(count).as_bytes());
+    }
+
+    /// Wait until the next click cannot be the second of a double-click.
+    fn end_double_click(&self) {
+        thread::sleep(Duration::from_millis(500));
     }
 
     /// Press and release the right button over a visible label.
