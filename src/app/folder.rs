@@ -3911,6 +3911,44 @@ mod tests {
         assert!(buttons > 0);
     }
 
+    /// The divider can lie under a dialog's **Close**, or beside it. The second
+    /// click of a double-click there does not take hold of it.
+    #[test]
+    fn a_double_click_on_close_leaves_the_divider() {
+        let root = fixture();
+        let mut under = 0;
+        for width in 24..=38 {
+            let saved = FolderPanel {
+                width,
+                ..FolderPanel::default()
+            };
+            let mut app = folder_app(root.path(), Some(saved));
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            assert!(app.command(Command::Help, &layout).is_none());
+            let (layout, _) = frame(&mut app, 80, 24);
+            let close = layout.target_area(Control::HelpClose).unwrap();
+            let x = divider.x.clamp(close.x, close.right() - 1);
+            if x.abs_diff(divider.x) > 1 {
+                continue;
+            }
+            press(&mut app, &layout, x, close.y);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let there = layout.hit(divider.x, close.y);
+            assert_eq!(there, Some(Control::FolderDivider));
+            let down = MouseEventKind::Down(MouseButton::Left);
+            let dragging = |app: &mut AppState| {
+                mouse(app, &layout, down, divider.x, close.y);
+                app.folder.as_ref().unwrap().dragging
+            };
+            assert!(!dragging(&mut app), "{width}");
+            app.forget_click();
+            assert!(dragging(&mut app), "{width}");
+            under += 1;
+        }
+        assert!(under > 2);
+    }
+
     /// A drag leaves the divider in another cell, where the next one can take
     /// hold of it at once.
     #[test]

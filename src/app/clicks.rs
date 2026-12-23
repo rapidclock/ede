@@ -66,8 +66,11 @@ impl LastPress {
             || first.is_some_and(Control::chooses) && is.is_some_and(Control::is_for_choice);
         // Quick clicks on a tab's `×` close one tab after another, and the
         // divider of the folder panel is where the last drag left it.
-        let closes = |control| matches!(control, Some(Control::TabClose(_)));
-        let moved = closes(first) && closes(is) || is == Some(Control::FolderDivider);
+        let moved = matches!(
+            (first, is),
+            (Some(Control::TabClose(_)), Some(Control::TabClose(_)))
+                | (Some(Control::FolderDivider), Some(Control::FolderDivider))
+        );
         self.open == press.open && !(self.clicked && other) && (was == is || moved)
     }
 }
@@ -175,9 +178,10 @@ pub(crate) mod tests {
         document::JobId,
         editor::{Action, Event, NamedConflict, SaveResult, TabId},
         input::{CLICK_INTERVAL, Input},
+        spool::Spool,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     const AREA: Rect = Rect::new(0, 0, 80, 24);
 
@@ -288,7 +292,7 @@ pub(crate) mod tests {
             for &waiting in waits {
                 let mut app = session("a b c", "a");
                 app.screen.path = Some("/tmp/a".into());
-                for tab in std::sync::Arc::make_mut(&mut app.screen.tabs) {
+                for tab in Arc::make_mut(&mut app.screen.tabs) {
                     tab.attention = true;
                     tab.path_hint = Some("/tmp/file".into());
                 }
@@ -635,10 +639,12 @@ pub(crate) mod tests {
     /// neither does what the terminal reports by itself.
     #[test]
     fn other_input_ends_a_double_click() {
-        let key = |kind| {
-            let (code, none) = (KeyCode::Down, KeyModifiers::NONE);
+        let key = |code, kind| {
+            let none = KeyModifiers::NONE;
             Input::Key(KeyEvent::new_with_kind(code, none, kind))
         };
+        // It has no command.
+        let unbound = KeyCode::F(24);
         let mouse = |kind| {
             Input::Pointer(MouseEvent {
                 kind,
@@ -651,9 +657,12 @@ pub(crate) mod tests {
             (mouse(MouseEventKind::ScrollDown), true),
             (mouse(MouseEventKind::Down(MouseButton::Middle)), true),
             (mouse(MouseEventKind::Moved), false),
-            (key(KeyEventKind::Press), true),
-            (key(KeyEventKind::Release), false),
+            (key(KeyCode::Down, KeyEventKind::Press), true),
+            (key(unbound, KeyEventKind::Press), true),
+            (key(unbound, KeyEventKind::Repeat), true),
+            (key(unbound, KeyEventKind::Release), false),
             (Input::Text("a".into()), true),
+            (Input::Paste(Arc::new(Spool::new().unwrap())), true),
             (Input::Command(Command::Copy), true),
             (Input::FocusLost, false),
             (Input::FocusGained, false),
