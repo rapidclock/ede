@@ -122,15 +122,19 @@ impl AppState {
         }
     }
 
-    /// The active tab, for a command that changes where it sits. Without a
-    /// session to change, the status row says so.
-    fn placeable_tab(&mut self) -> Option<TabSummary> {
+    /// The active tab, unless another one is on its way to the front.
+    fn settled_tab(&self) -> Option<&TabSummary> {
         if self.switching.is_some() {
             return None;
         }
         let active = self.screen.tab?;
-        let tab = self.screen.tabs.iter().find(|tab| tab.id == active)?;
-        let tab = tab.clone();
+        self.screen.tabs.iter().find(|tab| tab.id == active)
+    }
+
+    /// The active tab, for a command that changes where it sits. Without a
+    /// session to change, the status row says so.
+    fn placeable_tab(&mut self) -> Option<TabSummary> {
+        let tab = self.settled_tab()?.clone();
         if self.screen.session.is_none() {
             self.tab_notice(NEEDS_SESSION);
             return None;
@@ -202,8 +206,9 @@ impl AppState {
 
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or
     /// after the active one in its own section, through the ordinary guard.
+    /// Closing needs no session, so these also work without one.
     pub(super) fn close_tabs_beside(&mut self, left: bool) -> Option<Intent> {
-        let target = self.placeable_tab()?.id;
+        let target = self.settled_tab()?.id;
         let Some((_, tabs)) = beside(&self.screen, target, left) else {
             self.tab_notice("Close Tabs to the Left and Right do not apply to pinned tabs.");
             return None;
@@ -489,7 +494,10 @@ impl AppState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::recovery::catalog::groups::NameError;
+    use crate::{
+        app::clicks::tests::{age_last_click, spared_buttons},
+        recovery::catalog::groups::NameError,
+    };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 
     pub(crate) const AREA: Rect = Rect::new(0, 0, 100, 26);
@@ -633,21 +641,42 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn click_in(app: &mut AppState, area: Rect, x: u16, y: u16) -> Option<Intent> {
-        let mut intent = None;
+        click_with(app, area, x, y, Input::Pointer)
+    }
+
+    /// A click whose press the terminal left out.
+    pub(crate) fn missed_click_in(
+        app: &mut AppState,
+        area: Rect,
+        x: u16,
+        y: u16,
+    ) -> Option<Intent> {
+        let missed = |mouse| Input::MissedPress(mouse, Instant::now());
+        click_with(app, area, x, y, missed)
+    }
+
+    fn click_with(
+        app: &mut AppState,
+        area: Rect,
+        x: u16,
+        y: u16,
+        press: fn(MouseEvent) -> Input,
+    ) -> Option<Intent> {
         let layout = layout(app, area);
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-        ] {
-            let mouse = MouseEvent {
-                kind,
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE,
-            };
-            intent = app.input(Input::Pointer(mouse), &layout);
-        }
-        intent
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.input(
+            press(mouse(MouseEventKind::Down(MouseButton::Left))),
+            &layout,
+        );
+        app.input(
+            Input::Pointer(mouse(MouseEventKind::Up(MouseButton::Left))),
+            &layout,
+        )
     }
 
     pub(crate) fn click_on(app: &mut AppState, control: Control) -> Option<Intent> {
@@ -895,9 +924,27 @@ pub(crate) mod tests {
         ] {
             let mut app = session("a b c", "b");
             app.screen.session = None;
-            assert!(from_binding(&mut app, command).is_none());
+            let intent = from_binding(&mut app, command);
+            // Closing needs no session, and the context menu offers it too.
+            let closes = match command {
+                CloseTabsToLeft => Some("a"),
+                CloseTabsToRight => Some("c"),
+                _ => None,
+            };
+            if let Some(name) = closes {
+                let first = id(&app, name);
+                let beside = Some(id(&app, "b"));
+                let section = Placement::Ungrouped;
+                assert!(matches!(
+                    intent,
+                    Some(Intent::Editor(Action::GuardInSection(tab, from, next)))
+                        if (tab, from, next) == (first, section, beside)
+                ));
+            } else {
+                assert!(intent.is_none());
+                assert_eq!(app.status.text(), NEEDS_SESSION);
+            }
             assert!(app.modal.is_none());
-            assert_eq!(app.status.text(), NEEDS_SESSION);
 
             let mut app = session("", "");
             app.status = StatusMessage::new(Severity::Info, "before");
@@ -1427,6 +1474,48 @@ pub(crate) mod tests {
         // Another choice clears it.
         key(&mut app, KeyCode::Down);
         assert!(dialog_rows(&mut app, AREA)[6].contains("Gets a random color:"));
+    }
+
+    /// A click in the name field chooses a new group. The second click of a
+    /// double-click does not add to it, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_the_name_presses_no_button() {
+        let start = || {
+            let mut app = session("A:a B:b c", "c");
+            app.add_tab_to_group();
+            assert!(click_on(&mut app, Control::GroupName).is_none());
+            text(&mut app, "Notes");
+            let above = Control::GroupRow(group(&app, "A"));
+            assert!(click_on(&mut app, above).is_none());
+            app.forget_click();
+            app
+        };
+        let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+        let spared = spared_buttons(Rect::new(0, 0, 40, 8), start, none);
+        assert!(spared.contains(&(Control::GroupName, Control::GroupAdd)));
+    }
+
+    /// C8: the second click of a double-click on **Add Here** does not choose
+    /// the group that is highlighted in place of a deleted one. A later click
+    /// does.
+    #[test]
+    fn a_double_click_adds_only_to_the_group_it_was_on() {
+        let mut app = session("A:a B:b c", "c");
+        app.add_tab_to_group();
+        let deleted = group(&app, "A");
+        let (_, to, gate) = placed(click_on(&mut app, Control::GroupAdd));
+        assert_eq!(to, PlaceTo::Group(deleted));
+        // The dialog keeps its size and the button its place.
+        update(&mut app, "B:b C:a c");
+        let refusal = NotPlaced::Refused(PlacementError::TargetGone);
+        app.event(Event::Placed(gate.unwrap(), Err(refusal)));
+        assert_eq!(highlighted(&app), "B");
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::GroupAdd).is_none());
+        }
+        age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        let (_, to, _) = placed(click_on(&mut app, Control::GroupAdd));
+        assert_eq!(to, PlaceTo::Group(group(&app, "B")));
     }
 
     /// Pasted text goes into the name. Enter waits for the paste, and holds

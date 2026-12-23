@@ -234,7 +234,11 @@ impl AppState {
 mod tests {
     use super::{super::tests::*, *};
     use crate::{
-        app::tabs::{self, tests::open_at},
+        app::{
+            clicks::tests::age_last_click,
+            tabs::{self, tests::open_at},
+        },
+        input::CLICK_INTERVAL,
         recovery::catalog::groups::NameError,
     };
     use ratatui::layout::Rect;
@@ -515,6 +519,28 @@ mod tests {
         assert_eq!(dialog(&app).field.text, "Te");
         text(&mut app, "xt");
         assert_eq!(renamed(key(&mut app, KeyCode::Enter)).0, "Docs");
+    }
+
+    /// C14: the second click of a double-click on **OK** does not accept the
+    /// name that another window gave the group. A later click does.
+    #[test]
+    fn a_double_click_accepts_only_the_name_it_was_for() {
+        let mut app = open("Docs:a x");
+        text(&mut app, "Text");
+        let (_, _, gate) = renamed(click_on(&mut app, Control::PathSubmit));
+        let screen = rename_in(&app, "Notes");
+        app.update(screen, false);
+        app.event(Event::Placed(
+            gate,
+            Err(NotPlaced::Refused(PlacementError::Renamed)),
+        ));
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::PathSubmit).is_none());
+            assert_eq!(dialog(&app).field.text, "Notes");
+        }
+        age_last_click(&mut app, CLICK_INTERVAL * 2);
+        assert!(click_on(&mut app, Control::PathSubmit).is_none());
+        assert!(at_the_pane(&app));
     }
 
     /// C14: when the group is gone, so is the dialog.

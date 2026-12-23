@@ -1362,6 +1362,65 @@ mod tests {
             .collect()
     }
 
+    /// Tab grouping stage 08: a remote tab is pinned like a file, here by
+    /// another window. The window that has it follows with the cached copy that
+    /// it publishes, before it looks for changes. The tab is still pinned when
+    /// it comes back from that copy.
+    #[test]
+    fn a_pinned_remote_tab_comes_back_pinned() {
+        use crate::{editor::shared::PlacementRequest, recovery::catalog::Placement};
+        let (server, _version) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let check = |local: &mut Coordinator| {
+            local.summarize();
+            let [first, last] = &local.tab.screen.tabs[..] else {
+                panic!("two tabs");
+            };
+            assert_eq!(&*first.label, "feed.txt");
+            assert_eq!(first.placement, Placement::Pinned);
+            assert_eq!(last.placement, Placement::Ungrouped);
+        };
+        let mut first = shared_window(&options);
+        first.action(Action::New).unwrap();
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        first
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = first.tab.screen.tab.unwrap();
+        let mut peer = shared_window(&options);
+        peer.summarize();
+        let there = peer.tab.screen.tabs[1].id;
+        let request = PlacementRequest::TogglePin(there);
+        peer.action(Action::Placement(request)).unwrap();
+        drop(peer);
+        assert!(!first.remote_cache_saved(tab));
+        wait(&mut first, "the cached copy", |first| {
+            first.remote_cache_saved(tab)
+        });
+        check(&mut first);
+        first.guard(After::Quit).unwrap();
+        assert!(first.remote_cache_saved(tab));
+        drop(first);
+
+        let mut second = shared_window(&options);
+        check(&mut second);
+        let tab = second.tab.screen.tabs[0].id;
+        second.switch_tab(tab).unwrap();
+        wait(&mut second, "the cached text", |second| {
+            status(second, tab).is_some_and(|status| status.stopped)
+        });
+        assert_eq!(text(&second, tab), "line one\nversion 1\n");
+    }
+
     /// A remote tab comes back after its window exits: the cached text with
     /// Poll off, its validators for the next check, and a cache that follows
     /// updates and is deleted when the tab closes.

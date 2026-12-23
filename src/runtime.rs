@@ -434,7 +434,7 @@ fn event_loop_impl(
             continue;
         }
         // Coalesced resize/overlay changes must reach the screen before pointer hit-testing.
-        if matches!(input, Input::Pointer(_))
+        if matches!(input, Input::Pointer(_) | Input::MissedPress(..))
             && (app.dirty || rendered_generation != Some(layout.generation))
         {
             draw(host, app, &layout, &mut rendered_generation, &mut last_draw)?;
@@ -513,9 +513,9 @@ fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot)
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         next.keep_document(layout);
-        app.preserve_search_press(layout, &next);
         app.preserve_save_press(layout, &next);
         app.preserve_unchanged_press(layout, &next);
+        app.follow_target(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -1889,6 +1889,175 @@ mod tests {
         }
     }
 
+    /// While other tabs load, their labels change what the strip shows. That
+    /// ends no selection in the text, no double-click there, and no click
+    /// outside Find or a menu, also when the menu moves with its tab. Another
+    /// active tab or size of the window ends them.
+    #[test]
+    fn a_press_outlives_the_loading_of_other_tabs() {
+        use crate::{
+            app::{Modal, tests::window_over},
+            editor::{PointerGesture, TabId, TabSummary},
+        };
+        use crossterm::event::MouseButton::Left;
+        use std::sync::Arc;
+        for (change, survives) in [("loaded", true), ("tab", false), ("resize", false)] {
+            for press in ["select", "leave the text", "double-click", "Find", "menu"] {
+                let (mut app, mut layout) = window_over("aa bb\ncc");
+                app.screen.tabs = Arc::from([
+                    TabSummary {
+                        loading: true,
+                        ..TabSummary::sample(TabId(2), "b.txt")
+                    },
+                    TabSummary::sample(TabId(1), "a.txt"),
+                ]);
+                app.search.open = press == "Find";
+                let area = layout.area;
+                reconcile_layout(area, &mut app, &mut layout);
+                if press == "menu" {
+                    app.input(Input::Command(Command::TabContextMenu), &layout);
+                    reconcile_layout(area, &mut app, &mut layout);
+                }
+                let send = |app: &mut AppState, layout: &_, kind, (column, row)| {
+                    app.input(
+                        Input::Pointer(MouseEvent {
+                            kind,
+                            column,
+                            row,
+                            modifiers: KeyModifiers::NONE,
+                        }),
+                        layout,
+                    )
+                };
+                let (down, drag) = (MouseEventKind::Down(Left), MouseEventKind::Drag(Left));
+                let up = MouseEventKind::Up(Left);
+                let outside = matches!(press, "Find" | "menu");
+                let at = (5, if outside { 20 } else { 2 });
+                if press == "double-click" {
+                    send(&mut app, &layout, down, at);
+                    send(&mut app, &layout, up, at);
+                }
+                send(&mut app, &layout, down, at);
+                if press == "leave the text" {
+                    assert!(send(&mut app, &layout, drag, (5, 0)).is_some());
+                }
+                let before = layout.overlay;
+                match change {
+                    "loaded" => Arc::make_mut(&mut app.screen.tabs)[0].loading = false,
+                    "tab" => app.screen.tab = Some(TabId(2)),
+                    _ => {}
+                }
+                let size = if change == "resize" {
+                    Rect::new(0, 0, 80, 25)
+                } else {
+                    area
+                };
+                reconcile_layout(size, &mut app, &mut layout);
+                // Another label changes, which brings nothing back.
+                Arc::make_mut(&mut app.screen.tabs)[0].label = "longer.txt".into();
+                reconcile_layout(size, &mut app, &mut layout);
+                let went_on = match press {
+                    "Find" => {
+                        matches!(send(&mut app, &layout, up, at), Some(Intent::DismissSearch))
+                    }
+                    "menu" => {
+                        assert!(change != "loaded" || layout.overlay != before);
+                        send(&mut app, &layout, up, at);
+                        !matches!(app.modal, Some(Modal::TabMenu(_)))
+                    }
+                    "double-click" => matches!(
+                        send(&mut app, &layout, up, at),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Select(..),
+                            ..
+                        }))
+                    ),
+                    _ => matches!(
+                        send(&mut app, &layout, drag, (6, 2)),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Drag(_),
+                            ..
+                        }))
+                    ),
+                };
+                assert_eq!(went_on, survives, "{press}, {change}");
+            }
+        }
+    }
+
+    /// A press that the terminal left out becomes known with its release. What
+    /// came up under the pointer after the button went down is left alone, but
+    /// not what was there before. The arrow at the end of the strip is the same
+    /// one after each step.
+    #[test]
+    fn a_missed_press_spares_what_came_up_just_before() {
+        use crate::{
+            app::{Modal, tests::target_changed},
+            editor::{TabId, TabSummary},
+            ui::Control,
+        };
+        use crossterm::event::MouseButton::Left;
+        use std::time::Instant;
+        let area = Rect::new(0, 0, 80, 24);
+        let tab = |n| TabSummary::sample(TabId(n), &format!("{n:02}.txt"));
+        for change in ["none", "closed", "menu", "scrolled"] {
+            for recent in [true, false] {
+                let mut app = AppState::new();
+                app.screen.loading = false;
+                app.screen.document = Some(crate::document::DocumentId(1));
+                app.screen.tab = Some(TabId(1));
+                app.screen.tabs = (1..=12).map(tab).collect();
+                let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+                let target = match change {
+                    "none" | "closed" => Control::TabClose(TabId(3)),
+                    "scrolled" => Control::TabStripNext,
+                    _ => Control::Content,
+                };
+                let place = layout.target_area(target).unwrap();
+                let at = (place.x, place.bottom() - 1);
+                let mouse = |kind| MouseEvent {
+                    kind,
+                    column: at.0,
+                    row: at.1,
+                    modifiers: KeyModifiers::NONE,
+                };
+                // The click before it is all that tells where the pointer is.
+                for kind in [MouseEventKind::Down(Left), MouseEventKind::Up(Left)] {
+                    app.input(Input::Pointer(mouse(kind)), &layout);
+                }
+                match change {
+                    "closed" => {
+                        let tabs = app.screen.tabs.iter();
+                        let others = tabs.filter(|tab| tab.id != TabId(3));
+                        app.screen.tabs = others.cloned().collect();
+                    }
+                    "menu" => _ = app.input(Input::Command(Command::TabContextMenu), &layout),
+                    _ => {}
+                }
+                reconcile_layout(area, &mut app, &mut layout);
+                let changed = target_changed(&mut app);
+                let other = !matches!(change, "none" | "scrolled");
+                assert_eq!(changed.is_some(), other, "{change}");
+                let changed = changed.unwrap_or_else(Instant::now);
+                let pressed = match recent {
+                    true => changed - Duration::from_millis(1),
+                    false => changed,
+                };
+                let first = app.strip_first();
+                let press = Input::MissedPress(mouse(MouseEventKind::Down(Left)), pressed);
+                assert!(app.input(press, &layout).is_none());
+                let release = Input::Pointer(mouse(MouseEventKind::Up(Left)));
+                let intent = app.input(release, &layout);
+                let acted = match change {
+                    "menu" => !matches!(app.modal, Some(Modal::TabMenu(_))),
+                    "scrolled" => app.strip_first() != first,
+                    _ => intent.is_some(),
+                };
+                assert_eq!(acted, !(other && recent), "{change} {recent} {intent:?}");
+            }
+        }
+    }
+
     /// A listing refresh during a Save click keeps the press; input or a moved target does not.
     #[test]
     fn save_click_survives_only_a_listing_refresh() {
@@ -1967,6 +2136,8 @@ mod tests {
         now: Cell<Duration>,
         events: VecDeque<Input>,
         frames: Vec<(Duration, u64, Rect)>,
+        /// The focus in the last frame.
+        focus: Option<crate::ui::Control>,
         fail_draw: bool,
         keyboards: usize,
         clipboard_frames: Vec<Vec<u8>>,
@@ -1982,6 +2153,7 @@ mod tests {
                 now: Cell::new(Duration::ZERO),
                 events: events.into(),
                 frames: Vec::new(),
+                focus: None,
                 fail_draw: false,
                 keyboards: 0,
                 clipboard_frames: Vec::new(),
@@ -2031,10 +2203,11 @@ mod tests {
             Ok(event)
         }
         /// Save frame metadata or inject a backend write failure.
-        fn draw(&mut self, _app: &AppState, layout: &LayoutSnapshot) -> io::Result<()> {
+        fn draw(&mut self, app: &AppState, layout: &LayoutSnapshot) -> io::Result<()> {
             if self.fail_draw {
                 return Err(io::Error::other("draw failed"));
             }
+            self.focus = app.focus;
             self.frames
                 .push((self.now(), layout.generation, layout.area));
             Ok(())
@@ -2400,6 +2573,36 @@ mod tests {
             if !admitted {
                 release_entry();
             }
+        }
+    }
+
+    /// The mouse acts on what the window shows. A new layout is drawn before it
+    /// does, without waiting for the next frame, also for a press that the
+    /// terminal left out.
+    #[test]
+    fn a_new_layout_is_drawn_before_the_mouse_acts() {
+        let menu = crate::ui::Control::Menu;
+        let small = Rect::new(0, 0, 40, 8);
+        let place = LayoutSnapshot::new(small, false, 1).target_area(menu);
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: place.unwrap().x,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        for press in [
+            Input::Pointer(press),
+            Input::MissedPress(press, std::time::Instant::now()),
+        ] {
+            let mut host = Fake::new(vec![Input::Resize(40, 8), press]);
+            // Before the next frame is due.
+            host.terminate_at = Duration::from_millis(1);
+            let (_, inbox) = status::mailbox();
+            let mut app = AppState::new();
+            event_loop_impl(&mut host, inbox, None, None, &mut app).unwrap();
+            assert_eq!(app.focus, Some(menu));
+            assert_eq!(host.frames.last().unwrap().2, small);
+            assert_ne!(host.focus, Some(menu));
         }
     }
 

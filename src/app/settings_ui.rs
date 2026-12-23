@@ -4080,6 +4080,155 @@ mod tests {
         )
     }
 
+    /// A button or a row can bring up another page, with other buttons and rows
+    /// in its place. The second click of a double-click changes nothing there,
+    /// and neither do further quick clicks. A later click does.
+    #[test]
+    fn a_double_click_spares_what_comes_up_in_settings() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let chord: Chord = "Ctrl+F7".parse().unwrap();
+        let keys = |draft: &mut Draft, page| {
+            draft.selected = GENERAL_ROWS;
+            draft.update_keys(Some((Operation::Add, chord))).unwrap();
+            draft.return_page = Page::Binding;
+            draft.page = page;
+        };
+        let typed = |draft: &mut Draft, page| {
+            keys(draft, page);
+            draft.field = "F10".into();
+        };
+        type Prepare<'a> = &'a dyn Fn(&mut Draft);
+        let pages: [(&str, Prepare); 8] = [
+            ("list", &|draft| draft.toggle_default_line_ending()),
+            ("remote", &|draft| {
+                draft.selected = General::MaxRedirects.index();
+            }),
+            ("binding", &|draft| keys(draft, Page::Binding)),
+            ("add", &|draft| typed(draft, Page::Edit(Operation::Add))),
+            ("capture", &|draft| {
+                keys(draft, Page::Capture(Operation::Add));
+            }),
+            ("preview", &|draft| {
+                keys(draft, Page::Preview(Operation::Add, "F10".parse().unwrap()));
+            }),
+            ("discard", &|draft| {
+                keys(draft, Page::Confirm(Confirmation::Discard));
+            }),
+            ("exit", &|draft| {
+                keys(draft, Page::Confirm(Confirmation::Exit));
+            }),
+        ];
+        let state = |app: &AppState| match app.modal {
+            Some(Modal::Settings) => fingerprint(app),
+            _ => "closed".into(),
+        };
+        let shown_page = |app: &AppState| app.settings_ui.as_ref().map(|draft| draft.page);
+        let mut hazards = std::collections::BTreeSet::new();
+        for area in [Rect::new(0, 0, 80, 24), Rect::new(0, 0, 40, 8)] {
+            for (page, prepare) in pages {
+                let start = || {
+                    let (mut app, config) = remote_settings(area);
+                    prepare(app.settings_ui.as_mut().unwrap());
+                    app.sync_layout(&LayoutSnapshot::for_app(area, &app, 1));
+                    (app, config)
+                };
+                let shown = LayoutSnapshot::for_app(area, &start().0, 1);
+                let cells = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
+                for (x, y) in cells {
+                    // The first and last cells of each control.
+                    let control = shown.hit(x, y);
+                    let beside = [x.checked_sub(1), Some(x + 1)];
+                    if control.is_none()
+                        || beside.map(|x| x.and_then(|x| shown.hit(x, y))) == [control; 2]
+                    {
+                        continue;
+                    }
+                    let (mut app, _config) = start();
+                    let before = shown_page(&app);
+                    click_in(&mut app, area, x, y);
+                    let first = state(&app);
+                    let there = LayoutSnapshot::for_app(area, &app, 1).hit(x, y);
+                    // The same button on another page answers something else.
+                    let button = matches!(control, Some(Control::SettingsButton(_)));
+                    if there == control && !(button && shown_page(&app) != before) {
+                        continue;
+                    }
+                    for _ in 0..3 {
+                        click_in(&mut app, area, x, y);
+                        assert_eq!(state(&app), first, "{area} {page} {control:?} {there:?}");
+                    }
+                    age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+                    click_in(&mut app, area, x, y);
+                    if state(&app) != first {
+                        hazards.insert(format!("{page} {control:?} {there:?}"));
+                    }
+                }
+            }
+        }
+        assert!(hazards.len() > 30, "{hazards:#?}");
+        for button in [Button::Discard, Button::Back] {
+            let button = format!("{:?}", Control::SettingsButton(button));
+            let twice = |hazard: &String| hazard.matches(&button).count() == 2;
+            assert!(hazards.iter().any(twice), "{button}");
+        }
+    }
+
+    /// The page of a command to which three keys were added.
+    fn with_keys(area: Rect) -> AppState {
+        let mut app = remote_settings(area).0;
+        let draft = app.settings_ui.as_mut().unwrap();
+        draft.selected = GENERAL_ROWS;
+        for chord in ["Ctrl+F7", "Ctrl+F8", "Ctrl+F9"] {
+            let chord = chord.parse().unwrap();
+            draft.update_keys(Some((Operation::Add, chord))).unwrap();
+        }
+        app.switch_settings(Page::Binding);
+        app
+    }
+
+    /// **Remove** goes on to the next shortcut. The second click of a
+    /// double-click does not remove that one too. A later click does.
+    #[test]
+    fn a_double_click_removes_one_shortcut() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = with_keys(area);
+        let count = |app: &AppState| {
+            let draft = app.settings_ui.as_ref().unwrap();
+            draft.revision.map.rows[draft.index()].keys().len()
+        };
+        let keys = count(&app);
+        for removed in 1..3 {
+            for _ in 0..3 {
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                let remove = Control::SettingsButton(Button::Remove);
+                let place = layout.target_area(remove).unwrap();
+                click_in(&mut app, area, place.x + 1, place.y);
+                assert_eq!(count(&app), keys - removed);
+            }
+            age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        }
+    }
+
+    /// **Prev** and **Next** choose the key that **Remove** is for. The second
+    /// click of a double-click on them does not remove it, also when it is a cell
+    /// off.
+    #[test]
+    fn a_double_click_on_a_step_to_a_shortcut_removes_none() {
+        let area = Rect::new(0, 0, 40, 8);
+        let start = || {
+            let mut app = with_keys(area);
+            app.settings_ui.as_mut().unwrap().chord = 1;
+            app
+        };
+        let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+        let spared = crate::app::clicks::tests::spared_buttons(area, start, none);
+        for step in [Button::PreviousKey, Button::NextKey] {
+            let pair = [step, Button::Remove].map(Control::SettingsButton);
+            assert!(spared.contains(&pair.into()), "{step:?}");
+        }
+    }
+
     /// Every remappable Settings command does what its button does, in the
     /// state where that button is offered.
     #[test]

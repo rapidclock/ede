@@ -215,8 +215,12 @@ impl Coordinator {
         let result = self
             .placement_change(session, request)
             .and_then(|(change, report)| {
-                let (groups, created) = self.publish_placement(session, change)?;
-                Ok(report.text(&groups, created))
+                let published = self.publish_placement(session, change)?;
+                let mut text = report.text(&published.groups, published.created);
+                if let Some(error) = published.unconfirmed {
+                    text = format!("{text}. Not confirmed on disk yet: {error}");
+                }
+                Ok(text)
             });
         let error = match result {
             Ok(text) => {
@@ -375,27 +379,34 @@ impl Coordinator {
     }
 
     /// Publish a change and show its result at once, without waiting for the
-    /// next observation. Returns the session's groups and the created one.
-    fn publish_placement(
-        &mut self,
-        session: Id,
-        change: Change,
-    ) -> io::Result<(Vec<Group>, Option<Id>)> {
+    /// next observation.
+    fn publish_placement(&mut self, session: Id, change: Change) -> io::Result<Published> {
         let shared = self.shared.as_mut().expect("a session has a profile");
-        let (created, view) = shared.profile.call(move |registry| {
+        let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
-            transact_request(registry, request, change)?;
+            let unconfirmed = match transact_request(registry, request, change) {
+                Ok(_) => None,
+                // Every window reads the change already. The next publication
+                // resolves it before it does anything else.
+                Err(error) if registry.awaits_confirmation(request) => Some(error),
+                Err(error) => return Err(error),
+            };
             // The change is made; if it cannot be read back now, the next
             // observation shows it.
             let view = registry.snapshot(Some(session), None).ok().flatten();
-            Ok((registry.published_group(request).ok(), view))
+            let published = Published {
+                groups: Vec::new(),
+                created: registry.published_group(request).ok(),
+                unconfirmed,
+            };
+            Ok((published, view))
         })?;
         shared.refresh_after_publication();
-        let Some(view) = view else {
-            return Ok((Vec::new(), created));
-        };
-        self.follow_placement(session, &view);
-        Ok((view.groups, created))
+        if let Some(view) = view {
+            self.follow_placement(session, &view);
+            published.groups = view.groups;
+        }
+        Ok(published)
     }
 
     /// Show the pins, groups and order of a catalog view that was just read,
@@ -414,6 +425,25 @@ impl Coordinator {
         }
         self.adopt_groups(session, &view.groups);
         self.arrange(session, &standing);
+    }
+
+    /// Take over a row that this window has just published for a tab, and put
+    /// the tab in its place. Another window may have pinned or grouped it since
+    /// the last observation, and sections stay in one piece on the screen.
+    pub(super) fn adopt_own_row(&mut self, tab: TabId, adopt: impl FnOnce(&mut AttachedTab)) {
+        let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
+            return;
+        };
+        let session = entry.scope;
+        let standing = session.map(|session| self.standing(session, &[]));
+        let entry = self.tabs.iter_mut().find(|entry| entry.id == tab);
+        let Some(attached) = entry.and_then(|entry| entry.shared.as_mut()) else {
+            return;
+        };
+        adopt(attached);
+        if let Some((session, standing)) = session.zip(standing) {
+            self.arrange(session, &standing);
+        }
     }
 
     /// Guard the close of a tab that is closed because it sits in `section`.
@@ -613,7 +643,8 @@ impl Coordinator {
     /// A failure never holds up what the user is doing. While the registry is
     /// busy it is asked again after each delay. Any other failure is reported,
     /// and the state stays unsaved until the next change, or until the window
-    /// leaves the session or quits.
+    /// leaves the session or quits. A state that the catalog holds without the
+    /// disk's confirmation counts as saved.
     pub(super) fn save_collapsed(&mut self, session: Id) {
         let Some(shared) = &mut self.shared else {
             return;
@@ -626,11 +657,16 @@ impl Coordinator {
             return;
         };
         let flags = collapsed.clone();
-        match shared
-            .profile
-            .call(move |registry| transact(registry, Change::GroupView { session, collapsed }))
-        {
-            Ok(_) => groups.saved = flags.into_iter().collect(),
+        match shared.profile.call(move |registry| {
+            let request = Id::fresh()?;
+            let change = Change::GroupView { session, collapsed };
+            match transact_request(registry, request, change) {
+                // The next publication confirms it.
+                Err(_) if registry.awaits_confirmation(request) => Ok(()),
+                result => result.map(drop),
+            }
+        }) {
+            Ok(()) => groups.saved = flags.into_iter().collect(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 groups.due = Some(Instant::now() + SAVE_DELAY);
             }
@@ -660,6 +696,16 @@ enum Report {
     Dissolved(String),
     /// From this name, to the one the catalog now has.
     Renamed(String, Id),
+}
+
+/// What a published change left behind.
+struct Published {
+    /// The session's groups.
+    groups: Vec<Group>,
+    /// The group that the change created.
+    created: Option<Id>,
+    /// Why the change, which is in the catalog, could not be synced to disk.
+    unconfirmed: Option<io::Error>,
 }
 
 impl Report {
@@ -1505,6 +1551,251 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(inbox.try_iter().count(), 0, "no alert");
     }
 
+    /// C13: when the disk refuses the sync again and again, the change is in
+    /// the catalog all the same. The window shows it and says what is open, to
+    /// a dialog too, so nobody makes it twice. It is confirmed before the next.
+    #[test]
+    fn a_change_that_stays_uncertain_is_shown_and_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..options(&root)
+        };
+        let mut local = window(&options);
+        open(&mut local, &root, "ab");
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        let arm = |more| {
+            fail.more.store(more, Ordering::Release);
+            fail.armed.store(true, Ordering::Release);
+        };
+        let open = "Not confirmed on disk yet: injected directory sync failure";
+
+        arm(1);
+        let gate = Arc::new(RequestGate::default());
+        let to = PlaceTo::NewGroup {
+            name: "Docs".into(),
+            color: 0,
+        };
+        place_from(&mut local, "b", to, Some(gate.clone()));
+        let expected = format!("Created Docs with b. {open}");
+        assert_eq!(local.tab.screen.message, expected);
+        assert_eq!(shown(&mut local), "Docs:b a");
+        assert_eq!(answers(&inbox, &gate), [Ok(())], "the dialog closes");
+
+        // Still no sync: the next change is not made, and the first one stays.
+        fail.left.store(1, Ordering::Release);
+        let request = PlacementRequest::TogglePin(tab(&local, "a"));
+        assert!(local.action(Action::Placement(request)).is_err());
+        assert_eq!(shown(&mut local), "Docs:b a");
+
+        pin(&mut local, "a");
+        assert_eq!(local.tab.screen.message, "Pinned a");
+        assert_eq!(shown(&mut local), "*a Docs:b");
+
+        // The collapsed groups are saved, too, and nobody has to know more.
+        arm(1);
+        let docs = group(&mut local, "Docs").id;
+        collapse(&mut local, docs, true);
+        let message = local.tab.screen.message.clone();
+        elapse(&mut local);
+        assert_eq!(local.tab.screen.message, message);
+        assert_eq!(saved_flags(&local).0, [true]);
+        quit(local);
+        let mut again = window(&options);
+        settle(&mut again, loaded);
+        assert_eq!(shown(&mut again), "*a Docs:b");
+    }
+
+    /// Stage 08: another window groups a tab, and before this window has seen
+    /// that it publishes something for the same tab. The row it gets back is
+    /// in the group already, and the tab goes there with it: the group is in
+    /// one piece on the screen at all times.
+    #[test]
+    fn a_published_row_brings_its_place() {
+        type Publish = fn(&mut Coordinator, TabId, &tempfile::TempDir);
+        let convert: Publish = |local, tab, root| {
+            let path = root.path().join("new");
+            local.convert_shared_to_named(tab, &path).unwrap();
+        };
+        let checkpoint: Publish = |local, _, _| {
+            // The next observation is far off.
+            local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+            let deadline = crate::test_support::deadline();
+            while local.tab.screen.message != "Scratch checkpoint retained" {
+                assert!(Instant::now() < deadline);
+                local.poll_checkpoints().unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let save_as: Publish = |local, _, root| {
+            let path = root.path().join("named");
+            local.action(Action::Save(Some(path.clone()))).unwrap();
+            saved(local);
+            assert_eq!(local.tab.screen.path, Some(path));
+        };
+        for publish in [convert, checkpoint, save_as] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(&root);
+            let mut local = window(&options);
+            open(&mut local, &root, "abc");
+            new_group(&mut local, "a", "Docs");
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert("text".into())).unwrap();
+            let scratch = local.tab.screen.tab.unwrap();
+            let session = local.session_scope().unwrap();
+            let id = local.placed_row(session, scratch).unwrap().id;
+            let mut peer = window(&options);
+            let there = peer.tabs.iter().find(|tab| {
+                let row = tab.shared.as_ref().map(|tab| tab.row.id);
+                row == Some(id)
+            });
+            let there = there.unwrap().id;
+            let docs = group(&mut peer, "Docs").id;
+            let request = PlacementRequest::Place {
+                session: peer.session_scope().unwrap(),
+                tabs: vec![(there, Placement::Ungrouped)],
+                to: PlaceTo::Group(docs),
+                gate: None,
+            };
+            peer.action(Action::Placement(request)).unwrap();
+
+            assert!(shown(&mut local).starts_with("Docs:a b c "), "not seen yet");
+            publish(&mut local, scratch, &root);
+            local.summarize();
+            let tabs = &local.tab.screen.tabs;
+            let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+            let of = |label| tab(&local, label);
+            assert_eq!(ids, [of("a"), scratch, of("b"), of("c")]);
+            assert_eq!(tabs[1].placement, Placement::Group(docs));
+            assert_eq!(local.tab.screen.groups[0].tabs, 2);
+        }
+    }
+
+    /// Stage 08: new and opened files arrive ungrouped at the end, whatever is
+    /// pinned or grouped and whichever tab is active.
+    #[test]
+    fn new_tabs_arrive_ungrouped_at_the_end() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abcdef");
+        pin(&mut local, "f");
+        pin(&mut local, "b");
+        new_group(&mut local, "ec", "Docs");
+        // `b` becomes the first ungrouped tab, which reissues every order.
+        pin(&mut local, "b");
+        assert_eq!(shown(&mut local), "*f Docs:c Docs:e b a d");
+        for (n, active) in ["f", "c", "b"].into_iter().enumerate() {
+            local.switch_tab(tab(&local, active)).unwrap();
+            let before = shown(&mut local);
+            let name = ["x", "y", "z"][n];
+            let path = root.path().join(name);
+            fs::write(&path, "text\n").unwrap();
+            local.action(Action::Open(path)).unwrap();
+            settle(&mut local, |local| !local.tab.screen.loading);
+            let after = format!("{before} {name}");
+            assert_eq!(shown(&mut local), after, "opened from {active}");
+            local.switch_tab(tab(&local, active)).unwrap();
+            local.action(Action::New).unwrap();
+            let label = local.tabs.last().unwrap().label.to_string();
+            assert_eq!(shown(&mut local), format!("{after} {label}"));
+        }
+        // The catalog has the same order.
+        let expected = shown(&mut local);
+        let mut peer = window(&options(&root));
+        assert_eq!(shown(&mut peer), expected);
+    }
+
+    /// Stage 08: standard input and a followed file are pinned and grouped
+    /// like files. They stay there while text arrives, and when the stream
+    /// becomes a scratch.
+    #[test]
+    fn streams_are_pinned_and_grouped() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "ab");
+        let (stdin, mut writer) = stream(&mut local);
+        let log = root.path().join("log");
+        fs::write(&log, "one\n").unwrap();
+        let source = crate::stream::Source::Follow(log.clone());
+        local.add_stream(source, true).unwrap();
+        let follower = local.tab.screen.tab.unwrap();
+        let length = |local: &Coordinator, tab, expected| {
+            let info = local.state(tab).and_then(|state| state.info.as_ref());
+            info.is_some_and(|info| info.len == expected)
+        };
+        settle(&mut local, |local| length(local, follower, 4));
+
+        let request = PlacementRequest::TogglePin(stdin);
+        local.action(Action::Placement(request)).unwrap();
+        let request = PlacementRequest::Place {
+            session: local.session_scope().unwrap(),
+            tabs: vec![(follower, Placement::Ungrouped)],
+            to: PlaceTo::NewGroup {
+                name: "Logs".into(),
+                color: 0,
+            },
+            gate: None,
+        };
+        local.action(Action::Placement(request)).unwrap();
+        let ids = |local: &mut Coordinator| {
+            let shown = shown(local);
+            let ids: Vec<_> = local.tab.screen.tabs.iter().map(|tab| tab.id).collect();
+            (ids, shown)
+        };
+        let (order, before) = ids(&mut local);
+        assert_eq!(order, [stdin, follower, tab(&local, "a"), tab(&local, "b")]);
+        assert!(
+            before.starts_with('*') && before.contains(" Logs:"),
+            "{before}"
+        );
+
+        writer.write_all(b" more").unwrap();
+        fs::write(&log, "one\ntwo\n").unwrap();
+        settle(&mut local, |local| {
+            length(local, stdin, 9) && length(local, follower, 8)
+        });
+        assert_eq!(ids(&mut local), (order.clone(), before));
+        drop(writer);
+        settle(&mut local, |local| {
+            local
+                .state(stdin)
+                .is_some_and(|state| state.screen.stream.is_none())
+        });
+        let (now, after) = ids(&mut local);
+        assert_eq!(now, order);
+        assert!(
+            after.starts_with('*') && after.contains(" Logs:"),
+            "{after}"
+        );
+    }
+
+    /// Stage 08: Close Tab closes a pinned tab like any other, after the
+    /// question about unsaved text.
+    #[test]
+    fn close_tab_closes_a_pinned_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "abc");
+        pin(&mut local, "a");
+        pin(&mut local, "b");
+        let mut window = Window::new(local, "a");
+        window.command(Command::CloseTab, |_, _| {});
+        assert_eq!(shown(&mut window.local), "*b c");
+        let b = tab(&window.local, "b");
+        assert_eq!(window.local.tab.screen.tab, Some(b));
+        window.local.action(Action::Insert("new ".into())).unwrap();
+        window.show();
+        window.command(Command::CloseTab, |_, _| {});
+        assert!(matches!(window.app.modal, Some(Modal::Confirm(..))));
+        assert_eq!(shown(&mut window.local), "*b c");
+        window.app.focus = Some(Control::ConfirmDiscard);
+        window.command(Command::Activate, |_, _| {});
+        assert_eq!(shown(&mut window.local), "c");
+    }
+
     /// Tabs without a row stay after the ungrouped tab they followed. When it
     /// is no longer there, they follow the one before it, and otherwise come
     /// after whatever the change put first.
@@ -2201,6 +2492,39 @@ pub(in crate::editor::shared) mod tests {
         window.app.focus = Some(Control::ConfirmDiscard);
         window.command(Command::Activate, |_, _| {});
         assert_eq!(shown(&mut window.local), "a");
+    }
+
+    /// Stage 08: a scratch closed because it sits in a section is saved to a
+    /// file first. The section stays part of the close, which follows the tab
+    /// to its new row.
+    #[test]
+    fn a_save_as_keeps_the_section_of_a_close() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "a");
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        let guard = |local: &Coordinator| {
+            let guard = local.shared.as_ref().unwrap().close_guard.unwrap();
+            let row = local.tabs.iter().find(|entry| entry.id == guard.tab);
+            let row = row.unwrap().shared.as_ref().unwrap();
+            assert!(guard.authority == row.authority());
+            (guard.tab, guard.section, row.authority())
+        };
+        local
+            .guard_in_section(scratch, Placement::Ungrouped, None)
+            .unwrap();
+        let before = guard(&local);
+        assert_eq!(before.0, scratch);
+        assert_eq!(before.1, Some(Placement::Ungrouped));
+        let path = root.path().join("named");
+        local.action(Action::Save(Some(path.clone()))).unwrap();
+        saved(&mut local);
+        assert_eq!(local.tab.screen.path, Some(path));
+        let after = guard(&local);
+        assert_eq!((after.0, after.1), (before.0, before.1));
+        assert!(after.2 != before.2, "the tab has another row now");
     }
 
     /// C7: **Ungroup All** and **Unpin All** take every tab the section has in

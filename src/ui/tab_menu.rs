@@ -4,7 +4,7 @@
 //! tab strip or the Tabs pane. That surface has its own layout under the
 //! menu's and takes no input.
 
-use super::{Control, LayoutSnapshot, fit_cells};
+use super::{Control, LayoutSnapshot, clear_box, fit_cells};
 use crate::{
     app::{
         AppState,
@@ -19,7 +19,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -164,7 +164,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     let Some(overlay) = layout.overlay else {
         return;
     };
-    frame.render_widget(Clear, overlay);
+    clear_box(frame, overlay);
     frame.render_widget(Block::default().borders(Borders::ALL), overlay);
     for target in &layout.targets {
         let Control::TabMenuItem(item) = target.control else {

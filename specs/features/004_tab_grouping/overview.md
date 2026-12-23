@@ -479,7 +479,11 @@ came up in stage 04.
 
 ## Amendments
 
-None yet.
+- Decision 21, stage 08: a `0.3.x` window that is still running when the
+  profile gets a pin, a group or a 65th tab saves nothing at all until that is
+  undone, neither its session nor a file through **Save** or **Save As**
+  ([stage 08](08_integrated_live_acceptance.md#decisions)). The README says
+  so.
 
 ## Validation record
 
@@ -492,4 +496,6 @@ None yet.
 - Approval, 2026-12-21: the user approved decisions 13 to 32 and the
   150-tab limit after reading the specification.
 - Stage results: each stage's validation record, linked from the
-  [stage table](#stages). All pending.
+  [stage table](#stages). Stages 01 to 07 are merged, each after independent
+  review. [Stage 08](08_integrated_live_acceptance.md#validation-record) has
+  the live checks of the whole feature and the trace of every requirement.

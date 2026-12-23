@@ -366,6 +366,13 @@ impl Registry {
         Ok(receipt.generation)
     }
 
+    /// Whether this request is in the catalog and only its directory sync is
+    /// open, so that it is made for every reader and must not be repeated.
+    pub(crate) fn awaits_confirmation(&self, request: Id) -> bool {
+        self.uncertain == Some(request)
+            && matches!(self.receipt(&self.path(), request), Ok(Some(_)))
+    }
+
     /// Take the exact row built by this publication, even if a peer has already advanced it.
     pub(crate) fn published_tab(&self, request: Id) -> io::Result<Tab> {
         self.published_rows(request)?

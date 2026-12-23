@@ -1587,6 +1587,38 @@ mod tests {
         }
     }
 
+    /// Stage 08: the number of groups has no limit of its own. The strip's
+    /// rules hold for a full session with a group for every tab, from one end
+    /// to the other.
+    #[test]
+    fn a_group_for_every_tab_follows_the_rules() {
+        let tabs = |n| match n {
+            75 => format!("Group{n}:t{n}.rs "),
+            _ => format!("Group{n}-:t{n}.rs "),
+        };
+        let tabs: String = (1..=crate::TAB_LIMIT).map(tabs).collect();
+        for width in [40, 160] {
+            let mut app = session("Session 1", &tabs, "t75.rs");
+            let (layout, buffer) = draw(&mut app, width);
+            check(&app, &layout, &buffer);
+            assert!(layout.contains(Control::Tab(app.screen.tab.unwrap())));
+            for later in [false, true] {
+                let mut start = None;
+                loop {
+                    wheel(&mut app, width, later);
+                    let (layout, buffer) = draw(&mut app, width);
+                    check(&app, &layout, &buffer);
+                    let scroll = layout.tab_scroll.unwrap();
+                    if start.replace(scroll.start) == Some(scroll.start) {
+                        let (before, after) = scroll.hidden;
+                        assert_eq!(if later { after } else { before }, 0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     fn layout_scroll(app: &mut AppState, width: u16) -> TabScroll {
         draw(app, width).0.tab_scroll.unwrap()
     }
@@ -1947,6 +1979,235 @@ mod tests {
                 assert!(fresh.modal.is_none());
             }
         }
+    }
+
+    /// With many tabs their labels change for seconds while they load. A click
+    /// in the strip counts all the same, as long as the tabs stay the same and
+    /// its target keeps its cells.
+    #[test]
+    fn a_click_survives_changes_to_other_labels() {
+        type Change = fn(&mut AppState);
+        let loaded: Change = |app| edit(app, "last", |tab| tab.loading = false);
+        let hidden: Change = |app| edit(app, "t", |tab| tab.modified = true);
+        let moved: Change = |app| edit(app, "a", |tab| tab.modified = true);
+        let closed: Change = |app| {
+            let tabs = app.screen.tabs.iter();
+            app.screen.tabs = tabs.filter(|tab| &*tab.label != "last").cloned().collect();
+        };
+        for (name, change, counting) in [
+            (
+                "no change",
+                (|_| ()) as Change,
+                ["chapter", "×", "Docs", "›"].as_slice(),
+            ),
+            ("another tab loaded", loaded, &["chapter", "×", "Docs", "›"]),
+            (
+                "a chip's mark appeared",
+                hidden,
+                &["chapter", "×", "Docs", "›"],
+            ),
+            ("a label before it grew", moved, &["Docs", "›"]),
+            ("another tab closed", closed, &[]),
+        ] {
+            for target in ["chapter", "×", "Docs", "›"] {
+                let tabs = "Docs:a Docs:chapter Text-:t d e f g h i j k l m last";
+                let mut app = session("Session 1", tabs, "a");
+                edit(&mut app, "last", |tab| tab.loading = true);
+                let (layout, _) = draw(&mut app, 80);
+                let control = match target {
+                    "chapter" => Control::Tab(tab(&app, "chapter")),
+                    "×" => Control::TabClose(tab(&app, "chapter")),
+                    "Docs" => Control::TabGroup(group(&app, "Docs").id),
+                    _ => Control::TabStripNext,
+                };
+                // Its last cell, which a heading that moves a little still has.
+                let at = layout.target_area(control).unwrap();
+                let at = (at.right() - 1, at.y);
+                let first = app.strip_first();
+                let (down, up) = (
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                );
+                assert!(mouse(&mut app, &layout, down, at.0, at.1).is_none());
+                change(&mut app);
+                let next = LayoutSnapshot::for_app(layout.area, &app, 2);
+                app.preserve_unchanged_press(&layout, &next);
+                app.sync_layout(&next);
+                let intent = mouse(&mut app, &next, up, at.0, at.1);
+                assert_eq!(
+                    intent.is_some() || app.strip_first() != first,
+                    counting.contains(&target),
+                    "{name}: {target} {intent:?}"
+                );
+            }
+        }
+    }
+
+    /// Quick clicks go on with the arrow or chip that they began on. They do
+    /// nothing to what the strip moves there, such as the `×` of a tab, but a
+    /// later click does. On a `×` they close one tab after another.
+    #[test]
+    fn quick_clicks_spare_what_the_strip_moves_there() {
+        let later = crate::input::CLICK_INTERVAL * 2;
+        let layout = |app: &mut AppState, width| {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, 12), app, 1);
+            app.sync_layout(&layout);
+            layout
+        };
+        for (target, tabs) in [
+            ("›", "Docs:a Docs:b Docs:c d e f g h i j k l m n"),
+            ("Docs", "a b c Docs:d Docs:e Docs:f g h i j k l m n"),
+        ] {
+            let (mut switching, mut closing) = (0, 0);
+            for (width, cell) in (60..=90).flat_map(|width| (0..8).map(move |cell| (width, cell))) {
+                let mut app = session("Session 1", tabs, "k");
+                // The strip has all the way to go, or it can move back to what
+                // is hidden before the chip.
+                let (control, hidden) = match target {
+                    "›" => (Control::TabStripNext, 0),
+                    _ => (Control::TabGroup(group(&app, "Docs").id), 3),
+                };
+                let mut shown = layout(&mut app, width);
+                let back = std::iter::repeat_n(MouseEventKind::ScrollUp, 12);
+                for wheel in back.chain(vec![MouseEventKind::ScrollDown; hidden]) {
+                    mouse(&mut app, &shown, wheel, 1, 0);
+                    shown = layout(&mut app, width);
+                }
+                let place = shown.target_area(control).unwrap();
+                let x = place.x + cell;
+                for _ in 0..20 {
+                    if shown.hit(x, 0) != Some(control) {
+                        break;
+                    }
+                    let first = app.strip_first();
+                    let intent = click(&mut app, &shown, x, 0);
+                    if let Some(Intent::Editor(Action::CollapseGroup { collapsed, .. })) = intent {
+                        let mut groups = app.screen.groups.to_vec();
+                        groups[0].collapsed = collapsed;
+                        app.screen.groups = groups.into();
+                    } else {
+                        assert!(intent.is_none());
+                        assert_ne!(app.strip_first(), first);
+                    }
+                    shown = layout(&mut app, width);
+                }
+                let hit = shown.hit(x, 0).filter(|_| cell < place.width);
+                let Some(Control::Tab(tab) | Control::TabClose(tab)) = hit else {
+                    continue;
+                };
+                let first = app.strip_first();
+                for _ in 0..3 {
+                    let intent = click(&mut app, &shown, x, 0);
+                    assert!(intent.is_none(), "{width} {target} {intent:?}");
+                    assert_eq!(app.strip_first(), first);
+                }
+                crate::app::clicks::tests::age_last_click(&mut app, later);
+                match click(&mut app, &shown, x, 0) {
+                    Some(Intent::Editor(Action::Switch(to))) if to == tab => switching += 1,
+                    Some(Intent::Editor(Action::Guard(After::Close(it)))) if it == tab => {
+                        closing += 1;
+                    }
+                    intent => panic!("{width} {target} {intent:?}"),
+                }
+            }
+            assert!(switching > 0 && closing > 0, "{target}");
+        }
+        let mut app = session("Session 1", "a.txt b.txt c.txt d.txt", "d.txt");
+        let close = Control::TabClose(tab(&app, "a.txt"));
+        let x = layout(&mut app, 80).target_area(close).unwrap().x;
+        for closed in ["a.txt", "b.txt", "c.txt"] {
+            let closed = tab(&app, closed);
+            let shown = layout(&mut app, 80);
+            let intent = click(&mut app, &shown, x, 0);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(After::Close(it)))) if it == closed)
+            );
+            let tabs = app.screen.tabs.iter();
+            app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
+        }
+        // The next `×` can come up in the cell beside.
+        let mut app = session("Session 1", "aa bbb cc", "cc");
+        for name in ["aa", "bbb"] {
+            let closed = tab(&app, name);
+            let shown = layout(&mut app, 80);
+            let x = shown.target_area(Control::TabClose(closed)).unwrap().x;
+            assert_eq!(usize::from(x), 2 + name.len());
+            let intent = click(&mut app, &shown, x, 0);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::Guard(After::Close(it)))) if it == closed)
+            );
+            let tabs = app.screen.tabs.iter();
+            app.screen.tabs = tabs.filter(|tab| tab.id != closed).cloned().collect();
+        }
+        // The name of a wider tab comes up there. Only a later click shows it.
+        let mut app = session("Session 1", "a.txt a-long-name.txt c.txt", "c.txt");
+        let [first, wide] = ["a.txt", "a-long-name.txt"].map(|name| tab(&app, name));
+        let shown = layout(&mut app, 80);
+        let x = shown.target_area(Control::TabClose(first)).unwrap().x;
+        assert!(click(&mut app, &shown, x, 0).is_some());
+        let tabs = app.screen.tabs.iter();
+        app.screen.tabs = tabs.filter(|tab| tab.id != first).cloned().collect();
+        let shown = layout(&mut app, 80);
+        assert_eq!(shown.hit(x, 0), Some(Control::Tab(wide)));
+        for _ in 0..2 {
+            assert!(click(&mut app, &shown, x, 0).is_none());
+        }
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        assert!(matches!(
+            click(&mut app, &shown, x, 0),
+            Some(Intent::Editor(Action::Switch(to))) if to == wide
+        ));
+    }
+
+    /// A click on a heading shows its tab. The strip moves when that makes the
+    /// pinned area narrower. The second click of a double-click does nothing to
+    /// what is there then, such as a `×`, but a later click does.
+    #[test]
+    fn a_double_click_on_a_heading_closes_nothing() {
+        let layout = |app: &mut AppState, width| {
+            let layout = LayoutSnapshot::for_app(Rect::new(0, 0, width, 12), app, 1);
+            app.sync_layout(&layout);
+            layout
+        };
+        let active = "a-pinned-tab-with-a-long-name.rs";
+        let tabs = format!("*main *notes *all-the-things-to-do-today.txt *{active} *b.rs c d e");
+        let (mut moved, mut closing, mut closes) = (0, 0, 0);
+        let widths = (60..=90).step_by(3);
+        for (width, x) in widths.flat_map(|width: u16| (0..width).map(move |x| (width, x))) {
+            // The second click can be a cell off.
+            for second in x.saturating_sub(1)..=x + 1 {
+                let mut app = session("Session 1", &tabs, active);
+                let shown = layout(&mut app, width);
+                let Some(Control::Tab(tab)) = shown.hit(x, 0) else {
+                    continue;
+                };
+                let was = shown.hit(second, 0);
+                let intent = click(&mut app, &shown, x, 0);
+                assert!(matches!(intent, Some(Intent::Editor(Action::Switch(to))) if to == tab));
+                app.screen.tab = Some(tab);
+                let shown = layout(&mut app, width);
+                let is = shown.hit(second, 0);
+                if is == was {
+                    continue;
+                }
+                moved += 1;
+                let close = |control| matches!(control, Some(Control::TabClose(_)));
+                closes += usize::from(close(was) && close(is));
+                for _ in 0..3 {
+                    let intent = click(&mut app, &shown, second, 0);
+                    assert!(intent.is_none(), "{width} {x} {second} {intent:?}");
+                }
+                let later = crate::input::CLICK_INTERVAL * 2;
+                crate::app::clicks::tests::age_last_click(&mut app, later);
+                if let Some(Intent::Editor(Action::Guard(_))) = click(&mut app, &shown, second, 0) {
+                    closing += 1;
+                }
+            }
+        }
+        assert!(
+            moved > closing && closing > 0 && closes > 0,
+            "{moved} {closing} {closes}"
+        );
     }
 
     /// Chips and the slot take the keyboard focus, dividers do not, and Enter

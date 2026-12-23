@@ -313,6 +313,69 @@ impl Control {
             _ => Some(Command::Activate),
         }
     }
+    /// A button that answers a dialog. The next question, or the same one after
+    /// a refusal, can have it in the same place for something else.
+    pub(crate) fn answers(self) -> bool {
+        use settings_ui::Button;
+        match self {
+            Self::SettingsButton(Button::Remove | Button::Back | Button::Discard)
+            | Self::MoveHere
+            | Self::GroupAdd
+            | Self::RetryRefresh
+            | Self::PickerOpen
+            | Self::PathSubmit
+            | Self::PathCancel
+            | Self::ConfirmSave
+            | Self::ConfirmDiscard
+            | Self::FolderDeleteAnyway
+            | Self::DetailsClose
+            | Self::DetailsCloseTab
+            | Self::KeepEditing
+            | Self::OpenSavedVersion
+            | Self::KeepSeparateScratch
+            | Self::DiscardScratchEdits
+            | Self::RecoveryErrorRetry => true,
+            Self::TabsButton(button) => button.places(),
+            _ => false,
+        }
+    }
+    /// A click on it chooses what the buttons next to it are for: a row, a step
+    /// to another page or key, or a field that names a folder or a group.
+    pub(crate) fn chooses(self) -> bool {
+        use settings_ui::Button;
+        matches!(
+            self,
+            Self::TabsRow(_)
+                | Self::SessionRow(_)
+                | Self::SessionNext
+                | Self::RecoveryRow(_)
+                | Self::RecoveryPrevious
+                | Self::RecoveryNext
+                | Self::FolderRow(_)
+                | Self::PathField
+                | Self::GroupName
+                | Self::SettingsButton(Button::PreviousKey | Button::NextKey)
+        )
+    }
+    /// A button for what was chosen.
+    pub(crate) fn is_for_choice(self) -> bool {
+        matches!(
+            self,
+            Self::TabsButton(_)
+                | Self::SessionSwitch
+                | Self::SessionRename
+                | Self::SessionClose
+                | Self::MoveHere
+                | Self::RecoveryOpen
+                | Self::RecoveryRetry
+                | Self::RecoveryDiscard
+                | Self::FolderAction(_)
+                | Self::PickerOpen
+                | Self::PickerOpenFolder
+                | Self::GroupAdd
+                | Self::SettingsButton(settings_ui::Button::Remove)
+        )
+    }
     /// Compact display labels fit the minimum 40×8 geometry.
     fn label(self) -> &'static str {
         match self {
@@ -480,6 +543,16 @@ impl Signature {
     pub(crate) fn scroll_view(&self) -> (bool, u8) {
         (self.help, self.modal)
     }
+
+    /// Take the widths of the tab and group labels from `next`, if it has the
+    /// same tabs in the same places.
+    fn take_label_widths(&mut self, next: &Self) {
+        let ids = |signature: &Self| signature.tabs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        if ids(self) == ids(next) && self.strip_sections.only_widths_differ(&next.strip_sections) {
+            self.tabs.clone_from(&next.tabs);
+            self.strip_sections.clone_from(&next.strip_sections);
+        }
+    }
 }
 
 /// Immutable frame geometry; hidden surfaces have no hit targets.
@@ -520,7 +593,7 @@ pub(crate) struct LayoutSnapshot {
 impl LayoutSnapshot {
     /// The layout of the editor or the dialog on the screen, which a context
     /// menu of a tab or group may partly cover.
-    fn surface(&self) -> &Self {
+    pub(crate) fn surface(&self) -> &Self {
         self.under.as_deref().unwrap_or(self)
     }
 
@@ -548,10 +621,11 @@ impl LayoutSnapshot {
     /// never changes what an unmoved control does.
     ///
     /// That state is the welcome flag, which flips when startup finishes
-    /// preparing the document, and the session button's label. Every other
+    /// preparing the document, the session button's label, and the widths of
+    /// the tab labels, which change while other tabs load. Every other
     /// signature input, the terminal size, and the generation-independent
     /// geometry checks stay with the caller. Use this together with an exact
-    /// target comparison before keeping a pointer press across the change.
+    /// target comparison before keeping a press on a control across the change.
     pub(crate) fn only_background_changed(&self, next: &Self) -> bool {
         if self.area != next.area {
             return false;
@@ -566,31 +640,7 @@ impl LayoutSnapshot {
         {
             (old.4, old.5) = (new.4, new.5);
         }
-        before == next.signature
-    }
-
-    /// Tab badges can resize labels without changing any part of the Find dialog.
-    pub(crate) fn only_tab_label_widths_changed(&self, next: &Self) -> bool {
-        if self.area != next.area
-            || self.search_window.is_none()
-            || self.search_window != next.search_window
-            || !self.signature.tabs.iter().map(|(id, _)| id).eq(next
-                .signature
-                .tabs
-                .iter()
-                .map(|(id, _)| id))
-            || !self
-                .signature
-                .strip_sections
-                .only_widths_differ(&next.signature.strip_sections)
-        {
-            return false;
-        }
-        let mut before = self.signature.clone();
-        before.tabs.clone_from(&next.signature.tabs);
-        before
-            .strip_sections
-            .clone_from(&next.signature.strip_sections);
+        before.take_label_widths(&next.signature);
         before == next.signature
     }
 
@@ -2784,7 +2834,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             render_settings(frame, app, layout, overlay);
             return;
         }
-        frame.render_widget(Clear, overlay);
+        clear_box(frame, overlay);
         if let Some(Modal::GoTo(field)) = app.surface() {
             render_go_to(frame, app, layout, overlay, field);
             return;
@@ -3598,9 +3648,11 @@ fn render_actions(
     );
 }
 
-/// Highlighted list rows share one look in Sessions, the chooser and Tabs.
+/// Highlighted list rows share one look in Sessions, the chooser and Tabs. The
+/// text is black like that of the group chips: iTerm2 brightens bold text in one
+/// of the first eight colors, which makes gray of their black.
 const HIGHLIGHT_STYLE: Style = Style::new()
-    .fg(Color::Black)
+    .fg(Color::Indexed(16))
     .bg(Color::Cyan)
     .add_modifier(Modifier::BOLD);
 
@@ -3710,6 +3762,23 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
     })
 }
 
+/// Clear the place of a box over the surface that is already drawn. A wide
+/// character that reaches into it from the left goes as a whole: a terminal
+/// would show its second half where the border belongs.
+fn clear_box(frame: &mut Frame<'_>, area: Rect) {
+    let buffer = frame.buffer_mut();
+    if let Some(left) = area.x.checked_sub(1) {
+        for y in area.y..area.bottom() {
+            if let Some(cell) = buffer.cell_mut((left, y))
+                && cell.symbol().width() > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, area);
+}
+
 /// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
 /// meaning and a distinct focus indicator survive any terminal palette.
 fn button_style(color: Option<Color>, focused: bool) -> Style {
@@ -3726,7 +3795,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         return;
     };
     let compact = settings_compact(overlay);
-    frame.render_widget(Clear, overlay);
+    clear_box(frame, overlay);
     frame.render_widget(
         Block::default()
             .title(draft.title(&app.settings, &app.config_location, overlay.width))
@@ -3976,7 +4045,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         }
     }
     if let Some(popup) = layout.settings_unit_popup {
-        frame.render_widget(Clear, popup);
+        clear_box(frame, popup);
         frame.render_widget(Block::bordered(), popup);
         for target in &layout.targets {
             if let Control::SettingsUnit(unit) = target.control {
@@ -4606,11 +4675,13 @@ mod tests {
         }
     }
 
-    /// Only the welcome flag and session label count as background changes;
-    /// any other signature input or a resize does not.
+    /// Only the welcome flag, the session label and the widths of tab labels
+    /// count as background changes; any other signature input or a resize does
+    /// not.
     #[test]
-    fn only_background_changed_accepts_only_welcome_and_session() {
-        let base = LayoutSnapshot::new(WIDE, false, 1);
+    fn only_background_changed_accepts_only_background_state() {
+        let mut base = LayoutSnapshot::new(WIDE, false, 1);
+        base.signature.tabs = vec![(TabId(1), 9), (TabId(2), 9)];
         let changed = |edit: fn(&mut LayoutSnapshot)| {
             let mut next = base.clone();
             edit(&mut next);
@@ -4625,9 +4696,9 @@ mod tests {
         assert!(!changed(|next| {
             next.signature.active = Some(crate::editor::TabId(1));
         }));
-        assert!(!changed(
-            |next| next.signature.tabs = vec![(crate::editor::TabId(1), 9)]
-        ));
+        assert!(changed(|next| next.signature.tabs[1].1 = 7));
+        assert!(!changed(|next| next.signature.tabs.swap(0, 1)));
+        assert!(!changed(|next| next.signature.tabs.truncate(1)));
         assert!(!changed(|next| next.signature.modal = 15));
         assert!(!changed(|next| next.signature.settings_starting = true));
         assert!(!changed(|next| next.signature.settings_epoch = 1));
@@ -5983,8 +6054,10 @@ mod tests {
     }
 
     /// Click a control anywhere on screen and return what it asks for.
+    /// A click on `control` that is no part of a double-click.
     fn press_control(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> String {
         let area = layout.target_area(control).expect("visible control");
+        app.forget_click();
         let mut intent = None;
         for kind in [
             MouseEventKind::Down(MouseButton::Left),

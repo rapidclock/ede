@@ -331,7 +331,8 @@ themes; double-click timing.
   row, so a click in a scrolled list leaves the rows in place.
 - **Double-clicks.** In a small pane the first click can wrap the buttons, or
   shorten their labels, and so put something else under the pointer. The second
-  click still counts for the row or button that the first one was on.
+  click still counts for the row that the first one was on. After a click on a
+  button it does nothing to another one that is there by then.
 - **Nearest row.** When the current row is gone and one row on each side is as
   near, the later one becomes current. After Ungroup All and Unpin All that is
   the first of the freed tabs.

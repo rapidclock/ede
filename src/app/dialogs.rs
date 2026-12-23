@@ -1560,6 +1560,80 @@ mod tests {
         assert_eq!(app.field_error.as_deref(), Some("picked is not a folder"));
     }
 
+    /// A click on a folder in the path goes there. The second click of a
+    /// double-click neither opens nor saves anything in it, also when it is a cell
+    /// off.
+    #[test]
+    fn a_double_click_on_the_path_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let area = Rect::new(0, 0, 60, 14);
+        let fixture = tempfile::tempdir().unwrap();
+        let answer = |app: &mut AppState, intent| {
+            run_picker(app, intent);
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            assert!(app.finish_picker(&layout).is_none());
+        };
+        for (mode, buttons) in [
+            (
+                picker::Mode::Open,
+                &[Control::PickerOpen, Control::PickerOpenFolder][..],
+            ),
+            (picker::Mode::Save, &[Control::PickerOpen]),
+        ] {
+            let start = || {
+                let mut app = AppState::new();
+                app.set_launch_directory(fixture.path().to_owned());
+                let intent = app.open_picker(mode, None, None);
+                answer(&mut app, intent);
+                app
+            };
+            let spared = spared_buttons(area, start, answer);
+            for button in buttons {
+                let pair = (Control::PathField, *button);
+                assert!(spared.contains(&pair), "{mode:?} {button:?}");
+            }
+        }
+    }
+
+    /// **Open** on a folder shows what is in it. The second click of a
+    /// double-click does not open the entry that comes up. A later click does.
+    #[test]
+    fn a_double_click_opens_only_the_folder() {
+        use crate::app::{clicks::tests::age_last_click, groups::tests::click_in};
+        let area = Rect::new(0, 0, 80, 24);
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("docs");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("first.txt"), "").unwrap();
+        let mut app = AppState::new();
+        app.set_launch_directory(fixture.path().to_owned());
+        let answer = |app: &mut AppState, intent| {
+            run_picker(app, intent);
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            app.finish_picker(&layout)
+        };
+        let intent = app.open_picker(picker::Mode::Open, None, None);
+        assert!(answer(&mut app, intent).is_none());
+        let click = |app: &mut AppState| {
+            let layout = LayoutSnapshot::for_app(area, app, 1);
+            let place = layout.target_area(Control::PickerOpen).unwrap();
+            click_in(app, area, place.x + 1, place.y)
+        };
+        let intent = click(&mut app);
+        assert!(answer(&mut app, intent).is_none());
+        assert!(matches!(&app.modal, Some(Modal::Open(dialog)) if dialog.directory == folder));
+        for _ in 0..2 {
+            assert!(click(&mut app).is_none());
+        }
+        age_last_click(&mut app, crate::input::CLICK_INTERVAL * 2);
+        let intent = click(&mut app);
+        let opened = answer(&mut app, intent);
+        assert!(
+            matches!(&opened, Some(Intent::Editor(Action::Open(path))) if path.ends_with("docs/first.txt")),
+            "{opened:?}"
+        );
+    }
+
     /// Each intent that changes the selected target invalidates older in-flight replies.
     #[test]
     fn picker_edits_selection_and_reopening_revoke_deferred_work() {

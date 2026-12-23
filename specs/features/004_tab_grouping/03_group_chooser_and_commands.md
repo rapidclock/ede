@@ -25,7 +25,9 @@ added to the README's command table.
 | `close_tabs_to_right` | Close Tabs to the Right | Same, to the right. |
 
 A private comparison tab and a window without a session get the stage 02
-refusals. With no tab shown the commands do nothing.
+refusals from the first two commands. The two that close tabs work there as
+well ([stage 08](08_integrated_live_acceptance.md#decisions)). With no tab
+shown the commands do nothing.
 
 ## Group chooser
 
@@ -185,8 +187,9 @@ No requirement changed.
 
 ### Close Tabs to the Left and Right
 
-- **Without a session** they report `Pins and groups need a session.` like the
-  other commands of this stage.
+- **Without a session** they reported `Pins and groups need a session.` like
+  the other commands of this stage. Since stage 08 they close tabs there too, as
+  the context menu does.
 - **When a tab's place is checked.** The coordinator reads the catalog anew
   at the tab's turn, so it does not depend on the window's last observation. A
   tab that moves while its own unsaved prompt is open is kept as well, once

@@ -18,7 +18,6 @@ use crate::{
         Action,
         shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
     },
-    input::CLICK_INTERVAL,
     recovery::{
         Id,
         catalog::{FolderPanel, folder},
@@ -2612,6 +2611,7 @@ impl AppState {
             _ => {}
         }
         let panel = self.folder.as_mut()?;
+        let interval = self.click_interval;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
@@ -2699,7 +2699,7 @@ impl AppState {
                         *previous == index
                             && *shown == entry
                             && *y == mouse.row
-                            && now.duration_since(*at) <= CLICK_INTERVAL
+                            && now.duration_since(*at) <= interval
                     });
                 if double {
                     panel.click = None;
@@ -3802,6 +3802,173 @@ mod tests {
             matches!(&intent, Some(Intent::Editor(Action::Open(path))) if *path == root.path().join("docs/child.txt")),
             "{intent:?}"
         );
+    }
+
+    /// A press that the terminal left out is known only when the button is up
+    /// again. It completes a double-click all the same.
+    #[test]
+    fn a_missed_press_completes_a_double_click() {
+        use crate::input::{CLICK_INTERVAL, Input};
+        let root = fixture();
+        for (input, opens) in [
+            (Input::Pointer as fn(MouseEvent) -> Input, false),
+            (|press| Input::MissedPress(press, Instant::now()), true),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let y = row_y(&layout, 3);
+            assert!(press(&mut app, &layout, 4, y).is_none());
+            let click = app.folder.as_mut().unwrap().click.as_mut().unwrap();
+            click.3 -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+            let down = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let intent = app.input(input(down), &layout);
+            assert_eq!(intent.is_some(), opens, "{intent:?}");
+        }
+    }
+
+    /// The panel stays on the screen beside a dialog. A click on it closes the
+    /// dialog, and a quick second one is on the entry there.
+    #[test]
+    fn a_double_click_beside_a_dialog_reaches_the_panel() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let y = row_y(&layout, 1);
+        app.modal = Some(Modal::GoTo(String::new()));
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert!(app.modal.is_none());
+        assert_ne!(selected(&app), "src");
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert_eq!(selected(&app), "src");
+    }
+
+    /// A click on a row chooses what the buttons above the rows are for. The
+    /// second click of a double-click presses none of them, also when it is a
+    /// cell off.
+    #[test]
+    fn a_double_click_on_a_row_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let root = fixture();
+        let start = || folder_app(root.path(), None);
+        let mut spared = Vec::new();
+        for (width, height) in [(60, 10), (120, 10)] {
+            let area = Rect::new(0, 0, width, height);
+            let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+            spared.extend(spared_buttons(area, start, none));
+        }
+        for button in (0..4).map(Control::FolderAction) {
+            let pair = (Control::FolderRow(0), button);
+            assert!(spared.contains(&pair), "{button:?}");
+        }
+    }
+
+    /// A menu can cover buttons of the panel. A click beside the menu closes it,
+    /// and a quick second one that is a cell off is not on what it covered.
+    #[test]
+    fn a_double_click_beside_a_menu_spares_the_panel_under_it() {
+        use crate::app::{clicks::tests::near, tab_menu::tests::right_click};
+        let root = fixture();
+        let mut buttons = 0;
+        for actions in [true, false] {
+            let start = || {
+                let mut app = folder_app(root.path(), None);
+                let (layout, _) = frame(&mut app, 80, 24);
+                if actions {
+                    app.command(Command::Menu, &layout);
+                } else {
+                    let tab = layout.target_area(Control::Tab(TabId(1))).unwrap();
+                    right_click(&mut app, Rect::new(0, 0, 80, 24), tab.x + 1, tab.y);
+                }
+                app
+            };
+            let menu = frame(&mut start(), 80, 24).0.overlay.unwrap();
+            let covers = |cell: (u16, u16)| menu.contains(cell.into());
+            for first in (1..22).flat_map(|y| (1..22).map(move |x| (x, y))) {
+                for second in near(first).filter(|cell| !covers(first) && covers(*cell)) {
+                    let mut app = start();
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    assert!(press(&mut app, &layout, first.0, first.1).is_none());
+                    assert!(app.modal.is_none());
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    let there = layout.hit(second.0, second.1);
+                    buttons += usize::from(matches!(
+                        there,
+                        Some(Control::FolderAction(_) | Control::FolderOptions)
+                    ));
+                    let taken = app.pointer_press;
+                    assert!(press(&mut app, &layout, second.0, second.1).is_none());
+                    assert_eq!(app.pointer_press, taken, "{first:?} {second:?} {there:?}");
+                }
+            }
+        }
+        assert!(buttons > 0);
+    }
+
+    /// The divider can lie under a dialog's **Close**, or beside it. The second
+    /// click of a double-click there does not take hold of it.
+    #[test]
+    fn a_double_click_on_close_leaves_the_divider() {
+        let root = fixture();
+        let mut under = 0;
+        for width in 24..=38 {
+            let saved = FolderPanel {
+                width,
+                ..FolderPanel::default()
+            };
+            let mut app = folder_app(root.path(), Some(saved));
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            assert!(app.command(Command::Help, &layout).is_none());
+            let (layout, _) = frame(&mut app, 80, 24);
+            let close = layout.target_area(Control::HelpClose).unwrap();
+            let x = divider.x.clamp(close.x, close.right() - 1);
+            if x.abs_diff(divider.x) > 1 {
+                continue;
+            }
+            press(&mut app, &layout, x, close.y);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let there = layout.hit(divider.x, close.y);
+            assert_eq!(there, Some(Control::FolderDivider));
+            let down = MouseEventKind::Down(MouseButton::Left);
+            let dragging = |app: &mut AppState| {
+                mouse(app, &layout, down, divider.x, close.y);
+                app.folder.as_ref().unwrap().dragging
+            };
+            assert!(!dragging(&mut app), "{width}");
+            app.forget_click();
+            assert!(dragging(&mut app), "{width}");
+            under += 1;
+        }
+        assert!(under > 2);
+    }
+
+    /// A drag leaves the divider in another cell, where the next one can take
+    /// hold of it at once.
+    #[test]
+    fn the_divider_can_be_dragged_on_at_once() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        for _ in 0..3 {
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            let left = MouseButton::Left;
+            for (kind, x) in [
+                (MouseEventKind::Down(left), divider.x),
+                (MouseEventKind::Drag(left), divider.x + 1),
+                (MouseEventKind::Up(left), divider.x + 1),
+            ] {
+                mouse(&mut app, &layout, kind, x, divider.y);
+            }
+            let width = app.folder.as_ref().unwrap().effective_width(80);
+            assert_eq!(width, Some(divider.x + 1));
+        }
     }
 
     /// F17. A row deeper than the panel is wide keeps its indicator and a
@@ -5214,6 +5381,79 @@ mod tests {
             DeleteReply::Done(Ok(1)),
         ));
         settle(app);
+    }
+
+    /// A double-click asks no more than one question, wherever the next one has
+    /// its button: Delete can be where the Actions menu's item was, and Delete
+    /// Anyway is where Delete was, and there again when more files have unsaved
+    /// edits by then. A later click presses it.
+    #[test]
+    fn a_double_click_on_delete_only_asks() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        settle(&mut app);
+        select_entry(&mut app, "src");
+        let draw = |app: &mut AppState| frame(app, 80, 16).0;
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let confirm = draw(&mut app).target_area(Control::FolderDeleteConfirm);
+        let at = confirm.map(|area| (area.x + 1, area.y)).unwrap();
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        let command = |(category, (_, commands)): (_, &(_, &[Command]))| {
+            let mut commands = commands.iter();
+            let row = commands.position(|command| *command == Command::DeleteFolderEntry)?;
+            Some((category, row))
+        };
+        let mut categories = crate::app::menu::GROUPS.iter().enumerate();
+        let (category, row) = categories.find_map(command).unwrap();
+        app.modal = Some(Modal::Menu(crate::app::menu::Menu {
+            category,
+            row,
+            commands_focused: true,
+        }));
+        let layout = draw(&mut app);
+        assert_eq!(layout.hit(at.0, at.1), Some(Control::MenuItem(row)));
+        let later = crate::input::CLICK_INTERVAL * 2;
+        let click = |app: &mut AppState| {
+            let layout = draw(app);
+            press(app, &layout, at.0, at.1)
+        };
+        assert!(click(&mut app).is_none());
+        wait_ready(&mut app);
+        assert!(draw(&mut app).contains(Control::FolderDeleteConfirm));
+        assert!(click(&mut app).is_none());
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(vec![main_rs()]),
+        ));
+        let there = draw(&mut app).hit(at.0, at.1);
+        assert_eq!(there, Some(Control::FolderDeleteAnyway));
+        assert!(click(&mut app).is_none());
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        assert_eq!(request.confirmed, Some(vec![main_rs().path]));
+        // Another window has edited one more file by now.
+        let new_rs = crate::editor::shared::UnsavedFile {
+            path: "/p/src/new.rs".into(),
+            label: "new.rs in src".into(),
+        };
+        let more = vec![main_rs(), new_rs];
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(more.clone()),
+        ));
+        for _ in 0..3 {
+            assert!(click(&mut app).is_none());
+        }
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        let paths = more.into_iter().map(|file| file.path).collect();
+        assert_eq!(request.confirmed, Some(paths));
     }
 
     /// D1. Delete by key, menu and button: the confirmation counts a

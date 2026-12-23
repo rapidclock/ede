@@ -79,7 +79,10 @@ Folder**, **Rename** and **Delete**; right-click empty space below the tree to
 create in the folder itself. iTerm2 keeps right-clicks for its own menu
 unless Settings › Pointer › **Right click reported to apps, does not open
 menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
-works either way. The **+File**, **+Dir**, **Ren** and **Del**
+works there either way. GNOME Terminal, Ptyxis and Xfce Terminal keep Shift+F10
+for themselves, and tmux in macOS's Terminal.app takes it for another key; use
+the right-click there, or bind another key to `folder_context_menu` in the
+`folder` context. The **+File**, **+Dir**, **Ren** and **Del**
 buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
@@ -297,19 +300,26 @@ video marks the active tab. The strip also marks modified (`*`), waiting (`…`)
 
 **Menu → Tabs → Pin / Unpin Tab** pins the active tab: pinned tabs come first in
 the strip and in the Tabs pane, in the order you pinned them. Choose it again to
-unpin the tab, which puts it first among the unpinned tabs. A pinned tab has a
-short heading that starts with `▪` and has no `×`. The pinned headings stay in
-place while the rest of the strip scrolls, and take at most half of it: when
-they do not all fit, `▪+3` stands for the three that are not shown. Click it to
-open the Tabs pane. Pins belong to the session, so every window showing it
-follows, and they are restored on relaunch.
+unpin the tab, which puts it first among the ungrouped tabs, after the pinned
+tabs and all groups. A pinned tab has a short heading that starts with `▪` and has
+no `×`; **Close tab** still closes it. The pinned headings stay in place while the
+rest of the strip scrolls, and take at most half of it. When they do not all fit,
+their names shrink, and then `▪+3` stands for the three that are not shown, or `▪15`
+for all of them in a narrow window. Click it to open the Tabs pane. Pins belong to
+the session, so every window showing it follows, and they are restored on relaunch.
 A pinned tab does not move to another session; unpin it first. A saved-version
 comparison is private to its window and cannot be pinned or grouped.
 
+A tab is pinned, in one group, or neither. To pin a tab of a group, take it out of
+the group first, and unpin a pinned tab before you put it in a group; otherwise the
+status row asks for that and nothing changes.
+
 **Menu → Tabs → Add Tab to Group** puts the active tab in a named group. Choose a
 group with Up/Down and press Enter, double-click it, or click **Add Here**. To
-make a new group, highlight **+ New Group** and type a name of up to 24 cells;
-the group gets a random color that no other group has while one is free. Groups
+make a new group, highlight **+ New Group** and type a name of up to 24 cells. No
+two groups of a session have the same name, whatever its case, and `Pinned` is
+reserved; the dialog says under the field what is wrong with a name. The group gets
+a random color that no other group has while one is free. Groups
 follow the pinned tabs in the strip and in the Tabs pane, each with its tabs
 side by side, and belong to the session as pins do. **Remove Tab from Group**
 takes the active tab out and puts it first among the ungrouped tabs. A group
@@ -325,7 +335,12 @@ hides the active tab, the next visible tab is shown. Previous and Next Tab (F7
 and F8) skip collapsed groups; opening one of their tabs from the Tabs pane, or
 its file, expands the group. When every tab is in a collapsed group, the window
 offers **Open File** and **New Scratch** as an empty session does. Each window
-collapses groups for itself, and a relaunch restores them.
+collapses groups for itself. A window that opens the session later, also after a
+relaunch, starts with the groups collapsed as in the window that last changed them.
+
+From the keyboard, Shift+Tab moves from the text to the controls around it. Tab and
+Shift+Tab then go through them, the chips and `▪+3` included, and Enter or Space
+works like a click.
 
 **Close Tabs to the Left** and **Close Tabs to the Right** close the tabs on one
 side of the active tab, but only in its own part of the strip: from a grouped
@@ -334,7 +349,8 @@ closed this way. Unsaved tabs ask first, as they do when you close tabs from the
 Tabs pane.
 
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
-all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
+all fit, headings shrink to 16 cells, and group names to 8, before any tab is
+hidden. Arrows with
 counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
 The tabs of a hidden collapsed group count too. Dividers mark both sides of
 every tab heading and separate the strip from the header buttons; `║` ends the
@@ -368,6 +384,9 @@ apply are shown:
 A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
 menu. It has these actions, but for a tab neither **Details** nor **Move to
 Session**. Instead it can also close the tabs to the left or right of the tab.
+Where Shift+F10 does not arrive, as in GNOME Terminal, Ptyxis, Xfce Terminal and
+in tmux in macOS's Terminal.app, bind another key to `tab_context_menu` in the
+`dialog` context.
 
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
 row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
@@ -420,8 +439,8 @@ to `default`. Cancel is selected initially. A session with scratches offers:
   or a failed save keeps the session open with the remaining scratches; files
   already saved stay on disk.
 - **Move All** moves every scratch, including those in Recovery, to another
-  session you choose. If that session lacks room for the whole set, nothing
-  moves and you can pick another.
+  session you choose. They arrive at its end, neither pinned nor in a group. If
+  that session lacks room for the whole set, nothing moves and you can pick another.
 
 Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
 work, a running save, or a live stream in another window blocks the close until
@@ -597,9 +616,12 @@ copy mode inside tmux.
 
 With mouse capture enabled, click outside a pane to dismiss it. This includes
 the Find and Find & Replace windows. The click leaves the editor caret and
-underlying controls alone. Confirmations and guarded Save As require an explicit choice. Click a tab
-name in the header to switch or its × to close that tab. Each close uses the same
-save and discard checks as keyboard Close Tab.
+underlying controls alone. Confirmations and guarded Save As require an explicit choice.
+A double-click answers one question at most: its second click does nothing to a
+button or tab that has only just come up under the pointer, nor to a button for
+the row that the first one chose. Click a tab name in the header to switch or
+its × to close that tab; quick clicks on a × close one tab after another. Each
+close uses the same save and discard checks as keyboard Close Tab.
 
 ### Multiple carets
 
@@ -772,12 +794,18 @@ location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
 
-When you upgrade, quit the windows of older versions first. ede 0.3.x cannot open a
-profile in which any session has more than 64 tabs: it reports the catalog as
-invalid and leaves the data in place. The same applies to a profile with a pinned
-or grouped tab. A 0.3.x window that is still running when a 65th tab is added or
-a tab is pinned or grouped stops saving changes to its session until you restart it with the new
-version.
+When you upgrade, quit the windows of older versions before you pin a tab, make a
+group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
+has any of these: it reports `Unknown session record kind` or `Session has too many
+ordinary tabs` and leaves the data in place. A 0.3.x window that is still running
+shows the same message and keeps your text, but saves nothing: Save, Save As and Quit
+fail there. To get its unsaved text out, unpin, ungroup or close the extra tabs in the
+new version, and the old window saves again.
+
+ede 0.3.x also rejects a `config.toml` that binds one of the commands added for pins,
+groups and their menus, and falls back to its defaults with a warning. Those are
+`toggle_pin_tab`, `add_tab_to_group`, `remove_tab_from_group`, `collapse_tab_group`,
+`close_tabs_to_left`, `close_tabs_to_right` and `tab_context_menu`.
 
 Clean named tabs refresh automatically after external saves, including inactive
 tabs and rename saves. Local edits and paste reception prevent replacement;
@@ -1325,6 +1353,8 @@ cargo test --locked --test terminal isolated_tmux_editing_and_suspend_smoke \
   -- --ignored --exact --nocapture
 EDE_BENCH_CORPUS=ordinary cargo test --release --locked --test terminal \
   sustained_piped_capture_benchmark -- --ignored --exact --nocapture
+cargo test --release --locked --test terminal \
+  full_session_benchmark -- --ignored --exact --nocapture
 ```
 
 The opt-in interactive benchmark generates an allocated file, opens it in a real
@@ -1339,6 +1369,13 @@ counts and replaces one marker per MiB, measures input during a dense-match scan
 cancels, verifies the full saved output, and exercises Undo. Set
 `EDE_BENCH_MARKER_STRIDE_MIB=8` for an 8 MiB interval between matches when
 testing larger files within the existing undo budget.
+
+The full-session benchmark opens 150 tabs, eight of them pinned and a hundred in ten
+groups, and measures how soon the screen answers when you switch tabs, type, scroll
+the strip, open the Tabs pane, check every tab, and pin or ungroup tabs, and how soon a
+second window shows the change. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
+tabs without pins or groups instead, and `EDE_BENCH_EDITOR` names another `ede` binary
+to run, so that you can compare two versions.
 
 The resource probe runs the coordinator and UI against ordinary, dense, long-line
 and mixed Unicode files. It records managed allocation high waters, working-file

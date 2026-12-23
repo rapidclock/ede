@@ -93,13 +93,414 @@ specifications or stages.
 
 ## Implementation notes and amendments
 
-None yet.
+### Fixtures
+
+`fixtures.sh` builds everything the live checks use: an isolated profile and
+configuration, a second pair of both, and the files. It is POSIX `sh` and
+`shellcheck` finds nothing.
+
+```sh
+#!/bin/sh
+# Tab grouping live-acceptance fixtures. Usage: sh fixtures.sh [ROOT]
+# Creates ROOT (default /tmp/ede-tabs) with two isolated profiles and the
+# files to open, and prints the env to export. Safe to rerun: it starts fresh.
+# ROOT must be absent, empty, or an earlier run's tree (it holds the marker
+# file .ede-tabs); any other directory is refused, never removed.
+set -eu
+ROOT=${1:-/tmp/ede-tabs}
+MARKER="$ROOT/.ede-tabs"
+if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+    if [ -f "$MARKER" ] && [ ! -L "$ROOT" ]; then
+        rm -rf "$ROOT"
+    elif [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ -z "$(ls -A "$ROOT")" ]; then
+        rmdir "$ROOT"
+    else
+        echo "fixtures.sh: $ROOT exists and is not an earlier fixture tree; refusing" >&2
+        exit 1
+    fi
+fi
+mkdir -p "$ROOT"
+: > "$MARKER"
+# Two profiles: the second is for the cross-version checks.
+mkdir -p "$ROOT/state" "$ROOT/config" "$ROOT/state2" "$ROOT/config2"
+chmod 700 "$ROOT/state" "$ROOT/state2"
+# 150 small source files in three languages, and one more for the refusal.
+F="$ROOT/files"
+mkdir -p "$F" "$ROOT/more"
+i=1
+while [ $i -le 50 ]; do
+    n=$(printf '%03d' $i)
+    printf '// needle %s\nfn main() {\n    println!("%s");\n}\n' "$n" "$n" > "$F/r$n.rs"
+    printf '# needle %s\ndef main() -> None:\n    print("%s")\n' "$n" "$n" > "$F/p$n.py"
+    # shellcheck disable=SC2016 # The backticks are Markdown.
+    printf '# needle %s\n\nSome *text* and `code`.\n' "$n" > "$F/m$n.md"
+    i=$((i + 1))
+done
+printf 'one too many\n' > "$ROOT/more/extra.txt"
+# Two more full sessions for the three-session check.
+for s in b c; do
+    mkdir -p "$ROOT/more/$s"
+    i=1
+    while [ $i -le 150 ]; do
+        printf 'needle %s %s\n' "$s" "$i" > "$ROOT/more/$s/$s$(printf '%03d' $i).txt"
+        i=$((i + 1))
+    done
+done
+# Wide-character names, and one large file (about 180 MiB).
+printf 'wide one\n' > "$ROOT/more/日本語のメモ.md"
+printf 'wide two\n' > "$ROOT/more/한국어-노트.txt"
+awk 'BEGIN { for (i = 1; i <= 3500000; i++) printf "%08d The quick brown fox jumps over the lazy dog.\n", i }' > "$ROOT/more/large.txt"
+# A folder session's project.
+mkdir -p "$ROOT/proj/src" "$ROOT/proj/docs"
+for n in main lib app ui; do printf '// needle %s\n' "$n" > "$ROOT/proj/src/$n.rs"; done
+printf '# needle\n' > "$ROOT/proj/docs/notes.md"
+echo "export EDE_STATE_DIR=$ROOT/state XDG_CONFIG_HOME=$ROOT/config"
+echo "# second profile: EDE_STATE_DIR=$ROOT/state2 XDG_CONFIG_HOME=$ROOT/config2"
+echo "# then: ede $F/*"
+```
+
+The scenarios open files from `files/`, the 151st from `more/extra.txt`, the
+second and third full session from `more/b` and `more/c`, and the folder
+session from `proj/`.
+
+### The full-session benchmark
+
+`full_session_benchmark` in `tests/terminal.rs` opens 150 tabs, eight pinned
+and ten groups of ten, in two windows, and times each action from the input to
+the frame that shows its result. `EDE_BENCH_PLAIN_TABS=64` with
+`EDE_BENCH_EDITOR` runs the actions that `0.3.2` has against its binary. The CI
+job **Full session with pinned tabs and groups** runs it under the memory cap
+of the other benchmarks. It fails when the median of an action in the window
+itself reaches 250 ms. The second window looks at the catalog every 250 ms, and
+the change with its display has to fit into one more such interval: the
+benchmark fails when the fastest sample, which hardly waited for the next look,
+reaches 250 ms, or when half of the samples or more reach 500 ms. The test
+`a_full_session_with_pins_and_groups_keeps_foreground_budget` replaces the one
+of stage 04, which had no pinned tabs.
+
+### README
+
+- The note on older versions now quotes what `0.3.x` says about such a
+  profile, says that a running `0.3.x` window saves nothing until the pins,
+  groups and extra tabs are gone, and how to get its text out (A16).
+- It lists the commands that make `0.3.x` reject a `config.toml`.
+- It names the terminals that keep Shift+F10 for themselves, and the bindings
+  to use there.
+- It says that a tab is pinned, in one group or neither, how names are checked,
+  what narrow strips shorten, how the keyboard reaches a chip, and where Move
+  All puts the scratches.
+- The benchmark is described with the others.
+
+### Corrections after the review of the whole feature
+
+| Found | Now | Test |
+| --- | --- | --- |
+| A change to pins or groups that the disk did not confirm twice was reported as failed, although every window had it; a second try then said `Tabs changed in another window. Try again.` | The window shows it and says `Created Docs with b. Not confirmed on disk yet: …`. The next change confirms it first. | `a_change_that_stays_uncertain_is_shown_and_reported` |
+| The same for collapsed groups said `Collapsed groups were not saved`, though the catalog had them | They count as saved | the same test |
+| Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place`, `a_pinned_remote_tab_comes_back_pinned` |
+| A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
+| Terminal.app on macOS sends Shift with F5 to F12 under the codes of F13 to F20, which `ede` dropped: Shift+F10 did nothing in the Tabs pane and in the folder panel | They are read as Shift with F5 to F12. The Linux console and rxvt use the same codes for other keys with Shift, which did nothing before and now act as these; by default only Shift+F6 and Shift+F10 have an action, and neither changes a file or a tab | `decode_tilde_u_and_focus_sequences` |
+| Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
+| iTerm2 shows bold text in the first eight colors in their bright variant, so the text of the highlighted row in the Tabs pane, Sessions and the group chooser was gray on cyan | It is the black of the group chips, which stays black | `rows_use_the_groups_colors` |
+
+A tab closed because of its section keeps that section through a Save As
+(`a_save_as_keeps_the_section_of_a_close`). Each guard was broken on purpose
+once, and its test failed.
+
+### Quick clicks
+
+Found with a real mouse that clicks quickly:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| Ptyxis reports the press of only the first three quick clicks in one place, and so does, by its source, every terminal with VTE on GTK 4. Of the fourth and later ones only the release arrives, so an arrow of the strip stopped after three clicks | The input reader adds the press that was left out when three quick clicks came before it. It is dated back from the release by the longest time that the button was held in those three, so that what came up since then is not pressed | `a_quick_click_without_its_press_is_completed`, `a_release_alone_is_a_click_only_after_three_quick_ones`, `a_missed_press_is_dated_by_the_clicks_before`, `a_missed_press_spares_what_came_up_just_before`, `a_missed_press_completes_a_double_click` |
+| While the tabs of a session load, their labels change. A change between press and release dropped the click in the strip, and a selection or double-click in the text, and a click beside Find or a menu: for 2 s with 150 tabs, for 1 s with 60, in `0.3.2` as well | A press counts as long as the tabs stay the same and its target keeps its cells | `a_click_survives_changes_to_other_labels`, `a_press_outlives_the_loading_of_other_tabs`, `a_new_layout_is_drawn_before_the_mouse_acts` |
+
+tmux 3.4 drops a release without its press. Inside it Ptyxis therefore still
+loses the fourth quick click and those after it, and `ede` cannot know of them.
+
+### The second click of a double-click
+
+The first click of a double-click can open, close or move something, and so put
+something else under the pointer. The second click then pressed that. The
+acceptance found this first where a click on a chip or an arrow moves the strip:
+in 345 of 1,919 toggles of a chip, at every width and place, something else was
+under the pointer afterwards, in 44 of them the `×` of a tab. The same was true
+of many dialogs that are older than this feature.
+
+One rule in `src/app/clicks.rs` now covers all of them. A left press that follows
+the last one within 400 ms and one cell acts only on what was there at that one.
+What the first click could bring up for the second one:
+
+| First click | Under the pointer then | Test |
+| --- | --- | --- |
+| A chip, an arrow of the strip, or a pinned heading | A heading or a `×` | `quick_clicks_spare_what_the_strip_moves_there`, `a_double_click_on_a_heading_closes_nothing` |
+| A row of the Tabs pane | A button below it in a small window, which is for that row now | `a_double_click_on_a_row_presses_no_button` |
+| A session, a scratch or a row of the folder panel | The same: **Switch**, **Rename**, **Close** or **Move Here**; **Open**, **Retry** or **Discard**; a button of the panel | `a_double_click_on_a_session_presses_no_button`, `a_double_click_on_a_scratch_presses_no_button`, `a_double_click_on_a_row_presses_no_button` (`src/app/folder.rs`) |
+| A folder in the path, or the name of a new group | **Open**, **Save** or **Open Folder**, or **Add Here**, for that folder or name | `a_double_click_on_the_path_presses_no_button`, `a_double_click_on_the_name_presses_no_button` |
+| **Move Here**, **Add Here**, **Pin**, **Unpin**, **Ungroup**, **Ungroup All**, **Unpin All** or the **OK** of a new name, refused because another window was faster | The same button for another group, row or name | `a_double_click_moves_only_the_group_it_was_on`, `a_double_click_adds_only_to_the_group_it_was_on`, `a_double_click_changes_only_the_row_it_was_on`, `a_double_click_accepts_only_the_name_it_was_for` |
+| A button of the pane that a change on the screen cancels | What took its place | `a_canceled_click_keeps_the_next_one_on_its_button`, `a_canceled_second_click_was_on_its_row` |
+| **Move to Session** or **Add to Group** | A row or button of the list that it opens | `repeated_clicks_stay_out_of_what_a_button_opens` |
+| **Back** in the list of sessions | **Back** in the pane | `a_double_click_on_back_returns_to_the_pane` |
+| An item of a menu | A button of the dialog that it opens | `a_double_click_on_an_item_runs_it_once` |
+| **Discard All** in Close Session | **Confirm** | `a_double_click_does_not_confirm_discard_all` |
+| **Delete** in the folder panel | **Delete Anyway**, and that again for a longer list | `a_double_click_on_delete_only_asks` |
+| **Save** or **Discard**, an answer to a conflict, or **Retry** when the recovery files cannot be written | The same button for the next tab, or for the next failure | `a_double_click_answers_one_question` |
+| A button of an alert, or beside it | The next alert | `a_double_click_answers_one_alert` |
+| A button or row of Settings | One of the page that it opens, or **Remove** for the next key | `a_double_click_spares_what_comes_up_in_settings`, `a_double_click_removes_one_shortcut`, `a_double_click_on_a_step_to_a_shortcut_removes_none` |
+| **Open** on a folder | **Open** for the first entry in it | `a_double_click_opens_only_the_folder` |
+| **Options** in Find | A scope of the search | `a_double_click_on_finds_options_changes_none` |
+| `[+]` of the minimized Find | A place beside Find, which a click there closes | `a_double_click_on_the_minimized_find_keeps_it` |
+| **Close** of a dialog | The text, the divider of the folder panel, or Find, which a click beside it closes | `a_double_click_on_close_leaves_the_text_alone`, `a_double_click_on_close_leaves_the_divider`, `a_double_click_on_close_leaves_find_open` |
+| Beside a dialog, whose first row is blank | A `×` or **Quit** | `a_double_click_beside_a_dialog_presses_only_what_it_shows` |
+| Beside a menu | What the menu covered, a cell off | `a_double_click_beside_a_context_menu_spares_what_it_covered`, `a_double_click_beside_a_menu_spares_the_panel_under_it` |
+
+Quick clicks go on where they are meant to: on an arrow, a chip or a stepper that
+stays, on the `×` of one tab after another, on rows, on **Multi Select** and
+**Replace**, and beside a closed dialog on the text and the folder panel, which
+showed all along (`quick_clicks_turn_multi_select_on_and_off`,
+`a_double_click_beside_a_dialog_reaches_the_panel`), and on the divider that a
+drag has just moved (`the_divider_can_be_dragged_on_at_once`). For this rule a key,
+a paste, the wheel or another button ends the double-click, and what the terminal
+reports by itself, such as the focus or a new size, does not
+(`other_input_ends_a_double_click`). A double-click that opens a row or selects a
+word still needs its two clicks without such a report between them, as before. The
+first click on a window in the background is not a problem: in all five Linux
+terminals below the report of the focus comes before it.
+
+To see what the rule changes, every cell of 159 states of the window was clicked,
+and then quickly each cell around it, at five sizes from 40×8 to 80×14: 4.4 million
+pairs. What was there all along loses a quick click only right after a click on a
+button that answers a question or changes pins and groups, such as **Pin** and then
+**Close** beside it at 40×8, and, when it is a button for a row, a step or a field,
+right after a click on that.
+
+Two limits remain. Both only make quick clicks on a `×` close one tab more, which
+is what they do anyway: a click on a `×` that another window's change cancels,
+and a click whose press Ptyxis left out and that was held longer than the three
+before it.
 
 ## Decisions
 
-None yet. Decisions taken during acceptance are recorded here and listed
-under the overview's Amendments.
+- **A running older window cannot save at all** (A16; amends decision 21).
+  Decision 21 says that such a window "stops saving session changes". The
+  live check showed more: every save goes through the session catalog, so
+  **Save** and **Save As** to a file fail too, and Quit is refused, until the
+  pin, group or 65th tab is gone. Nothing is lost silently: the text stays in
+  the window, the profile is unharmed, and the window saves again as soon as
+  the new version has undone the change. `0.3.2` is released and cannot be
+  changed, so the README now says this in full and tells the user to quit
+  older windows first.
+- **Close Tabs to the Left and Right need no session.** Stage 03 had them say
+  `Pins and groups need a session.`, but they place nothing, and the context menu
+  offers them there. They now close tabs in such a window too.
+- **An unconfirmed change is not repeated.** Stage 02 has an uncertain
+  publication resolved by its receipt before the window is answered. When the
+  disk refuses that as well, the answer names both facts: the change is made,
+  and it is not confirmed yet.
 
 ## Validation record
 
-Pending. The stage is a design draft.
+Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
+(`ede --version` reports `ede 0.4.0-dev.8`).
+
+The *final build* is the release build of the last change to the code
+(`d49e52d` in pull request 68), with all corrections above. What ran on an older
+one says so. Each scenario is a script that starts `ede` in the terminal, sends
+the input, reads the screen and checks it; the implementer ran them and looked
+at the pictures. Real keys and mouse buttons were pressed through the window
+system (`xdotool` on X11, Quartz events on macOS). To read the screen, a small
+relay sat between the terminal and `ede`, passing every byte on unchanged in both
+directions. The user's own Mac and Ubuntu desktop were not used: the terminals
+ran in a container and on GitHub's macOS runners.
+
+| Environment | Input | Scenarios |
+| --- | --- | --- |
+| tmux 3.4, Ubuntu 24.04 container, 120×30 unless noted | keys and SGR mouse reports sent to the pane | A1 to A16 |
+| Ptyxis 49.1 (VTE 0.80.3) of Ubuntu 25.10, on a virtual X11 display | real keyboard and mouse | A1 to A16; its window does not go below 44×15, so A2 stops at 44 columns and 40×8 is not possible |
+| GNOME Terminal 3.52 (light), xfce4-terminal (dark), xterm 390 (light), kitty 0.32.2 (dark) | real keyboard and mouse | A6 at 120×30 and 40×8, A8, A15; a chip and the wheel |
+| Terminal.app on macOS 26.7 and 15.8 (GitHub runners), dark on 26.7 with A3, A4, A15 also light, light on 15.8 | real keyboard and mouse | A1 to A13, A15, A16 |
+| iTerm2 3.7.10 on macOS 26.7 (GitHub runner), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A13, A15, A16 |
+| iTerm2 3.7.10 on macOS 15.8 (GitHub runner), dark | real keyboard and mouse | A1 to A9, A11 to A13, A15 |
+
+The runs on macOS are from builds before the last corrections, since GitHub often
+had no machine for them. iTerm2 on 26.7 and Terminal.app on 15.8 lack the last two:
+the divider under **Close** and the text of the highlighted row. Terminal.app on
+26.7 also lacks the one that keeps the second click on a row off the buttons for
+that row, and iTerm2 on 15.8 everything under [Quick clicks](#quick-clicks) and
+[The second click of a double-click](#the-second-click-of-a-double-click).
+
+| Check | Result |
+| --- | --- |
+| A1 | Pass. 150 files; the wheel (143 steps) and the arrows (142 clicks) go through three-digit counts, and hidden and shown tabs add up to 150 at every step. Edits at both ends are saved. The 151st tab is refused with `Storage resource limit: 150 open tabs`. Three full sessions in one window, 0.6 to 1.6 s to the first text of the second and third. |
+| A2 | Pass. Pinned from the Actions menu, a context menu and the pane. With 15 pinned tabs the area takes 43 of 87 cells and ends in `▪+9`; a click there opens the pane. From 120 to 40 columns and back the strip is the same as before; at 45 columns the area is the single slot `▪15`. |
+| A3 | Pass. `Name the group.`, `Pinned is reserved.`, `A group named Docs already exists.` and `Use at most 24 cells.` The previewed color is the one the group gets. Eight groups have eight colors, the ninth repeats one. All eight are readable under bold black text on dark and light (contrast 5.7 to 12.2); no shade changes. |
+| A4 | Pass, including the empty screen without an error and all three ways back. |
+| A5 | Pass for all five routes; Find Next goes through three collapsed groups in display order. |
+| A6 | Pass at 120×30, 120×24 and 40×8. |
+| A7 | Pass. A mixed selection is refused with `Unpin or ungroup 2 tabs to move`. |
+| A8 | Pass. Shift+F10 opens the menu in tmux, xterm, kitty, iTerm2 and, since the correction above, Terminal.app. iTerm2 needs **Right click reported to apps** for the right-click, as the README says. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as the live acceptance of feature 003 found in Ptyxis; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
+| A9 | Pass. A full destination is refused with `Destination exceeds 150 open tabs`; a name collision reports `Moved group Docs to default as Docs (2)`; unsaved text and undo history move along. |
+| A10 | Pass. The other window shows a change after at most 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing. The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
+| A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. On macOS the piped input had ended before Quit; its tab was a scratch by then and came back, pinned, as the README describes. |
+| A12 | Pass. `0.3.2` answers `Recovery profile at … is unusable: Unknown session record kind`, or `… Session has too many ordinary tabs` with 65 tabs, exits with status 1 and leaves every file byte-identical, for a pin, a group and a 65th tab alike. It opens the profile again once the pin is gone. A profile without pins and groups goes back and forth: `0.3.2` opens what `0.4.0` wrote, `0.4.0` opens it again, and `0.4.0` opens one that `0.3.2` wrote last, with its folder session, and pins in it. |
+| A13 | Pass with mouse capture off: clicks do nothing, and every action was reached from the Actions menu, bindings and the pane. |
+| A14 | Pass at 80 columns. |
+| A15 | Pass. `▪ ║ ▸ ▾ ━` take one cell and `├─ └─` two in every terminal, and the rows line up. |
+| A16 | **Not as expected** in one point, the same for the pin, the group and the 65th tab. The old window reports `Session refresh failed: Unknown session record kind` (`Session has too many ordinary tabs`), keeps its text in memory and damages nothing. It cannot save that text to a file, though: `Save failed: … Use Save As (F4).`, and Save As fails as well. Quit is refused. Once the pin, group or tab is gone it saves and checkpoints again. See [Decisions](#decisions). With a `config.toml` that binds the new commands, `0.3.2` shows `Settings error` and uses its defaults for the whole file; it still edits and saves. |
+
+A 180 MiB file and files with Japanese and Korean names were pinned, grouped,
+edited and saved without a stall or a misplaced cell.
+
+Performance, `full_session_benchmark` in a release build, median and 95th
+percentile in milliseconds:
+
+| Action | CI Linux runner, 150 tabs | same, 64 tabs | same, `0.3.2`, 64 tabs | CI macOS runner, 150 tabs | same, 64 tabs | same, `0.3.2`, 64 tabs |
+| --- | --- | --- | --- | --- | --- | --- |
+| Switch to the next tab | 16.1 / 16.2 | 16.1 / 16.2 | 16.0 / 16.1 | 22.6 / 53.6 | 30.7 / 80.7 | 29.3 / 72.5 |
+| Type a character | 16.1 / 16.2 | 16.0 / 16.1 | 16.0 / 16.1 | 53.8 / 69.5 | 54.8 / 69.6 | 53.9 / 67.4 |
+| Scroll the strip | 17.0 / 18.1 | 17.0 / 17.0 | 17.0 / 17.0 | 68.7 / 156.0 | 80.6 / 156.1 | 96.7 / 156.0 |
+| Open the Tabs pane | 17.2 / 17.5 | 17.2 / 17.9 | 17.2 / 17.2 | 42.4 / 81.2 | 44.2 / 77.2 | 37.3 / 60.2 |
+| Turn Multi Select on or off | 17.2 / 17.3 | | | 95.3 / 159.2 | | |
+| Select or clear all 150 tabs | 17.2 / 17.3 | | | 87.3 / 155.8 | | |
+| Pin or unpin the active tab | 17.3 / 17.3 | | | 30.2 / 60.6 | | |
+| … until the other window shows it | 166.9 / 265.5 | | | 248.7 / 426.1 | | |
+| Ungroup a group of ten | 17.2 / 17.3 | | | 29.4 / 39.1 | | |
+| Pin or unpin all 150 tabs | 17.3 / 17.4 | | | 30.3 / 61.8 | | |
+| … until the other window shows it | 179.6 / 262.4 | | | 213.6 / 387.6 | | |
+
+- Each action has 40 samples; ungrouping and pinning all tabs have 10, so there
+  the 95th percentile is the slowest one.
+- On Linux every action is on the screen after about one frame (16.7 ms), full
+  session or not, as in `0.3.2`. A frame hides differences below its length; the
+  processor times below show those.
+- On the Linux runner the other window shows a change after 24 ms at the earliest
+  and 274 ms at the latest: up to 250 ms until it looks at the catalog, and less
+  than 25 ms for the change and its display. On the macOS runner the same took
+  less than 180 ms beyond the wait in 95 of 100 cases. Both are within the one
+  interval that is required.
+- The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
+  well. Six runs of each version in turn on another such runner, 64 tabs, gave
+  the same ranges for switching, typing and scrolling. Opening the Tabs pane
+  took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians), which was
+  investigated. macOS hands a program's output over in pieces of 1 KiB, and the
+  benchmark sleeps for a millisecond between two looks, which lasts 5 to 10 ms on
+  that runner. The pane now fills the window, so its frame is about a tenth
+  longer and can need one look more. A reader that waits for the output, as a
+  terminal does, had the whole frame after 23 to 28 ms from either version (three
+  runs of 60 each), and both used 14 ms of processor time to open and close the
+  pane.
+- Processor time, from the kernel's scheduler statistics in the Linux container,
+  at 64 tabs without pins or groups, this stage against `0.3.2`, two runs where two
+  numbers are given: opening and closing the Tabs pane 2.3 and 1.8 ms against 1.9
+  and 1.9 ms; a wheel notch over the strip 0.6 and 0.5 ms against 0.2 and 0.4 ms,
+  a small part of a frame, with as much between two runs as between the versions;
+  a tab switch with its frame 0.87 ms against 0.92 ms; an idle window 15 ms a
+  second against 16 ms.
+- With 150 tabs a tab switch takes 1.2 ms, with pins and groups 1.3 ms, and an
+  idle window 27 and 29 ms a second (2.9% of one core).
+- Resident memory with 64 tabs is 11.7 MiB against 11.1 MiB, with 150 tabs
+  14.0 MiB.
+- All of these numbers are from the build before the corrections under
+  [Quick clicks](#quick-clicks) and
+  [The second click of a double-click](#the-second-click-of-a-double-click). The
+  final build was compared with it in the Linux container, two runs of each in
+  turn: the medians of the full session are 16.3 to 20.5 ms against 16.3 to
+  20.6 ms, and until the other window shows a change 158 to 178 ms against 156 to
+  178 ms. In one run the older build scrolled the strip in 1.5 ms, without having
+  to wait for the next frame.
+
+Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
+--locked` with `ulimit -Sn 256` pass (1,577 tests). The results of CI, on Linux
+and macOS, are on pull request 68. The benchmarks under a memory cap run there
+with the limits that they had. One script changed: that of
+`large_highlighting_and_search_overlap` clicked **Options** in Find and at once
+the scope **[Current tab]**, which comes up in its place. Since that is a
+double-click now, it clicks the other end of the scope.
+
+### Requirement trace
+
+Every requirement, interaction rule and decision of the overview, matched to
+what shows it. `02 C3` is check C3 of stage 02, whose validation record names
+the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
+07 has its tests in its own record.
+
+| Requirement | Shown by |
+| --- | --- |
+| 1 Pinned tabs | 02 C3, C12, C14; 04 C2, C3; 05 C7, C13; A2 |
+| 2 Tab groups | 03 C2, C5, C7; 04 C4, C7, C8; 02 C6; A3, A4 |
+| 3 One placement | 02 C7; 03 C1, C9; 05 C5, C10; 07 C1; A6, A7, A8 |
+| 4 Per session, shared, persistent | 02 C9, C11, C14; 04 C12, C15; A10, A11 |
+| 5 Moving between sessions | 02 C8; 05 C10; 06 C1 to C10; A9 |
+| 6 Tabs pane | 05 C1 to C18; A6, A7 |
+| 7 Context menu | 07 C1 to C11; 03 C2 to C8; A8 |
+| 8 Hidden, not dimmed | 05 C5, C10; 07 C1; A6, A7, A8 |
+| 9 Tab limit, none on groups | 01 C1 to C12; `a_full_session_with_pins_and_groups_is_accepted`; a group for every tab: `a_full_session_can_have_a_group_for_every_tab`, `a_group_for_every_tab_follows_the_rules`, `a_group_for_every_tab_is_listed`; A1; the full-session benchmark |
+
+| Interaction rule | Shown by |
+| --- | --- |
+| Display order in strip, pane, F7 and F8, Close Tabs to the Left and Right | 02 C3; 04 C1, C9; 05 C2; 03 C10; A4, A6, A8 |
+| Search across tabs follows the display order | `a_search_follows_the_display_order`, `a_new_order_invalidates_a_search`; A5 (Find Next through three groups) |
+| Pin and Add to Group put tabs last in the section; Unpin and Ungroup put them first among the ungrouped; several keep their order | 02 C3; 05 C11; A2, A3, A7 |
+| New, moved and restored tabs arrive ungrouped at the end | `new_tabs_arrive_ungrouped_at_the_end`, `moved_tabs_arrive_ungrouped_at_the_end`; 02 C8 (`a_restored_scratch_arrives_last`); A4, A9 |
+| A group ends with its last tab | 02 C4; A6, A7, A8 |
+| Group names: trimmed, 1 to 24 cells, 96 bytes, no control characters, unique without case, `Pinned` reserved | 02 C2, C5; 03 C6; A3 |
+| Colors: random among the free ones, then among the least used | 02 C6; 03 C7; A3 (eight groups, eight colors, the ninth repeats one) |
+| Stdin, follower and remote tabs can be pinned or grouped; the first two are not restored; a group with a live stream does not move | `streams_are_pinned_and_grouped`, `a_pinned_remote_tab_comes_back_pinned`; 02 C4 (`reaping_a_dead_stream_deletes_its_group`); 06 C5 (`a_live_stream_keeps_its_group`); A11 |
+| A tab without a shared row is not placed and is shown with the ungrouped tabs | 02 C9 (`tabs_without_a_row_keep_their_neighbour`), C12; 05 C5; 07 C1 |
+| No session, no pins or groups | 02 C12 (`only_tabs_of_an_attached_session_are_placed`); 03 C1; 05 C5 |
+| Collapsing hides the headings in this window only; the chip counts the tabs | 04 C4, C7, C12; A4, A10 |
+| Collapsing the active tab's group shows the next visible tab, else the nearest before, else the empty screen without an error | 04 C7, C10, C11; A4 |
+| Expanding from the chip shows the group's first tab | 04 C8; A4 |
+| A request for one tab expands its group | 04 C9, explicit rows; 05 C4; A5, A14 |
+| Previous and Next walk the visible tabs and wrap | 04 C9 (`previous_and_next_skip_collapsed_groups`); A4 |
+| A replacement tab is chosen among the visible ones, and no group is expanded for it | 04 C9, other rows, C10; 06 C7 |
+| Pinned area: `▪`, markers, at most 12 cells, no `×`; never scrolls; at most half the strip; `▪+N`; the active one always shown | 04 C2, C3, C13; A2 |
+| A pinned tab is still closed by Ctrl+W, its menu and the Tabs pane | `close_tab_closes_a_pinned_tab`; 07 C1; 05 C5 |
+| Scrolling area, `‹N` and `N›` with three digits | 04 C1, C5; 01 C6; A1 |
+| Chip: both forms, bold black on the color, click toggles | 04 C4, C13; A3, A4 |
+| Group rule `━` in the group's color | 04 C6; pictures of A3 and A15 |
+| Active heading in bold reverse video, pinned or not | 04 C2 (`the_active_pin_is_reversed`); A2 |
+| Empty screen when every tab is in a collapsed group | 04 C11; A4 |
+| Colors readable under bold black text | A3, dark and light |
+| Pane: one highlighted target named in the border, `· active`, no `>`; the button row of each kind of row | 05 C1 to C5, C13; A6 |
+| Pane with Multi Select on | 05 C8 to C12; A7 |
+| Context menus: the items of each target; what applies only | 07 C1; A8 |
+| Close Tabs to the Left and Right stay in the section and run the close checks | 03 C10, C11; 07 C7, C8; A8 |
+| Chooser and rename dialog | 03 C2 to C4; 05 C14; A3, A6 |
+| Commands: listed under **Menu → Tabs**, bindable, no default key but Shift+F10 in the pane; they say why they do not apply | 02 C12; 03 C1; 04 C14; 07 C4, C5; `documented_default_catalog_matches_dispatch`; A13 |
+
+| Decision | Shown by |
+| --- | --- |
+| 1, 21 Older versions | 02 C1; A12, A16 and the amendment on running windows |
+| 2 Pinned is built in; 15 the name is reserved | 02 C5; 05 C7; A3 |
+| 3 Order | 02 C3 |
+| 4 Shared placement, own collapsed state | 02 C9, C11; 04 C12; A10 |
+| 5 Random colors | 02 C6 |
+| 6 Empty screen | 04 C10, C11; A4 |
+| 7 Hidden actions; the mixed move is refused with a count | 05 C10; A7 |
+| 8 Moves; Move All | 02 C8; 06 C1, C9; A9 |
+| 9 150 tabs | 01 C1 to C5; A1 |
+| 10 No Switch button; no collapse control in the pane | 05 C4, C5; A6 |
+| 11 Height and width of the pane | 05 C1 (`the_frame_fills_the_window`); A6 |
+| 12 Squash merges | Pull requests 60 to 67 and this stage's |
+| 13 `collapse_tab_group` | 04 C14; A13 |
+| 14 Name and color of a moved group; all or nothing | 06 C2 to C5; A9 |
+| 16 Menu with Multi Select on | 07 C4; A7 |
+| 17 Boxes stay after a change of placement | 05 C11; A7 |
+| 18 No further question before closing a section | 05 C7; 07 C8; A6, A8 |
+| 19 Arrow counts include hidden collapsed groups | 04 C5; A4 |
+| 20 `!` and `*` on a collapsed chip | 04 C4 (`chips_show_name_count_marks_and_color`) |
+| 22 Actions menu lists every command | 03 C1; A13 |
+| 23, 31 Comparison tabs | 02 C12; 03 C1, C10; 05 C5 |
+| 24 `▪N` alone, chip names down to 8 cells, repeated colors | 04 C1, C2, C4; 02 C6; A2 at 45 columns |
+| 25 Next visible tab | 04 C7; A4 |
+| 26 What returns to the pane | 05 C6, C7, C12; 07 C8; A6, A7 |
+| 27 Tab count in the pane | 05 C1 (`the_tab_count_needs_room`); A6 |
+| 28 A restored scratch comes last | 02 C8 (`a_restored_scratch_arrives_last`) |
+| 29 Attaching expands the focus tab's group | 04 C9 (`attaching_shows_the_focus_tab_or_the_first_visible_one`) |
+| 30 A moved group comes last, expanded | 06 C2, C8; A9 |
+| 32 Order of Move All; the replacement focus tab | 02 C8 (`move_all_drops_placement_and_keeps_the_display_order`, `focus_falls_back_to_the_first_tab_shown`); A9 |
+| 33 Close to the side stays in the section | 03 C10; 07 C1, C7; A8 |
+| 34 Very narrow strips | 04 C1 (`a_narrow_strip_shows_a_chip_and_its_heading_in_turn`) |

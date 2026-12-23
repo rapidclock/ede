@@ -348,11 +348,9 @@ impl AppState {
         if press.generation != layout.generation || hit != Some(press.control) {
             return None;
         }
+        self.click_completed();
         match press.control {
-            Control::TabMenuItem(item) => {
-                self.menu_item_click(item, mouse);
-                self.run_menu_item(item, layout)
-            }
+            Control::TabMenuItem(item) => self.run_menu_item(item, layout),
             _ => {
                 self.close_tab_menu();
                 None
@@ -449,6 +447,7 @@ pub(crate) mod tests {
         recovery::catalog::registry::blocked_move,
     };
     use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
 
     /// Press and release the right button at two places.
     fn right_drag(app: &mut AppState, area: Rect, from: (u16, u16), to: (u16, u16)) {
@@ -617,6 +616,27 @@ pub(crate) mod tests {
             right_click_on(&mut app, control);
             assert_eq!(texts(&mut app, AREA), expected, "{name}");
         }
+    }
+
+    /// Stage 08: the menu's border is whole when a wide character of the list
+    /// under it begins in the cell before it.
+    #[test]
+    fn a_menu_over_wide_names_keeps_its_border() {
+        let area = Rect::new(0, 0, 60, 14);
+        let mut app = session("Docs:a 日本.md 漢字.md x", "x");
+        open_at(&mut app, "a");
+        let (before, ..) = draw(&mut app, area);
+        shift_f10(&mut app);
+        let (buffer, layout, _) = draw(&mut app, area);
+        let overlay = layout.overlay.unwrap();
+        let wide = |y: &u16| before[(overlay.x - 1, *y)].symbol().width() > 1;
+        let covered = (overlay.top()..overlay.bottom()).filter(wide).count();
+        assert_eq!(covered, 2, "both names reach under the menu");
+        let left: String = (overlay.top()..overlay.bottom())
+            .map(|y| buffer[(overlay.x, y)].symbol())
+            .collect();
+        let sides = "│".repeat(usize::from(overlay.height) - 2);
+        assert_eq!(left, format!("┌{sides}└"));
     }
 
     /// The highlighted item is in reverse video, and the ones that close tabs

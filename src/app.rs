@@ -8,7 +8,7 @@ use crate::{
         NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
-    input::{CLICK_INTERVAL, Input},
+    input::{CLICK_INTERVAL, Input, QUICK_CLICK},
     picker,
     recovery::catalog::Placement,
     settings::{self, ClipboardMode, Context},
@@ -25,6 +25,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub(crate) mod clicks;
 pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
@@ -488,9 +489,14 @@ pub(crate) struct AppState {
     tab_notice: Option<String>,
     /// A placement change sent from the Tabs pane is not on the screen yet.
     placing: bool,
-    /// The last click on a button of the Tabs pane, which may have opened
-    /// something else.
-    button_click: Option<tabs::Click>,
+    last_press: Option<clicks::LastPress>,
+    /// How long before the press at hand the last click may be for the two to
+    /// be a double-click.
+    click_interval: Duration,
+    /// The cell of the latest mouse report.
+    pointer_cell: (u16, u16),
+    /// When something else came up in that cell.
+    target_changed: Option<Instant>,
     /// The scrolled tab strip position, if any.
     tab_strip: Option<TabStrip>,
     /// Counts editor actions refused as busy, so a sequence can stop at one.
@@ -588,7 +594,10 @@ impl AppState {
             tab_close: None,
             tab_notice: None,
             placing: false,
-            button_click: None,
+            last_press: None,
+            click_interval: CLICK_INTERVAL,
+            pointer_cell: (0, 0),
+            target_changed: None,
             tab_strip: None,
             editor_rejections: 0,
             quit_remaining: None,
@@ -982,41 +991,37 @@ impl AppState {
             self.capture = None;
         }
     }
-    /// Keep a press on any unmoved control when only background state redraws
-    /// the layout, such as startup finishing between press and release.
+    /// Keep a press when only background state redraws the layout, such as
+    /// startup finishing or another tab loading between press and release.
     ///
-    /// The press survives only while the control keeps its exact cells and the
-    /// press point still hits it. Document content presses are excluded: they
-    /// follow the document generation instead.
+    /// The press on a control survives only while it keeps its exact cells and
+    /// the press point still hits it. The text never moves for such a change. A
+    /// menu can, but its release shows whether that is still outside.
     pub(crate) fn preserve_unchanged_press(
         &mut self,
         previous: &LayoutSnapshot,
         next: &LayoutSnapshot,
     ) {
         if let Some(capture) = &mut self.capture
-            && capture.control != Control::Content
             && capture.generation == previous.generation
             && previous.only_background_changed(next)
-            && previous.target_area(capture.control) == next.target_area(capture.control)
-            && next.hit(capture.x, capture.y) == Some(capture.control)
+            && match capture.control {
+                Control::Content | Control::PaneOutside => true,
+                control => {
+                    previous.target_area(control) == next.target_area(control)
+                        && next.hit(capture.x, capture.y) == Some(control)
+                }
+            }
         {
             capture.generation = next.generation;
         }
     }
 
-    /// Keep a press on an unchanged Find control when only a tab badge updates.
-    pub(crate) fn preserve_search_press(
-        &mut self,
-        previous: &LayoutSnapshot,
-        next: &LayoutSnapshot,
-    ) {
-        if let Some(capture) = &mut self.capture
-            && matches!(capture.control, Control::Search(_))
-            && capture.generation == previous.generation
-            && previous.only_tab_label_widths_changed(next)
-            && next.hit(capture.x, capture.y) == Some(capture.control)
-        {
-            capture.generation = next.generation;
+    /// Note when something else comes up under the pointer.
+    pub(crate) fn follow_target(&mut self, previous: &LayoutSnapshot, next: &LayoutSnapshot) {
+        let (x, y) = self.pointer_cell;
+        if previous.hit(x, y) != next.hit(x, y) {
+            self.target_changed = Some(Instant::now());
         }
     }
 
@@ -1969,6 +1974,21 @@ impl AppState {
     }
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        self.click_interval = CLICK_INTERVAL;
+        let input = match input {
+            Input::MissedPress(press, at) => {
+                // It was not meant for what came up under the pointer since.
+                if self.target_changed.is_some_and(|changed| changed > at) {
+                    return None;
+                }
+                self.click_interval = QUICK_CLICK;
+                Input::Pointer(press)
+            }
+            input => input,
+        };
+        if let Input::Pointer(mouse) = &input {
+            self.pointer_cell = (mouse.column, mouse.row);
+        }
         let focused = self.editor_focused();
         // A toggle's notice stays until the next deliberate input.
         if matches!(
@@ -2001,6 +2021,7 @@ impl AppState {
             self.chip_used = None;
         }
         if !matches!(input, Input::Pointer(_)) {
+            self.end_double_click(&input);
             self.forget_tabs_click();
             if let Some(Modal::Sessions(dialog)) = &mut self.modal {
                 dialog.click = None;
@@ -2114,7 +2135,7 @@ impl AppState {
                 }
                 None
             }
-            Input::Pointer(mouse) => self.pointer(mouse, layout),
+            Input::Pointer(mouse) | Input::MissedPress(mouse, _) => self.pointer(mouse, layout),
             Input::Paste(paste) => {
                 self.dirty = true;
                 if self.paste.is_none() {
@@ -3388,7 +3409,7 @@ impl AppState {
             MouseEventKind::Moved | MouseEventKind::Drag(_) => None,
             _ => self.menu_press.take(),
         };
-        if self.repeats_click(&mouse) {
+        if self.repeats_click(&mouse, layout) {
             return None;
         }
         if matches!(self.modal, Some(Modal::TabMenu(_))) {
@@ -3466,6 +3487,10 @@ impl AppState {
             && !self.help
             && let Some(result) = self.folder_pointer(mouse, hit, layout)
         {
+            // The panel acts on the press.
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.click_completed();
+            }
             return result;
         }
         if matches!(self.modal, Some(Modal::Settings))
@@ -3733,6 +3758,7 @@ impl AppState {
                             );
                         }
                     } else if hit == Some(capture.control) {
+                        self.click_completed();
                         if capture.control == Control::PaneOutside {
                             return self.dismiss_outside(layout);
                         }
@@ -3779,9 +3805,6 @@ impl AppState {
                         }
                         if let Control::TabsRow(row) = capture.control {
                             return self.tabs_click(row, &mouse);
-                        }
-                        if let Control::TabsButton(button) = capture.control {
-                            self.tabs_button_click(button, &mouse);
                         }
                         if capture.control == Control::PathField
                             && let Some(area) = layout.target_area(Control::PathField)
@@ -4379,12 +4402,12 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A 80×24 window over `text` with a four-cell line-number gutter, and
     /// its layout. Text starts at column 4 of row 2.
-    fn window_over(text: &str) -> (AppState, LayoutSnapshot) {
+    pub(crate) fn window_over(text: &str) -> (AppState, LayoutSnapshot) {
         use crate::{
             document::{Cancellation, Document, Edit, OpenOptions, TextRange},
             text::{Checkpoints, LayoutBudget, Position, Reveal, Text, ViewRequest},
@@ -4432,6 +4455,12 @@ mod tests {
         app.screen.view = Some(Arc::new(view));
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         (app, layout)
+    }
+
+    /// When something else came up under the pointer, to make it older or
+    /// newer.
+    pub(crate) fn target_changed(app: &mut AppState) -> &mut Option<Instant> {
+        &mut app.target_changed
     }
 
     /// A1/A2: the configured modified click is the add-caret click; every

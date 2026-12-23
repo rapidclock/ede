@@ -391,6 +391,45 @@ mod tests {
         }
     }
 
+    /// Stage 08: a search across tabs goes through them in display order, not
+    /// in the order they were opened in. The matches are listed in that order.
+    #[test]
+    fn a_search_follows_the_display_order() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        for name in ["a", "b", "c", "d", "e"] {
+            let path = root.path().join(name);
+            fs::write(&path, "b\n").unwrap();
+            local.open_and_switch(&path).unwrap();
+        }
+        settle(&mut local, crate::editor::shared::placement::tests::loaded);
+        pin(&mut local, "e");
+        let docs = new_group(&mut local, "bd", "Docs");
+        assert_eq!(shown(&mut local), "*e Docs:b Docs:d a c");
+        for (operation, order) in [
+            (Operation::Next, ["b", "d", "a", "c", "e"]),
+            (Operation::Previous, ["c", "a", "d", "b", "e"]),
+        ] {
+            switch(&mut local, "e");
+            collapse(&mut local, docs, true);
+            // Past the match in `e` itself, in either direction.
+            local.action(Action::Search(find(operation))).unwrap();
+            settle(&mut local, |local| !local.search.busy());
+            let mut visited = vec![active(&local).to_owned()];
+            for _ in 0..5 {
+                local.action(Action::Search(find(operation))).unwrap();
+                settle(&mut local, |local| !local.search.busy());
+                visited.push(active(&local).to_owned());
+            }
+            let from = usize::from(visited[0] == "e");
+            assert_eq!(visited[from..from + 5], order, "{operation:?}: {visited:?}");
+        }
+        let outcomes = &local.search.status.outcomes;
+        let listed: Vec<_> = outcomes.iter().map(|outcome| outcome.tab).collect();
+        let shown = ["e", "b", "d", "a", "c"].map(|label| tab(&local, label));
+        assert_eq!(listed, shown);
+    }
+
     /// C9: opening a saved version, returning to its source, and the jump to
     /// a tab with a save conflict.
     #[test]

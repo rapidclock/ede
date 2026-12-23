@@ -277,6 +277,40 @@ mod tests {
         (app, ids)
     }
 
+    /// A click on a scratch, or on the arrow to another page, chooses what the
+    /// buttons below are for. The second click of a double-click presses none of
+    /// them, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_a_scratch_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let area = Rect::new(0, 0, 40, 8);
+        let mut spared = Vec::new();
+        for paged in [false, true] {
+            let start = || {
+                let more = |page: &mut RecoveryPage| (page.previous, page.next) = (paged, paged);
+                listed(9, more).0
+            };
+            spared.extend(spared_buttons(area, start, |app, intent| {
+                if let Some(Intent::Editor(Action::RecoveryPage { generation, .. })) = intent {
+                    let Some(Modal::Recovery(dialog)) = &app.modal else {
+                        panic!("the list closed");
+                    };
+                    app.event(Event::RecoveryPage(generation, dialog.page.clone()));
+                }
+            }));
+        }
+        for button in [
+            Control::RecoveryOpen,
+            Control::RecoveryRetry,
+            Control::RecoveryDiscard,
+        ] {
+            let beside = |pair: &_| matches!(pair, (Control::RecoveryRow(_), is) if *is == button);
+            assert!(spared.iter().any(beside), "{button:?}");
+        }
+        assert!(spared.contains(&(Control::RecoveryPrevious, Control::RecoveryOpen)));
+        assert!(spared.contains(&(Control::RecoveryNext, Control::RecoveryRetry)));
+    }
+
     fn wide(app: &AppState, generation: u64) -> LayoutSnapshot {
         LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, generation)
     }

@@ -310,7 +310,7 @@ is `editor::shared::shown` and `groups` is `app::groups`.
 | C13 | `strip`: `every_target_can_be_clicked`, `chips_and_the_slot_work_from_the_keyboard`, `a_chip_keeps_the_focus_when_it_shows_a_tab`; `groups`: `a_chip_waits_for_an_open_question`. |
 | C14 | `groups`: `the_commands_run_from_the_menu_and_a_user_binding`, `commands_for_a_tab_do_nothing_when_none_is_shown`. |
 | C15 | `tests/terminal.rs`: `a_chip_collapses_its_group_and_a_relaunch_keeps_it`. |
-| Regression | `tests/terminal.rs`: `a_full_session_with_ten_groups_keeps_foreground_budget`, beside the test of stage 01. |
+| Regression | `tests/terminal.rs`: `a_full_session_with_pins_and_groups_keeps_foreground_budget` (named `…_with_ten_groups_…` until stage 08 added the pins), beside the test of stage 01. |
 
 Mutation checks, each on an isolated copy. The named test fails:
 

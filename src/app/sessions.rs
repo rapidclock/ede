@@ -436,11 +436,12 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::app::{
+        clicks::tests::{age_last_click, spared_buttons},
         groups::tests::{
-            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout, session,
-            update,
+            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout,
+            missed_click_in, session, update,
         },
-        tabs::tests::{age_button_click, current, open_at, press, row},
+        tabs::tests::{current, open_at, press, row},
     };
     use ratatui::layout::Rect;
 
@@ -530,7 +531,8 @@ mod tests {
             );
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
-            assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
+            let bar = (Color::Cyan, Color::Indexed(16));
+            assert_eq!((cell.bg, cell.fg), bar, "row bar");
             for pair in [
                 Control::SessionList,
                 Control::SessionBack,
@@ -753,7 +755,7 @@ mod tests {
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!(
                 (cell.bg, cell.fg),
-                (Color::Cyan, Color::Black),
+                (Color::Cyan, Color::Indexed(16)),
                 "chooser row bar"
             );
             assert_eq!(
@@ -988,6 +990,55 @@ mod tests {
         assert_eq!(current(&app), Some(row(&app, "a")));
     }
 
+    /// C6: the second click of a double-click on **Move Here** does not move
+    /// what the group has become when the first one is refused. A later click
+    /// does.
+    #[test]
+    fn a_double_click_moves_only_the_group_it_was_on() {
+        let mut app = session(DOCS, "x");
+        choosing(&mut app);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c");
+        update(&mut app, "*p Docs:a Docs:b Docs:c Docs:x Text:d");
+        let changed = "Group changed in another window. Try again.";
+        app.event(Event::Moved(request.gate, Err(changed.into())));
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::MoveHere).is_none());
+            assert_eq!(move_error(&app), Some(changed));
+        }
+        age_last_click(&mut app, CLICK_INTERVAL * 2);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c x");
+    }
+
+    /// C10: **Back** leads to the pane, which can have its own **Back** in the
+    /// same place. A double-click closes the list alone.
+    #[test]
+    fn a_double_click_on_back_returns_to_the_pane() {
+        let back = Control::TabListBack;
+        let mut same = 0;
+        for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
+            let area = Rect::new(0, 0, width, height);
+            let mut app = session(DOCS, "x");
+            choosing(&mut app);
+            let place = layout(&mut app, area).target_area(back).unwrap();
+            let x = place.right() - 1;
+            assert!(click_in(&mut app, area, x, place.y).is_some());
+            let there = layout(&mut app, area).hit(x, place.y);
+            for _ in 0..2 {
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert_eq!(current(&app), Some(row(&app, "Docs")), "{area}");
+            }
+            if there == Some(back) {
+                same += 1;
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert!(app.modal.is_none(), "{area}");
+            }
+        }
+        assert!(same > 0);
+    }
+
     /// The second click of a double-click starts over when the group changed
     /// between the two, also when no tab came, went or changed its place.
     #[test]
@@ -1000,17 +1051,60 @@ mod tests {
         assert!(click_on(&mut app, target).is_some());
     }
 
+    /// A click on a session, or on the arrow to the next page, chooses what the
+    /// buttons below are for. The second click of a double-click presses none of
+    /// them, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_a_session_presses_no_button() {
+        let page = |first: usize| -> Arc<[SessionRow]> {
+            let rows = first..first + 9;
+            rows.map(|n| session_row(&n.to_string(), false)).collect()
+        };
+        let mut spared = Vec::new();
+        for (moving, more) in [(false, false), (true, false), (false, true)] {
+            let start = || {
+                let mut app = session(DOCS, "x");
+                let tabs = || Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)]);
+                let moving = moving.then(tabs);
+                app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                    moving,
+                    ..Default::default()
+                })));
+                app.sessions_reply(page(1), more.then(Cursor::sample));
+                app
+            };
+            for (width, height) in [(40, 8), (45, 9), (80, 8)] {
+                let area = Rect::new(0, 0, width, height);
+                spared.extend(spared_buttons(area, start, |app, intent| {
+                    if let Some(Intent::Editor(Action::ListSessions(Some(_)))) = intent {
+                        app.sessions_reply(page(10), None);
+                    }
+                }));
+            }
+        }
+        for button in [
+            Control::SessionSwitch,
+            Control::SessionRename,
+            Control::SessionClose,
+            Control::MoveHere,
+        ] {
+            let beside = |pair: &_| matches!(pair, (Control::SessionRow(_), is) if *is == button);
+            assert!(spared.iter().any(beside), "{button:?}");
+        }
+        assert!(spared.contains(&(Control::SessionNext, Control::SessionRename)));
+    }
+
     /// The first click on **Move to Session** opens the list, and the second
-    /// one of a double-click is then over something else. In a small window
-    /// that can be **Move Here**. It chooses nothing, and neither does a later
-    /// click below the last session.
+    /// one of a double-click is then over something else. That can be **Move
+    /// Here**, also when it is a cell beside the first. It chooses nothing, and
+    /// neither does a later click below the last session.
     #[test]
     fn only_a_choice_moves_the_group() {
         let asked = |app: &AppState| match &app.modal {
             Some(Modal::Sessions(dialog)) => dialog.pending.is_some(),
             modal => panic!("the list closed: {modal:?}"),
         };
-        let (mut buttons, mut blanks) = (0, 0);
+        let (mut buttons, mut beside, mut blanks) = (0, 0, 0);
         for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
             let area = Rect::new(0, 0, width, height);
             for (name, end) in [("Docs", false), ("Docs", true), ("x", false), ("x", true)] {
@@ -1024,12 +1118,20 @@ mod tests {
                 app.sessions_reply(vec![target.clone()].into(), None);
                 let below = layout(&mut app, area).hit(at.0, at.1);
                 buttons += usize::from(below == Some(Control::MoveHere));
-                for _ in 0..2 {
+                for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 0)] {
+                    let at = (at.0.strict_add_signed(dx), at.1.strict_add_signed(dy));
+                    let there = layout(&mut app, area).hit(at.0, at.1);
+                    beside += usize::from(dy != 0 && there == Some(Control::MoveHere));
                     assert!(click_in(&mut app, area, at.0, at.1).is_none());
                     assert!(!asked(&app), "{width}x{height} {name}");
                 }
+                // One whose press the terminal left out is as quick, although
+                // it is known only from its release.
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(missed_click_in(&mut app, area, at.0, at.1).is_none());
+                assert!(!asked(&app), "{width}x{height} {name}");
                 // Too late for a double-click.
-                age_button_click(&mut app, CLICK_INTERVAL * 2);
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
                 let layout = layout(&mut app, area);
                 let row = layout.target_area(Control::SessionRow(target.id)).unwrap();
                 if layout.hit(row.x, row.y + 1) == Some(Control::SessionList) {
@@ -1046,7 +1148,8 @@ mod tests {
                 assert_eq!(request.group.is_some(), name == "Docs");
             }
         }
-        assert!(buttons > 0 && blanks > 0, "{buttons} {blanks}");
+        let seen = [buttons, beside, blanks];
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
     }
 
     /// The reason for a refusal has as many rows as it needs, and the sessions

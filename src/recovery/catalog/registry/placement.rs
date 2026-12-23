@@ -556,6 +556,25 @@ pub(super) mod tests {
         }
     }
 
+    /// Stage 08: only the tabs of a session are limited, not its groups. In a
+    /// full session every tab can have a group of its own, and a reader and a
+    /// relaunch find them all.
+    #[test]
+    fn a_full_session_can_have_a_group_for_every_tab() {
+        let names: String = ('\u{4e00}'..).take(crate::TAB_LIMIT).collect();
+        let mut work = Fixture::new(&names);
+        for (n, name) in names.chars().enumerate() {
+            work.grouped(&name.to_string(), &format!("Group {n}"));
+        }
+        let tabs = names.chars().enumerate();
+        let tabs = tabs.map(|(n, name)| format!("Group {n}:{name}"));
+        let expected = tabs.collect::<Vec<_>>().join(" ");
+        assert_eq!(work.shown(), expected);
+        assert_eq!(work.groups().len(), crate::TAB_LIMIT);
+        work.registry = Registry::open(work.options.clone()).unwrap();
+        assert_eq!(work.shown(), expected);
+    }
+
     /// C3, C10: each target puts one or several non-adjacent tabs where the
     /// user expects them. Changed rows get fresh orders above every other
     /// row; the rest, a retained scratch among them, are not touched, and
