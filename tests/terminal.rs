@@ -65,10 +65,10 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.send(b"\x06");
         process.expect("> 2:1 apple tree");
         process.expect_status("Ln 3, Col 1");
-        assert_eq!(
-            process.parser.screen().contents().contains("Replace:"),
-            shortcut == b"\x08"
-        );
+        match title {
+            "Find" => process.expect_absent("Replace:"),
+            _ => process.expect("Replace:"),
+        }
         process.send(b"\t");
         process.expect(">Find: apple");
         process.send(b"\x1b[A\r");
@@ -1112,7 +1112,7 @@ fn compact_find_does_not_draw_the_document_caret_over_its_title() {
     process.expect(">Find:");
     process.send(b"\x1b[17~\x1b[B"); // Focus the editor, then move down.
     process.expect_status("Ln 2, Col 1");
-    assert!(process.parser.screen().hide_cursor());
+    process.expect_hidden_cursor();
     process.resize(80, 24);
     process.expect("Match Whole Word off");
     process.expect_visible_cursor((3, DOCUMENT_GUTTER));
@@ -2565,6 +2565,17 @@ impl PtyChild {
                 screen.hide_cursor()
             );
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The cursor is hidden after the text of the frame is drawn.
+    #[track_caller]
+    fn expect_hidden_cursor(&mut self) {
+        let deadline = support::deadline();
+        while !self.parser.screen().hide_cursor() {
+            assert!(Instant::now() < deadline, "the cursor stays visible");
+            thread::sleep(Duration::from_millis(5));
+            self.drain();
         }
     }
 
@@ -6010,6 +6021,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     process.expect("Follow file");
     process.send(b"\t\x01a/bogus/live file.log");
     process.expect("bogus:");
+    process.expect("Path a/bogus");
     let (row, col) = process
         .parser
         .screen()
@@ -9830,7 +9842,10 @@ fn large_highlighting_and_search_overlap() {
     process.expect_body("fn LEADING_TOKEN()", Duration::from_secs(10));
     process.send(b"\x06ABSENT_MARKER");
     process.click_label("Options", 1);
-    process.click_label("[Current tab]", 1);
+    // `[Current tab]` comes up where Options was. The parser has to be at work
+    // during the scan, so click its other end instead of waiting until the
+    // click cannot be the second of a double-click.
+    process.click_label("tab]", 1);
     process.click_label("[Find]", 1);
     process.expect("Searching");
 

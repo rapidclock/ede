@@ -413,7 +413,11 @@ percentile in milliseconds:
 Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
 --locked` with `ulimit -Sn 256` pass (1,577 tests). The results of CI, on Linux
-and macOS, are on pull request 68.
+and macOS, are on pull request 68. The benchmarks under a memory cap run there
+with the limits that they had. One script changed: that of
+`large_highlighting_and_search_overlap` clicked **Options** in Find and at once
+the scope **[Current tab]**, which comes up in its place. Since that is a
+double-click now, it clicks the other end of the scope.
 
 ### Requirement trace
 
