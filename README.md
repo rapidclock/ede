@@ -80,8 +80,9 @@ create in the folder itself. iTerm2 keeps right-clicks for its own menu
 unless Settings › Pointer › **Right click reported to apps, does not open
 menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
 works there either way. GNOME Terminal, Ptyxis and Xfce Terminal keep Shift+F10
-for themselves; use the right-click there, or bind another key to
-`folder_context_menu` in the `folder` context. The **+File**, **+Dir**, **Ren** and **Del**
+for themselves, and tmux in macOS's Terminal.app takes it for another key; use
+the right-click there, or bind another key to `folder_context_menu` in the
+`folder` context. The **+File**, **+Dir**, **Ren** and **Del**
 buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
@@ -383,8 +384,9 @@ apply are shown:
 A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
 menu. It has these actions, but for a tab neither **Details** nor **Move to
 Session**. Instead it can also close the tabs to the left or right of the tab.
-Where the terminal keeps Shift+F10 for itself, as GNOME Terminal, Ptyxis and Xfce
-Terminal do, bind another key to `tab_context_menu` in the `dialog` context.
+Where Shift+F10 does not arrive, as in GNOME Terminal, Ptyxis, Xfce Terminal and
+in tmux in macOS's Terminal.app, bind another key to `tab_context_menu` in the
+`dialog` context.
 
 To act on several tabs at once, turn on **Multi Select**, or press Space on a
 row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on

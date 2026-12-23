@@ -171,10 +171,10 @@ the frame that shows its result. `EDE_BENCH_PLAIN_TABS=64` with
 `EDE_BENCH_EDITOR` runs the actions that `0.3.2` has against its binary. The CI
 job **Full session with pinned tabs and groups** runs it under the memory cap
 of the other benchmarks. It fails when the median of an action in the window
-itself reaches 250 ms, or when the second window needs more than one of its
-250 ms intervals for a change and its display: the fastest sample hardly waited
-for the next look at the catalog and stays below 250 ms, and most samples stay
-below two intervals. The test
+itself reaches 250 ms. The second window looks at the catalog every 250 ms, and
+the change with its display has to fit into one more such interval: the
+benchmark fails when the fastest sample, which hardly waited for the next look,
+reaches 250 ms, or when half of the samples or more reach 500 ms. The test
 `a_full_session_with_pins_and_groups_keeps_foreground_budget` replaces the one
 of stage 04, which had no pinned tabs.
 
@@ -199,7 +199,7 @@ of stage 04, which had no pinned tabs.
 | The same for collapsed groups said `Collapsed groups were not saved`, though the catalog had them | They count as saved | the same test |
 | Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place`, `a_pinned_remote_tab_comes_back_pinned` |
 | A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
-| Terminal.app on macOS sends Shift+F5 to Shift+F12 under the codes of F13 to F20, which `ede` dropped: Shift+F10 did nothing in the Tabs pane and in the folder panel | They are read as the keys that were pressed | `decode_tilde_u_and_focus_sequences` |
+| Terminal.app on macOS sends Shift with F5 to F12 under the codes of F13 to F20, which `ede` dropped: Shift+F10 did nothing in the Tabs pane and in the folder panel | They are read as Shift with F5 to F12. The Linux console and rxvt use the same codes for other keys with Shift, which did nothing before and now act as these; by default only Shift+F6 and Shift+F10 have an action, and neither changes a file or a tab | `decode_tilde_u_and_focus_sequences` |
 | Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
 
 A tab closed because of its section keeps that section through a Save As
@@ -230,10 +230,11 @@ once, and its test failed.
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`).
 
-The scenarios ran in a release build with the corrections above, on Linux
-without the last two of them, for collapsed groups and for the keys of
-Terminal.app, which nothing in those scenarios meets. Each
-scenario is a script that starts `ede` in the terminal, sends the input, reads
+The scenarios in tmux, Ptyxis and macOS and the final tests ran on one release
+build with all corrections above; the four other Linux terminals and the
+measurements had the build before the last two of them, for collapsed groups
+that the disk did not confirm and for the keys of Terminal.app. Each scenario is
+a script that starts `ede` in the terminal, sends the input, reads
 the screen and checks it; the implementer ran them and looked at the pictures.
 Real keys and mouse buttons were pressed through the window system (`xdotool`
 on X11, Quartz events on macOS). To read the screen, a small relay sat between
@@ -256,7 +257,7 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | A5 | Pass for all five routes; Find Next goes through three collapsed groups in display order. |
 | A6 | Pass at 120×30, 120×24 and 40×8. |
 | A7 | Pass. A mixed selection is refused with `Unpin or ungroup 2 tabs to move`. |
-| A8 | Pass. Shift+F10 opens the menu in tmux, xterm and kitty. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as recorded for the folder panel; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
+| A8 | Pass. Shift+F10 opens the menu in tmux, xterm and kitty. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as the live acceptance of feature 003 found in Ptyxis; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
 | A9 | Pass. A full destination is refused with `Destination exceeds 150 open tabs`; a name collision reports `Moved group Docs to default as Docs (2)`; unsaved text and undo history move along. |
 | A10 | Pass. The other window shows a change after 0.02 to 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing (checked in tmux, since one keyboard cannot type in two windows at once). The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
 | A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. |
@@ -291,17 +292,21 @@ percentile in milliseconds:
 - On Linux every action is on the screen after about one frame (16.7 ms), full
   session or not, as in `0.3.2`. A frame hides differences below its length; the
   processor times below show those.
-- The other window shows a change after 24 ms at the earliest and 274 ms at the
-  latest: its 250 ms poll and less than 25 ms for the change and its display.
+- On the Linux runner the other window shows a change after 24 ms at the earliest
+  and 274 ms at the latest: up to 250 ms until it looks at the catalog, and less
+  than 25 ms for the change and its display. On the macOS runner the same took
+  less than 180 ms beyond the wait in 95 of 100 cases. Both are within the one
+  interval that is required.
 - The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
   well. Six runs of each version in turn on another such runner, 64 tabs, gave
   the same ranges for switching, typing and scrolling. Opening the Tabs pane
   took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians); the cause is being
   looked for.
 - Processor time, from the kernel's scheduler statistics in the Linux container,
-  at 64 tabs without pins or groups, `0.4.0` against `0.3.2`, two runs where two
+  at 64 tabs without pins or groups, this stage against `0.3.2`, two runs where two
   numbers are given: opening and closing the Tabs pane 2.3 and 1.8 ms against 1.9
-  and 1.9 ms; a wheel notch over the strip 0.6 and 0.5 ms against 0.2 and 0.4 ms;
+  and 1.9 ms; a wheel notch over the strip 0.6 and 0.5 ms against 0.2 and 0.4 ms,
+  a small part of a frame, with as much between two runs as between the versions;
   a tab switch with its frame 0.87 ms against 0.92 ms; an idle window 15 ms a
   second against 16 ms.
 - With 150 tabs a tab switch takes 1.2 ms, with pins and groups 1.3 ms, and an
