@@ -892,6 +892,7 @@ mod tests {
         assert_eq!(document(&owner, tab), first, "304 keeps the text");
         assert_eq!(owner.tab.screen.extra.len(), 2, "and the other carets");
         assert!(owner.tab.screen.message.starts_with("Remote | Checked "));
+        assert_eq!(owner.tab.screen.routine, owner.tab.screen.message);
         assert!(
             owner
                 .tab
@@ -1101,6 +1102,8 @@ mod tests {
             "{}",
             owner.tab.screen.message
         );
+        let stream = owner.tab.screen.stream.as_ref().unwrap();
+        assert!(stream.failure().unwrap().contains("503"));
         wait(&mut owner, "a truncated body", |_| {
             count.load(Ordering::Acquire) >= 3
         });

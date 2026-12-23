@@ -364,7 +364,8 @@ after the final review and explicit approval. The user merges
 | [05 — Tabs pane](05_tabs_pane.md) | `0.4.0-dev.5` | The redesigned pane: Multi Select switch, trees, per-row buttons, group rename, full height. | [05 results](05_tabs_pane.md#validation-record) |
 | [06 — Group move](06_group_move.md) | `0.4.0-dev.6` | A whole group moves to another session from its row in the Tabs pane. | [06 results](06_group_move.md#validation-record) |
 | [07 — Context menus](07_context_menus.md) | `0.4.0-dev.7` | Right-click and Shift+F10 open the tab and chip menus in the strip and the Tabs pane. | [07 results](07_context_menus.md#validation-record) |
-| [08 — Integrated live acceptance](08_integrated_live_acceptance.md) | `0.4.0-dev.8`, then `0.4.0` | The complete feature passes live checks in real terminals, across windows and across versions, and the README describes it. | [08 results](08_integrated_live_acceptance.md#validation-record) |
+| [08 — Integrated live acceptance](08_integrated_live_acceptance.md) | `0.4.0-dev.8` | The complete feature passes live checks in real terminals, across windows and across versions, and the README describes it. | [08 results](08_integrated_live_acceptance.md#validation-record) |
+| [09 — Status notices](09_status_notices.md) | `0.4.0-dev.9`, then `0.4.0` | What the window writes to the status row stays there until the next key or click. A defect fix that the user added to the release; it is not part of tab grouping. | [09 results](09_status_notices.md#validation-record) |
 
 ### Implementer handoff
 

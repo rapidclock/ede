@@ -207,7 +207,7 @@ impl AppState {
             Some(_) => {}
             None => {
                 self.close_rename();
-                self.tab_notice(GROUP_GONE.to_string());
+                self.message(&GROUP_GONE.to_string());
             }
         }
     }

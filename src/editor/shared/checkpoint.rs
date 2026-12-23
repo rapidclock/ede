@@ -500,7 +500,7 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            state.screen.message = "Scratch checkpoint retained".into();
+            state.screen.report_routine("Scratch checkpoint retained");
         }
         let shared = self.shared.as_mut().expect("shared profile");
         shared.refresh_after_publication();
@@ -960,6 +960,7 @@ mod tests {
         });
         let state = local.state(tab).unwrap();
         assert_eq!(state.screen.message, "Scratch checkpoint retained");
+        assert_eq!(state.screen.routine, state.screen.message);
         assert!(!state.attention);
         // The text is durable for a fresh window.
         let (mut fresh, _) = window(&options, false);

@@ -807,7 +807,9 @@ impl Coordinator {
             self.tab.screen.message = notice;
         }
         self.search.invalidate_documents();
-        self.event(Event::Closed(plan, Ok(label)));
+        // Say the same as the row does: the outcome, or that `default` is late.
+        let outcome = self.tab.screen.message.clone();
+        self.event(Event::Closed(plan, Ok(outcome)));
         Ok(())
     }
 
@@ -907,11 +909,19 @@ impl Coordinator {
     /// window without a session and retries with the refresh backoff, so a
     /// transient error never leaves it stranded.
     pub(super) fn fall_back_to_default(&mut self) -> Result<(), Error> {
-        let notice = self.shared.as_mut().ok_or(Error::Closed)?.fallback.take();
-        match self.attach_session(None) {
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let notice = shared.fallback.take();
+        #[cfg(test)]
+        let fault = shared
+            .switch_fault
+            .take()
+            .map(|kind| Error::Io(kind.into()));
+        #[cfg(not(test))]
+        let fault = None;
+        match fault.map_or_else(|| self.attach_session(None), Err) {
             Ok(()) => {
                 if let Some(notice) = notice {
-                    self.tab.screen.message = notice;
+                    self.tell(notice);
                 }
             }
             Err(error) => {
@@ -919,11 +929,22 @@ impl Coordinator {
                 shared.fallback = notice;
                 shared.failures = shared.failures.saturating_add(1);
                 shared.due = Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
-                self.tab.screen.message =
-                    format!("Switching to default failed: {error}. Retrying.");
+                let message = format!("Switching to default failed: {error}. Retrying.");
+                // A retry that fails like the one before says nothing new.
+                if self.tab.screen.message != message {
+                    self.tell(message);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Say `message` in the row, and to the window as a notice: it is about the
+    /// window, not about the tab that shows now, which may still say the same
+    /// from the time before.
+    fn tell(&mut self, message: String) {
+        self.tab.screen.message.clone_from(&message);
+        self.event(Event::Notice(message));
     }
 }
 
@@ -995,6 +1016,16 @@ pub(in crate::editor) mod tests {
         })
     }
 
+    /// What the editor gave the window as notices so far.
+    fn notices(inbox: &Receiver<Event>) -> Vec<String> {
+        let events = inbox.try_iter();
+        let notices = events.filter_map(|event| match event {
+            Event::Notice(message) => Some(message),
+            _ => None,
+        });
+        notices.collect()
+    }
+
     fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
@@ -1051,7 +1082,7 @@ pub(in crate::editor) mod tests {
         peer.shared.as_mut().unwrap().leave_fault = Some(io::ErrorKind::PermissionDenied);
         let summary = survey(&mut local, &inbox, target);
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         let deadline = crate::test_support::deadline();
         while peer.shared.as_ref().unwrap().leave_fault.is_some() {
             assert!(Instant::now() < deadline, "the peer never tried to leave");
@@ -1102,7 +1133,7 @@ pub(in crate::editor) mod tests {
         assert_eq!(peer.session_scope(), Some(target), "survey changes nothing");
 
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(local.session_scope(), Some(default));
         assert_eq!(sessions(&local).len(), 1);
         let deadline = crate::test_support::deadline();
@@ -1114,10 +1145,9 @@ pub(in crate::editor) mod tests {
             peer.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            peer.tab.screen.message,
-            "Session 1 was closed. Switched to default."
-        );
+        let left = "Session 1 was closed. Switched to default.";
+        assert_eq!(peer.tab.screen.message, left);
+        assert_eq!(notices(&peer_inbox), [left]);
         assert!(peer.tabs.iter().all(|tab| tab.scope != Some(target)));
         drop(peer_inbox);
         // A stale step from the finished plan cannot act again.
@@ -1471,7 +1501,7 @@ pub(in crate::editor) mod tests {
             matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
         });
         local.close_command(CloseCommand::Step(summary.plan));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(fs::read(&path).unwrap(), b"disk");
         assert!(local.tabs.iter().all(|entry| entry.id != tab));
     }
@@ -1544,7 +1574,7 @@ pub(in crate::editor) mod tests {
         local.attach_session(Some(origin)).unwrap();
         let plan = discard_guarded(&mut local, &inbox, target, file);
         local.close_command(CloseCommand::Step(plan));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(
             local.session_scope(),
             Some(origin),
@@ -1603,7 +1633,7 @@ pub(in crate::editor) mod tests {
             summary.plan,
             CloseChoice::MoveAll(default.id, default.membership),
         ));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(local.session_scope(), Some(default.id));
     }
 
@@ -1624,7 +1654,7 @@ pub(in crate::editor) mod tests {
         ));
         assert!(closed(&mut local, &inbox).is_err());
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
     }
 
     /// Q2. Canceling before publication drops the plan; a stale step cannot resume it.
@@ -1761,12 +1791,15 @@ pub(in crate::editor) mod tests {
             faults: Some(fault.clone()),
             ..profile(&root)
         };
-        let (mut local, _inbox) = window(&options, true);
+        let (mut local, inbox) = window(&options, true);
         let default = sessions(&local)[0].id;
         let shared = local.shared.as_mut().unwrap();
         shared.selected = None;
         shared.fallback = Some("Work was closed. Switched to default.".into());
         fault.0.store(true, Ordering::Release);
+        // A second failure of the same kind is not told again.
+        local.fall_back_to_default().unwrap();
+        local.shared.as_mut().unwrap().due = Instant::now();
         local.fall_back_to_default().unwrap();
         assert_eq!(local.session_scope(), None);
         assert!(
@@ -1774,6 +1807,7 @@ pub(in crate::editor) mod tests {
             "{}",
             local.tab.screen.message
         );
+        assert_eq!(notices(&inbox), [local.tab.screen.message.as_str()]);
         // Without a session nothing would protect new text: refuse it.
         let tabs = local.tabs.len();
         assert!(matches!(local.action(Action::New), Err(Error::Busy)));
@@ -1786,10 +1820,53 @@ pub(in crate::editor) mod tests {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            local.tab.screen.message,
-            "Work was closed. Switched to default."
-        );
+        let closed = "Work was closed. Switched to default.";
+        assert_eq!(local.tab.screen.message, closed);
+        assert_eq!(notices(&inbox), [closed]);
+        // A second session of that name: the tab that comes to the front still
+        // says it from the first time, and the window is told again.
+        local.action(Action::New).unwrap();
+        local.tab.screen.message = closed.into();
+        let shared = local.shared.as_mut().unwrap();
+        shared.selected = None;
+        shared.fallback = Some(closed.into());
+        local.fall_back_to_default().unwrap();
+        assert!(local.tab.screen.tab.is_some());
+        assert_eq!(notices(&inbox), [closed]);
+    }
+
+    /// A close tells the window what the row says, so that the order in which it
+    /// reads the two does not matter: that all is done, or that the switch to
+    /// `default` is late, and then its end.
+    #[test]
+    fn a_close_reports_what_the_row_says() {
+        for late in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = profile(&root);
+            let (mut local, inbox) = window(&options, true);
+            let target = local.session_scope().unwrap();
+            let summary = survey(&mut local, &inbox, target);
+            let fault = late.then_some(io::ErrorKind::PermissionDenied);
+            local.shared.as_mut().unwrap().switch_fault = fault;
+            local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+            let mut told = Vec::new();
+            let outcome = wait(&mut local, &inbox, |event| match event {
+                Event::Notice(message) => {
+                    told.push(message);
+                    None
+                }
+                Event::Closed(_, result) => Some(result.unwrap()),
+                _ => None,
+            });
+            let done = "Closed Session 1";
+            let retrying = "Switching to default failed: permission denied. Retrying.";
+            assert_eq!(outcome, if late { retrying } else { done });
+            assert_eq!(told[0], outcome);
+            settle(&mut local, |local| local.session_scope().is_some());
+            told.extend(notices(&inbox));
+            assert_eq!(told.last().unwrap(), done);
+            assert_eq!(local.tab.screen.message, done);
+        }
     }
 
     /// Q3. A peer polling between catalog rename and a failing sync keeps its view,
@@ -1906,7 +1983,7 @@ pub(in crate::editor) mod tests {
             Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
         });
-        assert_eq!(result, Ok("Session 1".into()));
+        assert_eq!(result, Ok("Closed Session 1".into()));
         assert!(committing && waiting, "the user saw the retry");
         assert_eq!(sessions(&local).len(), 1, "published exactly once");
         let (early, switches, message) = peer.join().unwrap();
@@ -2012,7 +2089,7 @@ pub(in crate::editor) mod tests {
                 CloseChoice::MoveAll(default.id, default.membership)
             };
             local.close_command(CloseCommand::Choose(summary.plan, choice));
-            assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+            assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
             assert_eq!(sessions(&local).len(), 1);
             let view = local
                 .shared

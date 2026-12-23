@@ -208,6 +208,9 @@ pub(super) struct Shared {
     /// returns before it forgets the session.
     #[cfg(test)]
     leave_fault: Option<io::ErrorKind>,
+    /// Tests only: an error the next switch to `default` after a close meets.
+    #[cfg(test)]
+    switch_fault: Option<io::ErrorKind>,
 }
 
 struct Checkpoint {
@@ -249,6 +252,8 @@ impl Shared {
             reconcile_fault: None,
             #[cfg(test)]
             leave_fault: None,
+            #[cfg(test)]
+            switch_fault: None,
         })
     }
 
@@ -1142,11 +1147,11 @@ impl Coordinator {
         state.attention = false;
         state.undo_views.clear();
         state.apply_info(info);
-        state.screen.message = match state.loaded_message.take() {
-            Some(message) => message,
-            None if old.is_some() => "Refreshed from session".into(),
-            None => "Ready".into(),
-        };
+        match state.loaded_message.take() {
+            Some(message) => state.screen.message = message,
+            None if old.is_some() => state.screen.report_routine("Refreshed from session"),
+            None => state.screen.message = READY.into(),
+        }
         self.acknowledge_shared_open(id);
         // A rename this window observed while the open was under way: the
         // open read the file at its old path, and the row names the new
@@ -2220,6 +2225,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local.tab.screen.message == "Refreshed from session"
         });
+        assert!(local.tab.screen.is_routine());
         assert_eq!(crate::editor::tests::contents(&mut local), "peer");
         assert!(local.tab.screen.extra.is_empty(), "new text: one caret");
     }

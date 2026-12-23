@@ -603,7 +603,8 @@ impl Coordinator {
         if let Err(error) = spawned {
             return DeleteReply::Refused(error.to_string());
         }
-        self.tab.screen.message = format!("Deleting {name}…");
+        let started = format!("Deleting {name}…");
+        self.tab.screen.report_routine(started);
         self.deletions.push(Deletion {
             id,
             target,
@@ -655,11 +656,11 @@ impl Coordinator {
                     }
                     deletion.next = now + PROGRESS_INTERVAL;
                     let deleted = deletion.running.deleted.load(Ordering::Relaxed);
-                    self.tab.screen.message = format!(
+                    self.tab.screen.report_routine(format!(
                         "Deleting {}… {deleted} {} deleted",
                         deletion.name,
                         if deleted == 1 { "item" } else { "items" }
-                    );
+                    ));
                     (deletion.id, DeleteReply::Progress(deleted))
                 }
             };
@@ -1094,6 +1095,8 @@ mod tests {
             local.start_delete(request(&src, &project, Some(paths(&all)))),
             DeleteReply::Started
         );
+        assert_eq!(local.tab.screen.message, "Deleting src…");
+        assert!(local.tab.screen.is_routine());
         wait_gone(&src);
 
         // The dirty tab keeps its text and undo history.
@@ -1326,6 +1329,8 @@ mod tests {
             next: Instant::now(),
         });
         assert!(local.poll_deletions(), "progress is reported");
+        assert_eq!(local.tab.screen.message, "Deleting f… 0 items deleted");
+        assert!(local.tab.screen.is_routine());
         assert_eq!(local.search.status.rows.count, 2, "results kept");
         assert!(!local.search.status.message.contains("Cancel"));
         local.deletions.clear();

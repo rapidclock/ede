@@ -746,7 +746,7 @@ impl Coordinator {
                 self.activate(id);
                 self.tab.screen.document = Some(document);
                 self.tab.screen.loading = false;
-                self.tab.screen.message = "Ready".into();
+                self.tab.screen.message = READY.into();
                 self.tab.scratch = self.fresh_scratch()?;
                 self.refresh()?;
                 self.acknowledge_shared_open(id);
@@ -996,7 +996,7 @@ impl Coordinator {
                 .and_then(|open| open.job.take_progress())
             {
                 if let Some(state) = self.state_mut(tab) {
-                    state.screen.message = match progress {
+                    let message = match progress {
                         OpenProgress::Preview { text, raw_bytes } => {
                             state.screen.preview = Some(text);
                             format!("Loading {raw_bytes} bytes (read-only preview)")
@@ -1005,6 +1005,7 @@ impl Coordinator {
                             format!("Preparing {completed}/{total} bytes")
                         }
                     };
+                    state.screen.report_routine(message);
                     changed = true;
                 }
             }
@@ -1078,7 +1079,7 @@ impl Coordinator {
                         shared,
                     });
                     if let Some(state) = self.state_mut(tab) {
-                        state.screen.message = "Preparing document".into();
+                        state.screen.report_routine("Preparing document");
                     }
                 }
                 Err(error) => {
@@ -1151,10 +1152,7 @@ impl Coordinator {
                 state.screen.document = Some(document);
                 state.screen.loading = false;
                 state.screen.preview = None;
-                state.screen.message = state
-                    .loaded_message
-                    .take()
-                    .unwrap_or_else(|| "Ready".into());
+                state.screen.message = state.loaded_message.take().unwrap_or_else(|| READY.into());
                 state.info = Some(info);
                 state.open_failed = false;
                 state.parked_cursor = Some((0, 0));
@@ -1541,7 +1539,7 @@ impl Coordinator {
             match result {
                 Ok(job) => {
                     if let Some(state) = self.state_mut(intent.tab) {
-                        state.screen.message = "Saving".into();
+                        state.screen.report_routine("Saving");
                     }
                     self.saving = Some(RunningSave {
                         job,
@@ -1626,6 +1624,7 @@ impl Coordinator {
                 SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
             ) || state.uncertain.is_some();
             state.screen.message.clone_from(&message);
+            state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
         }
         self.event(Event::Saved(id, result, message));
     }
@@ -1755,10 +1754,20 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(id) {
             match result {
-                SaveResult::Saved => state.uncertain = None,
+                SaveResult::Saved => {
+                    state.uncertain = None;
+                    // The tab has the file it just wrote. What was seen of the
+                    // file before, or of another path, is over.
+                    if saving.intent.copy.is_none() {
+                        state.watch = Watch::default();
+                    }
+                }
                 SaveResult::Uncertain => state.uncertain = Some(completion.job),
                 _ => {}
             }
+        }
+        if result == SaveResult::Saved && saving.intent.copy.is_none() {
+            self.yield_refresh_for_edit(id)?;
         }
         self.refresh_tab(id, completion.document)?;
         if let Some(reservation) = saving.reservation {

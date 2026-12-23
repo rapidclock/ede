@@ -24,6 +24,18 @@ pub(crate) struct StreamStatus {
     pub poll: Option<super::polling::PollStatus>,
 }
 
+impl StreamStatus {
+    /// Why the source, or the latest check of a remote tab, failed.
+    pub(super) fn failure(&self) -> Option<&str> {
+        let last = self.poll.as_ref().and_then(|poll| poll.last.as_ref());
+        match last {
+            Some((_, super::polling::Outcome::Failed(reason))) => Some(reason),
+            Some(_) => None,
+            None => self.detail.as_deref(),
+        }
+    }
+}
+
 impl Default for StreamStatus {
     fn default() -> Self {
         Self {
@@ -737,7 +749,7 @@ impl TabState {
             let bytes = status.retained;
             let poll = status.poll.as_ref();
             let last = poll.and_then(|poll| poll.last.as_ref());
-            self.screen.message = match (poll.map(|poll| poll.activity), last) {
+            let mut message = match (poll.map(|poll| poll.activity), last) {
                 (Some(Activity::Waiting), _) => "Remote | Waiting for a free live slot".into(),
                 (Some(Activity::Checking), _) => {
                     format!("Remote | Checking · {bytes} bytes · read-only")
@@ -766,7 +778,7 @@ impl TabState {
             if last.is_none()
                 && let Some(detail) = &status.detail
             {
-                self.screen.message.push_str(&format!(" | {detail}"));
+                message.push_str(&format!(" | {detail}"));
             }
             // Lead with the warning so a narrow status bar keeps it.
             if status
@@ -775,10 +787,9 @@ impl TabState {
                 .and_then(|remote| remote.fetched.as_ref())
                 .is_some_and(crate::remote::Fetched::certificate_skipped)
             {
-                self.screen
-                    .message
-                    .insert_str("Remote | ".len(), "Certificate not verified | ");
+                message.insert_str("Remote | ".len(), "Certificate not verified | ");
             }
+            self.screen.report_routine(message);
         } else if let Some(status) = &self.screen.stream {
             let view = if status.following {
                 "Following"
@@ -787,7 +798,7 @@ impl TabState {
             } else {
                 "Paused"
             };
-            self.screen.message = if status.phase == "Receiving" {
+            let mut message = if status.phase == "Receiving" {
                 format!("{view} | {} bytes · read-only", status.retained)
             } else {
                 format!(
@@ -796,8 +807,9 @@ impl TabState {
                 )
             };
             if let Some(detail) = &status.detail {
-                self.screen.message.push_str(&format!(" | {detail}"));
+                message.push_str(&format!(" | {detail}"));
             }
+            self.screen.report_routine(message);
         }
     }
 }

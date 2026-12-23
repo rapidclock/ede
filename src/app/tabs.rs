@@ -635,7 +635,7 @@ impl AppState {
                         let (pane, tabs) = (pane.clone(), tabs.collect());
                         return self.open_move(pane, tabs);
                     }
-                    placed => self.tab_notice(blocked_move(placed)),
+                    placed => self.message(&blocked_move(placed)),
                 }
             }
             Button::Close | Button::CloseGroup | Button::ClosePinned => {

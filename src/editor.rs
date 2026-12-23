@@ -113,6 +113,8 @@ impl ClipboardTransfer {
 /// exit, so a blocked source still cannot hold the exit.
 const CAPTURE_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// The message of a tab with nothing to report.
+pub(crate) const READY: &str = "Ready";
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
@@ -561,6 +563,7 @@ pub(crate) enum Event {
     CloseCommitting(u64),
     /// A published close is waiting for its sync to be confirmed.
     CloseWaiting(u64, String),
+    /// A session was closed, with what the status row says about it, or not.
     Closed(u64, Result<String, shared::CloseFailure>),
     Exported(String),
     StreamGuard(u64, After, String),
@@ -577,6 +580,9 @@ pub(crate) enum Event {
     RemoveFailed(TabId, String),
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
+    /// What became of the window rather than of a tab, for the status row. The
+    /// message of a tab that comes to the front with it would be no news.
+    Notice(String),
     Failure(String),
     OpenFailed(String),
     /// A tab that stays open, marked `!`, failed to load: the message and
@@ -651,13 +657,50 @@ pub(crate) struct Screen {
     pub path: Option<PathBuf>,
     pub modified: bool,
     pub loading: bool,
+    /// What the status row says for this tab.
     pub message: String,
+    /// The last message set by [`Self::report_routine`]. While it equals
+    /// `message`, there is no news.
+    routine: String,
     pub acknowledged: u64,
     /// The Copy/Cut responsible for a retained clipboard status, independent of layout ACKs.
     pub clipboard_sequence: Option<u64>,
     pub pointer_press: Option<u64>,
 }
 impl Screen {
+    /// Say how things stand: a live tab's state, progress, an empty window.
+    ///
+    /// Such a message changes by itself and asks nothing of the user, so a
+    /// notice of the window stays before it (see [`Self::is_routine`]).
+    pub(crate) fn report_routine(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clone_from(&self.message);
+    }
+
+    /// Say something that may have been [routine](Self::report_routine) before
+    /// and is not now.
+    pub(crate) fn report_news(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clear();
+    }
+
+    /// Whether `message` tells the user nothing to act on or to know.
+    pub(crate) fn is_routine(&self) -> bool {
+        self.loading || self.is_ready() || self.message == self.routine
+    }
+
+    /// Whether the tab is usable and has nothing to report.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.loading && self.message == READY
+    }
+
+    /// Whether the source of a live tab, or its latest check, has failed since
+    /// `last`, in a new way.
+    pub(crate) fn has_failed_since(&self, last: &Self) -> bool {
+        let failure = |screen: &Self| Some(screen.stream.as_ref()?.failure()?.to_owned());
+        failure(self).is_some_and(|reason| failure(last) != Some(reason))
+    }
+
     /// The name Auto language detection uses; see [`syntax::Choice::detection_path`].
     pub(crate) fn detection_path(&self, config: &syntax::Config) -> Option<&Path> {
         let remote = self
@@ -705,6 +748,7 @@ impl Default for Screen {
             modified: false,
             loading: true,
             message: "Preparing document".into(),
+            routine: String::new(),
             acknowledged: 0,
             clipboard_sequence: None,
             pointer_press: None,
@@ -1517,7 +1561,7 @@ impl Coordinator {
                 job.cancel();
             }
             while let Some(progress) = job.take_progress() {
-                self.tab.screen.message = match progress {
+                let message = match progress {
                     OpenProgress::Preview { text, raw_bytes } => {
                         self.tab.screen.preview = Some(text);
                         format!("Loading {raw_bytes} bytes (read-only preview)")
@@ -1526,6 +1570,7 @@ impl Coordinator {
                         format!("Preparing {completed}/{total} bytes")
                     }
                 };
+                self.tab.screen.report_routine(message);
                 self.publish();
             }
             if let Some(completion) = self.service.try_recv()? {
@@ -2063,7 +2108,7 @@ impl Coordinator {
             self.tab.screen.message = if history_pruned > 0 {
                 format!("History pruned: {history_pruned} undo entries")
             } else {
-                "Ready".into()
+                READY.into()
             };
             self.tab.preferred = None;
             self.tab.preferred_all.clear();
@@ -3805,6 +3850,7 @@ mod tests {
             wait(&mut local, |local| {
                 local.tab.screen.message == "Refreshed from session"
             });
+            assert!(local.tab.screen.is_routine());
             assert_eq!(contents(&mut local), "peer");
             local.action(Action::Command(Command::Undo)).unwrap();
             assert_eq!(contents(&mut local), "base");
@@ -3898,6 +3944,7 @@ mod tests {
             assert!(Instant::now() < deadline, "peer refresh did not complete");
             thread::sleep(Duration::from_millis(2));
         }
+        assert!(local.tab.screen.is_routine());
         local
             .action(Action::Discard(After::Close(tab), None))
             .unwrap();

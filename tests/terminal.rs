@@ -1435,8 +1435,11 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.click_label("×", 1);
     process.expect("Close —");
     process.send(b"\t\r");
-    process.expect_absent("one.txt");
+    // The outcome stays on the status row after the tab is gone.
+    process.expect_status("one.txt — Saved");
+    process.expect_absent("×│two.txt");
     assert!(!has_tab_divider(&process));
+    process.expect_status("one.txt — Saved");
     process.expect_body("second document", support::timeout());
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"edited first document");
@@ -2479,40 +2482,6 @@ impl PtyChild {
         }
     }
 
-    /// Press `keys` until the status row shows `text`.
-    ///
-    /// Use this only for a side-effect-free key whose notice is local to the
-    /// window, such as Save As on a read-only tab. Any editor publication, for
-    /// example from another window's background work, replaces such a notice on
-    /// the next frame, so a single press can be overwritten before it is read.
-    #[track_caller]
-    fn press_until_status(&mut self, keys: &[u8], text: &str) {
-        let deadline = support::deadline();
-        loop {
-            self.send(keys);
-            let retry = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < retry {
-                self.drain();
-                if self
-                    .parser
-                    .screen()
-                    .rows(0, ALL_COLUMNS)
-                    .last()
-                    .unwrap()
-                    .contains(text)
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                Instant::now() < deadline,
-                "missing status {text:?}: {}",
-                self.parser.screen().contents()
-            );
-        }
-    }
-
     /// Whether the status row, after reading pending output, holds `text`.
     fn status_contains(&mut self, text: &str) -> bool {
         self.drain();
@@ -2522,30 +2491,6 @@ impl PtyChild {
             .last()
             .unwrap()
             .contains(text)
-    }
-
-    /// Wait until zero-based screen `row` starts with a selected (inverse)
-    /// cell, as the folder panel draws its focused selection.
-    #[track_caller]
-    fn expect_selected_row(&mut self, row: u16) {
-        let deadline = support::deadline();
-        loop {
-            self.drain();
-            if self
-                .parser
-                .screen()
-                .cell(row, 0)
-                .is_some_and(|cell| cell.inverse())
-            {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "row {row} was never selected: {}",
-                self.parser.screen().contents()
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     /// A resize can draw the new chrome before its document view becomes ready.
@@ -4129,6 +4074,150 @@ fn safe_config_follow_uses_ordinary_stream_guards() {
     assert!(process.wait().success());
     process.assert_restored();
     assert_eq!(std::fs::read(source).unwrap(), bytes);
+}
+
+/// N7: why a key was refused stays on the status row while the followed file
+/// grows, which updates the row's byte count each time, and goes with the
+/// next key.
+#[test]
+fn a_notice_outlasts_the_updates_of_a_followed_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("app.log");
+    std::fs::write(&source, "line 0\n").unwrap();
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), source.as_os_str()],
+    );
+    process.expect_status("Waiting for more · 7 bytes");
+    // Ctrl+S: a followed file is read-only.
+    process.send(b"\x13");
+    process.expect_status("Document is read-only");
+    let mut log = File::options().append(true).open(&source).unwrap();
+    for line in 1..=3 {
+        writeln!(log, "line {line}").unwrap();
+        process.expect_body(&format!("line {line}"), support::timeout());
+        assert!(
+            process.status_contains("Document is read-only"),
+            "the notice went with line {line}: {}",
+            process.parser.screen().contents()
+        );
+    }
+    process.send(b"\x1b[D");
+    process.expect_status("Waiting for more · 28 bytes");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+}
+
+/// Issue 56, for a file that is opened as usual: `Changed on disk; refreshing`
+/// and `Refreshed from disk` leave a notice, also when they were said before.
+#[test]
+fn a_notice_outlasts_the_refresh_of_a_changed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let log = folder.join("app.log");
+    std::fs::write(&log, "line 0\n").unwrap();
+    std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> loop → loop");
+    process.expect("- app.log");
+    process.send(b"\x14\x1b[B\r");
+    process.expect_body("line 0", support::timeout());
+    process.expect_status("Ready");
+    let mut file = File::options().append(true).open(&log).unwrap();
+    writeln!(file, "line 1").unwrap();
+    process.expect_body("line 1", support::timeout());
+    process.expect_status("Refreshed from disk");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    for line in 2..=3 {
+        writeln!(file, "line {line}").unwrap();
+        process.expect_body(&format!("line {line}"), support::timeout());
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with line {line}: {}",
+            process.parser.screen().contents()
+        );
+    }
+    process.send(b"\x1b[A");
+    process.expect_status("Refreshed from disk");
+    // With local edits the file waits. That is news, once: an edit after it,
+    // and the next look at the file, leave the reason in the row.
+    process.click_label("line 0", 1);
+    process.send(b"x");
+    process.expect_body("x", support::timeout());
+    writeln!(file, "line 4").unwrap();
+    process.expect_status("Changed on disk; local edits preserved");
+    process.send(b"y");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    let looks = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < looks {
+        process.drain();
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with an old warning: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    process.expect("Unsaved");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+}
+
+/// What another window types into a shared scratch leaves a notice. That it
+/// closed the session replaces it: the text here is gone.
+#[test]
+fn a_notice_outlasts_a_peers_typing_but_not_its_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        let none = std::iter::empty::<&str>();
+        PtyChild::editor_with_state(Some("xterm-256color"), none, Some(&profile))
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Work\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"one ");
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    // A tab in `default`, so that another tab comes to the front.
+    peer.new_scratch();
+    peer.choose_session("Work");
+    peer.expect_body("one", support::timeout());
+    // Ctrl+T without a folder.
+    peer.send(b"\x14");
+    peer.expect_status("Not a folder session.");
+    editor.send(b"two ");
+    peer.expect_body("two", support::timeout());
+    assert!(
+        peer.status_contains("Not a folder session."),
+        "the notice went: {}",
+        peer.parser.screen().contents()
+    );
+    editor.open_sessions();
+    editor.click_label("[Close Session]", 1);
+    editor.expect("Close Work");
+    editor.click_label("[Discard All]", 1);
+    editor.click_label("[Confirm]", 1);
+    editor.expect_status("Closed Work");
+    peer.expect_status("Work was closed. Switched to default.");
+    for mut process in [peer, editor] {
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    }
 }
 
 /// K06: with --, a leading dash is part of the filename even in safe mode.
@@ -5736,8 +5825,9 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.click_label("[Open Saved Version]", 1);
     second.expect_body("shared first base", support::timeout());
     second.expect_status("Ready");
-    // F4, Save As. Its notice is local and the peer may publish right after it.
-    second.press_until_status(b"\x1bOS", "Document is read-only");
+    // F4, Save As.
+    second.send(b"\x1bOS");
+    second.expect_status("Document is read-only");
     second.send(b"\x1b[18~");
     second.expect_body("second shared base", support::timeout());
     second.send(b"\x13");
@@ -11275,40 +11365,14 @@ fn folder_panel_explains_loops_and_broken_links() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> loop → loop");
     process.expect("- broken →");
-    // These notices are the window's own, and any screen the editor
-    // publishes replaces them; during startup it can publish just after a
-    // key. So each step waits for the selection it acts on, and repeats
-    // only what has no other effect.
-    //
-    // Ctrl+T (a toggle, so pressed once) focuses the panel on the first
-    // row, the loop; Enter does not expand it and says why.
-    process.send(b"\x14");
-    process.expect_selected_row(4);
-    process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
+    // Ctrl+T focuses the panel on the first row, the loop; Enter does not
+    // expand it and says why.
+    process.send(b"\x14\r");
+    process.expect_status("loop leads back to a folder above it.");
     process.expect("> loop → loop");
-    // Selecting the broken link says where it pointed. Up and Down again
-    // select it anew if a publication replaced that notice.
+    // Selecting the broken link says where it pointed.
     process.send(b"\x1b[B");
-    process.expect_selected_row(5);
-    let deadline = support::deadline();
-    loop {
-        let retry = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < retry && !process.status_contains("Broken link to missing.txt") {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if process.status_contains("Broken link to missing.txt") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "selecting the broken link never explained it: {}",
-            process.parser.screen().contents()
-        );
-        process.send(b"\x1b[A");
-        process.expect_selected_row(4);
-        process.send(b"\x1b[B");
-        process.expect_selected_row(5);
-    }
+    process.expect_status("Broken link to missing.txt");
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -11765,7 +11829,10 @@ fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
             process.send(key.as_bytes());
         }
         process.resize_observed(80, 24);
-        // The barrier's resizes redraw the whole screen at full size.
+        // The last key is drawn before the barrier. Otherwise the first frame
+        // at full size could be taken for the barrier's own, and the size
+        // change back unseen. The barrier's resizes redraw the whole screen.
+        process.expect_body("3", support::timeout());
         process.barrier();
         // Leaving the alternate screen is the first sign of ede ending.
         assert!(
