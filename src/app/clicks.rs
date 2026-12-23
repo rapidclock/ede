@@ -40,10 +40,6 @@ impl LastPress {
         let (row, column) = (press.y + 1 - self.y, press.x + 1 - self.x);
         let was = self.around[usize::from(row)][usize::from(column)];
         let (first, is) = (self.around[1][1], press.around[1][1]);
-        // The divider follows the pointer, and a click does nothing to it.
-        if is == Some(Control::FolderDivider) && press.beside.is_none() {
-            return true;
-        }
         // A click beside a window closes it. Only Find, which is open without a
         // dialog, can still be there then: it stays while its search cannot be
         // told to stop.
@@ -65,11 +61,11 @@ impl LastPress {
         let row = matches!(first, Some(Control::TabsRow(_)));
         let other = first.is_some_and(Control::answers)
             || row && matches!(is, Some(Control::TabsButton(_)));
-        // Quick clicks on a tab's `×` close one tab after another.
+        // Quick clicks on a tab's `×` close one tab after another, and the
+        // divider of the folder panel is where the last drag left it.
         let closes = |control| matches!(control, Some(Control::TabClose(_)));
-        self.dialog == press.dialog
-            && !(self.clicked && other)
-            && (was == is || closes(first) && closes(is))
+        let moved = closes(first) && closes(is) || is == Some(Control::FolderDivider);
+        self.dialog == press.dialog && !(self.clicked && other) && (was == is || moved)
     }
 }
 
