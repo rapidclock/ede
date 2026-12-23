@@ -2253,6 +2253,41 @@ mod tests {
         }
     }
 
+    /// News that a frame has shown in the status row does not come back after a
+    /// notice. News in a window too small for the row does, and news that came
+    /// while a wait for a save had the row.
+    #[test]
+    fn only_a_visible_status_row_shows_news() {
+        for (width, waiting, seen) in [(80, false, true), (39, false, false), (80, true, false)] {
+            const NEWS: &str = "Scratch persistence failed: No space left";
+            let mut host = Fake::new(vec![]);
+            let mut app = AppState::new();
+            let mut screen = app.screen.clone();
+            screen.loading = false;
+            screen.message = "Ready".into();
+            app.update(screen.clone(), false);
+            screen.message = NEWS.into();
+            app.update(screen.clone(), false);
+            if waiting {
+                app.expect_guard_for(1, After::Quit);
+            }
+            let layout = LayoutSnapshot::new(Rect::new(0, 0, width, 24), false, 1);
+            draw(&mut host, &mut app, &layout, &mut None, &mut None).unwrap();
+            app.event(crate::editor::Event::Notice("Work was closed.".into()));
+            screen.report_routine("Scratch checkpoint retained");
+            app.update(screen, false);
+            app.event(crate::editor::Event::GuardSaveStopped(1));
+            assert_eq!(app.status.text(), "Work was closed.");
+            app.input(Input::Text("x".into()), &layout);
+            let next = if seen {
+                "Scratch checkpoint retained"
+            } else {
+                NEWS
+            };
+            assert_eq!(app.status.text(), next, "{width} {waiting}");
+        }
+    }
+
     /// Export feedback waits for a usable footer, survives the worker's screens
     /// and stays until the next key.
     #[test]

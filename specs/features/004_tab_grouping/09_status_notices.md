@@ -42,7 +42,8 @@ mechanism for all of them.
 
 1. **A notice stays** through published screens, until one of rules 2 to 4
    ends it. The row then shows the editor's current message.
-2. **Deliberate input ends it**: a key press or repeat, typed text, a command,
+2. **Deliberate input ends it**, if the row shows it and not what goes before
+   it in rule 5. Deliberate is a key press or repeat, typed text, a command,
    the start of a paste, a mouse button going down, or the wheel. What only
    completes or accompanies an earlier input does not: a key or button release,
    the end of a paste, a drag, pointer movement, a change of focus, a resize.
@@ -51,7 +52,8 @@ mechanism for all of them.
    routine, because they change by themselves and ask nothing of the user:
    - everything while the tab loads, and `Ready`;
    - the state of a live tab: `Following | … bytes`, `Remote | Checked …`, but
-     not the first report that the source or a check failed;
+     not the first report that the source or a check failed, or failed in
+     another way;
    - a clean tab that takes the new contents of its file or of another window:
      `Changed on disk; refreshing`, the progress in bytes, `Refreshed from
      disk`, `Disk baseline updated`, `Refreshed from session`. Edits that a
@@ -61,15 +63,18 @@ mechanism for all of them.
      `Docs collapsed · 3 tabs`.
 
    Routine messages in between do not make the same news new again, except
-   `Ready`, which says that it is over. News with the text of the notice leaves
-   the notice, and its severity. The message of a tab that comes to the front
-   is no news either: it was there before. What the editor has to say when it
-   changes the tab by itself, because the session was closed or `default` could
-   not be shown, it therefore gives the window as a notice.
+   `Ready`, which says that it is over. A warning about the file on disk that
+   still holds is repeated after an edit or a copy, but it is no news again
+   either. News with the text of the notice leaves the notice, and its
+   severity. The message of a tab that comes to the front is no news: it was
+   there before. What the editor has to say when it changes the tab by itself,
+   because the session was closed or `default` could not be shown, it therefore
+   gives the window as a notice.
 4. **A newer notice replaces an older one.** Progress does not: that of a
    delete changes its own notice, and once something else has the row, only
    the result takes it back. News that came just before a notice, so that no
-   frame has shown it, is not lost: it follows the notice.
+   frame has shown it, is not lost: it follows the notice, and then stays as a
+   notice does, unless `Ready` or another tab comes first.
 5. **Order in the row.** As before, a paste being received and a wait for a
    save have the row to themselves, and the warning of a name edit outside the
    opened folder stays until the edit ends. A notice comes next. Then comes the
@@ -80,8 +85,9 @@ mechanism for all of them.
    notice: refusals and results of the folder panel, Close Session, tab and
    group commands, line numbers, Follow, Poll and Refresh, paste, mouse
    capture, exports, field errors, and the `Busy` and `Suspension unavailable`
-   warnings. So is the save of a tab that is not shown, or that closes after
-   it. Any other save of the shown tab is told by that tab's own message. One
+   warnings. So is the save of a tab that is not shown, or that leaves the
+   front: it closes after the save, or a switch to another tab is under way.
+   Any other save of the shown tab is told by that tab's own message. One
    function writes the row, from the state that these rules describe.
 
 The rule of the issue, that any changed message replaces a notice, would not

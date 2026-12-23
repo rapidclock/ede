@@ -6,6 +6,20 @@ use std::{io, time::Instant};
 /// What the row says until a clean tab has its file's new contents.
 const REFRESHING: &str = "Changed on disk; refreshing";
 
+/// Say `warning` about the file of `screen` in the row, also when another
+/// message has taken its place. Only what differs from the warning `before` is
+/// news.
+fn warn(screen: &mut Screen, warning: &str, before: Option<&str>) {
+    if screen.message == warning {
+        return;
+    }
+    if warning == REFRESHING || before == Some(warning) {
+        screen.report_routine(warning);
+    } else {
+        screen.report_news(warning);
+    }
+}
+
 /// Each tab retains its observed version, stability check, and bounded retry state.
 #[derive(Default)]
 pub(super) struct Watch {
@@ -239,8 +253,8 @@ impl Coordinator {
             let seconds = (1u64 << state.watch.failures.saturating_sub(1).min(5)).min(30);
             state.watch.retry = Some(Instant::now() + Duration::from_secs(seconds));
             let warning = format!("File refresh failed: {error}");
-            state.watch.warning = Some(warning.clone());
-            state.screen.message = warning;
+            let before = state.watch.warning.replace(warning.clone());
+            warn(&mut state.screen, &warning, before.as_deref());
         }
     }
 
@@ -274,6 +288,7 @@ impl Coordinator {
                         continue;
                     }
                     let watch = &mut state.watch;
+                    let before = watch.warning.clone();
                     match observation.result {
                         Ok(observed)
                             if state
@@ -322,12 +337,8 @@ impl Coordinator {
                             watch.confirmed = false;
                         }
                     }
-                    match watch.warning.clone() {
-                        Some(warning) if warning == REFRESHING => {
-                            state.screen.report_routine(warning);
-                        }
-                        Some(warning) => state.screen.message = warning,
-                        None => {}
+                    if let Some(warning) = &watch.warning {
+                        warn(&mut state.screen, warning, before.as_deref());
                     }
                     changed = true;
                 }
@@ -1020,20 +1031,47 @@ mod tests {
                 worker.action(Action::Insert("typed ".into())).unwrap();
             }
             std::fs::write(&path, "changed on disk").unwrap();
-            let target = Target {
-                tab: worker.tab.screen.tab.unwrap(),
-                document: worker.document().unwrap(),
-                path: path.clone(),
+            let look = |worker: &mut Coordinator| {
+                let target = Target {
+                    tab: worker.tab.screen.tab.unwrap(),
+                    document: worker.document().unwrap(),
+                    path: path.clone(),
+                };
+                let result = Ok(document::observe(&path).unwrap());
+                let (sender, inbox) = mpsc::sync_channel(1);
+                let monitor = worker.monitor.as_mut().unwrap();
+                monitor.inbox = inbox;
+                monitor.due = Instant::now() + Duration::from_secs(3600);
+                sender.send(vec![Observation { target, result }]).unwrap();
+                worker.poll_refreshes().unwrap();
             };
-            let result = Ok(document::observe(&path).unwrap());
-            let (sender, inbox) = mpsc::sync_channel(1);
-            let monitor = worker.monitor.as_mut().unwrap();
-            monitor.inbox = inbox;
-            monitor.due = Instant::now() + Duration::from_secs(3600);
-            sender.send(vec![Observation { target, result }]).unwrap();
-            worker.poll_refreshes().unwrap();
+            look(&mut worker);
             assert_eq!(worker.tab.screen.message, message);
             assert_eq!(worker.tab.screen.is_routine(), !edits);
+            // The next look says it again over what an edit or a copy said, but
+            // it is not new. After the file was well, it is.
+            for (between, well) in [
+                ("Ready", false),
+                ("Copied internally", false),
+                ("Ready", true),
+            ] {
+                worker.tab.screen.message = between.into();
+                if well {
+                    worker.tab.watch.warning = None;
+                }
+                look(&mut worker);
+                assert_eq!(worker.tab.screen.message, message);
+                assert_eq!(worker.tab.screen.is_routine(), !(edits && well));
+            }
+            // So are a failed refresh, and one that fails again.
+            for routine in [false, true] {
+                worker.tab.screen.message = "Ready".into();
+                let tab = worker.tab.screen.tab.unwrap();
+                worker.refresh_failed(tab, Error::ReadOnly);
+                let failed = &worker.tab.screen;
+                assert!(failed.message.starts_with("File refresh failed: "));
+                assert_eq!(failed.is_routine(), routine);
+            }
             shutdown(worker);
         }
     }

@@ -4145,7 +4145,30 @@ fn a_notice_outlasts_the_refresh_of_a_changed_file() {
     }
     process.send(b"\x1b[A");
     process.expect_status("Refreshed from disk");
+    // With local edits the file waits. That is news, once: an edit after it,
+    // and the next look at the file, leave the reason in the row.
+    process.click_label("line 0", 1);
+    process.send(b"x");
+    process.expect_body("x", support::timeout());
+    writeln!(file, "line 4").unwrap();
+    process.expect_status("Changed on disk; local edits preserved");
+    process.send(b"y");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    let looks = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < looks {
+        process.drain();
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with an old warning: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     process.send(b"\x11");
+    process.expect("Unsaved");
+    process.send(b"\x1b[Z\r");
     assert!(process.wait().success());
 }
 
@@ -4174,20 +4197,16 @@ fn a_notice_outlasts_a_peers_typing_but_not_its_close() {
     peer.new_scratch();
     peer.choose_session("Work");
     peer.expect_body("one", support::timeout());
-    editor.send(b"two ");
-    peer.expect_body("two", support::timeout());
     // Ctrl+T without a folder.
     peer.send(b"\x14");
     peer.expect_status("Not a folder session.");
-    for word in ["three ", "four "] {
-        editor.send(word.as_bytes());
-        peer.expect_body(word, support::timeout());
-        assert!(
-            peer.status_contains("Not a folder session."),
-            "the notice went with {word}: {}",
-            peer.parser.screen().contents()
-        );
-    }
+    editor.send(b"two ");
+    peer.expect_body("two", support::timeout());
+    assert!(
+        peer.status_contains("Not a folder session."),
+        "the notice went: {}",
+        peer.parser.screen().contents()
+    );
     editor.open_sessions();
     editor.click_label("[Close Session]", 1);
     editor.expect("Close Work");

@@ -36,23 +36,49 @@ pub(super) fn is_deliberate(input: &Input) -> bool {
     }
 }
 
-/// What the row still has to tell besides the editor's current message.
+/// What the row has to tell besides the editor's current message.
 #[derive(Default)]
 pub(super) struct Notices {
     /// Holds the row until the user's next deliberate input, news from the
     /// editor or another notice.
-    shown: Option<StatusMessage>,
-    /// The editor's news, until a frame shows it. A notice that comes first
-    /// goes before it.
-    unseen: Option<StatusMessage>,
+    notice: Option<StatusMessage>,
+    /// What the editor said last that a frame has not shown yet, or only
+    /// after a notice.
+    news: Option<News>,
     /// The last news of the shown tab. Saying it again is no news.
     told: String,
 }
 
+/// News of the shown tab on its way to the user.
+struct News {
+    status: StatusMessage,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The next frame shows it, as the editor's current message.
+    Fresh,
+    /// A notice came before that frame. It has the row once the notice ends.
+    Covered,
+    /// A frame has shown it after the notice. It ends as a notice does.
+    Shown,
+}
+
 impl Notices {
-    /// The notice that holds the row.
-    pub(super) fn shown(&self) -> Option<&StatusMessage> {
-        self.shown.as_ref()
+    /// Whether the window itself has something to say.
+    pub(super) fn has_notice(&self) -> bool {
+        self.notice.is_some()
+    }
+
+    /// What goes before the editor's current `message` in the row. News that
+    /// still is that message stays there, with what belongs to it.
+    pub(super) fn first(&self, message: &str) -> Option<&StatusMessage> {
+        let news = self.news.as_ref().filter(|news| {
+            let current = StatusMessage::new(Severity::Info, message);
+            news.stage != Stage::Fresh && news.status != current
+        });
+        self.notice.as_ref().or(news.map(|news| &news.status))
     }
 
     /// Take note of `next`, which is about to replace the screen `last`. News
@@ -62,24 +88,61 @@ impl Notices {
     /// [routine](Screen::is_routine) messages are no news, except that a live
     /// tab has just failed.
     fn hear(&mut self, last: &Screen, next: &Screen) {
-        let news = || StatusMessage::new(Severity::Info, &next.message);
-        let says = |status: &StatusMessage| status.text() == news().text();
+        let status = StatusMessage::new(Severity::Info, &next.message);
         if last.tab != next.tab {
-            self.unseen = None;
+            self.news = None;
             self.told.clone_from(&next.message);
-        } else if next.is_routine() {
-            if next.is_ready() {
-                self.told.clear();
-            }
-            if next.has_failed_since(last) {
-                self.shown = None;
-                self.unseen = Some(news());
-            }
-        } else if next.message != self.told && next.message != last.message {
+            return;
+        }
+        if next.is_ready() {
+            // Whatever it was is over.
+            self.news = None;
+            self.told.clear();
+        }
+        let news = if next.is_routine() {
+            next.has_failed_since(last)
+        } else {
+            let changed = next.message != self.told && next.message != last.message;
             self.told.clone_from(&next.message);
-            if !self.shown.as_ref().is_some_and(says) {
-                self.shown = None;
-                self.unseen = Some(news());
+            changed
+        };
+        let same = |notice: &StatusMessage| notice.text() == status.text();
+        if news && !self.notice.as_ref().is_some_and(same) {
+            self.notice = None;
+            self.news = Some(News {
+                status,
+                stage: Stage::Fresh,
+            });
+        }
+    }
+
+    /// Put `notice` before everything else. News that the user has seen, or
+    /// that says the same, is done.
+    fn show(&mut self, notice: StatusMessage) {
+        let done =
+            |news: &mut News| news.stage == Stage::Shown || news.status.text() == notice.text();
+        self.news.take_if(done);
+        if let Some(news) = &mut self.news {
+            news.stage = Stage::Covered;
+        }
+        self.notice = Some(notice);
+    }
+
+    /// The user has gone on from what the row showed.
+    fn end(&mut self) {
+        if self.notice.take().is_none() {
+            self.news.take_if(|news| news.stage == Stage::Shown);
+        }
+    }
+
+    /// A frame has shown the row, with the editor's `message` last in it.
+    fn drawn(&mut self, message: &str) {
+        if self.notice.is_none() {
+            let current = StatusMessage::new(Severity::Info, message);
+            let seen = |news: &mut News| news.stage == Stage::Fresh || news.status == current;
+            self.news.take_if(seen);
+            if let Some(news) = &mut self.news {
+                news.stage = Stage::Shown;
             }
         }
     }
@@ -94,9 +157,7 @@ impl AppState {
     /// Give the status row to `notice` until the user's next deliberate input,
     /// news from the editor or another notice.
     pub(crate) fn show_notice(&mut self, notice: StatusMessage) {
-        let same = |news: &mut StatusMessage| news.text() == notice.text();
-        self.notices.unseen.take_if(same);
-        self.notices.shown = Some(notice);
+        self.notices.show(notice);
         self.refresh_status();
     }
 
@@ -104,31 +165,31 @@ impl AppState {
     /// from it, or something newer has the row, `text` stays unsaid.
     pub(super) fn continue_notice(&mut self, start: &str, text: &str) {
         let start = StatusMessage::new(Severity::Info, start);
-        let notice = self.notices.shown.as_ref();
+        let notice = self.notices.notice.as_ref();
         if notice.is_some_and(|notice| notice.text().starts_with(start.text())) {
             self.message(text);
         }
     }
 
-    /// Return the status row to the editor's current message. News that no
-    /// frame has shown because the notice came first goes before it.
+    /// Deliberate input ends the notice that the row shows. One that waits
+    /// behind something else is kept.
     pub(super) fn end_notice(&mut self) {
-        if self.notices.shown.take().is_some() {
-            let current = StatusMessage::new(Severity::Info, &self.screen.message);
-            let passed = |news: &StatusMessage| *news != current;
-            self.notices.shown = self.notices.unseen.take().filter(passed);
+        if self.status_free() {
+            self.notices.end();
             self.refresh_status();
         }
     }
 
-    /// Whether the row is free for messages; see [`crate::ui`].
-    fn status_visible(&self) -> bool {
-        self.paste.is_none() && !self.guard_waiting()
+    /// Whether notices and the editor's messages have the row: no paste is
+    /// being received, nothing waits for a save, and no name edit warns that
+    /// it acts outside the folder.
+    fn status_free(&self) -> bool {
+        self.paste.is_none() && !self.guard_waiting() && self.folder_warning().is_none()
     }
 
     /// Keep export completion pending until it can be painted in the status row.
     pub(crate) fn present_export_feedback(&mut self) {
-        if self.status_visible()
+        if self.status_free()
             && let Some(feedback) = self.export_feedback.take()
         {
             self.show_notice(feedback);
@@ -137,8 +198,8 @@ impl AppState {
 
     /// A frame has shown the status row.
     pub(crate) fn status_drawn(&mut self) {
-        if self.status_visible() && self.notices.shown.is_none() {
-            self.notices.unseen = None;
+        if self.status_free() {
+            self.notices.drawn(&self.screen.message);
         }
     }
 
@@ -290,13 +351,18 @@ mod tests {
         }
     }
 
-    /// N3: screens are read before events. News that no frame has shown yet
-    /// when a notice comes on top of it follows the notice.
+    /// N3: screens are read before events. News that no frame has shown when a
+    /// notice comes on top of it follows the notice, also after the next key
+    /// was refused as well, and then stays as a notice does.
     #[test]
     fn unseen_news_follows_the_notice() {
         const NEWS: &str = "Scratch persistence failed: No space left";
-        for (drawn, moved) in [(false, false), (true, false), (false, true)] {
+        const RETAINED: &str = "Scratch checkpoint retained";
+        for (drawn, refused) in [(false, false), (false, true), (true, false)] {
             let (mut app, layout) = window("Ready");
+            let key = |app: &mut AppState| {
+                app.input(Input::Text("x".into()), &layout);
+            };
             let mut screen = app.screen.clone();
             screen.message = NEWS.into();
             app.update(screen.clone(), false);
@@ -306,22 +372,72 @@ mod tests {
             app.message(NOTICE);
             app.status_drawn();
             assert_eq!(app.status.text(), NOTICE);
-            screen.report_routine("Scratch checkpoint retained");
-            if moved {
-                // What another tab said does not belong to this one.
-                screen.tab = Some(TabId(2));
-            }
+            screen.report_routine(RETAINED);
             app.update(screen.clone(), false);
-            app.input(Input::Text("x".into()), &layout);
-            let follows = !drawn && !moved;
-            let retained = "Scratch checkpoint retained";
-            let expected = if follows { NEWS } else { retained };
-            assert_eq!(app.status.text(), expected, "drawn {drawn}, moved {moved}");
-            app.update(screen, false);
-            assert_eq!(app.status.text(), expected);
-            app.input(Input::Text("x".into()), &layout);
-            assert_eq!(app.status.text(), retained);
+            assert_eq!(app.status.text(), NOTICE);
+            key(&mut app);
+            if refused {
+                app.message("Wait for the delete to finish.");
+                app.status_drawn();
+                key(&mut app);
+            }
+            let expected = if drawn { RETAINED } else { NEWS };
+            for _ in 0..2 {
+                assert_eq!(app.status.text(), expected, "drawn {drawn}");
+                app.status_drawn();
+                app.update(screen.clone(), false);
+            }
+            key(&mut app);
+            assert_eq!(app.status.text(), RETAINED);
+            // Seen once, it does not follow another notice.
+            app.message(NOTICE);
+            key(&mut app);
+            assert_eq!(app.status.text(), RETAINED);
         }
+    }
+
+    /// N3: covered news does not outlive `Ready`, which says that it is over,
+    /// nor its tab.
+    #[test]
+    fn covered_news_can_be_over() {
+        for (tab, message) in [(1, "Ready"), (2, "Refreshed from disk")] {
+            for shown in [false, true] {
+                let (mut app, _) = window("Ready");
+                let mut screen = app.screen.clone();
+                screen.message = "File refresh unavailable: gone".into();
+                app.update(screen.clone(), false);
+                app.message(NOTICE);
+                if shown {
+                    screen.report_routine("Refresh import 1/2 bytes");
+                    app.update(screen.clone(), false);
+                    app.end_notice();
+                    app.status_drawn();
+                    assert_eq!(app.status.text(), "File refresh unavailable: gone");
+                }
+                screen.tab = Some(TabId(tab));
+                screen.message = message.into();
+                app.update(screen, false);
+                app.end_notice();
+                assert_eq!(app.status.text(), message);
+            }
+        }
+    }
+
+    /// N2, N5: a key does not end a notice that something else covers: here a
+    /// wait for the tab's state before it closes.
+    #[test]
+    fn a_covered_notice_is_not_ended() {
+        let (mut app, layout) = window("Ready");
+        app.expect_guard(1);
+        assert!(app.guard_waiting());
+        app.message(NOTICE);
+        app.status_drawn();
+        app.input(Input::Text("x".into()), &layout);
+        app.guard_request = None;
+        app.update(app.screen.clone(), false);
+        assert_eq!(app.status.text(), NOTICE);
+        app.input(Input::Text("x".into()), &layout);
+        assert_eq!(app.status.text(), "Ready");
     }
 
     /// N3: the editor tells what became of the window as a notice, so that a
@@ -372,6 +488,11 @@ mod tests {
         assert_eq!(report(&mut app, again, Some("gone")), NOTICE);
         let other = "Following | 3 bytes | denied";
         assert_eq!(report(&mut app, other, Some("denied")), other);
+        // No frame has shown it when the next notice comes.
+        app.message(NOTICE);
+        assert_eq!(report(&mut app, "Paused | 3 bytes", None), NOTICE);
+        app.end_notice();
+        assert_eq!(app.status.text(), other);
     }
 
     /// N3: a second notice replaces the first. A tab that comes to the front

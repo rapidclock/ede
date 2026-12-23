@@ -677,6 +677,13 @@ impl Screen {
         self.routine.clone_from(&self.message);
     }
 
+    /// Say something that may have been [routine](Self::report_routine) before
+    /// and is not now.
+    pub(crate) fn report_news(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clear();
+    }
+
     /// Whether `message` tells the user nothing to act on or to know.
     pub(crate) fn is_routine(&self) -> bool {
         self.loading || self.is_ready() || self.message == self.routine

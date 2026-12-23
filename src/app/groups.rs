@@ -931,7 +931,7 @@ pub(crate) mod tests {
             assert!(app.modal.is_none());
 
             let mut app = session("", "");
-            app.status = StatusMessage::new(Severity::Info, "before");
+            app.screen.message = "before".into();
             assert!(from_binding(&mut app, command).is_none(), "no tab is shown");
             assert!(app.modal.is_none());
             assert_eq!(app.status.text(), "before");

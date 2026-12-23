@@ -1059,6 +1059,7 @@ impl AppState {
                 self.focus = Some(Control::Content);
             }
             self.dirty = true;
+            self.refresh_status();
         }
         // Focus leaving the name field (to the document, a dialog, another
         // control) cancels it, unless its request is already on its way.
@@ -1652,6 +1653,12 @@ impl AppState {
         }
     }
 
+    /// The warning of a name edit that acts outside the opened folder. It has
+    /// the status row until the edit ends.
+    pub(super) fn folder_warning(&self) -> Option<&StatusMessage> {
+        self.folder.as_ref()?.edit.as_ref()?.warning.as_ref()
+    }
+
     /// Close the name field without changing anything.
     pub(crate) fn folder_cancel_edit(&mut self) {
         let Some(panel) = self.folder.as_mut() else {
@@ -1664,6 +1671,7 @@ impl AppState {
             }
             self.dirty = true;
             self.folder_revoke_field_paste();
+            self.refresh_status();
         }
     }
 
@@ -1886,7 +1894,9 @@ impl AppState {
         if open {
             panel.edit = None;
             panel.sync_draft();
+            self.refresh_status();
         }
+        let panel = self.folder.as_mut()?;
         let Ok(relative) = path.strip_prefix(&panel.root).map(Path::to_path_buf) else {
             return None;
         };
@@ -5695,6 +5705,57 @@ mod tests {
             app.folder_begin_rename(None);
             assert_eq!(app.status.text(), app.screen.message, "{entry}");
             app.folder.as_mut().unwrap().edit = None;
+        }
+    }
+
+    /// The warning of a name edit outside the folder goes with the edit. What
+    /// the window had to say meanwhile was not lost with a letter of the name:
+    /// it shows after the edit.
+    #[test]
+    fn the_outside_warning_ends_with_the_edit() {
+        const FAILED: &str = "Export did not publish: disk full";
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("proj");
+        let outside = fixture.path().join("elsewhere");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("ext")).unwrap();
+        for (export, rename) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = folder_app(&root, None);
+            app.folder
+                .as_mut()
+                .unwrap()
+                .set_expanded(Path::new("ext"), true);
+            settle(&mut app);
+            let message = app.screen.message.clone();
+            select_entry(&mut app, "ext/docs");
+            app.folder_begin_rename(None);
+            let warning = app.status.clone();
+            assert!(warning.text().starts_with("Renaming outside proj: "));
+            let (layout, _) = frame(&mut app, 80, 24);
+            if export {
+                app.message("b.txt — Saved");
+                app.event(crate::editor::Event::Exported(FAILED.into()));
+                app.present_export_feedback();
+                app.status_drawn();
+            }
+            type_text(&mut app, &layout, "docs2");
+            assert_eq!(app.status, warning);
+            if rename {
+                let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+                answer(&mut app, intent).unwrap();
+                fs::rename(outside.join("docs2"), outside.join("docs")).unwrap();
+            } else {
+                key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+            }
+            assert!(app.folder.as_ref().unwrap().edit.is_none());
+            if export {
+                assert_eq!(app.status.text(), "b.txt — Saved");
+                app.present_export_feedback();
+                assert_eq!(app.status.text(), FAILED);
+            } else {
+                assert_eq!(app.status.text(), message);
+            }
         }
     }
 

@@ -2399,7 +2399,7 @@ impl AppState {
     /// Retain the delivery outcome when the coordinator republishes the same action.
     pub(crate) fn report_clipboard(&mut self, sequence: u64, message: impl Into<String>) {
         let source = &self.screen.message;
-        let noticed = self.notices.shown().is_some();
+        let noticed = self.notices.has_notice();
         if Some(sequence) != self.screen.clipboard_sequence
             || !matches!(source.as_str(), COPIED_INTERNALLY | CUT_INTERNALLY)
             || (!noticed && self.status.text() != source)
@@ -4199,16 +4199,9 @@ impl AppState {
     /// Every path that redraws the row from the published screen uses this, so
     /// they show the same text.
     pub(crate) fn screen_status(&self, screen: &Screen) -> StatusMessage {
-        if let Some(warning) = self
-            .folder
-            .as_ref()
-            .and_then(|panel| panel.edit.as_ref())
-            .and_then(|edit| edit.warning.clone())
-        {
-            return warning;
-        }
-        if let Some(notice) = self.notices.shown() {
-            return notice.clone();
+        let first = self.notices.first(&screen.message);
+        if let Some(status) = self.folder_warning().or(first) {
+            return status.clone();
         }
         let message = self
             .clipboard_feedback

@@ -929,20 +929,22 @@ impl Coordinator {
                 shared.fallback = notice;
                 shared.failures = shared.failures.saturating_add(1);
                 shared.due = Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
-                self.tell(format!("Switching to default failed: {error}. Retrying."));
+                let message = format!("Switching to default failed: {error}. Retrying.");
+                // A retry that fails like the one before says nothing new.
+                if self.tab.screen.message != message {
+                    self.tell(message);
+                }
             }
         }
         Ok(())
     }
 
     /// Say `message` in the row, and to the window as a notice: it is about the
-    /// window, not about the tab that shows now. A retry that fails like the
-    /// one before says nothing new.
+    /// window, not about the tab that shows now, which may still say the same
+    /// from the time before.
     fn tell(&mut self, message: String) {
-        if self.tab.screen.message != message {
-            self.tab.screen.message.clone_from(&message);
-            self.event(Event::Notice(message));
-        }
+        self.tab.screen.message.clone_from(&message);
+        self.event(Event::Notice(message));
     }
 }
 
@@ -1820,6 +1822,16 @@ pub(in crate::editor) mod tests {
         }
         let closed = "Work was closed. Switched to default.";
         assert_eq!(local.tab.screen.message, closed);
+        assert_eq!(notices(&inbox), [closed]);
+        // A second session of that name: the tab that comes to the front still
+        // says it from the first time, and the window is told again.
+        local.action(Action::New).unwrap();
+        local.tab.screen.message = closed.into();
+        let shared = local.shared.as_mut().unwrap();
+        shared.selected = None;
+        shared.fallback = Some(closed.into());
+        local.fall_back_to_default().unwrap();
+        assert!(local.tab.screen.tab.is_some());
         assert_eq!(notices(&inbox), [closed]);
     }
 
