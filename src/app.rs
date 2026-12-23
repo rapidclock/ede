@@ -982,24 +982,27 @@ impl AppState {
             self.capture = None;
         }
     }
-    /// Keep a press on any unmoved control when only background state redraws
-    /// the layout, such as startup finishing or another tab loading between
-    /// press and release.
+    /// Keep a press when only background state redraws the layout, such as
+    /// startup finishing or another tab loading between press and release.
     ///
-    /// The press survives only while the control keeps its exact cells and the
-    /// press point still hits it. Document content presses are excluded: they
-    /// follow the document generation instead.
+    /// The press on a control survives only while it keeps its exact cells and
+    /// the press point still hits it. The text never moves for such a change,
+    /// and what is outside a dialog or a menu is so wherever that moves.
     pub(crate) fn preserve_unchanged_press(
         &mut self,
         previous: &LayoutSnapshot,
         next: &LayoutSnapshot,
     ) {
         if let Some(capture) = &mut self.capture
-            && capture.control != Control::Content
             && capture.generation == previous.generation
             && previous.only_background_changed(next)
-            && previous.target_area(capture.control) == next.target_area(capture.control)
-            && next.hit(capture.x, capture.y) == Some(capture.control)
+            && match capture.control {
+                Control::Content | Control::PaneOutside => true,
+                control => {
+                    previous.target_area(control) == next.target_area(control)
+                        && next.hit(capture.x, capture.y) == Some(control)
+                }
+            }
         {
             capture.generation = next.generation;
         }
@@ -1954,6 +1957,13 @@ impl AppState {
     }
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
+        let input = match input {
+            Input::MissedPress(press) => {
+                self.renew_click(&press);
+                Input::Pointer(press)
+            }
+            input => input,
+        };
         let focused = self.editor_focused();
         // A toggle's notice stays until the next deliberate input.
         if matches!(
@@ -2099,7 +2109,7 @@ impl AppState {
                 }
                 None
             }
-            Input::Pointer(mouse) => self.pointer(mouse, layout),
+            Input::Pointer(mouse) | Input::MissedPress(mouse) => self.pointer(mouse, layout),
             Input::Paste(paste) => {
                 self.dirty = true;
                 if self.paste.is_none() {
@@ -4364,12 +4374,12 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A 80×24 window over `text` with a four-cell line-number gutter, and
     /// its layout. Text starts at column 4 of row 2.
-    fn window_over(text: &str) -> (AppState, LayoutSnapshot) {
+    pub(crate) fn window_over(text: &str) -> (AppState, LayoutSnapshot) {
         use crate::{
             document::{Cancellation, Document, Edit, OpenOptions, TextRange},
             text::{Checkpoints, LayoutBudget, Position, Reveal, Text, ViewRequest},

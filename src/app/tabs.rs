@@ -507,6 +507,22 @@ impl AppState {
         }
     }
 
+    /// Another click that the terminal counted as a quick one, but reported
+    /// late. When it was made is not known, so the last click counts as just
+    /// made.
+    pub(super) fn renew_click(&mut self, press: &MouseEvent) {
+        if press.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        let in_pane = match &mut self.modal {
+            Some(Modal::Tabs(pane)) => pane.click.as_mut(),
+            _ => None,
+        };
+        for click in [self.button_click.as_mut(), in_pane].into_iter().flatten() {
+            click.at = Instant::now();
+        }
+    }
+
     /// Whether `mouse` presses what a button of the pane or an item of a
     /// context menu opened or uncovered, as the second click of a double-click
     /// on that button or item. It is not meant for whatever came up under the
@@ -1103,7 +1119,7 @@ pub(crate) mod tests {
             (14, "*p a b c x", true),
         ] {
             let area = Rect::new(0, 0, 40, height);
-            for late in [false, true] {
+            for (late, missed) in [(false, false), (true, false), (true, true)] {
                 let mut app = session(tabs, "x");
                 app.open_tabs();
                 // The list ends with x, above a single row of buttons.
@@ -1124,12 +1140,14 @@ pub(crate) mod tests {
                 let below = layout(&mut app, area).hit(at.0, at.1);
                 assert_ne!(below, Some(Control::TabsRow(Row::Tab(x))));
                 if late {
-                    // Too late for a double-click, so it is on what is there.
                     let Some(Modal::Tabs(pane)) = &mut app.modal else {
                         unreachable!()
                     };
                     let click = pane.click.as_mut().unwrap();
                     click.at -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+                }
+                if late && !missed {
+                    // Too late for a double-click, so it is on what is there.
                     let intent = click_in(&mut app, area, at.0, at.1);
                     let pressed = matches!(below, Some(Control::TabsButton(_)));
                     assert_eq!(height == 8, pressed, "{below:?}");
@@ -1137,7 +1155,10 @@ pub(crate) mod tests {
                     assert_eq!(acted, pressed);
                     continue;
                 }
-                let intent = click_in(&mut app, area, at.0, at.1);
+                // The terminal counts the clicks: one whose press it left out was
+                // in time, however late that is known.
+                let second = if missed { missed_click_in } else { click_in };
+                let intent = second(&mut app, area, at.0, at.1);
                 if multi_select {
                     assert!(intent.is_none());
                     assert_eq!(checks(&app), "");
@@ -1185,25 +1206,22 @@ pub(crate) mod tests {
     #[test]
     fn repeated_clicks_stay_out_of_what_a_button_opens() {
         // Whether a press at this place is taken by anything.
-        let press_at = |app: &mut AppState, area, x, y| {
+        let press_as = |app: &mut AppState, area, x, y, input: fn(MouseEvent) -> Input| {
             let layout = layout(app, area);
-            let mouse = |kind| {
-                Input::Pointer(MouseEvent {
-                    kind,
-                    column: x,
-                    row: y,
-                    modifiers: KeyModifiers::NONE,
-                })
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
             };
             let left = MouseButton::Left;
-            app.input(mouse(MouseEventKind::Down(left)), &layout);
+            app.input(input(mouse(MouseEventKind::Down(left))), &layout);
             let taken = app.capture.take().is_some();
-            assert!(
-                app.input(mouse(MouseEventKind::Up(left)), &layout)
-                    .is_none()
-            );
+            let up = Input::Pointer(mouse(MouseEventKind::Up(left)));
+            assert!(app.input(up, &layout).is_none());
             taken
         };
+        let press_at = |app: &mut AppState, area, x, y| press_as(app, area, x, y, Input::Pointer);
         let later = CLICK_INTERVAL + std::time::Duration::from_millis(1);
         for (name, button) in [
             ("Docs", Button::Move),
@@ -1236,8 +1254,20 @@ pub(crate) mod tests {
                     app.button_click.as_mut().unwrap().at -= CLICK_INTERVAL / 2;
                     assert!(!press_at(&mut app, area, x, y), "{button:?} {area}");
                 }
+                // One whose press the terminal left out is as quick, although
+                // it is known only from its release.
+                age_button_click(&mut app, later);
+                assert!(!press_as(&mut app, area, x, y, Input::MissedPress));
                 assert_eq!(dialog_rows(&mut app, area), shown);
                 age_button_click(&mut app, later);
+                // Clicks of the right button continue none of the left one.
+                press_as(&mut app, area, x, y, |mouse| {
+                    let right = MouseEventKind::Down(MouseButton::Right);
+                    Input::MissedPress(MouseEvent {
+                        kind: right,
+                        ..mouse
+                    })
+                });
                 // What is there now takes it, a blank part of the frame aside.
                 let there = layout(&mut app, area);
                 let dialog = there.overlay.unwrap();

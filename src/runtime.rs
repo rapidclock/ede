@@ -434,7 +434,7 @@ fn event_loop_impl(
             continue;
         }
         // Coalesced resize/overlay changes must reach the screen before pointer hit-testing.
-        if matches!(input, Input::Pointer(_))
+        if matches!(input, Input::Pointer(_) | Input::MissedPress(_))
             && (app.dirty || rendered_generation != Some(layout.generation))
         {
             draw(host, app, &layout, &mut rendered_generation, &mut last_draw)?;
@@ -1888,6 +1888,102 @@ mod tests {
         }
     }
 
+    /// While other tabs load, their labels change what the strip shows. That
+    /// ends no selection in the text, no double-click there, and no click
+    /// outside Find or a menu, also when the menu moves with its tab. Another
+    /// active tab or size of the window ends them.
+    #[test]
+    fn a_press_outlives_the_loading_of_other_tabs() {
+        use crate::{
+            app::{Modal, tests::window_over},
+            editor::{PointerGesture, TabId, TabSummary},
+        };
+        use crossterm::event::MouseButton::Left;
+        use std::sync::Arc;
+        for (change, survives) in [("loaded", true), ("tab", false), ("resize", false)] {
+            for press in ["select", "leave the text", "double-click", "Find", "menu"] {
+                let (mut app, mut layout) = window_over("aa bb\ncc");
+                app.screen.tabs = Arc::from([
+                    TabSummary {
+                        loading: true,
+                        ..TabSummary::sample(TabId(2), "b.txt")
+                    },
+                    TabSummary::sample(TabId(1), "a.txt"),
+                ]);
+                app.search.open = press == "Find";
+                let area = layout.area;
+                reconcile_layout(area, &mut app, &mut layout);
+                if press == "menu" {
+                    app.input(Input::Command(Command::TabContextMenu), &layout);
+                    reconcile_layout(area, &mut app, &mut layout);
+                }
+                let send = |app: &mut AppState, layout: &_, kind, (column, row)| {
+                    app.input(
+                        Input::Pointer(MouseEvent {
+                            kind,
+                            column,
+                            row,
+                            modifiers: KeyModifiers::NONE,
+                        }),
+                        layout,
+                    )
+                };
+                let (down, drag) = (MouseEventKind::Down(Left), MouseEventKind::Drag(Left));
+                let up = MouseEventKind::Up(Left);
+                let outside = matches!(press, "Find" | "menu");
+                let at = (5, if outside { 20 } else { 2 });
+                if press == "double-click" {
+                    send(&mut app, &layout, down, at);
+                    send(&mut app, &layout, up, at);
+                }
+                send(&mut app, &layout, down, at);
+                if press == "leave the text" {
+                    assert!(send(&mut app, &layout, drag, (5, 0)).is_some());
+                }
+                let before = layout.overlay;
+                match change {
+                    "loaded" => Arc::make_mut(&mut app.screen.tabs)[0].loading = false,
+                    "tab" => app.screen.tab = Some(TabId(2)),
+                    _ => {}
+                }
+                let size = if change == "resize" {
+                    Rect::new(0, 0, 80, 25)
+                } else {
+                    area
+                };
+                reconcile_layout(size, &mut app, &mut layout);
+                // Another label changes, which brings nothing back.
+                Arc::make_mut(&mut app.screen.tabs)[0].label = "longer.txt".into();
+                reconcile_layout(size, &mut app, &mut layout);
+                let went_on = match press {
+                    "Find" => {
+                        matches!(send(&mut app, &layout, up, at), Some(Intent::DismissSearch))
+                    }
+                    "menu" => {
+                        assert!(change != "loaded" || layout.overlay != before);
+                        send(&mut app, &layout, up, at);
+                        !matches!(app.modal, Some(Modal::TabMenu(_)))
+                    }
+                    "double-click" => matches!(
+                        send(&mut app, &layout, up, at),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Select(..),
+                            ..
+                        }))
+                    ),
+                    _ => matches!(
+                        send(&mut app, &layout, drag, (6, 2)),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Drag(_),
+                            ..
+                        }))
+                    ),
+                };
+                assert_eq!(went_on, survives, "{press}, {change}");
+            }
+        }
+    }
+
     /// A listing refresh during a Save click keeps the press; input or a moved target does not.
     #[test]
     fn save_click_survives_only_a_listing_refresh() {
@@ -2399,6 +2495,27 @@ mod tests {
             if !admitted {
                 release_entry();
             }
+        }
+    }
+
+    /// The mouse acts on what the window shows. A new layout is drawn before it
+    /// does, without waiting for the next frame, also for a press that the
+    /// terminal left out.
+    #[test]
+    fn a_new_layout_is_drawn_before_the_mouse_acts() {
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        for press in [Input::Pointer(press), Input::MissedPress(press)] {
+            let quit = Input::Command(Command::Quit);
+            let mut host = Fake::new(vec![Input::Resize(40, 8), press, quit]);
+            let (_, inbox) = status::mailbox();
+            assert_eq!(event_loop(&mut host, inbox).unwrap().code, 0);
+            assert!(host.now() < FRAME_INTERVAL);
+            assert_eq!(host.frames.last().unwrap().2, Rect::new(0, 0, 40, 8));
         }
     }
 

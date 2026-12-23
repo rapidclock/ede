@@ -14,6 +14,9 @@ pub(crate) enum Input {
     Command(Command),
     Text(String),
     Pointer(MouseEvent),
+    /// A press that the terminal counted as one more quick click and left out.
+    /// It is known from what followed it, so later than it happened.
+    MissedPress(MouseEvent),
     Paste(Arc<Spool>),
     PasteStarted(Cancellation),
     Notice(String),

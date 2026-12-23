@@ -9,6 +9,7 @@ use crossterm::event::{
 };
 use nix::poll::{PollFd, PollFlags, poll};
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read},
     os::fd::{AsFd, AsRawFd},
@@ -483,7 +484,7 @@ impl Parser {
                     _ => None,
                 };
                 press
-                    .map(Input::Pointer)
+                    .map(Input::MissedPress)
                     .into_iter()
                     .chain([input])
                     .collect()
@@ -491,20 +492,23 @@ impl Parser {
         }
     }
 }
-/// The latest clicks in one place, to make up for a press that the terminal
-/// leaves out.
+/// The latest clicks, to make up for a press that the terminal leaves out.
 ///
-/// VTE on GTK 4 (Ptyxis, GNOME Console) reports the press of only the first
-/// three quick clicks in one place. Of every further one just the release
-/// arrives, so a button would react to three quick clicks and no more.
+/// VTE on GTK 4 (Ptyxis, GNOME Console) counts quick clicks within a few
+/// pixels of the first one, and reports the press of three at most. Of every
+/// further one just the release arrives, so a button would react to three
+/// quick clicks and no more.
 #[derive(Default)]
 struct Clicks {
-    /// The latest press, and when it was reported.
-    press: Option<(MouseEvent, Instant)>,
-    /// The quick presses of that button in that place so far.
-    count: usize,
+    /// The latest presses that were reported, up to three of one button, each
+    /// quickly after the one before.
+    presses: VecDeque<MouseEvent>,
+    /// When the button went down last, reported or not.
+    at: Option<Instant>,
     /// The button is down.
     held: bool,
+    /// The cell of the latest report.
+    cell: (u16, u16),
 }
 
 /// The time in which one quick click follows another. GNOME can be set to allow
@@ -515,36 +519,49 @@ impl Clicks {
     /// Follow a mouse report. Returns the press that belongs before it when a
     /// release, or a move with the button down, shows that one was left out.
     fn missing_press(&mut self, report: &MouseEvent, now: Instant) -> Option<MouseEvent> {
-        let quick = |at: Instant| now.duration_since(at) < QUICK_CLICK;
-        match report.kind {
+        let cell = (report.column, report.row);
+        let before = std::mem::replace(&mut self.cell, cell);
+        let quick = self
+            .at
+            .is_some_and(|at| now.duration_since(at) < QUICK_CLICK);
+        let (button, dragged) = match report.kind {
             MouseEventKind::Down(_) => {
-                let again = self.press.is_some_and(|(press, at)| {
-                    quick(at)
-                        && (press.kind, press.column, press.row)
-                            == (report.kind, report.column, report.row)
-                });
-                self.count = if again { self.count + 1 } else { 1 };
-                self.press = Some((*report, now));
+                let last = self.presses.back();
+                if !quick || last.is_some_and(|last| last.kind != report.kind) {
+                    self.presses.clear();
+                }
+                self.presses.push_back(*report);
+                if self.presses.len() > 3 {
+                    self.presses.pop_front();
+                }
+                self.at = Some(now);
                 self.held = true;
-                None
+                return None;
             }
-            MouseEventKind::Up(button) | MouseEventKind::Drag(button) => {
-                let (press, at) = self.press.as_mut()?;
-                if press.kind != MouseEventKind::Down(button) {
-                    return None;
-                }
-                let down = matches!(report.kind, MouseEventKind::Drag(_));
-                if std::mem::replace(&mut self.held, down) || self.count < 3 || !quick(*at) {
-                    return None;
-                }
-                *at = now;
-                Some(MouseEvent {
-                    modifiers: report.modifiers,
-                    ..*press
-                })
-            }
-            _ => None,
+            MouseEventKind::Up(button) => (button, false),
+            MouseEventKind::Drag(button) => (button, true),
+            _ => return None,
+        };
+        let kind = MouseEventKind::Down(button);
+        let first = self.presses.front().filter(|first| first.kind == kind)?;
+        if std::mem::replace(&mut self.held, dragged) || !quick || self.presses.len() < 3 {
+            return None;
         }
+        // The pointer left the cell of the press with the button down, or not
+        // at all. A cell is wider than the few pixels that the terminal allows.
+        let (column, row) = if dragged { before } else { cell };
+        let near = |x: u16, y: u16| first.column.abs_diff(x) <= 1 && first.row.abs_diff(y) <= 1;
+        let mut others = self.presses.iter();
+        if !near(column, row) || !others.all(|press| near(press.column, press.row)) {
+            return None;
+        }
+        self.at = Some(now);
+        Some(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: report.modifiers,
+        })
     }
 }
 impl Paste {
@@ -1508,73 +1525,166 @@ mod tests {
     fn a_quick_click_without_its_press_is_completed() {
         let mut parser = Parser::default();
         let mut reports = |bytes: &[u8]| -> Vec<_> {
-            feed(&mut parser, bytes)
-                .into_iter()
-                .map(|event| match event {
-                    Input::Pointer(mouse) => (mouse.kind, mouse.column, mouse.row),
-                    _ => panic!("not a mouse report"),
-                })
-                .collect()
+            let events = feed(&mut parser, bytes).into_iter();
+            let report = |event| match event {
+                Input::Pointer(mouse) => (false, mouse.kind, mouse.column, mouse.row),
+                Input::MissedPress(mouse) => (true, mouse.kind, mouse.column, mouse.row),
+                _ => panic!("not a mouse report"),
+            };
+            events.map(report).collect()
         };
-        let (down, up, drag) = (
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-            MouseEventKind::Drag(MouseButton::Left),
-        );
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
         for _ in 0..3 {
             assert_eq!(
                 reports(b"\x1b[<0;2;1M\x1b[<0;2;1m"),
-                [(down, 1, 0), (up, 1, 0)]
+                [(false, down, 1, 0), (false, up, 1, 0)]
             );
         }
         for _ in 0..3 {
             assert_eq!(
                 reports(b"\x1b[<35;2;1M\x1b[<0;2;1m"),
-                [(MouseEventKind::Moved, 1, 0), (down, 1, 0), (up, 1, 0)]
+                [
+                    (false, MouseEventKind::Moved, 1, 0),
+                    (true, down, 1, 0),
+                    (false, up, 1, 0)
+                ]
             );
         }
+        // The press was where the pointer was last seen without the button.
         assert_eq!(
-            reports(b"\x1b[<32;4;1M\x1b[<32;5;1M\x1b[<0;5;1m"),
-            [(down, 1, 0), (drag, 3, 0), (drag, 4, 0), (up, 4, 0)]
+            reports(b"\x1b[<35;3;1M\x1b[<32;2;1M\x1b[<32;6;1M\x1b[<0;6;1m"),
+            [
+                (false, MouseEventKind::Moved, 2, 0),
+                (true, down, 2, 0),
+                (false, drag, 1, 0),
+                (false, drag, 5, 0),
+                (false, up, 5, 0)
+            ]
         );
     }
 
-    /// A release alone becomes a click only right after three quick clicks of
-    /// the same button in one place.
+    /// Which releases are taken for a click whose press was left out: those
+    /// that follow three quick clicks of the same button in the same place.
     #[test]
-    fn another_release_without_a_press_stays_alone() {
-        let start = Instant::now();
-        let report = |kind, column| MouseEvent {
+    fn a_release_alone_is_a_click_only_after_three_quick_ones() {
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        let report = |kind, (column, row), modifiers| MouseEvent {
             kind,
             column,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
+            row,
+            modifiers,
         };
-        let (left, right) = (MouseButton::Left, MouseButton::Right);
-        // The columns of the clicks, their distance in time, and the button
-        // whose release comes alone, one more such distance later.
-        for (columns, apart, button, completed) in [
-            (&[1, 1, 1][..], 400, left, true),
-            (&[1, 1, 1], 1000, left, true),
-            (&[1, 1, 1], 3000, left, false),
-            (&[1, 1], 400, left, false),
-            (&[1, 1, 2], 400, left, false),
-            (&[1, 1, 1], 400, right, false),
-        ] {
-            let mut clicks = Clicks::default();
-            let mut now = start;
-            for column in columns {
-                for kind in [MouseEventKind::Down(left), MouseEventKind::Up(left)] {
-                    assert_eq!(clicks.missing_press(&report(kind, *column), now), None);
+        let here = (5, 5);
+        // The button, the cell and the wait before each click, and those of the
+        // releases that follow without a press.
+        type Click = (MouseButton, (u16, u16), u64);
+        let quick = |cell| (left, cell, 400);
+        let cases: [(&str, Vec<Click>, Vec<Click>, bool); 15] = [
+            ("three", vec![quick(here); 3], vec![quick(here)], true),
+            (
+                "a pause before them",
+                vec![(left, here, 9000), quick(here), quick(here)],
+                vec![quick(here)],
+                true,
+            ),
+            (
+                "many, longer than one may take",
+                vec![quick(here); 3],
+                vec![quick(here); 9],
+                true,
+            ),
+            (
+                "slow double-clicks allowed",
+                vec![(left, here, 1000); 3],
+                vec![(left, here, 1300)],
+                true,
+            ),
+            ("two", vec![quick(here); 2], vec![quick(here)], false),
+            (
+                "a pause between them",
+                vec![quick(here), quick(here), (left, here, 2000)],
+                vec![quick(here)],
+                false,
+            ),
+            (
+                "a pause after them",
+                vec![quick(here); 3],
+                vec![(left, here, 2000)],
+                false,
+            ),
+            // A few pixels can be another cell.
+            (
+                "around a corner of four cells",
+                vec![quick(here), quick((6, 5)), quick((5, 4))],
+                vec![quick((6, 4)), quick((4, 5)), quick(here)],
+                true,
+            ),
+            (
+                "from another place on",
+                vec![quick((3, 5)), quick(here), quick((6, 5)), quick((6, 5))],
+                vec![quick((6, 5))],
+                true,
+            ),
+            (
+                "one elsewhere",
+                vec![quick(here), quick((5, 7)), quick(here)],
+                vec![quick(here)],
+                false,
+            ),
+            (
+                "the release elsewhere",
+                vec![quick(here); 3],
+                vec![quick((7, 5))],
+                false,
+            ),
+            (
+                "of the right button",
+                vec![(right, here, 400); 3],
+                vec![(right, here, 400)],
+                true,
+            ),
+            (
+                "of another button",
+                vec![quick(here); 3],
+                vec![(right, here, 400)],
+                false,
+            ),
+            (
+                "another button between them",
+                vec![quick(here), (right, here, 400), quick(here)],
+                vec![quick(here)],
+                false,
+            ),
+            (
+                "of two buttons",
+                vec![quick(here), quick(here), (right, here, 400)],
+                vec![(right, here, 400)],
+                false,
+            ),
+        ];
+        for (name, clicks, releases, completed) in cases {
+            let mut state = Clicks::default();
+            let mut now = Instant::now();
+            for (button, cell, wait) in clicks {
+                now += Duration::from_millis(wait);
+                for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
+                    let report = report(kind, cell, KeyModifiers::NONE);
+                    assert_eq!(state.missing_press(&report, now), None, "{name}");
                 }
-                now += Duration::from_millis(apart);
             }
-            let column = columns[columns.len() - 1];
-            assert_eq!(
-                clicks.missing_press(&report(MouseEventKind::Up(button), column), now),
-                completed.then(|| report(MouseEventKind::Down(left), column)),
-                "{columns:?} {apart} ms apart, {button:?}"
-            );
+            for (button, cell, wait) in releases {
+                now += Duration::from_millis(wait);
+                let modifiers = KeyModifiers::ALT;
+                let up = report(MouseEventKind::Up(button), cell, modifiers);
+                let down = report(MouseEventKind::Down(button), cell, modifiers);
+                assert_eq!(
+                    state.missing_press(&up, now),
+                    completed.then_some(down),
+                    "{name}: {cell:?}"
+                );
+            }
         }
     }
 

@@ -638,21 +638,41 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn click_in(app: &mut AppState, area: Rect, x: u16, y: u16) -> Option<Intent> {
-        let mut intent = None;
+        click_with(app, area, x, y, Input::Pointer)
+    }
+
+    /// A click whose press the terminal left out.
+    pub(crate) fn missed_click_in(
+        app: &mut AppState,
+        area: Rect,
+        x: u16,
+        y: u16,
+    ) -> Option<Intent> {
+        click_with(app, area, x, y, Input::MissedPress)
+    }
+
+    fn click_with(
+        app: &mut AppState,
+        area: Rect,
+        x: u16,
+        y: u16,
+        press: fn(MouseEvent) -> Input,
+    ) -> Option<Intent> {
         let layout = layout(app, area);
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-        ] {
-            let mouse = MouseEvent {
-                kind,
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE,
-            };
-            intent = app.input(Input::Pointer(mouse), &layout);
-        }
-        intent
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.input(
+            press(mouse(MouseEventKind::Down(MouseButton::Left))),
+            &layout,
+        );
+        app.input(
+            Input::Pointer(mouse(MouseEventKind::Up(MouseButton::Left))),
+            &layout,
+        )
     }
 
     pub(crate) fn click_on(app: &mut AppState, control: Control) -> Option<Intent> {

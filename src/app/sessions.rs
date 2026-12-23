@@ -437,8 +437,8 @@ mod tests {
     use super::*;
     use crate::app::{
         groups::tests::{
-            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout, session,
-            update,
+            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout,
+            missed_click_in, session, update,
         },
         tabs::tests::{age_button_click, current, open_at, press, row},
     };
@@ -1028,6 +1028,11 @@ mod tests {
                     assert!(click_in(&mut app, area, at.0, at.1).is_none());
                     assert!(!asked(&app), "{width}x{height} {name}");
                 }
+                // One whose press the terminal left out is as quick, although
+                // it is known only from its release.
+                age_button_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(missed_click_in(&mut app, area, at.0, at.1).is_none());
+                assert!(!asked(&app), "{width}x{height} {name}");
                 // Too late for a double-click.
                 age_button_click(&mut app, CLICK_INTERVAL * 2);
                 let layout = layout(&mut app, area);

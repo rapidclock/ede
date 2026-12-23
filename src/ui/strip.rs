@@ -1988,6 +1988,7 @@ mod tests {
     fn a_click_survives_changes_to_other_labels() {
         type Change = fn(&mut AppState);
         let loaded: Change = |app| edit(app, "last", |tab| tab.loading = false);
+        let hidden: Change = |app| edit(app, "t", |tab| tab.modified = true);
         let moved: Change = |app| edit(app, "a", |tab| tab.modified = true);
         let closed: Change = |app| {
             let tabs = app.screen.tabs.iter();
@@ -1997,35 +1998,42 @@ mod tests {
             (
                 "no change",
                 (|_| ()) as Change,
-                ["c", "×", "Docs", "›"].as_slice(),
+                ["chapter", "×", "Docs", "›"].as_slice(),
             ),
-            ("another tab loaded", loaded, &["c", "×", "Docs", "›"]),
-            ("a label before c grew", moved, &["Docs", "›"]),
+            ("another tab loaded", loaded, &["chapter", "×", "Docs", "›"]),
+            (
+                "a chip's mark appeared",
+                hidden,
+                &["chapter", "×", "Docs", "›"],
+            ),
+            ("a label before it grew", moved, &["Docs", "›"]),
             ("another tab closed", closed, &[]),
         ] {
-            for target in ["c", "×", "Docs", "›"] {
-                let tabs = "Docs:a c d e f g h i j k l m last";
+            for target in ["chapter", "×", "Docs", "›"] {
+                let tabs = "Docs:a Docs:chapter Text-:t d e f g h i j k l m last";
                 let mut app = session("Session 1", tabs, "a");
                 edit(&mut app, "last", |tab| tab.loading = true);
                 let (layout, _) = draw(&mut app, 80);
                 let control = match target {
-                    "c" => Control::Tab(tab(&app, "c")),
-                    "×" => Control::TabClose(tab(&app, "c")),
+                    "chapter" => Control::Tab(tab(&app, "chapter")),
+                    "×" => Control::TabClose(tab(&app, "chapter")),
                     "Docs" => Control::TabGroup(group(&app, "Docs").id),
                     _ => Control::TabStripNext,
                 };
+                // Its last cell, which a heading that moves a little still has.
                 let at = layout.target_area(control).unwrap();
+                let at = (at.right() - 1, at.y);
                 let first = app.strip_first();
                 let (down, up) = (
                     MouseEventKind::Down(MouseButton::Left),
                     MouseEventKind::Up(MouseButton::Left),
                 );
-                assert!(mouse(&mut app, &layout, down, at.x, at.y).is_none());
+                assert!(mouse(&mut app, &layout, down, at.0, at.1).is_none());
                 change(&mut app);
                 let next = LayoutSnapshot::for_app(layout.area, &app, 2);
                 app.preserve_unchanged_press(&layout, &next);
                 app.sync_layout(&next);
-                let intent = mouse(&mut app, &next, up, at.x, at.y);
+                let intent = mouse(&mut app, &next, up, at.0, at.1);
                 assert_eq!(
                     intent.is_some() || app.strip_first() != first,
                     counting.contains(&target),
