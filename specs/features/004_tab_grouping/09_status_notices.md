@@ -93,14 +93,13 @@ mechanism for all of them.
    function writes the row, from the state that these rules describe.
 8. **A save is no change on disk.** A save puts the new file in place and then
    verifies it, which takes seconds for a large file on a slow disk. What the
-   disk monitor sees of the file meanwhile, or saw before the save ended, is
-   not told: what still differs after the save is found by the next look, a
-   second later. A finished save also ends what was seen before it, of the
-   same path or, after Save As, of the old one, and a refresh that this had
-   started. So `Saved` stays. After an uncertain save the file can differ
-   because of that save, so a warning about the file waits until something else
-   has replaced the message that the save is uncertain. A refresh that is given
-   up takes its progress out of the row.
+   disk monitor sees of the file meanwhile is not told: what still differs
+   after the save is found by the next look, a second later. A successful save
+   also ends what was seen before it, of the same path or, after Save As, of
+   the old one, and a refresh that this had started. So `Saved` stays. After an
+   uncertain save the file can differ because of that save, so a warning about
+   the file waits until something else has replaced the message that the save is
+   uncertain. A refresh that is given up takes its progress out of the row.
 
 Rule 8 is a second defect, as old as the first. The search benchmarks of CI met
 it on slow machines: the row went from `Saving` to `Changed on disk; local

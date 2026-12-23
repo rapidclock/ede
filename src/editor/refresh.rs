@@ -367,6 +367,8 @@ impl Coordinator {
                     if let Some(warning) = &watch.warning
                         && watch.uncertain.as_ref() != Some(&state.screen.message)
                     {
+                        // A warning that waited is news now.
+                        let before = before.filter(|_| watch.uncertain.take().is_none());
                         warn(&mut state.screen, warning, before.as_deref());
                     }
                     changed = true;
@@ -985,6 +987,8 @@ mod tests {
         std::fs::write(&path, "changed outside").unwrap();
         look_twice(&mut worker);
         assert_eq!(worker.tab.screen.message, "Saving");
+        // The next look comes after the message of the save.
+        worker.monitor.as_mut().unwrap().due = Instant::now() + Duration::from_secs(3600);
         release.send(Err(io::Error::other("no space"))).unwrap();
         finish_save(&mut worker);
         let message = &worker.tab.screen.message;
@@ -1022,6 +1026,12 @@ mod tests {
         worker.action(Action::Insert("more ".into())).unwrap();
         look(&mut worker);
         assert_eq!(worker.tab.screen.message, warning);
+        assert!(!worker.tab.screen.is_routine(), "the row says it first now");
+        look(&mut worker);
+        worker.action(Action::Insert("more ".into())).unwrap();
+        look(&mut worker);
+        assert_eq!(worker.tab.screen.message, warning);
+        assert!(worker.tab.screen.is_routine(), "and then repeats it");
         shutdown(worker);
     }
 
