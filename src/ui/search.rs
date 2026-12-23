@@ -259,7 +259,7 @@ pub(super) fn render_bar(
     layout: &LayoutSnapshot,
     bar: Rect,
 ) {
-    frame.render_widget(Clear, bar);
+    clear_box(frame, bar);
     frame.render_widget(
         Block::default()
             .title(search_title(app))
@@ -362,7 +362,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     } else {
         status.message.clone()
     };
-    frame.render_widget(Clear, window);
+    clear_box(frame, window);
     frame.render_widget(
         Block::default()
             .title(search_title(app))

@@ -319,6 +319,29 @@ mod tests {
         assert_eq!(work.shown(), "a e");
     }
 
+    /// Stage 08: tabs that move in arrive ungrouped after every tab there, in
+    /// their order, although their order in the old session was a lower one.
+    #[test]
+    fn moved_tabs_arrive_ungrouped_at_the_end() {
+        let mut work = Fixture::new("ab");
+        let source = work.session;
+        let to = create(&mut work.registry, "Elsewhere").id;
+        for name in ["/w", "/x", "/y", "/z"] {
+            named(&mut work.registry, to, Path::new(name));
+        }
+        work.session = to;
+        work.place("z", PlaceTo::Pinned).unwrap();
+        work.grouped("x", "Docs");
+        assert_eq!(work.shown(), "*z Docs:x w y");
+        for (moved, expected) in [("b", "*z Docs:x w y b"), ("a", "*z Docs:x w y b a")] {
+            work.session = source;
+            let change = moving(&work, moved, to);
+            work.change(change).unwrap();
+            work.session = to;
+            assert_eq!(work.shown(), expected);
+        }
+    }
+
     /// C8: a session whose focus moved away, and a destination without one,
     /// focus their first tab in display order rather than the oldest.
     #[test]

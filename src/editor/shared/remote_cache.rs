@@ -92,14 +92,7 @@ impl Coordinator {
         });
         match result {
             Ok(row) => {
-                if let Some(attached) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == id)
-                    .and_then(|tab| tab.shared.as_mut())
-                {
-                    attached.row = row;
-                }
+                self.adopt_own_row(id, |attached| attached.row = row);
                 None
             }
             Err(error) => Some(error.to_string()),

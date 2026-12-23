@@ -207,22 +207,21 @@ impl Coordinator {
             )?;
             Ok(row)
         })?;
-        if let Some(attached) = self
-            .tabs
-            .iter_mut()
-            .find(|entry| entry.id == tab)
-            .and_then(|entry| entry.shared.as_mut())
-        {
+        shared.refresh_after_publication();
+        let mut guard = shared.close_guard.take();
+        self.adopt_own_row(tab, |attached| {
             attached.row = row;
             attached.claim = dirty;
             attached.loaded = Some(attached.authority());
-            if let Some(guard) = &mut shared.close_guard
+            if let Some(guard) = &mut guard
                 && guard.tab == tab
             {
                 guard.authority = attached.authority();
             }
+        });
+        if let Some(shared) = &mut self.shared {
+            shared.close_guard = guard;
         }
-        shared.refresh_after_publication();
         Ok(())
     }
 }

@@ -170,7 +170,11 @@ and ten groups of ten, in two windows, and times each action from the input to
 the frame that shows its result. `EDE_BENCH_PLAIN_TABS=64` with
 `EDE_BENCH_EDITOR` runs the actions that `0.3.2` has against its binary. The CI
 job **Full session with pinned tabs and groups** runs it under the memory cap
-of the other benchmarks. The test
+of the other benchmarks. It fails when the median of an action in the window
+itself reaches 250 ms, or when the second window needs more than one of its
+250 ms intervals for a change and its display: the fastest sample hardly waited
+for the next look at the catalog and stays below 250 ms, and most samples stay
+below two intervals. The test
 `a_full_session_with_pins_and_groups_keeps_foreground_budget` replaces the one
 of stage 04, which had no pinned tabs.
 
@@ -182,7 +186,21 @@ of stage 04, which had no pinned tabs.
 - It lists the commands that make `0.3.x` reject a `config.toml`.
 - It names the terminals that keep Shift+F10 for themselves, and the bindings
   to use there.
+- It says that a tab is pinned, in one group or neither, how names are checked,
+  what narrow strips shorten, how the keyboard reaches a chip, and where Move
+  All puts the scratches.
 - The benchmark is described with the others.
+
+### Corrections after the review of the whole feature
+
+| Found | Now | Test |
+| --- | --- | --- |
+| A change to pins or groups that the disk did not confirm twice was reported as failed, although every window had it; a second try then said `Tabs changed in another window. Try again.` | The window shows it and says `Created Docs with b. Not confirmed on disk yet: …`. The next change confirms it first. | `a_change_that_stays_uncertain_is_shown_and_reported` |
+| Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place` |
+| A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
+| Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
+
+Each guard was broken on purpose once, and its test failed.
 
 ## Decisions
 
@@ -195,14 +213,20 @@ of stage 04, which had no pinned tabs.
   the new version has undone the change. `0.3.2` is released and cannot be
   changed, so the README now says this in full and tells the user to quit
   older windows first.
+- **Close Tabs to the Left and Right need no session.** Stage 03 had them say
+  `Pins and groups need a session.`, but they place nothing, and the context menu
+  offers them there. They now close tabs in such a window too.
+- **An unconfirmed change is not repeated.** Stage 02 has an uncertain
+  publication resolved by its receipt before the window is answered. When the
+  disk refuses that as well, the answer names both facts: the change is made,
+  and it is not confirmed yet.
 
 ## Validation record
 
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`).
 
-The live runs used release builds. No file under `src/` changed between
-stage 07 (`9ed6cd2`) and this stage, so the results hold for both. Each
+@@BUILDS@@ Each
 scenario is a script that starts `ede` in the terminal, sends the input, reads
 the screen and checks it; the implementer ran them and looked at the pictures.
 Real keys and mouse buttons were pressed through the window system (`xdotool`
@@ -229,7 +253,7 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | A9 | Pass. A full destination is refused with `Destination exceeds 150 open tabs`; a name collision reports `Moved group Docs to default as Docs (2)`; unsaved text and undo history move along. |
 | A10 | Pass. The other window shows a change after 0.02 to 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing (checked in tmux, since one keyboard cannot type in two windows at once). The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
 | A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. |
-| A12 | Pass. `0.3.2` answers `Recovery profile at … is unusable: Unknown session record kind`, or `… Session has too many ordinary tabs` with 65 tabs, exits with status 1 and leaves every file byte-identical. It opens the profile again once the pin is gone. |
+| A12 | Pass. `0.3.2` answers `Recovery profile at … is unusable: Unknown session record kind`, or `… Session has too many ordinary tabs` with 65 tabs, exits with status 1 and leaves every file byte-identical, for a pin, a group and a 65th tab alike. It opens the profile again once the pin is gone. A profile without pins and groups goes back and forth: `0.3.2` opens what `0.4.0` wrote, `0.4.0` opens it again, and `0.4.0` opens one that `0.3.2` wrote last, with its folder session, and pins in it. |
 | A13 | Pass with mouse capture off: clicks do nothing, and every action was reached from the Actions menu, bindings and the pane. |
 | A14 | Pass at 80 columns. |
 | A15 | Pass. `▪ ║ ▸ ▾ ━` take one cell and `├─ └─` two in every terminal, and the rows line up. |
@@ -255,21 +279,21 @@ percentile in milliseconds:
 | Pin or unpin all 150 tabs | 17.3 / 17.4 | | | 30.3 / 61.8 | | |
 | … until the other window shows it | 179.6 / 262.4 | | | 213.6 / 387.6 | | |
 
-- On Linux every action is on the screen with the next frame (16.7 ms), full
-  session or not, and equal to `0.3.2`. A change and its display in the other
-  window take less than 25 ms besides the wait for that window's 250 ms poll.
-- The macOS runner is a virtual machine whose timers fire late; `0.3.2` has
-  the same spread there. No action is slower than in `0.3.2` beyond that
-  spread.
-- Processor time in the Linux container: 1.3 ms for a tab switch with its
-  frame (`0.3.2` with 64 tabs: 0.9 ms). At rest 2.9% of one core with 150 tabs
-  and 1.6% with 64; `0.3.2` with 64 tabs also takes 1.6%, so the cost follows
-  the number of tabs. Peak memory of a window: 15 MiB.
+- Each action has 40 samples; ungrouping and pinning all tabs have 10, so there
+  the 95th percentile is the slowest one.
+- On Linux every action is on the screen after about one frame (16.7 ms), full
+  session or not, as in `0.3.2`. A frame hides differences below its length; the
+  processor times below show those.
+- The other window shows a change after 24 ms at the earliest and 274 ms at the
+  latest: its 250 ms poll and less than 25 ms for the change and its display.
+- The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
+  well. @@MACPANE@@
+@@CPU@@
 - The user's Mac: pending.
 
-Linux container (Rust 1.100.0): `cargo fmt --check`, `cargo clippy --locked
---all-targets -- -D warnings` and `cargo test --workspace --locked` with
-`ulimit -Sn 256` pass (1,519 tests).
+Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
+--locked` with `ulimit -Sn 256` pass (1,531 tests). @@CI@@
 
 ### Requirement trace
 
@@ -288,18 +312,18 @@ the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
 | 6 Tabs pane | 05 C1 to C18; A6, A7 |
 | 7 Context menu | 07 C1 to C11; 03 C2 to C8; A8 |
 | 8 Hidden, not dimmed | 05 C5, C10; 07 C1; A6, A7, A8 |
-| 9 Tab limit | 01 C1 to C12; `a_full_session_with_pins_and_groups_is_accepted` (150 tabs and their groups in the audit); A1; the full-session benchmark |
+| 9 Tab limit, none on groups | 01 C1 to C12; `a_full_session_with_pins_and_groups_is_accepted`; a group for every tab: `a_full_session_can_have_a_group_for_every_tab`, `a_group_for_every_tab_follows_the_rules`, `a_group_for_every_tab_is_listed`; A1; the full-session benchmark |
 
 | Interaction rule | Shown by |
 | --- | --- |
 | Display order in strip, pane, F7 and F8, Close Tabs to the Left and Right | 02 C3; 04 C1, C9; 05 C2; 03 C10; A4, A6, A8 |
-| Search across tabs follows the display order | `a_new_order_invalidates_a_search`; A5 (Find Next through three groups) |
+| Search across tabs follows the display order | `a_search_follows_the_display_order`, `a_new_order_invalidates_a_search`; A5 (Find Next through three groups) |
 | Pin and Add to Group put tabs last in the section; Unpin and Ungroup put them first among the ungrouped; several keep their order | 02 C3; 05 C11; A2, A3, A7 |
-| New, moved and restored tabs arrive ungrouped at the end | 02 C3, C8 (`a_restored_scratch_arrives_last`); 06 C9; A4, A9 |
+| New, moved and restored tabs arrive ungrouped at the end | `new_tabs_arrive_ungrouped_at_the_end`, `moved_tabs_arrive_ungrouped_at_the_end`; 02 C8 (`a_restored_scratch_arrives_last`); A4, A9 |
 | A group ends with its last tab | 02 C4; A6, A7, A8 |
 | Group names: trimmed, 1 to 24 cells, 96 bytes, no control characters, unique without case, `Pinned` reserved | 02 C2, C5; 03 C6; A3 |
 | Colors: random among the free ones, then among the least used | 02 C6; 03 C7; A3 (eight groups, eight colors, the ninth repeats one) |
-| Stdin, follower and remote tabs can be pinned or grouped; the first two are not restored; a group with a live stream does not move | 02 C4 (`reaping_a_dead_stream_deletes_its_group`); 06 C5 (`a_live_stream_keeps_its_group`); A11 |
+| Stdin, follower and remote tabs can be pinned or grouped; the first two are not restored; a group with a live stream does not move | `streams_are_pinned_and_grouped`, `a_pinned_remote_tab_comes_back_pinned`; 02 C4 (`reaping_a_dead_stream_deletes_its_group`); 06 C5 (`a_live_stream_keeps_its_group`); A11 |
 | A tab without a shared row is not placed and is shown with the ungrouped tabs | 02 C9 (`tabs_without_a_row_keep_their_neighbour`), C12; 05 C5; 07 C1 |
 | No session, no pins or groups | 02 C12 (`only_tabs_of_an_attached_session_are_placed`); 03 C1; 05 C5 |
 | Collapsing hides the headings in this window only; the chip counts the tabs | 04 C4, C7, C12; A4, A10 |
@@ -309,6 +333,7 @@ the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
 | Previous and Next walk the visible tabs and wrap | 04 C9 (`previous_and_next_skip_collapsed_groups`); A4 |
 | A replacement tab is chosen among the visible ones, and no group is expanded for it | 04 C9, other rows, C10; 06 C7 |
 | Pinned area: `▪`, markers, at most 12 cells, no `×`; never scrolls; at most half the strip; `▪+N`; the active one always shown | 04 C2, C3, C13; A2 |
+| A pinned tab is still closed by Ctrl+W, its menu and the Tabs pane | `close_tab_closes_a_pinned_tab`; 07 C1; 05 C5 |
 | Scrolling area, `‹N` and `N›` with three digits | 04 C1, C5; 01 C6; A1 |
 | Chip: both forms, bold black on the color, click toggles | 04 C4, C13; A3, A4 |
 | Group rule `━` in the group's color | 04 C6; pictures of A3 and A15 |

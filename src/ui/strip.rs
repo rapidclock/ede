@@ -1587,6 +1587,38 @@ mod tests {
         }
     }
 
+    /// Stage 08: the number of groups has no limit of its own. The strip's
+    /// rules hold for a full session with a group for every tab, from one end
+    /// to the other.
+    #[test]
+    fn a_group_for_every_tab_follows_the_rules() {
+        let tabs = |n| match n {
+            75 => format!("Group{n}:t{n}.rs "),
+            _ => format!("Group{n}-:t{n}.rs "),
+        };
+        let tabs: String = (1..=crate::TAB_LIMIT).map(tabs).collect();
+        for width in [40, 160] {
+            let mut app = session("Session 1", &tabs, "t75.rs");
+            let (layout, buffer) = draw(&mut app, width);
+            check(&app, &layout, &buffer);
+            assert!(layout.contains(Control::Tab(app.screen.tab.unwrap())));
+            for later in [false, true] {
+                let mut start = None;
+                loop {
+                    wheel(&mut app, width, later);
+                    let (layout, buffer) = draw(&mut app, width);
+                    check(&app, &layout, &buffer);
+                    let scroll = layout.tab_scroll.unwrap();
+                    if start.replace(scroll.start) == Some(scroll.start) {
+                        let (before, after) = scroll.hidden;
+                        assert_eq!(if later { after } else { before }, 0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     fn layout_scroll(app: &mut AppState, width: u16) -> TabScroll {
         draw(app, width).0.tab_scroll.unwrap()
     }

@@ -989,6 +989,29 @@ pub(crate) mod tests {
         page(up, "Pinned");
     }
 
+    /// Stage 08: with a group for every tab of a full session, the pane lists
+    /// each heading and each tab, and the keys reach the last one.
+    #[test]
+    fn a_group_for_every_tab_is_listed() {
+        let count = crate::TAB_LIMIT;
+        let tabs: String = (1..=count).map(|n| format!("g{n}:t{n} ")).collect();
+        let mut app = session(&tabs, "t1");
+        app.open_tabs();
+        let rows = (1..=count).flat_map(|n| [format!("g{n}"), format!("t{n}")]);
+        let rows: Vec<_> = rows.map(|name| row(&app, &name)).collect();
+        let mut missing = rows.clone();
+        for _ in 0..rows.len() {
+            let layout = layout(&mut app, AREA);
+            missing.retain(|row| !layout.contains(Control::TabsRow(*row)));
+            if current(&app) == rows.last().copied() {
+                break;
+            }
+            let page = Command::Move(Movement::PageDown, false);
+            app.command(page, &layout);
+        }
+        assert_eq!(missing, []);
+    }
+
     /// C4: Enter and a double-click switch to a tab and close the pane. On a
     /// heading they do nothing.
     #[test]

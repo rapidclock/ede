@@ -4855,6 +4855,19 @@ impl PtyChild {
         config: Option<&std::path::Path>,
         descriptor_limit: Option<DescriptorLimit>,
     ) -> Self {
+        let editor = env!("CARGO_BIN_EXE_ede").as_ref();
+        Self::other_editor(editor, term, args, state, config, descriptor_limit)
+    }
+
+    /// Start `editor`, which may be another build of ede, in the same way.
+    fn other_editor(
+        editor: &std::ffi::OsStr,
+        term: Option<&str>,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+        state: Option<&std::path::Path>,
+        config: Option<&std::path::Path>,
+        descriptor_limit: Option<DescriptorLimit>,
+    ) -> Self {
         // The interactive parent supplies job control and stays alive after ede exits,
         // allowing exact post-exit termios capture before Darwin revokes the slave PTY.
         let mut command = Command::new("/bin/sh");
@@ -4900,11 +4913,7 @@ exit "$result"
             Some(limit) => command.args(limit),
             None => command.arg(""),
         };
-        // A benchmark can measure another build for comparison.
-        command.arg(
-            std::env::var_os("EDE_BENCH_EDITOR")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_ede").into()),
-        );
+        command.arg(editor);
         command.args(args);
         if let Some(state) = state {
             command.env("EDE_STATE_DIR", state);
@@ -9214,6 +9223,18 @@ fn full_session_keeps_budget(pins: usize, groups: usize) {
 struct Latency(Vec<f64>);
 
 impl Latency {
+    /// Check how soon a second window showed a change. It looks at the catalog
+    /// every 250 ms, and the change with its display has to fit into one such
+    /// interval: the fastest sample hardly waited for the next look, and the
+    /// others wait for one interval at most.
+    #[track_caller]
+    fn check_followed(&self) {
+        let fastest = self.0.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(fastest < 250.0, "{:?}", self.0);
+        let late = self.0.iter().filter(|&&time| time >= 500.0).count();
+        assert!(late * 2 < self.0.len(), "{:?}", self.0);
+    }
+
     /// Report the samples as one line and return their median.
     fn report(mut self, action: &str) -> f64 {
         self.0.sort_by(f64::total_cmp);
@@ -9325,6 +9346,7 @@ fn placement_benchmark(
         }
     }
     medians.push(own.report("pin or unpin the active tab"));
+    other.check_followed();
     other.report("… until the second window shows it");
 
     let click = click_on(editor, "[Tabs]");
@@ -9385,6 +9407,7 @@ fn placement_benchmark(
         change(editor, peer, click.as_bytes(), done, [&mut own, &mut other]);
     }
     medians.push(own.report("pin or unpin every tab"));
+    other.check_followed();
     other.report("… until the second window shows it");
     editor.send(b"\x1b");
     editor.expect_absent("┌ Tabs");
@@ -9411,8 +9434,11 @@ fn full_session_benchmark() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let config = (placed > 0).then(|| placement_config(""));
+    let binary = std::env::var_os("EDE_BENCH_EDITOR");
+    let binary = binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_ede").into());
     let launch = |paths: &[std::path::PathBuf]| {
-        PtyChild::editor_with_options(
+        PtyChild::other_editor(
+            &binary,
             Some("xterm-256color"),
             paths,
             Some(&state),

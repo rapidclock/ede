@@ -122,15 +122,19 @@ impl AppState {
         }
     }
 
-    /// The active tab, for a command that changes where it sits. Without a
-    /// session to change, the status row says so.
-    fn placeable_tab(&mut self) -> Option<TabSummary> {
+    /// The active tab, unless another one is on its way to the front.
+    fn settled_tab(&self) -> Option<&TabSummary> {
         if self.switching.is_some() {
             return None;
         }
         let active = self.screen.tab?;
-        let tab = self.screen.tabs.iter().find(|tab| tab.id == active)?;
-        let tab = tab.clone();
+        self.screen.tabs.iter().find(|tab| tab.id == active)
+    }
+
+    /// The active tab, for a command that changes where it sits. Without a
+    /// session to change, the status row says so.
+    fn placeable_tab(&mut self) -> Option<TabSummary> {
+        let tab = self.settled_tab()?.clone();
         if self.screen.session.is_none() {
             self.tab_notice(NEEDS_SESSION);
             return None;
@@ -202,8 +206,9 @@ impl AppState {
 
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or
     /// after the active one in its own section, through the ordinary guard.
+    /// Closing needs no session, so these also work without one.
     pub(super) fn close_tabs_beside(&mut self, left: bool) -> Option<Intent> {
-        let target = self.placeable_tab()?.id;
+        let target = self.settled_tab()?.id;
         let Some((_, tabs)) = beside(&self.screen, target, left) else {
             self.tab_notice("Close Tabs to the Left and Right do not apply to pinned tabs.");
             return None;
@@ -895,9 +900,27 @@ pub(crate) mod tests {
         ] {
             let mut app = session("a b c", "b");
             app.screen.session = None;
-            assert!(from_binding(&mut app, command).is_none());
+            let intent = from_binding(&mut app, command);
+            // Closing needs no session, and the context menu offers it too.
+            let closes = match command {
+                CloseTabsToLeft => Some("a"),
+                CloseTabsToRight => Some("c"),
+                _ => None,
+            };
+            if let Some(name) = closes {
+                let first = id(&app, name);
+                let beside = Some(id(&app, "b"));
+                let section = Placement::Ungrouped;
+                assert!(matches!(
+                    intent,
+                    Some(Intent::Editor(Action::GuardInSection(tab, from, next)))
+                        if (tab, from, next) == (first, section, beside)
+                ));
+            } else {
+                assert!(intent.is_none());
+                assert_eq!(app.status.text(), NEEDS_SESSION);
+            }
             assert!(app.modal.is_none());
-            assert_eq!(app.status.text(), NEEDS_SESSION);
 
             let mut app = session("", "");
             app.status = StatusMessage::new(Severity::Info, "before");

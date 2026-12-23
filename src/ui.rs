@@ -2784,7 +2784,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             render_settings(frame, app, layout, overlay);
             return;
         }
-        frame.render_widget(Clear, overlay);
+        clear_box(frame, overlay);
         if let Some(Modal::GoTo(field)) = app.surface() {
             render_go_to(frame, app, layout, overlay, field);
             return;
@@ -3712,6 +3712,23 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
 
 /// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
 /// meaning and a distinct focus indicator survive any terminal palette.
+/// Clear the place of a box over the surface that is already drawn. A wide
+/// character that reaches into it from the left goes as a whole: a terminal
+/// would show its second half where the border belongs.
+fn clear_box(frame: &mut Frame<'_>, area: Rect) {
+    let buffer = frame.buffer_mut();
+    if let Some(left) = area.x.checked_sub(1) {
+        for y in area.y..area.bottom() {
+            if let Some(cell) = buffer.cell_mut((left, y))
+                && cell.symbol().width() > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, area);
+}
+
 fn button_style(color: Option<Color>, focused: bool) -> Style {
     if focused {
         FOCUS_STYLE
@@ -3726,7 +3743,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         return;
     };
     let compact = settings_compact(overlay);
-    frame.render_widget(Clear, overlay);
+    clear_box(frame, overlay);
     frame.render_widget(
         Block::default()
             .title(draft.title(&app.settings, &app.config_location, overlay.width))
@@ -3976,7 +3993,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         }
     }
     if let Some(popup) = layout.settings_unit_popup {
-        frame.render_widget(Clear, popup);
+        clear_box(frame, popup);
         frame.render_widget(Block::bordered(), popup);
         for target in &layout.targets {
             if let Control::SettingsUnit(unit) = target.control {

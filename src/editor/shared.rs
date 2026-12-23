@@ -751,9 +751,7 @@ impl Coordinator {
             )
         })?;
         shared.refresh_after_publication();
-        if let Some(entry) = self.tabs.iter_mut().find(|entry| entry.id == tab) {
-            entry.shared = Some(AttachedTab::new(row, true));
-        }
+        self.adopt_own_row(tab, |attached| *attached = AttachedTab::new(row, true));
         Ok(())
     }
 

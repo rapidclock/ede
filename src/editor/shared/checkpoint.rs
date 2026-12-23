@@ -478,17 +478,12 @@ impl Coordinator {
         if matches!(kind, CheckpointKind::Publish) {
             self.follow_own_checkpoint(base, &row);
         }
-        if let Some(attached) = self
-            .tabs
-            .iter_mut()
-            .find(|entry| entry.id == tab)
-            .and_then(|entry| entry.shared.as_mut())
-        {
+        self.adopt_own_row(tab, |attached| {
             attached.row = row;
             attached.acknowledged = Some(mark);
             attached.loaded = Some(attached.authority());
             attached.conflicted = false;
-        }
+        });
         if matches!(kind, CheckpointKind::KeepSeparate(_)) {
             self.release_shared_dirty(tab, authority)?;
             // The private document stays tied to the local tab and its undo history.
