@@ -99,13 +99,15 @@ impl Notices {
             self.news = None;
             self.told.clear();
         }
-        let news = if next.is_routine() {
+        let routine = next.is_routine();
+        let news = if routine {
             next.has_failed_since(last)
         } else {
-            let changed = next.message != self.told && next.message != last.message;
-            self.told.clone_from(&next.message);
-            changed
+            next.message != self.told && next.message != last.message
         };
+        if news || !routine {
+            self.told.clone_from(&next.message);
+        }
         let same = |notice: &StatusMessage| notice.text() == status.text();
         if news && !self.notice.as_ref().is_some_and(same) {
             self.notice = None;
@@ -493,6 +495,19 @@ mod tests {
         assert_eq!(report(&mut app, "Paused | 3 bytes", None), NOTICE);
         app.end_notice();
         assert_eq!(app.status.text(), other);
+        // The answer to a copy goes before it, also one that was given before
+        // the failure.
+        let mut copied = app.screen.clone();
+        for failed in ["gone", "denied"] {
+            copied.message = "Copied internally".into();
+            app.update(copied.clone(), false);
+            assert_eq!(app.status.text(), "Copied internally");
+            report(&mut app, failed, Some(failed));
+            app.message(NOTICE);
+            assert_eq!(report(&mut app, "Paused | 3 bytes", None), NOTICE);
+            app.end_notice();
+            assert_eq!(app.status.text(), failed);
+        }
     }
 
     /// N3: a second notice replaces the first. A tab that comes to the front

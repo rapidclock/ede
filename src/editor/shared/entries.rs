@@ -611,7 +611,7 @@ impl Coordinator {
             if let Some(warning) = state.watch.warning.take()
                 && state.screen.message == warning
             {
-                state.screen.message.clear();
+                state.screen.message = READY.into();
             }
             state.watch = Watch::default();
         }
@@ -857,6 +857,25 @@ pub(in crate::editor::shared) mod tests {
             local.tab.screen.path.as_deref(),
             Some(link.join("a.txt").as_path())
         );
+    }
+
+    /// The warning about a file on disk goes with the file's old name. An empty
+    /// row in its place would be news, and end a notice of the window.
+    #[test]
+    fn a_rename_ends_the_disk_warning_quietly() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let file = root.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let warning = "Changed on disk; local edits preserved";
+        local.tab.watch.warning = Some(warning.into());
+        local.tab.screen.message = warning.into();
+        local.rename_entry(&file, OsStr::new("b.txt")).unwrap();
+        assert!(local.tab.watch.warning.is_none());
+        assert!(local.tab.screen.is_ready());
     }
 
     /// Renaming a symlink moves only tabs opened through the link itself;
