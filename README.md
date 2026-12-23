@@ -618,9 +618,10 @@ With mouse capture enabled, click outside a pane to dismiss it. This includes
 the Find and Find & Replace windows. The click leaves the editor caret and
 underlying controls alone. Confirmations and guarded Save As require an explicit choice.
 A double-click answers one question at most: its second click does nothing to a
-button or tab that has only just come up under the pointer. Click a tab
-name in the header to switch or its × to close that tab. Each close uses the same
-save and discard checks as keyboard Close Tab.
+button or tab that has only just come up under the pointer, nor to a button for
+the row that the first one chose. Click a tab name in the header to switch or
+its × to close that tab; quick clicks on a × close one tab after another. Each
+close uses the same save and discard checks as keyboard Close Tab.
 
 ### Multiple carets
 

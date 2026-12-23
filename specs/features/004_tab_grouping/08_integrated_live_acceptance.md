@@ -201,10 +201,84 @@ of stage 04, which had no pinned tabs.
 | A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
 | Terminal.app on macOS sends Shift with F5 to F12 under the codes of F13 to F20, which `ede` dropped: Shift+F10 did nothing in the Tabs pane and in the folder panel | They are read as Shift with F5 to F12. The Linux console and rxvt use the same codes for other keys with Shift, which did nothing before and now act as these; by default only Shift+F6 and Shift+F10 have an action, and neither changes a file or a tab | `decode_tilde_u_and_focus_sequences` |
 | Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
+| iTerm2 shows bold text in the first eight colors in their bright variant, so the text of the highlighted row in the Tabs pane, Sessions and the group chooser was gray on cyan | It is the black of the group chips, which stays black | `rows_use_the_groups_colors` |
 
 A tab closed because of its section keeps that section through a Save As
 (`a_save_as_keeps_the_section_of_a_close`). Each guard was broken on purpose
 once, and its test failed.
+
+### Quick clicks
+
+Found with a real mouse that clicks quickly:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| Ptyxis reports the press of only the first three quick clicks in one place, and so does, by its source, every terminal with VTE on GTK 4. Of the fourth and later ones only the release arrives, so an arrow of the strip stopped after three clicks | The input reader adds the press that was left out when three quick clicks came before it. It is dated back from the release by the longest time that the button was held in those three, so that what came up since then is not pressed | `a_quick_click_without_its_press_is_completed`, `a_release_alone_is_a_click_only_after_three_quick_ones`, `a_missed_press_is_dated_by_the_clicks_before`, `a_missed_press_spares_what_came_up_just_before`, `a_missed_press_completes_a_double_click` |
+| While the tabs of a session load, their labels change. A change between press and release dropped the click in the strip, and a selection or double-click in the text, and a click beside Find or a menu: for 2 s with 150 tabs, for 1 s with 60, in `0.3.2` as well | A press counts as long as the tabs stay the same and its target keeps its cells | `a_click_survives_changes_to_other_labels`, `a_press_outlives_the_loading_of_other_tabs`, `a_new_layout_is_drawn_before_the_mouse_acts` |
+
+tmux 3.4 drops a release without its press. Inside it Ptyxis therefore still
+loses the fourth quick click and those after it, and `ede` cannot know of them.
+
+### The second click of a double-click
+
+The first click of a double-click can open, close or move something, and so put
+something else under the pointer. The second click then pressed that. The
+acceptance found this first where a click on a chip or an arrow moves the strip:
+in 345 of 1,919 toggles of a chip, at every width and place, something else was
+under the pointer afterwards, in 44 of them the `×` of a tab. The same was true
+of many dialogs that are older than this feature.
+
+One rule in `src/app/clicks.rs` now covers all of them. A left press that follows
+the last one within 400 ms and one cell acts only on what was there at that one.
+What the first click could bring up for the second one:
+
+| First click | Under the pointer then | Test |
+| --- | --- | --- |
+| A chip, an arrow of the strip, or a pinned heading | A heading or a `×` | `quick_clicks_spare_what_the_strip_moves_there`, `a_double_click_on_a_heading_closes_nothing` |
+| A row of the Tabs pane | A button below it in a small window, which is for that row now | `a_double_click_on_a_row_presses_no_button` |
+| A session, a scratch or a row of the folder panel | The same: **Switch**, **Rename**, **Close** or **Move Here**; **Open**, **Retry** or **Discard**; a button of the panel | `a_double_click_on_a_session_presses_no_button`, `a_double_click_on_a_scratch_presses_no_button`, `a_double_click_on_a_row_presses_no_button` (`src/app/folder.rs`) |
+| A folder in the path, or the name of a new group | **Open**, **Save** or **Open Folder**, or **Add Here**, for that folder or name | `a_double_click_on_the_path_presses_no_button`, `a_double_click_on_the_name_presses_no_button` |
+| **Move Here**, **Add Here**, **Pin**, **Unpin**, **Ungroup**, **Ungroup All**, **Unpin All** or the **OK** of a new name, refused because another window was faster | The same button for another group, row or name | `a_double_click_moves_only_the_group_it_was_on`, `a_double_click_adds_only_to_the_group_it_was_on`, `a_double_click_changes_only_the_row_it_was_on`, `a_double_click_accepts_only_the_name_it_was_for` |
+| A button of the pane that a change on the screen cancels | What took its place | `a_canceled_click_keeps_the_next_one_on_its_button`, `a_canceled_second_click_was_on_its_row` |
+| **Move to Session** or **Add to Group** | A row or button of the list that it opens | `repeated_clicks_stay_out_of_what_a_button_opens` |
+| **Back** in the list of sessions | **Back** in the pane | `a_double_click_on_back_returns_to_the_pane` |
+| An item of a menu | A button of the dialog that it opens | `a_double_click_on_an_item_runs_it_once` |
+| **Discard All** in Close Session | **Confirm** | `a_double_click_does_not_confirm_discard_all` |
+| **Delete** in the folder panel | **Delete Anyway**, and that again for a longer list | `a_double_click_on_delete_only_asks` |
+| **Save** or **Discard**, an answer to a conflict, or **Retry** when the recovery files cannot be written | The same button for the next tab, or for the next failure | `a_double_click_answers_one_question` |
+| A button of an alert, or beside it | The next alert | `a_double_click_answers_one_alert` |
+| A button or row of Settings | One of the page that it opens, or **Remove** for the next key | `a_double_click_spares_what_comes_up_in_settings`, `a_double_click_removes_one_shortcut`, `a_double_click_on_a_step_to_a_shortcut_removes_none` |
+| **Open** on a folder | **Open** for the first entry in it | `a_double_click_opens_only_the_folder` |
+| **Options** in Find | A scope of the search | `a_double_click_on_finds_options_changes_none` |
+| `[+]` of the minimized Find | A place beside Find, which a click there closes | `a_double_click_on_the_minimized_find_keeps_it` |
+| **Close** of a dialog | The text, the divider of the folder panel, or Find, which a click beside it closes | `a_double_click_on_close_leaves_the_text_alone`, `a_double_click_on_close_leaves_the_divider`, `a_double_click_on_close_leaves_find_open` |
+| Beside a dialog, whose first row is blank | A `×` or **Quit** | `a_double_click_beside_a_dialog_presses_only_what_it_shows` |
+| Beside a menu | What the menu covered, a cell off | `a_double_click_beside_a_context_menu_spares_what_it_covered`, `a_double_click_beside_a_menu_spares_the_panel_under_it` |
+
+Quick clicks go on where they are meant to: on an arrow, a chip or a stepper that
+stays, on the `×` of one tab after another, on rows, on **Multi Select** and
+**Replace**, and beside a closed dialog on the text and the folder panel, which
+showed all along (`quick_clicks_turn_multi_select_on_and_off`,
+`a_double_click_beside_a_dialog_reaches_the_panel`), and on the divider that a
+drag has just moved (`the_divider_can_be_dragged_on_at_once`). For this rule a key,
+a paste, the wheel or another button ends the double-click, and what the terminal
+reports by itself, such as the focus or a new size, does not
+(`other_input_ends_a_double_click`). A double-click that opens a row or selects a
+word still needs its two clicks without such a report between them, as before. The
+first click on a window in the background is not a problem: in all five Linux
+terminals below the report of the focus comes before it.
+
+To see what the rule changes, every cell of 159 states of the window was clicked,
+and then quickly each cell around it, at five sizes from 40×8 to 80×14: 4.4 million
+pairs. What was there all along loses a quick click only right after a click on a
+button that answers a question or changes pins and groups, such as **Pin** and then
+**Close** beside it at 40×8, and, when it is a button for a row, a step or a field,
+right after a click on that.
+
+Two limits remain. Both only make quick clicks on a `×` close one tab more, which
+is what they do anyway: a click on a `×` that another window's change cancels,
+and a click whose press Ptyxis left out and that was held longer than the three
+before it.
 
 ## Decisions
 
@@ -230,27 +304,35 @@ once, and its test failed.
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`).
 
-The scenarios in tmux, Ptyxis and macOS and the final tests ran on one release
-build with all corrections above; the four other Linux terminals and the
-measurements had the build before the last two of them, for collapsed groups
-that the disk did not confirm and for the keys of Terminal.app. Each scenario is
-a script that starts `ede` in the terminal, sends the input, reads
-the screen and checks it; the implementer ran them and looked at the pictures.
-Real keys and mouse buttons were pressed through the window system (`xdotool`
-on X11, Quartz events on macOS). To read the screen, a small relay sat between
-the terminal and `ede`, passing every byte on unchanged in both directions.
+The *final build* is the release build of the last change to the code
+(`d49e52d` in pull request 68), with all corrections above. What ran on an older
+one says so. Each scenario is a script that starts `ede` in the terminal, sends
+the input, reads the screen and checks it; the implementer ran them and looked
+at the pictures. Real keys and mouse buttons were pressed through the window
+system (`xdotool` on X11, Quartz events on macOS). To read the screen, a small
+relay sat between the terminal and `ede`, passing every byte on unchanged in both
+directions. The user's own Mac and Ubuntu desktop were not used: the terminals
+ran in a container and on GitHub's macOS runners.
 
 | Environment | Input | Scenarios |
 | --- | --- | --- |
 | tmux 3.4, Ubuntu 24.04 container, 120×30 unless noted | keys and SGR mouse reports sent to the pane | A1 to A16 |
 | Ptyxis 49.1 (VTE 0.80.3) of Ubuntu 25.10, on a virtual X11 display | real keyboard and mouse | A1 to A16; its window does not go below 44×15, so A2 stops at 44 columns and 40×8 is not possible |
-| GNOME Terminal 3.52 (light), xfce4-terminal (dark), xterm 390 (light), kitty 0.32.2 (dark) | real keyboard and mouse | A8, A15, chips and wheel, pane at 40×8 |
-| Terminal.app on macOS 15 and 26.7 (GitHub runners), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A13, A15, A16 |
-| iTerm2 3.7.10 on macOS 15 (GitHub runner), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A9, A11 to A13, A15; A10, A16 and the three full sessions of A1 are pending |
+| GNOME Terminal 3.52 (light), xfce4-terminal (dark), xterm 390 (light), kitty 0.32.2 (dark) | real keyboard and mouse | A6 at 120×30 and 40×8, A8, A15; a chip and the wheel |
+| Terminal.app on macOS 26.7 and 15.8 (GitHub runners), dark on 26.7 with A3, A4, A15 also light, light on 15.8 | real keyboard and mouse | A1 to A13, A15, A16 |
+| iTerm2 3.7.10 on macOS 26.7 (GitHub runner), dark; A3, A4, A15 also light | real keyboard and mouse | A1 to A13, A15, A16 |
+| iTerm2 3.7.10 on macOS 15.8 (GitHub runner), dark | real keyboard and mouse | A1 to A9, A11 to A13, A15 |
+
+The runs on macOS are from builds before the last corrections, since GitHub often
+had no machine for them. iTerm2 on 26.7 and Terminal.app on 15.8 lack the last two:
+the divider under **Close** and the text of the highlighted row. Terminal.app on
+26.7 also lacks the one that keeps the second click on a row off the buttons for
+that row, and iTerm2 on 15.8 everything under [Quick clicks](#quick-clicks) and
+[The second click of a double-click](#the-second-click-of-a-double-click).
 
 | Check | Result |
 | --- | --- |
-| A1 | Pass. 150 files; the wheel (143 steps) and the arrows (142 clicks) go through three-digit counts, and hidden and shown tabs add up to 150 at every step. Edits at both ends are saved. The 151st tab is refused with `Storage resource limit: 150 open tabs`. Three full sessions in one window, 1.2 to 1.5 s to the first text of the second and third. |
+| A1 | Pass. 150 files; the wheel (143 steps) and the arrows (142 clicks) go through three-digit counts, and hidden and shown tabs add up to 150 at every step. Edits at both ends are saved. The 151st tab is refused with `Storage resource limit: 150 open tabs`. Three full sessions in one window, 0.6 to 1.6 s to the first text of the second and third. |
 | A2 | Pass. Pinned from the Actions menu, a context menu and the pane. With 15 pinned tabs the area takes 43 of 87 cells and ends in `▪+9`; a click there opens the pane. From 120 to 40 columns and back the strip is the same as before; at 45 columns the area is the single slot `▪15`. |
 | A3 | Pass. `Name the group.`, `Pinned is reserved.`, `A group named Docs already exists.` and `Use at most 24 cells.` The previewed color is the one the group gets. Eight groups have eight colors, the ninth repeats one. All eight are readable under bold black text on dark and light (contrast 5.7 to 12.2); no shade changes. |
 | A4 | Pass, including the empty screen without an error and all three ways back. |
@@ -259,13 +341,13 @@ the terminal and `ede`, passing every byte on unchanged in both directions.
 | A7 | Pass. A mixed selection is refused with `Unpin or ungroup 2 tabs to move`. |
 | A8 | Pass. Shift+F10 opens the menu in tmux, xterm, kitty, iTerm2 and, since the correction above, Terminal.app. iTerm2 needs **Right click reported to apps** for the right-click, as the README says. GNOME Terminal, Ptyxis and xfce4-terminal keep that key for themselves, as the live acceptance of feature 003 found in Ptyxis; there the menu opens by right-click or with another key bound to `tab_context_menu`, which was checked in Ptyxis. |
 | A9 | Pass. A full destination is refused with `Destination exceeds 150 open tabs`; a name collision reports `Moved group Docs to default as Docs (2)`; unsaved text and undo history move along. |
-| A10 | Pass. The other window shows a change after 0.02 to 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing (checked in tmux, Ptyxis and Terminal.app). The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
+| A10 | Pass. The other window shows a change after at most 0.27 s and keeps its caret, unsaved text and collapsed groups; typing during six pin changes loses nothing. The next window starts with the groups collapsed as in the window that last changed them, as stage 02 specifies. |
 | A11 | Pass. Everything but Stdin returns, the remote tab from its cached copy. Scratches are numbered per window, as before. On macOS the piped input had ended before Quit; its tab was a scratch by then and came back, pinned, as the README describes. |
 | A12 | Pass. `0.3.2` answers `Recovery profile at … is unusable: Unknown session record kind`, or `… Session has too many ordinary tabs` with 65 tabs, exits with status 1 and leaves every file byte-identical, for a pin, a group and a 65th tab alike. It opens the profile again once the pin is gone. A profile without pins and groups goes back and forth: `0.3.2` opens what `0.4.0` wrote, `0.4.0` opens it again, and `0.4.0` opens one that `0.3.2` wrote last, with its folder session, and pins in it. |
 | A13 | Pass with mouse capture off: clicks do nothing, and every action was reached from the Actions menu, bindings and the pane. |
 | A14 | Pass at 80 columns. |
 | A15 | Pass. `▪ ║ ▸ ▾ ━` take one cell and `├─ └─` two in every terminal, and the rows line up. |
-| A16 | **Not as expected** in one point, the same for the pin, the group and the 65th tab. The old window reports `Session refresh failed: Unknown session record kind` (`Session has too many ordinary tabs`), keeps its text in memory and damages nothing. It cannot save that text to a file, though: `Save failed: … Use Save As (F4).`, and Save As fails as well. Quit is refused. Once the pin, group or tab is gone it saves and checkpoints again. See [Decisions](#decisions). With a `config.toml` that binds the new commands, `0.3.2` shows `Settings error` and uses its defaults for the whole file. |
+| A16 | **Not as expected** in one point, the same for the pin, the group and the 65th tab. The old window reports `Session refresh failed: Unknown session record kind` (`Session has too many ordinary tabs`), keeps its text in memory and damages nothing. It cannot save that text to a file, though: `Save failed: … Use Save As (F4).`, and Save As fails as well. Quit is refused. Once the pin, group or tab is gone it saves and checkpoints again. See [Decisions](#decisions). With a `config.toml` that binds the new commands, `0.3.2` shows `Settings error` and uses its defaults for the whole file; it still edits and saves. |
 
 A 180 MiB file and files with Japanese and Korean names were pinned, grouped,
 edited and saved without a stall or a misplaced cell.
@@ -319,12 +401,19 @@ percentile in milliseconds:
   idle window 27 and 29 ms a second (2.9% of one core).
 - Resident memory with 64 tabs is 11.7 MiB against 11.1 MiB, with 150 tabs
   14.0 MiB.
-- The user's Mac: pending.
+- All of these numbers are from the build before the corrections under
+  [Quick clicks](#quick-clicks) and
+  [The second click of a double-click](#the-second-click-of-a-double-click). The
+  final build was compared with it in the Linux container, two runs of each in
+  turn: the medians of the full session are 16.3 to 20.5 ms against 16.3 to
+  20.6 ms, and until the other window shows a change 158 to 178 ms against 156 to
+  178 ms. In one run the older build scrolled the strip in 1.5 ms, without having
+  to wait for the next frame.
 
 Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --workspace
---locked` with `ulimit -Sn 256` pass (1,532 tests). The CI
-results are pending.
+--locked` with `ulimit -Sn 256` pass (1,577 tests). The results of CI, on Linux
+and macOS, are on pull request 68.
 
 ### Requirement trace
 
