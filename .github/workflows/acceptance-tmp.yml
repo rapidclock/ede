@@ -36,6 +36,7 @@ jobs:
       - name: Run
         run: |
           export EDE_NEW=/tmp/acc/ede-new EDE_OLD=/tmp/acc/ede-old ACC_OUT=/tmp/acc-out
+          git log -2 --format='%h %s'; shasum -a 256 /tmp/acc/ede-new
           cd /tmp; k=${{ matrix.kind }}
           bash /tmp/acc/style.sh dark
           bash /tmp/acc/run.sh $k dark look a10 a16_pin a1c a1 a13m a12b a16_group a16_65 a1b a2 a3 a4 a5 a5f a6 a7 a8 a9 a12 a13 a11
