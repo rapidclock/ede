@@ -11829,7 +11829,10 @@ fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
             process.send(key.as_bytes());
         }
         process.resize_observed(80, 24);
-        // The barrier's resizes redraw the whole screen at full size.
+        // The last key is drawn before the barrier. Otherwise the first frame
+        // at full size could be taken for the barrier's own, and the size
+        // change back unseen. The barrier's resizes redraw the whole screen.
+        process.expect_body("3", support::timeout());
         process.barrier();
         // Leaving the alternate screen is the first sign of ede ending.
         assert!(
