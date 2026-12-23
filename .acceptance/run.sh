@@ -6,6 +6,6 @@ for n in "$@"; do
   ACC_ROOT=/tmp/ede-acc-$ACC_NATIVE-$n perl -e 'alarm 700; exec @ARGV' /tmp/venv/bin/python -u /tmp/acc/$n.py > $L 2>&1; c=$?; echo "exit $c" >> $L
   echo "##### $ACC_NATIVE $ACC_STYLE $n $(($(date +%s) - t)) s"; grep -E '^(PASS|FAIL|exit|\()|Error' $L | cut -c1-200
   [ $c = 0 ] || screencapture -x $ACC_OUT/$ACC_NATIVE-$n-$ACC_STYLE-end.png
-  # Without a working driver the rest would only take time.
-  if [ $n = look ] && [ $c != 0 ]; then break; fi
+  # Without a working driver, which makes this picture, the rest would only take time.
+  if [ $n = look ] && [ ! -e $ACC_OUT/$ACC_NATIVE-$ACC_STYLE-strip.png ]; then break; fi
 done
