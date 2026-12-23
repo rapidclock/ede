@@ -37,7 +37,7 @@ jobs:
         run: |
           export EDE_NEW=/tmp/acc/ede-new EDE_OLD=/tmp/acc/ede-old ACC_OUT=/tmp/acc-out
           cd /tmp; k=${{ matrix.kind }}
-          bash /tmp/acc/style.sh dark; open -a iTerm; ACC_NATIVE=$k /tmp/venv/bin/python /tmp/acc/prompt.py 40
+          bash /tmp/acc/style.sh dark; open /Applications/iTerm.app || true; ACC_NATIVE=$k /tmp/venv/bin/python /tmp/acc/prompt.py 40 || true
           bash /tmp/acc/run.sh $k dark look a10 a16_pin a1c
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
