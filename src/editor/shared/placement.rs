@@ -643,7 +643,8 @@ impl Coordinator {
     /// A failure never holds up what the user is doing. While the registry is
     /// busy it is asked again after each delay. Any other failure is reported,
     /// and the state stays unsaved until the next change, or until the window
-    /// leaves the session or quits.
+    /// leaves the session or quits. A state that the catalog holds without the
+    /// disk's confirmation counts as saved.
     pub(super) fn save_collapsed(&mut self, session: Id) {
         let Some(shared) = &mut self.shared else {
             return;

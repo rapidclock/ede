@@ -732,6 +732,16 @@ fn decode(bytes: &[u8]) -> Decoded {
             11..=15 => KeyCode::F((first - 10) as u8),
             17..=21 => KeyCode::F((first - 11) as u8),
             23..=24 => KeyCode::F((first - 12) as u8),
+            // F13 to F20, which no action can be bound to. Terminal.app on
+            // macOS sends them for Shift+F5 to Shift+F12.
+            25 | 26 | 28 | 29 | 31..=34 => {
+                mods |= KeyModifiers::SHIFT;
+                KeyCode::F(match first {
+                    25 | 26 => first - 20,
+                    28 | 29 => first - 21,
+                    _ => first - 22,
+                } as u8)
+            }
             _ => return Decoded::Ignore,
         },
         b'u' => match first {
@@ -1070,6 +1080,16 @@ mod tests {
             (b"\x1b[21~", KeyCode::F(10), KeyModifiers::NONE),
             (b"\x1b[23~", KeyCode::F(11), KeyModifiers::NONE),
             (b"\x1b[24~", KeyCode::F(12), KeyModifiers::NONE),
+            // Shift+F5 to Shift+F12 as Terminal.app sends them, then as others.
+            (b"\x1b[25~", KeyCode::F(5), KeyModifiers::SHIFT),
+            (b"\x1b[26~", KeyCode::F(6), KeyModifiers::SHIFT),
+            (b"\x1b[28~", KeyCode::F(7), KeyModifiers::SHIFT),
+            (b"\x1b[29~", KeyCode::F(8), KeyModifiers::SHIFT),
+            (b"\x1b[31~", KeyCode::F(9), KeyModifiers::SHIFT),
+            (b"\x1b[32~", KeyCode::F(10), KeyModifiers::SHIFT),
+            (b"\x1b[33~", KeyCode::F(11), KeyModifiers::SHIFT),
+            (b"\x1b[34~", KeyCode::F(12), KeyModifiers::SHIFT),
+            (b"\x1b[21;2~", KeyCode::F(10), KeyModifiers::SHIFT),
             // Kitty keypad and functional codes.
             (b"\x1b[57345u", KeyCode::Enter, KeyModifiers::NONE),
             (b"\x1b[57350u", KeyCode::Left, KeyModifiers::NONE),

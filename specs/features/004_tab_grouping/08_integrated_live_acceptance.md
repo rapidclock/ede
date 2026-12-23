@@ -199,6 +199,7 @@ of stage 04, which had no pinned tabs.
 | The same for collapsed groups said `Collapsed groups were not saved`, though the catalog had them | They count as saved | the same test |
 | Another window groups a tab, and before this window has seen that it publishes something for the tab itself (Save As, checkpoint, remote cache): for up to one poll the group was drawn in two pieces | The tab takes its place with the row it gets back | `a_published_row_brings_its_place`, `a_pinned_remote_tab_comes_back_pinned` |
 | A box over a wide character that begins one cell to its left lost its border there, in every dialog, most often in the menu over the Tabs pane | The character goes as a whole | `a_menu_over_wide_names_keeps_its_border` |
+| Terminal.app on macOS sends Shift+F5 to Shift+F12 under the codes of F13 to F20, which `ede` dropped: Shift+F10 did nothing in the Tabs pane and in the folder panel | They are read as the keys that were pressed | `decode_tilde_u_and_focus_sequences` |
 | Without a session, the context menu closed the tabs beside a tab and the commands refused | Both close them | `a_command_that_does_not_apply_says_why` |
 
 A tab closed because of its section keeps that section through a Save As
@@ -229,7 +230,9 @@ once, and its test failed.
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`).
 
-@@BUILDS@@ Each
+The scenarios ran in a release build with the corrections above, on Linux
+without the last two of them, for collapsed groups and for the keys of
+Terminal.app, which nothing in those scenarios meets. Each
 scenario is a script that starts `ede` in the terminal, sends the input, reads
 the screen and checks it; the implementer ran them and looked at the pictures.
 Real keys and mouse buttons were pressed through the window system (`xdotool`
@@ -291,7 +294,16 @@ percentile in milliseconds:
   latest: its 250 ms poll and less than 25 ms for the change and its display.
 - The macOS runner is a virtual machine whose timers fire late, for `0.3.2` as
   well. @@MACPANE@@
-@@CPU@@
+- Processor time, from the kernel's scheduler statistics in the Linux container,
+  at 64 tabs without pins or groups, `0.4.0` against `0.3.2`, two runs where two
+  numbers are given: opening and closing the Tabs pane 2.3 and 1.8 ms against 1.9
+  and 1.9 ms; a wheel notch over the strip 0.6 and 0.5 ms against 0.2 and 0.4 ms;
+  a tab switch with its frame 0.87 ms against 0.92 ms; an idle window 15 ms a
+  second against 16 ms.
+- With 150 tabs a tab switch takes 1.2 ms, with pins and groups 1.3 ms, and an
+  idle window 27 and 29 ms a second (2.9% of one core).
+- Resident memory with 64 tabs is 11.7 MiB against 11.1 MiB, with 150 tabs
+  14.0 MiB.
 - The user's Mac: pending.
 
 Regression, Linux container (Ubuntu 24.04, Rust 1.100.0): `cargo fmt --check`,
