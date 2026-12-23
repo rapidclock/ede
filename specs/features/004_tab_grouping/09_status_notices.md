@@ -116,4 +116,22 @@ tab's next update still replaces it.
 
 ## Validation record
 
-Pending.
+Status: implemented on `stage/status_notices` at `0.4.0-dev.9`.
+
+| Check | Result |
+| --- | --- |
+| N1 | Pass. `a_notice_stays_while_the_editor_repeats_itself`, `a_notice_outlasts_routine_messages`; the tests of the disk monitor, shared refresh, checkpoints, saves, deletes and the empty window check that each message is routine at its source. |
+| N2 | Pass. `only_deliberate_input_ends_a_notice`, `a_covered_notice_is_not_ended`, `a_notice_waits_for_the_end_of_a_paste`. |
+| N3 | Pass. `news_replaces_a_notice`, `news_is_told_once`, `a_disk_change_is_news_only_for_a_tab_with_edits`, `another_notice_replaces_it_and_another_tab_does_not`, `the_editor_can_give_a_notice`, `a_close_reports_what_the_row_says`, `unseen_news_follows_the_notice`, `covered_news_can_be_over`, `only_a_visible_status_row_shows_news`. |
+| N4 | Pass. `write_status` is private to the module and the only code that sets the row outside tests. |
+| N5 | Pass. `changes_outside_the_folder_name_the_real_path`, `the_outside_warning_ends_with_the_edit`, `a_clipboard_outcome_waits_behind_a_notice`, `news_with_the_same_text_keeps_the_notice`; the warnings of refused and failed deletes, a missing folder, a full queue and suspension are checked with their severity. |
+| N6 | Pass. Their tests now read the row, not the fields that this stage removed. |
+| N7 | Pass, in tmux 3.4 with the release build: the reason stayed for the 5 seconds watched while the file grew every 0.1 s, and the next key showed the bytes again. Release 0.3.2 loses it after 0.05 s in the same script. The other two cases are `a_notice_outlasts_the_refresh_of_a_changed_file` and `a_notice_outlasts_a_peers_typing_but_not_its_close`, in a pseudoterminal. |
+| N8 | Pass, 300 of 300 with six at a time on four cores. |
+
+The live scenarios of stage 08 give the same results in tmux with this stage.
+
+An independent review read the stage three times. It found that a notice could
+hide that another window had closed the session, that refreshes from disk still
+counted as news, and that what came during a paste, a wait or a name edit
+outside the folder could go unseen. All of it is corrected, with tests.
