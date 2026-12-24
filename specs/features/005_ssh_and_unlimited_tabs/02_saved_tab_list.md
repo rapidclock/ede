@@ -243,11 +243,13 @@ own request), and `created_at`, `departed`, `dead_stream` and
 are `Catalog::observe` (refresh) and `Catalog::verify` (refresh and
 confirm).
 
-The 250 ms observation (`snapshot`) confirms when it finds a new
-generation, and also when it finds none but the Image is not confirmed.
-So an idle Instance whose catalog is not confirmed tries again at each
-look. An error shows as `Session refresh failed: ...`, as a failed sync
-of the folder did in 0.4.0.
+The 250 ms observation first ends this Instance's open change
+([A change that the file has lost](#a-change-that-the-file-has-lost)).
+Then `snapshot` confirms when it finds a new generation, and also when
+it finds none but the Image is not confirmed. So an idle Instance whose
+catalog is not confirmed tries again at each look. An error of either
+step shows as `Session refresh failed: ...`, as a failed sync of the
+folder did in 0.4.0.
 
 ## Applying and checking a change
 
@@ -400,8 +402,47 @@ has it.
   again at the next interval, with the message `Scratch checkpoint
   failed: The disk did not keep the change`.
 
-`transact_made` in [`profile.rs`](../../../src/recovery/profile.rs) works
-as today. Every change still goes through `Registry::change`.
+**Changes reported as made.** The other changes go through
+`transact_made` in [`profile.rs`](../../../src/recovery/profile.rs),
+which answers an open change as made, with the sync's error: every
+Instance reads it by then. Where the user did it, the notice says so, for
+example `Opened a tab. Not confirmed on disk yet: ...`. Such a change
+does not wait for the next change. The 250 ms observation of its
+Instance ends it first (`settle` in `profile.rs`, a `resolve`), and so
+does `transact_request` before a new change. A change that its maker
+waits for (a scratch checkpoint, a Save As that could not be read back)
+is left to the maker.
+
+When the file has lost the change, the same observation reads the catalog
+without it and the screen follows: an opened Tab goes, a closed Tab is
+there again, a Session's name, pins and groups are as before, and a
+scratch that Save As gave a name is a scratch again, beside the file that
+was written. The user is told once: `The disk did not keep the last
+change to tabs or sessions`. The notice also follows a lost change that
+was made without a word (the views of Tabs, a folder panel), so it does
+not say that something was undone.
+
+**A renamed file or folder** keeps its new name on disk whatever becomes
+of the change, and without the change every Tab inside would name a path
+that does not exist. The Registry remembers the paths while the change is
+open (`stand_by_rename`). When the file has lost it, `settle` makes it
+again as a new change (`repeat_rename` in
+[`registry/retarget.rs`](../../../src/recovery/catalog/registry/retarget.rs)),
+with no notice.
+
+- Only a pair of paths whose old path is missing and whose new path
+  exists is made again. When none is left (the entry was renamed again,
+  or back), or a Tab has the new path, or the change is refused as
+  invalid, the rename is given up: the Tabs keep the old path and the
+  notice above is shown.
+- After any other error (the disk refuses again, another Instance saves
+  a file inside) the rename still stands. It is tried again at each
+  observation and before each change of this Instance, which fails with
+  that error until then.
+- The check before a rename settles first too: the next rename needs the
+  paths that the first one left.
+
+Every change still goes through `Registry::change`.
 
 **Receipts.** In 0.4.0 every rewrite drops the receipts of Instances that
 are no longer running and writes this Instance's receipt last. A block
@@ -540,7 +581,7 @@ unless a file is named.
 | C1 | Every kind of change (`Change` in `registry.rs`: new, close, move, views, place, dissolve, group rename, group view, retarget, Session create, rename, close, folder panel) applied through the journal gives the same records, in the same order, as 0.4.0's rewrite gives for the same sequence, also when the catalog holds receipts of Instances that are no longer running. Checked for **every** change that any test publishes: in test builds with debug assertions `Registry::change` compares the Image after the change with `ede_0_4::rewritten`, record by record. `history` in `store_tests.rs` makes changes of every kind, with a dead Instance's receipt in each round. The catalog tests of 0.4.0 pass against the new store with the adaptations listed under [Implementation notes and amendments](#implementation-notes-and-amendments); no assertion about a user's data was weakened. |
 | C2 | `a_change_that_was_cut_off_was_not_made`: for a sequence of more than 50 mixed changes, each change's block is put behind a base that holds the state before it, and the file is cut at every byte position inside the block and loaded. Every cut gives exactly the state before that change, with the file cut back to the block's start; the complete block gives the state after. No cut gives an error or any other state. After a cut in the middle of each block, a start and a change put the new block where the cut one was. The complete journal is loaded once and gives the last state. (A base per case instead of the whole journal: the run takes 6 s instead of 50 s in a debug build.) |
 | C3 | **Unfinished or damaged.** `damage_in_front_of_a_change_is_refused`, over a journal of more than 50 blocks, each case with a base for the state before the block and all later blocks behind it: in the last block each single byte is changed in turn, the header's bytes included, and the load gives the state before that change and cuts the block; in **every** block that is not the last each single byte is changed in turn, and every case is refused as damage with the file left untouched (none is cut). `only_what_an_append_can_leave_is_cut_off`: tails of 1, 12, 4,096 and 4 MiB zeros are cut, and so are an unreadable tail of exactly 4 MiB plus 12 bytes and a last block whose first half is zeros; an unreadable tail of one byte more is refused. Also refused, each with its text and the file untouched: the last block appended a second time and a block that skips a generation (damaged), a block that removes a Tab that is not there (invalid reference), a block holding a record of an unknown kind (`Unknown session record kind`), and blocks that put a second `default` Session or a Session name twice. `a_damaged_base_is_refused`: each changed byte of the 40-byte header and a base cut at any length are refused; a changed byte inside the base's records is read or refused (not every byte has a check, as in 0.4.0), and the file stays as it is either way. A start that is refused for a changed byte in a block removes no object of the recovery store (one case); the same start with only the last byte of the file changed cuts that block, goes on and sweeps. |
-| C4 | **Failed writes.** `a_failed_append_leaves_nothing`: a write that fails after half of the block (`JournalWrite`) leaves the file's bytes as they were and the change unmade. With the cut failing as well (`JournalCut`), and two `Registry` values A and B on the profile: A's write and cut fail; B's next change cuts the leftover and appends its block; A's following operations leave B's block in place, and both end with the same Image and all of B's changes. **Failed syncs.** `a_failed_sync_is_answered_with_a_new_file`: with `sync_data` failing once (`JournalSync`), the change is confirmed by a compaction (the catalog is a new file) and answers committed, and the file holds it. With the compaction failing too: the block is cut off, the change is reported as failed with the sync's error, the file's bytes are as before and nothing is pending. `a_change_that_cannot_be_taken_back_stays_open`, once with the compaction and the cut failing and once with the compaction failing and the cut's sync failing (the block is written back): `Uncertain`, the Image holds the change, `unconfirmed` reports it, the scratch object it replaced is still there, B appends a change behind it, a `resolve` whose compaction fails leaves all that as it is, and the next `resolve` answers the generation after a compaction, reclaims the object and leaves B's change in both Images and in the file. In no case is a change reported as committed and then absent from the file. **Refresh.** `a_change_of_another_instance_is_confirmed_before_it_is_used`: when the sync of what another Instance appended fails and the compaction fails, the operation fails; the next one, although a `sync_data` would now answer success, fails again while the compaction fails; the third confirms by one compaction. The second and the third load the file in full, because what was read before the sync failed proves nothing. **Lost changes.** `a_change_that_the_file_loses_was_not_made`, with three Instances: the bytes of an open change become zeros, and another Instance's change (shorter, as long, longer) goes in the place. The Instance that had only read the first change and the one that had made it both keep the other's change; the lost request answers `The disk did not keep the change` and is not pending, the object it would have replaced is there, and the same request made again is committed. `an_open_change_ends_when_the_file_has_lost_it`: after a `resolve` the next change goes through; with another change first, that one fails once with `The disk did not keep an earlier change. Try again.` and goes through when repeated. `a_change_that_cannot_be_put_back_was_not_made`: with the writing back of step 6 failing, once with its last cut failing too (half a block is left), the change fails with the sync's error and nothing is pending; the next idle look, which finds no new generation, writes a new file without the change. In the editor, with a disk that forgets one change (`ForgetfulDisk` in `src/test_support.rs`): `a_close_that_the_disk_did_not_keep_is_refused` (`editor/shared/closing.rs`): the Session and its text stay, the error is reported, and a second close works. `a_move_that_the_disk_did_not_keep_is_refused` (`editor/shared/movement.rs`): the Tab stays where it was with its text and can be moved again. `a_checkpoint_that_the_disk_did_not_keep_is_made_again` (`editor/shared/checkpoint.rs`): the message is shown, the text stays, the next checkpoint stores it and a second Instance reads it. **As in 0.4.0.** With the folder's sync failing as well, a change stays `Uncertain` and resolves as in 0.4.0 (`uncertain_receipt_survives_a_peer_commit_and_completes_once` and the other tests of `catalog/tests.rs` whose injectors fail `JournalSync` and `DirectorySync`). |
+| C4 | **Failed writes.** `a_failed_append_leaves_nothing`: a write that fails after half of the block (`JournalWrite`) leaves the file's bytes as they were and the change unmade. With the cut failing as well (`JournalCut`), and two `Registry` values A and B on the profile: A's write and cut fail; B's next change cuts the leftover and appends its block; A's following operations leave B's block in place, and both end with the same Image and all of B's changes. **Failed syncs.** `a_failed_sync_is_answered_with_a_new_file`: with `sync_data` failing once (`JournalSync`), the change is confirmed by a compaction (the catalog is a new file) and answers committed, and the file holds it. With the compaction failing too: the block is cut off, the change is reported as failed with the sync's error, the file's bytes are as before and nothing is pending. `a_change_that_cannot_be_taken_back_stays_open`, once with the compaction and the cut failing and once with the compaction failing and the cut's sync failing (the block is written back): `Uncertain`, the Image holds the change, `unconfirmed` reports it, the scratch object it replaced is still there, B appends a change behind it, a `resolve` whose compaction fails leaves all that as it is, and the next `resolve` answers the generation after a compaction, reclaims the object and leaves B's change in both Images and in the file. In no case is a change reported as committed and then absent from the file. **Refresh.** `a_change_of_another_instance_is_confirmed_before_it_is_used`: when the sync of what another Instance appended fails and the compaction fails, the operation fails; the next one, although a `sync_data` would now answer success, fails again while the compaction fails; the third confirms by one compaction. The second and the third load the file in full, because what was read before the sync failed proves nothing. **Lost changes.** `a_change_that_the_file_loses_was_not_made`, with three Instances: the bytes of an open change become zeros, and another Instance's change (shorter, as long, longer) goes in the place. The Instance that had only read the first change and the one that had made it both keep the other's change; the lost request answers `The disk did not keep the change` and is not pending, the object it would have replaced is there, and the same request made again is committed. `an_open_change_ends_when_the_file_has_lost_it`: after a `resolve` the next change goes through; with another change first, that one fails once with `The disk did not keep an earlier change. Try again.` and goes through when repeated; the same request made again first is a new change, committed, and nothing is pending. `a_rename_that_stands_is_told_again`: a rename's open change is lost. With the paths as the rename left them and the disk refusing the second attempt too, `settle` fails and the rename still stands; the next `settle` answers kept and the Tab has the new path. With the entry renamed back, or a Tab of another Instance at the new path, `settle` answers once that the change was not kept, nothing stands any more and the Tab has the old path. `a_change_that_cannot_be_put_back_was_not_made`: with the writing back of step 6 failing, once with its last cut failing too (half a block is left), the change fails with the sync's error and nothing is pending; the next idle look, which finds no new generation, writes a new file without the change. In the editor, with a disk that forgets one change (`ForgetfulDisk` in `src/test_support.rs`): `a_close_that_the_disk_did_not_keep_is_refused` (`editor/shared/closing.rs`): the Session and its text stay, the error is reported, and a second close works. `a_move_that_the_disk_did_not_keep_is_refused` (`editor/shared/movement.rs`): the Tab stays where it was with its text and can be moved again. `a_checkpoint_that_the_disk_did_not_keep_is_made_again` (`editor/shared/checkpoint.rs`): the message is shown, the text stays, the next checkpoint stores it and a second Instance reads it. `a_tab_that_the_disk_did_not_keep_goes_with_a_notice` (`editor/shared/checkpoint.rs`): a new Tab is shown with `Opened a tab. Not confirmed on disk yet: ...` and goes without anything being asked; a closed one, told in the same way, comes back; the only other notice is `The disk did not keep the last change to tabs or sessions`, and a new Tab can be opened again. `a_rename_that_the_disk_did_not_keep_is_told_again` (`editor/shared/entries.rs`): a folder with an open, edited file is renamed and the change is lost. With nothing asked, the Tab's row, a second Instance and a new one have the new path, a save writes there, and that notice is not shown. In a second case another rename of the folder follows at once: it is refused once, while the disk still refuses, then goes through, and the Tab follows to the last name. **As in 0.4.0.** With the folder's sync failing as well, a change stays `Uncertain` and resolves as in 0.4.0 (`uncertain_receipt_survives_a_peer_commit_and_completes_once` and the other tests of `catalog/tests.rs` whose injectors fail `JournalSync` and `DirectorySync`). |
 | C5 | `instances_at_the_same_time_see_each_others_changes_in_order`: two Instances (two `Registry` values on one profile, on their own threads, released together by a barrier) each make 500 changes. Both end with the same Image, all 1,000 changes are there, generations are consecutive, each Instance read every generation of the other as a block, once and in order, and neither made a full load. |
 | C6 | `a_new_file_is_noticed`: a compaction by one Instance while another holds an older Image: the other's next look loads the new file (one full load) and sees every change, also one appended behind the new base. `a_long_journal_is_written_anew`: the change that would take the journal past 1 MiB is published by a compaction, and another Instance follows. `profile_process_death_during_checkpoint_keeps_a_complete_catalog` (`catalog/tests.rs`), point "stage": an Instance killed while it puts the catalog to rest, before the rename, leaves the old catalog valid with every change, and the stage file is swept at the next start; points "journal" (before the block's sync) and "quit" (after the rename) leave a complete catalog too. |
 | C7 | `a_change_appends_only_itself`: adding a Tab leaves the bytes before it as they were and grows the file by no more than the Tab's record, its Session's record (which the change rewrites because `membership` changes; a folder Session's can be tens of KiB), the receipt's put and 64 bytes; another Instance reads one block for it and makes no full load. `changes_cost_the_same_with_many_tabs` (ignored; release build; the CI step "Measure changes of the saved tab list"): with about 150, 2,000 and 10,000 Tabs in the profile, over 500 rounds of adding a Tab and removing it (1,000 changes) no full load happens, and the median time of one change is under 20 ms. The numbers are recorded. **The Tabs are spread over as many Sessions as `TAB_LIMIT` (150) needs**, because a Session can not hold 2,000 before [stage 04](04_no_tab_limit.md); stage 04 repeats the measurement with five Sessions of 2,000 Tabs. |
@@ -586,7 +627,7 @@ Mutation checks, each made in an isolated copy:
     test fails.
 16. With the check of references in a change removed, a test fails.
 
-17 to 34 belong to the fixes after the separate review and are listed in
+17 to 40 belong to the fixes after the separate review and are listed in
 the [Validation record](#validation-record).
 
 ## For later stages
@@ -618,8 +659,10 @@ the [Validation record](#validation-record).
 - Code that waits for an open change asks `Registry::pending` after a
   failed `resolve`. Not pending means that the change was not made
   ([A change that the file has lost](#a-change-that-the-file-has-lost)):
-  the caller must not take it for done and may make it again. A test gets
-  such a change from `ForgetfulDisk` in `src/test_support.rs`.
+  the caller must not take it for done and may make it again. A change
+  that `transact_made` reported as made needs no such code: the
+  observation ends it. A test gets such a change from `ForgetfulDisk` in
+  `src/test_support.rs`.
 - [Stage 12](12_final_checks.md#performance) bounds the time of adding a
   Tab by an absolute number, not by its growth with the number of Tabs.
 
@@ -667,6 +710,16 @@ What changed against the approved draft, and why:
   does not write the catalog; putting to rest no longer depends on
   whether the name is confirmed; the writing back and the last cut of
   step 6 have fault points.
+- **After the reviewer's second look.** A change that was reported as
+  made while open, and then lost, went back without a word, and only
+  when the next change came. A file or folder renamed on disk kept its
+  new name while every Tab went back to the old path. Now the
+  observation ends an open change, a lost one is told with a notice, and
+  a rename is made again
+  ([A change that the file has lost](#a-change-that-the-file-has-lost)).
+  Smaller points: `Registry::change` with the request of a lost change
+  has a test and forgets the objects that the lost change would have
+  replaced.
 - **Other magics.** The draft named one text. A running Instance that
   meets a file with an unknown magic reports `Unsupported session
   catalog`; only a start reports `Unsupported recovery catalog; existing
@@ -764,7 +817,10 @@ old list (`Name 1` instead of `Name 3`). 13 is noticed by
 Result: two faults and two missing tests had to be fixed, and both are
 fixed; smaller points are fixed as well
 ([Implementation notes and amendments](#implementation-notes-and-amendments)).
-A second look by the reviewer: pending.
+A second look by the reviewer: the fixes hold. It left five smaller
+points, and all are taken up: a rename whose change is lost, the other
+changes that were reported as made, a branch of `Registry::change`
+without a test, objects not forgotten there, and one more limit.
 
 The reviewer's random experiment: 40 runs of 2,500 steps each with three
 Instances on one profile, with faults at every fault point of the
@@ -773,7 +829,8 @@ No violation. Repeated on the fixed code with open changes that the file
 loses (their bytes cut off, or turned into zeros): 8 runs of 2,500 steps
 with 96 such changes and about 1,200 failed operations each, no
 violation. With the first build's trust in its own copy put back, it
-fails at step 1,180 of the first run.
+fails at step 1,180 of the first run. At the second look: 28 more runs of
+1,500 steps with 195 lost changes, no violation.
 
 Mutations for the fixes, each in an isolated copy, each noticed (29 also
 by a wait that does not end):
@@ -797,6 +854,12 @@ by a wait that does not end):
 32. A lost move is not ended.
 33. A lost close is not ended.
 34. A lost checkpoint is not ended.
+35. An open change is not settled by the observation.
+36. A lost rename is not made again.
+37. It is made again whatever is at the paths.
+38. A rename that can not be made again is tried for ever.
+39. The next rename does not wait for the first.
+40. A rename is forgotten when making it again fails.
 
 ### Limits
 
@@ -804,6 +867,13 @@ by a wait that does not end):
   clean answer from its own `sync_data`: Linux tells an error once, and
   not to a file opened later. It may then act on a change that the disk
   does not have. 0.4.0 has the same limit with its sync of the folder.
+- An Instance that has followed another one's block with a successful
+  `sync_data`, when the file then loses that block without getting
+  shorter, keeps it; the next block then follows unreadable bytes and
+  every reader refuses the catalog as damaged.
+- Only the Instance that renamed a file or folder makes a lost rename
+  again, and only while it runs. Until it has, the other Instances show
+  the old path.
 - No test uses a disk that really fails. What the kernel does with pages
   that the disk refused is taken from its documentation and simulated
   (ext4 keeps them as clean, other file systems drop them).
@@ -814,7 +884,7 @@ by a wait that does not end):
 
 Linux container: `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets --locked -- -D warnings` and `cargo test --workspace
---locked` with `ulimit -Sn 256`: 1,391 unit, 212 terminal and 97 other
+--locked` with `ulimit -Sn 256`: 1,394 unit, 212 terminal and 97 other
 tests, none failed. The ignored tmux and X11 clipboard tests, 7 and 6,
 passed before the review's fixes, which do not touch what they test.
 

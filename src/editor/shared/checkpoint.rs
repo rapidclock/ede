@@ -1377,37 +1377,45 @@ mod tests {
         assert_eq!(contents(&mut fresh), "uncertain");
     }
 
-    /// A tab that was opened, and that the disk did not keep, is taken away
-    /// again, and the user is told why.
+    /// A tab that was opened goes again when the disk did not keep that, and
+    /// one that was closed comes back. The user is told why.
     #[test]
     fn a_tab_that_the_disk_did_not_keep_goes_with_a_notice() {
         let root = tempfile::tempdir().unwrap();
         let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
         let options = with_faults(&root, disk.clone());
         let (mut local, inbox) = window(&options, false);
-        let before = local.tabs.len();
-        disk.armed.store(true, Ordering::Release);
-        local.action(Action::New).unwrap();
-        assert_eq!(local.tabs.len(), before + 1);
-        pump(&mut local, |local| {
-            disk.forgot() && local.tabs.len() == before
-        });
-        let told: Vec<_> = inbox
-            .try_iter()
-            .filter_map(|event| match event {
+        for opens in [true, false] {
+            let before = local.tabs.len();
+            disk.armed.store(true, Ordering::Release);
+            let done = if opens {
+                local.action(Action::New).unwrap();
+                assert_eq!(local.tabs.len(), before + 1);
+                "Opened a tab".into()
+            } else {
+                let tab = local.tab.screen.tab.unwrap();
+                let name = local.shared_name(tab);
+                local.action(Action::RemoveTab(tab)).unwrap();
+                assert_eq!(local.tabs.len(), before - 1);
+                format!("Closed {name}")
+            };
+            pump(&mut local, |local| {
+                disk.forgot() && local.tabs.len() == before
+            });
+            let notices = inbox.try_iter().filter_map(|event| match event {
                 Event::Notice(text) => Some(text),
                 _ => None,
-            })
-            .collect();
-        assert_eq!(
-            told,
-            [
-                "Opened a tab. Not confirmed on disk yet: injected disk failure",
-                "Undone: the disk did not keep the last change to tabs or sessions",
-            ]
-        );
-        local.action(Action::New).unwrap();
-        assert_eq!(local.tabs.len(), before + 1);
+            });
+            assert_eq!(
+                notices.collect::<Vec<_>>(),
+                [
+                    &format!("{done}. Not confirmed on disk yet: injected disk failure"),
+                    "The disk did not keep the last change to tabs or sessions",
+                ]
+            );
+            local.action(Action::New).unwrap();
+            assert_eq!(local.tabs.len(), before + 1);
+        }
     }
 
     /// A checkpoint that the disk did not keep was not made: the tab says so,

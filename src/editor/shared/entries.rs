@@ -2712,7 +2712,7 @@ pub(in crate::editor::shared) mod tests {
             let told: Vec<_> = inbox.try_iter().collect();
             assert!(
                 !told.iter().any(
-                    |event| matches!(event, Event::Notice(text) if text.starts_with("Undone"))
+                    |event| matches!(event, Event::Notice(text) if text.starts_with("The disk did not keep"))
                 ),
                 "{told:?}"
             );

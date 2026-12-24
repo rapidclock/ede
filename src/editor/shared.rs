@@ -158,8 +158,9 @@ pub(super) enum NewMembership {
 }
 
 /// What the user is told when something that was done, and only had to be
-/// confirmed by the disk, is not in the catalog any more.
-const NOT_KEPT: &str = "Undone: the disk did not keep the last change to tabs or sessions";
+/// confirmed by the disk, is not in the catalog any more. It may be something
+/// that ede saves without a word, like where the carets are.
+const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
 
 /// One background refresh of the catalog.
 struct Observation {
@@ -1579,11 +1580,13 @@ impl Coordinator {
         let (parked, rows) = self.parked_rows();
         let shared = self.shared.as_mut().expect("the profile remains loaded");
         if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
-            let generation = shared.generation;
+            let mut generation = shared.generation;
             let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
                     let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
+                    // Show what there is, whatever was shown before.
+                    generation = None;
                 }
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
