@@ -10,13 +10,10 @@
 //! lets those windows keep their edits and save them to the new path. Peers
 //! notice the new path when they next observe the catalog generation.
 
-use super::{Reader, Record, Registry, SessionUpdate, TabUpdate, Update, invalid, lock_file};
-use crate::{
-    document::Cancellation,
-    recovery::{
-        Id,
-        catalog::{Folder, Session, TabKind},
-    },
+use super::{Record, Records, Registry, TabUpdate, Update, invalid};
+use crate::recovery::{
+    Id,
+    catalog::{Folder, Session, TabKind},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -138,13 +135,12 @@ impl Registry {
         renamed: &Renamed,
         to: &Path,
     ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
+        let rows = catalog.records();
         let mut spellings = vec![(renamed.from.clone(), to.to_path_buf())];
-        for row in Reader::open(&path)? {
-            let current = match row? {
-                Record::Tab(tab) => match tab.kind {
+        for row in rows.iter() {
+            let current = match row {
+                Record::Tab(tab) => match &tab.kind {
                     TabKind::Named { path, .. } => path,
                     _ => continue,
                 },
@@ -155,13 +151,13 @@ impl Registry {
                 }) => root,
                 _ => continue,
             };
-            if let Some(spelling) = renamed.spelling(&current, to)
+            if let Some(spelling) = renamed.spelling(current, to)
                 && !spellings.contains(&spelling)
             {
                 spellings.push(spelling);
             }
         }
-        self.retargeted_rows(&path, &spellings)?;
+        self.retargeted_rows(rows, &spellings)?;
         self.check_peer_destinations(renamed)?;
         Ok(spellings)
     }
@@ -170,11 +166,11 @@ impl Registry {
     /// entry's spellings `from`, with its new path.
     pub(super) fn prepare_retarget(
         &self,
-        path: &Path,
+        rows: &Records,
         spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Update> {
         let tabs = self
-            .retargeted_rows(path, spellings)?
+            .retargeted_rows(rows, spellings)?
             .into_iter()
             .map(|tab| TabUpdate {
                 replaces: Some(tab.id),
@@ -184,17 +180,16 @@ impl Registry {
         // Folder sessions opened at or inside the renamed folder follow it,
         // keeping their panel state (stored relative to the root).
         let mut sessions = Vec::new();
-        for row in Reader::open(path)? {
-            if let Record::Session(mut session) = row?
-                && let Some(folder) = &mut session.folder
+        for session in rows.sessions() {
+            if let Some(folder) = &session.folder
                 && let Some(root) = spellings
                     .iter()
                     .find_map(|(from, to)| rebase(&folder.root, from, to))
             {
-                folder.root = root;
-                sessions.push(SessionUpdate {
-                    replaces: Some(session.id),
-                    session,
+                let panel = folder.panel.clone();
+                sessions.push(Session {
+                    folder: Some(Folder { root, panel }),
+                    ..session.clone()
                 });
             }
         }
@@ -209,7 +204,7 @@ impl Registry {
     /// and per-session path uniqueness.
     fn retargeted_rows(
         &self,
-        path: &Path,
+        rows: &Records,
         spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Vec<super::Tab>> {
         if spellings.is_empty()
@@ -235,11 +230,12 @@ impl Registry {
         // New paths of the moved rows, per session: two spellings of the
         // entry in one session would otherwise become one path twice.
         let mut arriving: HashMap<Id, HashSet<OsString>> = HashMap::new();
-        for row in Reader::open(path)? {
-            let Record::Tab(mut tab) = row? else {
-                continue;
-            };
-            let TabKind::Named { path: current, .. } = &mut tab.kind else {
+        for tab in rows.tabs() {
+            let TabKind::Named {
+                path: current,
+                diagnostic,
+            } = &tab.kind
+            else {
                 continue;
             };
             match spellings
@@ -260,8 +256,13 @@ impl Registry {
                             "Two tabs open this file through different paths",
                         ));
                     }
-                    *current = rebased;
-                    moved.push(tab);
+                    moved.push(super::Tab {
+                        kind: TabKind::Named {
+                            path: rebased,
+                            diagnostic: diagnostic.clone(),
+                        },
+                        ..tab.clone()
+                    });
                 }
                 None => {
                     staying

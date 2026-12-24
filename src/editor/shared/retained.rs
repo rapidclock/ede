@@ -118,6 +118,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::IoPoint;
     use crate::{
         editor::shared::closing::tests::{profile, window},
         recovery::catalog::registry::Registry,
@@ -290,30 +291,53 @@ mod tests {
     #[test]
     fn a_discard_is_told_when_the_list_after_it_fails() {
         use crate::editor::shared::tests::FailSync;
+
+        /// Refuses to confirm a discard, or lets the next look after it fail.
+        #[derive(Debug, Default)]
+        struct FailList {
+            sync: FailSync,
+            armed: AtomicBool,
+            published: AtomicBool,
+        }
+
+        impl crate::document::FaultInjector for FailList {
+            fn check(&self, point: IoPoint) -> io::Result<()> {
+                if point == IoPoint::Publish && self.armed.swap(false, Ordering::AcqRel) {
+                    self.published.store(true, Ordering::Release);
+                }
+                if point == IoPoint::CatalogLook && self.published.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::other("injected read failure"));
+                }
+                self.sync.check(point)
+            }
+        }
+
         let root = tempfile::tempdir().unwrap();
-        let fail = Arc::new(FailSync::default());
+        let fail = Arc::new(FailList::default());
         let options = crate::recovery::Options {
             faults: Some(fail.clone()),
             ..profile(&root)
         };
         let (mut local, inbox) = window(&options, true);
         let session = local.session_scope().unwrap();
-        let unread = "The list could not be read: injected directory sync failure";
-        // The syncs that the disk accepts first, and those that it refuses then.
-        for (passes, refused, open) in [(0, 3, FailSync::OPEN), (1, 1, unread)] {
+        let unread = "The list could not be read: injected read failure";
+        for (confirmed, open) in [(false, FailSync::OPEN), (true, unread)] {
             let scratch = retained_scratch(&options, session, "");
             local.list_shared_recovery(9, None, false).unwrap();
             assert_eq!(page(&inbox, 9).rows.len(), 1);
-            fail.arm();
-            fail.passes.store(passes, Ordering::Release);
-            fail.more.store(refused - 1, Ordering::Release);
+            if confirmed {
+                fail.armed.store(true, Ordering::Release);
+            } else {
+                fail.sync.arm();
+                fail.sync.more.store(2, Ordering::Release);
+            }
             let discard = Action::DiscardRetained {
                 generation: 9,
                 scratch,
             };
             assert_eq!(discard.subject(), Subject::Session);
             let told = local.action(discard).unwrap_err();
-            assert!(fail.is_over());
+            assert!(fail.sync.is_over() && !fail.armed.load(Ordering::Acquire));
             assert_eq!(told.to_string(), format!("Discarded the scratch. {open}"));
             assert_eq!(inbox.try_iter().count(), 0, "it is told once");
             local.list_shared_recovery(9, None, false).unwrap();

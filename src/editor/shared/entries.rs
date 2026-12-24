@@ -2530,6 +2530,11 @@ pub(in crate::editor::shared) mod tests {
                 crate::document::IoPoint::Publish if self.armed.swap(false, Ordering::AcqRel) => {
                     self.failing.store(2, Ordering::Release);
                 }
+                crate::document::IoPoint::JournalSync
+                    if self.failing.load(Ordering::Acquire) > 0 =>
+                {
+                    return Err(io::Error::other("injected journal sync failure"));
+                }
                 crate::document::IoPoint::DirectorySync
                     if self
                         .failing

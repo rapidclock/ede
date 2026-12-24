@@ -1,8 +1,8 @@
 //! Membership and content transactions for active profile sessions.
 
 use super::{
-    Group, KeptElsewhere, Placement, Reader, Record, Registry, Session, SessionUpdate, Tab,
-    TabUpdate, Update, closing::read_elsewhere, instance_is_live, invalid,
+    Group, KeptElsewhere, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
+    closing::read_elsewhere, instance_is_live, invalid, placement::session_groups,
 };
 use crate::{
     document::{ByteOffset, Cancellation, IoPoint, Snapshot},
@@ -12,11 +12,11 @@ use crate::{
             Binding, REMOTE_CACHE_LIMIT, RemoteCache, RemoteDetails, RemoteRow, SavedView,
             StreamSource, TabKind, groups::DisplayOrder,
         },
-        check_cancel, document_error, lock_file, private_open,
+        check_cancel, document_error, private_open,
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -168,27 +168,25 @@ pub(crate) struct DeadStream {
 
 impl Registry {
     pub(crate) fn retained(&self, at: TabAuthority) -> io::Result<Tab> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let tab = require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = require_tab(catalog.records(), at)?;
         if !matches!(tab.kind, TabKind::Scratch { recovery: true, .. }) {
             return Err(stale_tab());
         }
-        Ok(tab)
+        Ok(tab.clone())
     }
+
     /// Look for a dead stream lease independently of the generation counter.
     pub(crate) fn dead_stream(&self, session: Id) -> io::Result<Option<DeadStream>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        for row in Reader::open(&self.path())? {
-            if let Record::Tab(tab) = row?
-                && tab.session == session
+        let catalog = self.catalog.observe()?;
+        for tab in catalog.records().tabs() {
+            if tab.session == session
                 && let TabKind::Stream { owner, remote, .. } = &tab.kind
                 && *owner != self.instance
                 && !instance_is_live(&self.options.root.join("instances"), *owner)?
             {
                 return Ok(Some(DeadStream {
-                    at: TabAuthority::from(&tab),
+                    at: TabAuthority::from(tab),
                     owner: *owner,
                     restorable: remote.as_ref().is_some_and(|remote| remote.cache.is_some()),
                 }));
@@ -203,45 +201,28 @@ impl Registry {
         session: Option<Id>,
         after: Option<u64>,
     ) -> io::Result<Option<CatalogView>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if after == Some(Reader::open(&path)?.generation) {
+        let mut catalog = self.catalog.observe()?;
+        if after == Some(catalog.generation()) {
             return Ok(None);
         }
-        let generation = self.verify(&path)?;
-        let mut selected = None;
-        let mut tabs = Vec::with_capacity(crate::TAB_LIMIT);
-        let mut groups = Vec::new();
-        for row in Reader::open(&path)? {
-            match row? {
-                Record::Session(row) if session.map_or(row.ordinal == 0, |id| id == row.id) => {
-                    selected = Some(row)
-                }
-                Record::Tab(row)
-                    if selected
-                        .as_ref()
-                        .is_some_and(|session| session.id == row.session)
-                        && !row.kind.is_retained() =>
-                {
-                    tabs.push(row)
-                }
-                Record::Group(row)
-                    if selected
-                        .as_ref()
-                        .is_some_and(|session| session.id == row.session) =>
-                {
-                    groups.push(row)
-                }
-                _ => {}
-            }
-        }
-        let session = selected
+        catalog.confirm(&self.options)?;
+        let rows = catalog.records();
+        let session = rows
+            .sessions()
+            .find(|row| session.map_or(row.ordinal == 0, |id| id == row.id))
+            .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))?;
+        let tabs = rows.tabs();
+        let mut tabs: Vec<_> = tabs
+            .filter(|tab| tab.session == session.id && !tab.kind.is_retained())
+            .cloned()
+            .collect();
+        let mut groups = session_groups(rows, session.id);
         groups.sort_unstable_by_key(|group| (group.created, group.id));
         let display = DisplayOrder::new(&groups);
         tabs.sort_unstable_by_key(|tab| display.key(tab.placement, tab.order));
         Ok(Some(CatalogView {
-            generation,
+            generation: catalog.generation(),
             session,
             groups,
             tabs,
@@ -250,23 +231,14 @@ impl Registry {
 
     /// Distinguish a peer move from a close without loading every session into memory.
     pub(crate) fn relocated(&self, generation: u64, ids: &[Id]) -> io::Result<Vec<Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if Reader::open(&path)?.generation != generation {
+        let catalog = self.catalog.observe()?;
+        if catalog.generation() != generation {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Session changed during refresh",
             ));
         }
-        let mut rows = Vec::new();
-        for row in Reader::open(&path)? {
-            if let Record::Tab(tab) = row?
-                && ids.contains(&tab.id)
-            {
-                rows.push(tab);
-            }
-        }
-        Ok(rows)
+        Ok(present(catalog.records(), ids))
     }
 
     /// Report which of `sessions` no longer exist, and the current rows of
@@ -278,30 +250,21 @@ impl Registry {
     /// that Move All carried out of a closed session is still returned, with
     /// its new session.
     pub(crate) fn departed(&self, sessions: &[Id], ids: &[Id]) -> io::Result<(Vec<Id>, Vec<Tab>)> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let mut absent = sessions.to_vec();
-        let mut rows = Vec::new();
-        for row in Reader::open(&self.path())? {
-            match row? {
-                Record::Session(session) => absent.retain(|id| *id != session.id),
-                Record::Tab(tab) if ids.contains(&tab.id) => rows.push(tab),
-                _ => {}
-            }
-        }
-        Ok((absent, rows))
+        let catalog = self.catalog.observe()?;
+        let rows = catalog.records();
+        let absent = sessions.iter().copied();
+        let absent = absent.filter(|id| rows.session(*id).is_none()).collect();
+        Ok((absent, present(rows, ids)))
     }
 
     /// Return the session allocated by this generation, even after a later rename.
     pub(crate) fn created_at(&self, generation: u64) -> io::Result<Id> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        for row in Reader::open(&self.path())? {
-            if let Record::Session(session) = row?
-                && session.created == generation
-            {
-                return Ok(session.id);
-            }
-        }
-        Err(invalid("Created session no longer exists"))
+        let catalog = self.catalog.observe()?;
+        let mut sessions = catalog.records().sessions();
+        sessions
+            .find(|session| session.created == generation)
+            .map(|session| session.id)
+            .ok_or_else(|| invalid("Created session no longer exists"))
     }
 
     pub(crate) fn writer(&self) -> ObjectWriter {
@@ -318,10 +281,8 @@ impl Registry {
         at: TabAuthority,
         revision: u64,
     ) -> io::Result<(File, PathBuf)> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let row = require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let row = require_tab(catalog.records(), at)?;
         let TabKind::Scratch {
             content,
             creator,
@@ -345,43 +306,27 @@ impl Registry {
         cursor: Option<(u64, Id)>,
         previous: bool,
     ) -> io::Result<Vec<Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let mut page = Vec::with_capacity(crate::recovery::PAGE_ENTRIES);
+        let catalog = self.catalog.verify()?;
         let key = |row: &Tab| (row.order, row.id);
-        for row in Reader::open(&path)? {
-            let Record::Tab(tab) = row? else { continue };
-            if tab.session != session
-                || !matches!(tab.kind, TabKind::Scratch { recovery: true, .. })
-                || cursor.is_some_and(|cursor| {
-                    if previous {
-                        key(&tab) >= cursor
-                    } else {
-                        key(&tab) <= cursor
-                    }
-                })
-            {
-                continue;
-            }
-            let index = page.partition_point(|row| {
-                if previous {
-                    key(row) > key(&tab)
-                } else {
-                    key(row) < key(&tab)
-                }
-            });
-            if index < crate::recovery::PAGE_ENTRIES {
-                if page.len() == crate::recovery::PAGE_ENTRIES {
-                    page.pop();
-                }
-                page.insert(index, tab);
-            }
-        }
-        if previous {
-            page.reverse();
-        }
-        Ok(page)
+        let rows = catalog.records().tabs();
+        let mut page: Vec<_> = rows
+            .filter(|tab| {
+                tab.session == session
+                    && tab.kind.is_retained()
+                    && cursor.is_none_or(|cursor| {
+                        if previous {
+                            key(tab) < cursor
+                        } else {
+                            key(tab) > cursor
+                        }
+                    })
+            })
+            .collect();
+        page.sort_unstable_by_key(|tab| key(tab));
+        // Of the ones before the cursor, those next to it.
+        let skipped = page.len().saturating_sub(crate::recovery::PAGE_ENTRIES);
+        let page = page.into_iter().skip(if previous { skipped } else { 0 });
+        Ok(page.take(crate::recovery::PAGE_ENTRIES).cloned().collect())
     }
 
     /// Save the views of a session's tabs and its focus in one publication, so
@@ -389,8 +334,8 @@ impl Registry {
     ///
     /// The focus and views are hints: a row that has moved, closed or changed
     /// content since the window saw it keeps what the catalog has.
-    pub(super) fn prepare_views(path: &Path, batch: ViewBatch) -> io::Result<Update> {
-        let mut session = require_session(path, batch.session)?;
+    pub(super) fn prepare_views(rows: &Records, batch: ViewBatch) -> io::Result<Update> {
+        let mut session = require_session(rows, batch.session)?;
         session.focus = None;
         let mut views: HashMap<_, _> = batch
             .views
@@ -398,8 +343,7 @@ impl Registry {
             .map(|(at, view)| (at.id, (at, view)))
             .collect();
         let mut tabs = Vec::with_capacity(views.len());
-        for row in Reader::open(path)? {
-            let Record::Tab(mut tab) = row? else { continue };
+        for tab in rows.tabs() {
             if batch.focus == Some(tab.id) && tab.session == session.id {
                 session.focus = batch.focus;
             }
@@ -413,19 +357,18 @@ impl Registry {
                 (TabKind::Named { .. }, Binding::Named(_)) => true,
                 _ => false,
             };
-            if current && TabAuthority::from(&tab) == at {
-                tab.view = Some(view);
+            if current && TabAuthority::from(tab) == at {
                 tabs.push(TabUpdate {
                     replaces: Some(tab.id),
-                    replacement: Some(tab),
+                    replacement: Some(Tab {
+                        view: Some(view),
+                        ..tab.clone()
+                    }),
                 });
             }
         }
         Ok(Update {
-            sessions: vec![SessionUpdate {
-                replaces: Some(session.id),
-                session,
-            }],
+            sessions: vec![session],
             tabs,
             ..Update::default()
         })
@@ -433,17 +376,17 @@ impl Registry {
 
     pub(super) fn prepare_tab(
         &self,
-        path: &Path,
+        rows: &Records,
         generation: u64,
         change: TabChange,
     ) -> io::Result<Update> {
         let (session, tab) = match change {
             TabChange::Add { session, id, kind } => {
-                let mut session = require_session(path, session)?;
+                let mut session = require_session(rows, session)?;
                 if let NewTab::Named(destination) = &kind {
                     self.check_peer_path(destination)?;
                 }
-                let order = new_order(path, session.id, id, &kind)?;
+                let order = new_order(rows, session.id, id, &kind)?;
                 let (kind, view) = self.install_kind(kind, generation)?;
                 let tab = Tab {
                     id,
@@ -464,7 +407,7 @@ impl Registry {
                 )
             }
             TabChange::Remove { at, .. } | TabChange::Reap(at, _) => {
-                let old = require_tab(path, at)?;
+                let old = require_tab(rows, at)?;
                 if let TabChange::Remove { content, .. } = change
                     && content
                         != match &old.kind {
@@ -492,7 +435,7 @@ impl Registry {
                     return Err(KeptElsewhere::error(read_elsewhere(label)));
                 }
                 self.check_peer_work(at.id, true)?;
-                let mut session = require_session(path, at.session)?;
+                let mut session = require_session(rows, at.session)?;
                 session.focus = session.focus.filter(|id| *id != at.id);
                 session.membership = generation;
                 (
@@ -504,11 +447,11 @@ impl Registry {
                 )
             }
             TabChange::Convert { at, kind } => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 self.check_peer_work(at.id, true)?;
                 if let NewTab::Named(destination) = &kind {
                     self.check_peer_path(destination)?;
-                    check_path_duplicate(path, at.session, at.id, destination)?;
+                    check_path_duplicate(rows, at.session, at.id, destination)?;
                 }
                 let (kind, view) = self.install_kind(kind, generation)?;
                 tab.membership = generation;
@@ -528,7 +471,7 @@ impl Registry {
                 object,
                 view,
             } => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 self.check_peer_work(at.id, false)?;
                 let TabKind::Scratch { content, .. } = tab.kind else {
                     return Err(stale_tab());
@@ -556,7 +499,7 @@ impl Registry {
                 )
             }
             TabChange::Adopt(at, owner) => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 let TabKind::Stream {
                     owner: actual,
                     remote: Some(remote),
@@ -574,7 +517,7 @@ impl Registry {
                 *actual = self.instance;
                 // Peers see a new membership and drop their "another window" view.
                 tab.membership = generation;
-                let mut session = require_session(path, at.session)?;
+                let mut session = require_session(rows, at.session)?;
                 session.membership = generation;
                 (
                     Some(session),
@@ -589,7 +532,7 @@ impl Registry {
                 object,
                 details,
             } => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 let TabKind::Stream {
                     owner,
                     remote: Some(remote),
@@ -626,9 +569,9 @@ impl Registry {
                 )
             }
             TabChange::RestoreRetained(at) => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 self.check_peer_work(at.id, true)?;
-                check_capacity(path, at.session)?;
+                check_capacity(rows, at.session)?;
                 let TabKind::Scratch { recovery, .. } = &mut tab.kind else {
                     return Err(stale_tab());
                 };
@@ -638,9 +581,9 @@ impl Registry {
                 *recovery = false;
                 // It arrives as the last tab, not where it stood before the
                 // upgrade that retained it.
-                tab.order = next_order(path, at.session)?;
+                tab.order = next_order(rows, at.session)?;
                 tab.membership = generation;
-                let mut session = require_session(path, at.session)?;
+                let mut session = require_session(rows, at.session)?;
                 session.membership = generation;
                 (
                     Some(session),
@@ -652,13 +595,7 @@ impl Registry {
             }
         };
         Ok(Update {
-            sessions: session
-                .into_iter()
-                .map(|session| SessionUpdate {
-                    replaces: Some(session.id),
-                    session,
-                })
-                .collect(),
+            sessions: session.into_iter().collect(),
             tabs: tab.into_iter().collect(),
             ..Update::default()
         })
@@ -727,61 +664,33 @@ impl Registry {
     }
 }
 
-pub(super) fn require_session(path: &Path, id: Id) -> io::Result<Session> {
-    for row in Reader::open(path)? {
-        if let Record::Session(row) = row?
-            && row.id == id
-        {
-            return Ok(row);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Session no longer exists",
-    ))
+pub(super) fn require_session(rows: &Records, id: Id) -> io::Result<Session> {
+    rows.session(id)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))
 }
 
-pub(super) fn require_tab(path: &Path, at: TabAuthority) -> io::Result<Tab> {
-    find_tab(path, at.id)?
-        .filter(|tab| TabAuthority::from(tab) == at)
+pub(super) fn require_tab(rows: &Records, at: TabAuthority) -> io::Result<&Tab> {
+    rows.tab(at.id)
+        .filter(|tab| TabAuthority::from(*tab) == at)
         .ok_or_else(stale_tab)
 }
 
-pub(super) fn find_tab(path: &Path, id: Id) -> io::Result<Option<Tab>> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && tab.id == id
-        {
-            return Ok(Some(tab));
-        }
-    }
-    Ok(None)
+/// The rows of those of `ids` that the catalog has, in its order.
+fn present(rows: &Records, ids: &[Id]) -> Vec<Tab> {
+    let ids: HashSet<_> = ids.iter().collect();
+    let tabs = rows.tabs().filter(|tab| ids.contains(&tab.id));
+    tabs.cloned().collect()
 }
 
-fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64> {
-    let mut order = 0;
-    let mut ordinary = 0;
-    for row in Reader::open(path)? {
-        match row? {
-            Record::Session(row) if row.id == id => {
-                return Err(invalid("Tab identity already exists"));
-            }
-            Record::Tab(row) if row.id == id => return Err(invalid("Tab identity already exists")),
-            Record::Group(row) if row.id == id => {
-                return Err(invalid("Tab identity already exists"));
-            }
-            Record::Tab(row) if row.session == session => {
-                order = order.max(order_after(row.order)?);
-                ordinary += usize::from(!row.kind.is_retained());
-            }
-            _ => {}
-        }
+fn new_order(rows: &Records, session: Id, id: Id, kind: &NewTab) -> io::Result<u64> {
+    if rows.is_taken(id) {
+        return Err(invalid("Tab identity already exists"));
     }
-    if ordinary == crate::TAB_LIMIT {
-        return Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()));
-    }
+    let order = next_order(rows, session)?;
+    check_capacity(rows, session)?;
     if let NewTab::Named(destination) = kind {
-        check_path_duplicate(path, session, id, destination)?;
+        check_path_duplicate(rows, session, id, destination)?;
     }
     Ok(order)
 }
@@ -795,29 +704,14 @@ pub(super) fn order_after(order: u64) -> io::Result<u64> {
 
 /// The first order value above every row of the session, retained scratches
 /// included.
-fn next_order(path: &Path, session: Id) -> io::Result<u64> {
-    let mut order = 0;
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-        {
-            order = order.max(order_after(row.order)?);
-        }
-    }
-    Ok(order)
+fn next_order(rows: &Records, session: Id) -> io::Result<u64> {
+    let tabs = rows.tabs().filter(|tab| tab.session == session);
+    let last = tabs.map(|tab| tab.order).max();
+    last.map_or(Ok(0), order_after)
 }
 
-fn check_capacity(path: &Path, session: Id) -> io::Result<()> {
-    let mut ordinary = 0;
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-            && !matches!(row.kind, TabKind::Scratch { recovery: true, .. })
-        {
-            ordinary += 1;
-        }
-    }
-    if ordinary >= crate::TAB_LIMIT {
+fn check_capacity(rows: &Records, session: Id) -> io::Result<()> {
+    if rows.ordinary(session) >= crate::TAB_LIMIT {
         Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()))
     } else {
         Ok(())
@@ -825,22 +719,20 @@ fn check_capacity(path: &Path, session: Id) -> io::Result<()> {
 }
 
 pub(super) fn check_path_duplicate(
-    path: &Path,
+    rows: &Records,
     session: Id,
     id: Id,
     destination: &Path,
 ) -> io::Result<()> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-            && row.id != id
-            && matches!(row.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "This path already has a tab in the session",
-            ));
-        }
+    let mut tabs = rows
+        .tabs()
+        .filter(|tab| tab.session == session && tab.id != id);
+    if tabs.any(|tab| matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "This path already has a tab in the session",
+        ));
     }
     Ok(())
 }
@@ -1009,7 +901,7 @@ mod tests {
             work.change(Change::Place(place)).unwrap();
         }
         work.grouped("b", "Docs");
-        let row = |registry: &Registry, id: Id| find_tab(&registry.path(), id).unwrap().unwrap();
+        let row = |registry: &Registry, id: Id| registry.saved().tab(id).unwrap().clone();
         // Runs a change on the row and returns it, still where it was.
         let kept = |registry: &mut Registry, id: Id, change: Change| {
             let before = row(registry, id);

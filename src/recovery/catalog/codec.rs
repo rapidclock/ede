@@ -1,20 +1,24 @@
 //! Bounded framing for the session catalog. All fields use little-endian encoding.
+//!
+//! This is the format at rest, which ede 0.2 to 0.4 read and write, and the
+//! records of both formats. What a catalog has more of while ede runs is in
+//! [`journal`].
 
 use super::{
     Binding, Folder, FolderPanel, Group, NamedVersion, Placement, Receipt, Record, RemoteCache,
-    RemoteDetails, RemoteRow, SavedView, Session, StreamSource, Tab, TabKind,
+    RemoteDetails, RemoteRow, SavedView, Session, StreamSource, Tab, TabKind, journal,
 };
 use crate::document::{Format, Newline};
-use crate::recovery::{Id, View, invalid, private_open};
+use crate::recovery::{Id, View, invalid};
 use std::{
     fs::File,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"EDECAT02";
-const HEADER_BYTES: u64 = 24;
+pub(super) const HEADER_BYTES: u64 = 24;
 const MAX_RECORD_BYTES: usize = 64 << 10;
 /// Layout of a folder session record (kind 4); bump when fields are added.
 ///
@@ -27,46 +31,74 @@ const FOLDER_LAYOUT: u8 = 2;
 const GROUP_LAYOUT: u8 = 1;
 const PLACED_LAYOUT: u8 = 1;
 
-/// The error for a catalog that ends before its header or a record does, or
-/// whose record length runs past its end (damage to the length looks the same).
-///
-/// Only a whole, synchronized catalog is ever renamed into place, so a short
-/// one is damage, not a write in progress. It is refused and left as it is.
+/// The error for a catalog that ends too early, or whose bytes are not what was
+/// written. It is refused and left as it is: only a whole, synchronized base
+/// is ever renamed into place, and a change that was cut off while it was
+/// appended is told apart from damage (see [`image`](super::image)).
+pub(super) fn damaged() -> io::Error {
+    invalid("Recovery catalog is damaged or truncated; existing data retained")
+}
+
+/// Turn the end of the file into [`damaged`].
 pub(super) fn truncated(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::UnexpectedEof {
-        invalid("Recovery catalog is damaged or truncated; existing data retained")
+        damaged()
     } else {
         error
     }
 }
 
-/// A reader retains the open catalog inode and allocates at most one record payload.
-pub(super) struct Reader {
-    input: BufReader<File>,
+/// Reads the base of a catalog, record by record. At rest that is all there
+/// is. It allocates at most one record payload.
+pub(super) struct BaseReader<'a> {
+    input: BufReader<&'a File>,
+    /// Whether the file has the format of ede 0.2 to 0.4.
+    pub(super) at_rest: bool,
     pub(super) generation: u64,
+    /// Where the base ends.
+    pub(super) end: u64,
     remaining: u64,
     bytes_remaining: u64,
 }
 
-impl Reader {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let file = private_open(path, false)?;
+impl<'a> BaseReader<'a> {
+    pub(super) fn open(mut file: &'a File) -> io::Result<Self> {
         let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(0))?;
         let mut input = BufReader::with_capacity(64 << 10, file);
-        let mut header = [0; HEADER_BYTES as usize];
-        input.read_exact(&mut header).map_err(truncated)?;
-        if &header[..8] != MAGIC {
-            return Err(invalid("Unsupported session catalog"));
-        }
-        let generation = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        let remaining = u64::from_le_bytes(header[16..24].try_into().unwrap());
-        let bytes_remaining = length - HEADER_BYTES;
+        let mut magic = [0; 8];
+        input.read_exact(&mut magic).map_err(truncated)?;
+        let at_rest = match &magic {
+            MAGIC => true,
+            journal::MAGIC => false,
+            _ => return Err(invalid("Unsupported session catalog")),
+        };
+        let (generation, remaining, end) = if at_rest {
+            let mut header = [0; HEADER_BYTES as usize - 8];
+            input.read_exact(&mut header).map_err(truncated)?;
+            let generation = u64::from_le_bytes(header[..8].try_into().unwrap());
+            let records = u64::from_le_bytes(header[8..].try_into().unwrap());
+            (generation, records, length)
+        } else {
+            let mut header = [0; journal::HEADER_BYTES];
+            header[..8].copy_from_slice(&magic);
+            input.read_exact(&mut header[8..]).map_err(truncated)?;
+            let (generation, records, bytes) = journal::read_header(&header).ok_or_else(damaged)?;
+            let end = bytes
+                .checked_add(header.len() as u64)
+                .filter(|end| *end <= length)
+                .ok_or_else(damaged)?;
+            (generation, records, end)
+        };
+        let bytes_remaining = end - input.stream_position()?;
         if generation == 0 || remaining == 0 || remaining > bytes_remaining / 5 {
             return Err(invalid("Invalid session catalog header"));
         }
         Ok(Self {
             input,
+            at_rest,
             generation,
+            end,
             remaining,
             bytes_remaining,
         })
@@ -78,22 +110,16 @@ impl Reader {
             return Err(invalid("Invalid session record length"));
         }
         if length as u64 + 4 > self.bytes_remaining {
-            return Err(truncated(io::ErrorKind::UnexpectedEof.into()));
+            return Err(damaged());
         }
         self.bytes_remaining -= length as u64 + 4;
         let mut buffer = vec![0; length];
         self.input.read_exact(&mut buffer).map_err(truncated)?;
-        decode(&buffer).map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                invalid("Invalid session record")
-            } else {
-                error
-            }
-        })
+        read_payload(&buffer)
     }
 }
 
-impl Iterator for Reader {
+impl Iterator for BaseReader<'_> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -109,6 +135,20 @@ impl Iterator for Reader {
         }
         Some(record)
     }
+}
+
+/// Decode one record from exactly its bytes.
+pub(super) fn read_payload(bytes: &[u8]) -> io::Result<Record> {
+    if !(1..=MAX_RECORD_BYTES).contains(&bytes.len()) {
+        return Err(invalid("Invalid session record length"));
+    }
+    decode(bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            invalid("Invalid session record")
+        } else {
+            error
+        }
+    })
 }
 
 pub(super) fn write_header(output: &mut impl Write, generation: u64) -> io::Result<()> {
@@ -630,6 +670,7 @@ impl Decoder for &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::{catalog::Reader, private_open};
 
     fn round_trip(kind: TabKind) -> (Vec<u8>, TabKind) {
         let tab = Tab {

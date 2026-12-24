@@ -1027,8 +1027,6 @@ pub(in crate::editor::shared) mod tests {
     pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
-        /// The syncs after the publication that succeed before any fails.
-        pub(in crate::editor::shared) passes: AtomicUsize,
         /// The syncs that are still to fail.
         pub(in crate::editor::shared) left: AtomicUsize,
     }
@@ -1057,13 +1055,11 @@ pub(in crate::editor::shared) mod tests {
                 self.left.store(1 + more, Ordering::Release);
             }
             let left = self.left.load(Ordering::Acquire);
-            if point == IoPoint::DirectorySync && left > 0 {
-                let passes = self.passes.load(Ordering::Acquire);
-                if passes > 0 {
-                    self.passes.store(passes - 1, Ordering::Release);
-                    return Ok(());
+            if point.confirms_catalog() && left > 0 {
+                // A block that is not confirmed leads to the other sync.
+                if point == IoPoint::DirectorySync {
+                    self.left.store(left - 1, Ordering::Release);
                 }
-                self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
             Ok(())
@@ -1629,8 +1625,10 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.viewed_groups().len() == 2);
         assert_eq!(shown(&mut local), "Text:a Docs:b c");
 
-        // Still no sync: the next change is not made, and the first one stays.
+        // What another window did is not confirmed either: no change is made
+        // on top of it, and the first one stays.
         fail.left.store(1, Ordering::Release);
+        crate::editor::shared::tests::create_elsewhere(&root, "Other");
         let request = PlacementRequest::TogglePin(tab(&local, "c"));
         assert!(local.action(Action::Placement(request)).is_err());
         assert_eq!(shown(&mut local), "Text:a Docs:b c");

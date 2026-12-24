@@ -292,7 +292,36 @@ pub enum IoPoint {
     /// leaves it for the next start.
     #[cfg(test)]
     WorkRemoval,
+    /// Tests only: append a change to the session catalog; an error comes
+    /// after a part of it was written.
+    #[cfg(test)]
+    JournalWrite,
+    /// Tests only: sync the session catalog's contents after an append, a cut
+    /// or before what another Instance appended is used.
+    #[cfg(test)]
+    JournalSync,
+    /// Tests only: cut a change off the session catalog again that could not
+    /// be synced.
+    #[cfg(test)]
+    JournalCut,
+    /// Tests only: something is about to be done with what the session catalog
+    /// has. The checks for changes that find none do not come here.
+    #[cfg(test)]
+    CatalogLook,
 }
+
+#[cfg(test)]
+impl IoPoint {
+    /// Whether the disk is asked here to keep a change of the Session catalog.
+    ///
+    /// That is the sync of the block that was appended. When it fails, the
+    /// catalog is written anew, which ends with the sync of its folder. So a
+    /// test that wants a change to stay unconfirmed has to let both fail.
+    pub(crate) fn confirms_catalog(self) -> bool {
+        matches!(self, Self::JournalSync | Self::DirectorySync)
+    }
+}
+
 /// Optional failure/interleaving seam for deterministic filesystem tests.
 pub trait FaultInjector: Send + Sync + fmt::Debug {
     /// Called at the named boundary. Returning an error stops pre-commit work.

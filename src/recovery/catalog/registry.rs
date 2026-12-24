@@ -1,18 +1,29 @@
 //! Serialized profile membership transactions and acknowledgement recovery.
 
 use super::{
-    Folder, FolderPanel, Group, Id, Options, Placement, Publication, Reader, Receipt, Record,
-    Session, Tab, audit, folder, invalid, lock_file, next_generation, open_registry,
-    private_directory, private_open, publish, synchronize, try_lock, unlock, upgrade_locked,
-    valid_custom_name,
+    Folder, FolderPanel, Group, Id, Options, Placement, Publication, Receipt, Record, Session, Tab,
+    folder,
+    image::Image,
+    invalid,
+    journal::{Key, Operation},
+    lock_file, next_generation, open_registry, private_directory, private_open,
+    records::Records,
+    try_lock, unlock, upgrade_locked, valid_custom_name,
 };
-use crate::{document::Cancellation, recovery::PAGE_ENTRIES};
+use crate::{
+    document::Cancellation,
+    recovery::{Lock, PAGE_ENTRIES, try_lock_file},
+};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs::{self, DirBuilder, File},
     io,
+    ops::{Deref, DerefMut},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
 };
 use unicase::UniCase;
 
@@ -33,10 +44,75 @@ pub(crate) use tabs::{
 };
 pub(crate) use work::Work;
 
+/// How long an Instance that ends waits for the others to let go of the
+/// registry lock.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// The profile's catalog as this Instance has it in memory, and the lock that
+/// all Instances of the profile share. Nobody reads or changes the file
+/// without the lock.
+struct Catalog {
+    options: Options,
+    lock: File,
+    image: Mutex<Image>,
+}
+
+/// The catalog while this Instance has the registry lock.
+struct Locked<'a> {
+    image: MutexGuard<'a, Image>,
+    _lock: Lock<'a>,
+}
+
+impl Catalog {
+    /// Take the lock and read what other Instances have changed.
+    ///
+    /// It may be that the disk has not confirmed that yet, so nothing can be
+    /// done on the strength of it but look: use [`Self::verify`] for the rest.
+    fn observe(&self) -> io::Result<Locked<'_>> {
+        let mut catalog = self.locked(self.lock()?);
+        catalog.catch_up(&self.options)?;
+        Ok(catalog)
+    }
+
+    /// Take the lock and read what other Instances have changed. What this
+    /// returns survives a crash of the computer.
+    fn verify(&self) -> io::Result<Locked<'_>> {
+        let mut catalog = self.observe()?;
+        catalog.confirm(&self.options)?;
+        Ok(catalog)
+    }
+
+    /// Take the lock for what does not depend on the catalog.
+    fn lock(&self) -> io::Result<Lock<'_>> {
+        lock_file(&self.lock, &Cancellation::default())
+    }
+
+    fn locked<'a>(&'a self, lock: Lock<'a>) -> Locked<'a> {
+        Locked {
+            image: self.image.lock().unwrap(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Deref for Locked<'_> {
+    type Target = Image;
+
+    fn deref(&self) -> &Image {
+        &self.image
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Image {
+        &mut self.image
+    }
+}
+
 /// One registration per worker. The lease protects the receipt while the instance lives.
 pub(crate) struct Registry {
     options: Options,
-    lock: File,
+    catalog: Catalog,
     instance: Id,
     lease: File,
     uncertain: Option<Id>,
@@ -139,12 +215,16 @@ impl Registry {
         self.protected_receipt == Some(request)
     }
 
+    /// Join the profile, or refuse while an ede runs that cannot read what
+    /// this one writes.
     pub(crate) fn open(options: Options) -> io::Result<Self> {
         let lock = open_registry(&options)?;
         let guard = lock_file(&lock, &Cancellation::default())?;
-        upgrade_locked(&options)?;
         let instances = options.root.join("instances");
         private_directory(&instances)?;
+        maintenance::refuse_older(&instances)?;
+        upgrade_locked(&options)?;
+        let mut image = Image::load(&options)?;
         let (instance, directory) = loop {
             let instance = Id::fresh()?;
             let directory = instance_directory(&instances, instance);
@@ -158,15 +238,27 @@ impl Registry {
         if !try_lock(&lease)? {
             return Err(invalid("New session instance lease was already held"));
         }
+        maintenance::write_format(&directory)?;
         maintenance::create_work(&options, &directory)?;
+        // From here on older versions refuse the catalog.
+        image.start_journal(&options);
+        if let Err(error) = image.confirm(&options) {
+            let _ = maintenance::remove_work(&options, &directory);
+            let _ = maintenance::remove_instance(&options, instance);
+            return Err(error);
+        }
         // A cleanup error preserves the verified catalog and can be retried on next attach.
         let mut dead = Vec::new();
-        let _ = maintenance::sweep(&options, instance, &mut dead);
+        let _ = maintenance::sweep(&options, image.records(), instance, &mut dead);
         drop(guard);
         maintenance::remove_dead(options.clone(), dead);
         Ok(Self {
+            catalog: Catalog {
+                options: options.clone(),
+                lock,
+                image: Mutex::new(image),
+            },
             options,
-            lock,
             instance,
             lease,
             uncertain: None,
@@ -181,49 +273,29 @@ impl Registry {
 
     /// List a bounded page in creation order, with default first.
     pub(crate) fn page(&self, after: Option<Cursor>) -> io::Result<Vec<Session>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let mut page = Vec::with_capacity(PAGE_ENTRIES);
-        for row in Reader::open(&path)? {
-            let Record::Session(session) = row? else {
-                continue;
-            };
-            let key = session.cursor();
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            let index = page.partition_point(|row: &Session| row.cursor() < key);
-            if index < PAGE_ENTRIES {
-                if page.len() == PAGE_ENTRIES {
-                    page.pop();
-                }
-                page.insert(index, session);
-            }
-        }
-        Ok(page)
+        let catalog = self.catalog.verify()?;
+        let rows = catalog.records().sessions();
+        let mut page: Vec<_> = rows
+            .filter(|session| after.is_none_or(|after| session.cursor() > after))
+            .collect();
+        page.sort_unstable_by_key(|session| session.cursor());
+        Ok(page.into_iter().take(PAGE_ENTRIES).cloned().collect())
     }
 
-    /// Publish a change once. A directory-sync failure retains the original request ID.
+    /// Publish a change once. When the disk does not confirm it, the request
+    /// is kept, and so is the local work.
     pub(crate) fn change(&mut self, request: Id, change: Change) -> io::Result<ChangeStatus> {
         if request == Id::default() || self.uncertain.is_some_and(|pending| pending != request) {
             return Err(invalid("Resolve the pending session publication first"));
         }
-        let path = self.path();
-        let lock = &self.lock;
-        let (_guard, generation, receipt) = match (|| {
-            let guard = lock_file(lock, &Cancellation::default())?;
-            let generation = self.verify(&path)?;
-            let receipt = self.receipt(&path, request)?;
-            Ok((guard, generation, receipt))
-        })() {
-            Ok(result) => result,
+        let mut catalog = match self.catalog.verify() {
+            Ok(catalog) => catalog,
             Err(error) if self.uncertain == Some(request) => {
                 return Ok(ChangeStatus::Uncertain { request, error });
             }
             Err(error) => return Err(error),
         };
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = self.receipt(&catalog, request) {
             self.uncertain = None;
             self.protected_receipt = None;
             return Ok(ChangeStatus::Committed(receipt.generation));
@@ -234,104 +306,69 @@ impl Registry {
                 error: io::Error::other("Session publication receipt is missing"),
             });
         }
-        let generation = next_generation(generation)?;
+        let generation = next_generation(catalog.generation())?;
+        let rows = catalog.records();
         let update = match change {
-            Change::Tab(change) => self.prepare_tab(&path, generation, change)?,
-            Change::Views(batch) => Self::prepare_views(&path, batch)?,
-            Change::Move(batch) => self.prepare_move(&path, generation, batch)?,
-            Change::Close(batch) => self.prepare_close(&path, generation, batch)?,
-            Change::RetargetPaths { spellings } => self.prepare_retarget(&path, &spellings)?,
-            Change::Place(batch) => placement::prepare_place(&path, generation, batch)?,
+            Change::Tab(change) => self.prepare_tab(rows, generation, change)?,
+            Change::Views(batch) => Self::prepare_views(rows, batch)?,
+            Change::Move(batch) => self.prepare_move(rows, generation, batch)?,
+            Change::Close(batch) => self.prepare_close(rows, generation, batch)?,
+            Change::RetargetPaths { spellings } => self.prepare_retarget(rows, &spellings)?,
+            Change::Place(batch) => placement::prepare_place(rows, generation, batch)?,
             Change::Dissolve { session, section } => {
-                placement::prepare_dissolve(&path, session, section)?
+                placement::prepare_dissolve(rows, session, section)?
             }
             Change::RenameGroup {
                 session,
                 id,
                 expected_name,
                 name,
-            } => placement::prepare_rename(&path, session, id, &expected_name, &name)?,
+            } => placement::prepare_rename(rows, session, id, &expected_name, &name)?,
             Change::GroupView { session, collapsed } => {
-                placement::prepare_group_view(&path, session, &collapsed)?
+                placement::prepare_group_view(rows, session, &collapsed)?
             }
             change => Update {
-                sessions: vec![prepare_session(&path, generation, change)?],
+                sessions: vec![prepare_session(rows, generation, change)?],
                 ..Update::default()
             },
         };
-        // Whatever took a group's last tab away also takes the group.
-        let occupied = update.occupied_groups(&path)?;
-        let mut obsolete = Vec::new();
-        if update.tabs.iter().any(|tab| tab.replaces.is_some()) {
-            for row in Reader::open(&path)? {
-                if let Record::Tab(old) = row?
-                    && let Some(object) = maintenance::object_of(&old)
-                    && let Some(tab) = update.tabs.iter().find(|t| t.replaces == Some(old.id))
-                    && tab.replacement.as_ref().and_then(maintenance::object_of) != Some(object)
-                {
-                    obsolete.push(object);
-                }
-            }
-        }
         let receipt = Receipt {
             instance: self.instance,
             request,
             generation,
         };
-
+        let mut operations = update.operations(rows);
         let instances = self.options.root.join("instances");
-        let rows = Reader::open(&path)?.filter_map(|row| match row {
-            Ok(Record::Receipt(old)) if old.instance == self.instance => None,
-            Ok(Record::Receipt(old)) => match instance_is_live(&instances, old.instance) {
-                Ok(true) => Some(Ok(Record::Receipt(old))),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            },
-            Ok(Record::Session(old)) if update.removed == Some(old.id) => None,
-            Ok(Record::Session(old)) => Some(Ok(Record::Session(
-                update
-                    .sessions
-                    .iter()
-                    .find(|s| s.replaces == Some(old.id))
-                    .map_or(old, |s| s.session.clone()),
-            ))),
-            Ok(Record::Tab(old)) if update.tabs.iter().any(|t| t.replaces == Some(old.id)) => None,
-            Ok(Record::Group(old))
-                if !occupied.contains(&old.id) || update.groups.iter().any(|g| g.id == old.id) =>
-            {
-                None
+        for old in rows.receipts() {
+            if old.instance != self.instance && !instance_is_live(&instances, old.instance)? {
+                operations.push(Operation::Remove(Key::Receipt(old.instance)));
             }
-            row => Some(row),
-        });
-        // Append replacements after their owning sessions, including moves to newer sessions.
-        // A reader that looks for one session's rows starts at its record.
-        let created = update
-            .sessions
-            .iter()
-            .filter(|s| s.replaces.is_none())
-            .map(|s| Ok(Record::Session(s.session.clone())));
-        let published: Vec<_> = update
-            .tabs
-            .iter()
-            .filter_map(|t| t.replacement.clone())
-            .collect();
-        let groups = update.groups.iter().chain(&update.created_group);
-        let groups = groups.filter(|group| occupied.contains(&group.id));
-        let rows = rows
-            .chain(created)
-            .chain(groups.map(|g| Ok(Record::Group(g.clone()))))
-            .chain(published.iter().cloned().map(|t| Ok(Record::Tab(t))))
-            .chain([Ok(Record::Receipt(receipt))]);
-        let outcome = publish(&self.options, generation, rows)?;
-        self.published_tabs = Some((request, published));
+        }
+        operations.push(Operation::Put(Record::Receipt(receipt)));
+        let obsolete = update.obsolete_objects(rows);
+        #[cfg(test)]
+        let expected = rewrite::rewritten(rows, &update, receipt, &instances);
+        let outcome = catalog.publish(&self.options, &operations)?;
+        #[cfg(test)]
+        assert!(
+            expected.iter().eq(catalog.records().iter()),
+            "ede 0.4 would have written {expected:#?}"
+        );
+        self.published_tabs = Some((
+            request,
+            update
+                .tabs
+                .into_iter()
+                .filter_map(|tab| tab.replacement)
+                .collect(),
+        ));
         self.created_group = update.created_group.map(|group| (request, group.id));
         self.moved_group = update.moved_group.map(|group| (request, group));
         self.obsolete_objects = obsolete;
         match outcome {
             Publication::Confirmed => {
-                for object in self.obsolete_objects.drain(..) {
-                    let _ = maintenance::reclaim(&self.options, &path, object);
-                }
+                let objects = std::mem::take(&mut self.obsolete_objects);
+                maintenance::reclaim(&self.options, catalog.records(), objects);
                 Ok(ChangeStatus::Committed(generation))
             }
             Publication::Uncertain(error) => {
@@ -341,43 +378,34 @@ impl Registry {
         }
     }
 
-    fn receipt(&self, path: &Path, request: Id) -> io::Result<Option<Receipt>> {
-        for row in Reader::open(path)? {
-            if let Record::Receipt(receipt) = row?
-                && receipt.instance == self.instance
-                && receipt.request == request
-            {
-                return Ok(Some(receipt));
-            }
-        }
-        Ok(None)
+    /// This Instance's receipt for `request`, if the catalog has it.
+    fn receipt(&self, catalog: &Image, request: Id) -> Option<Receipt> {
+        let receipt = catalog.records().receipt(self.instance)?;
+        (receipt.request == request).then_some(*receipt)
     }
 
     /// Recheck the exact receipt without replaying the operation or preparing a new object.
     pub(crate) fn resolve(&mut self, request: Id) -> io::Result<u64> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         let receipt = self
-            .receipt(&path, request)?
+            .receipt(&catalog, request)
             .ok_or_else(|| invalid("Session publication receipt is missing"))?;
         self.uncertain = None;
         self.protected_receipt = None;
-        for object in self.obsolete_objects.drain(..) {
-            let _ = maintenance::reclaim(&self.options, &path, object);
-        }
+        let objects = std::mem::take(&mut self.obsolete_objects);
+        maintenance::reclaim(&self.options, catalog.records(), objects);
         Ok(receipt.generation)
     }
 
-    /// The generation of this request when the catalog has it and only its
-    /// directory sync is open. It is made for every reader then, and must not be
-    /// repeated.
+    /// The generation of this request when the catalog has it and only the
+    /// disk has not confirmed it. It is made for every reader then, and must
+    /// not be repeated.
     pub(crate) fn unconfirmed(&self, request: Id) -> Option<u64> {
         if self.uncertain != Some(request) {
             return None;
         }
-        let receipt = self.receipt(&self.path(), request).ok()??;
-        Some(receipt.generation)
+        let catalog = self.catalog.observe().ok()?;
+        Some(self.receipt(&catalog, request)?.generation)
     }
 
     /// Take the exact row built by this publication, even if a peer has already advanced it.
@@ -410,14 +438,14 @@ impl Registry {
         (*published == request).then_some(group)
     }
 
-    fn verify(&self, path: &Path) -> io::Result<u64> {
-        let generation = audit::validate(path)?;
-        synchronize(&self.options)?;
-        Ok(generation)
-    }
-
-    fn path(&self) -> PathBuf {
-        self.options.root.join("catalog")
+    /// The records in the catalog file, for tests.
+    #[cfg(test)]
+    fn saved(&self) -> Records {
+        let mut records = Records::default();
+        for row in super::Reader::open(&self.options.root.join("catalog")).unwrap() {
+            records.push(row.unwrap()).unwrap();
+        }
+        records
     }
 
     /// This Instance's own folder. Its lease in there is locked while it runs.
@@ -439,11 +467,30 @@ impl Drop for Registry {
     /// The working files go first, while the lease still says that the
     /// Instance runs and without the registry lock, so that others need not
     /// wait however much there is to remove.
+    ///
+    /// The last Instance to end leaves the catalog in the form that older
+    /// versions read. Without the lock, or after a crash, it keeps the other
+    /// one until ede has been started and quit again.
     fn drop(&mut self) {
         let _ = maintenance::remove_work(&self.options, &self.directory());
-        if try_lock(&self.lock).unwrap_or(false) {
+        let deadline = Instant::now() + EXIT_WAIT;
+        while let Ok(lock) = try_lock_file(&self.catalog.lock) {
+            let Some(lock) = lock else {
+                if Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                break;
+            };
+            let mut catalog = self.catalog.locked(lock);
+            let instances = self.options.root.join("instances");
+            if maintenance::is_alone(&instances, self.instance)
+                && catalog.catch_up(&self.options).is_ok()
+            {
+                let _ = catalog.put_to_rest(&self.options);
+            }
             let _ = maintenance::remove_instance(&self.options, self.instance);
-            unlock(&self.lock);
+            break;
         }
         unlock(&self.lease);
     }
@@ -465,16 +512,12 @@ impl Session {
     }
 }
 
-struct SessionUpdate {
-    session: Session,
-    replaces: Option<Id>,
-}
-
 /// What a change replaces, adds and removes. Rows it does not name are kept,
 /// except that a group left without tabs is always removed.
 #[derive(Default)]
 struct Update {
-    sessions: Vec<SessionUpdate>,
+    /// New sessions, and existing ones with new contents, matched by ID.
+    sessions: Vec<Session>,
     tabs: Vec<TabUpdate>,
     /// Existing groups with new contents, matched by ID.
     groups: Vec<Group>,
@@ -486,26 +529,75 @@ struct Update {
 }
 
 impl Update {
-    /// The groups that still have a tab once this update is applied.
-    fn occupied_groups(&self, path: &Path) -> io::Result<HashSet<Id>> {
-        let mut occupied = HashSet::new();
-        let mut keep = |tab: &Tab| {
+    /// What this makes of `rows`, except for the receipt.
+    ///
+    /// The order is the one in which ede 0.4 wrote them. Sessions stay where
+    /// they are and new ones follow at the end. Then come the changed groups
+    /// and then the changed tabs, so that a reader finds a session's record
+    /// before everything that belongs to it.
+    fn operations(&self, rows: &Records) -> Vec<Operation> {
+        let mut operations = Vec::new();
+        // By how many tabs each group that is touched grows or shrinks.
+        let mut members: HashMap<(Id, Id), isize> = HashMap::new();
+        let mut count = |tab: &Tab, by| {
             if let Placement::Group(group) = tab.placement {
-                occupied.insert(group);
+                *members.entry((tab.session, group)).or_default() += by;
             }
         };
-        for row in Reader::open(path)? {
-            if let Record::Tab(tab) = row?
-                && !self.tabs.iter().any(|t| t.replaces == Some(tab.id))
-            {
-                keep(&tab);
+        for tab in &self.tabs {
+            if let Some(old) = tab.replaces.and_then(|id| rows.tab(id)) {
+                count(old, -1);
+                if tab.replacement.is_none() {
+                    operations.push(Operation::Remove(Key::Tab(old.id)));
+                }
+            }
+            if let Some(new) = &tab.replacement {
+                count(new, 1);
             }
         }
+        let is_occupied = |session, group| {
+            let change = members.get(&(session, group)).copied().unwrap_or(0);
+            rows.members(session, group).cast_signed() + change > 0
+        };
+        let groups = self.groups.iter().chain(&self.created_group);
+        let groups: Vec<_> = groups
+            .filter(|group| is_occupied(group.session, group.id))
+            .collect();
+        // Whatever took a group's last tab away also takes the group.
+        for (session, group) in members.keys().copied() {
+            if !is_occupied(session, group)
+                && !groups.iter().any(|changed| changed.id == group)
+                && rows.is_taken(group)
+            {
+                operations.push(Operation::Remove(Key::Group(group)));
+            }
+        }
+        if let Some(session) = self.removed {
+            operations.push(Operation::Remove(Key::Session(session)));
+        }
+        let tabs = self.tabs.iter().filter_map(|tab| tab.replacement.as_ref());
+        operations.extend(
+            self.sessions
+                .iter()
+                .map(|session| Record::Session(session.clone()))
+                .chain(groups.into_iter().map(|group| Record::Group(group.clone())))
+                .chain(tabs.map(|tab| Record::Tab(tab.clone())))
+                .map(Operation::Put),
+        );
+        operations
+    }
+
+    /// The objects of the recovery store that the replaced tabs have and their
+    /// replacements do not.
+    fn obsolete_objects(&self, rows: &Records) -> Vec<(Id, Id)> {
         self.tabs
             .iter()
-            .filter_map(|t| t.replacement.as_ref())
-            .for_each(keep);
-        Ok(occupied)
+            .filter_map(|tab| {
+                let old = maintenance::object_of(rows.tab(tab.replaces?)?)?;
+                let new = tab.replacement.as_ref().and_then(maintenance::object_of);
+                (new != Some(old)).then_some(old)
+            })
+            .collect()
     }
 }
 
@@ -514,19 +606,16 @@ struct TabUpdate {
     replacement: Option<Tab>,
 }
 
-fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<SessionUpdate> {
+fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Result<Session> {
     if let Change::FolderPanel { id, mut panel } = change {
-        let previous = tabs::require_session(path, id)?;
+        let previous = tabs::require_session(rows, id)?;
         let Some(folder) = previous.folder else {
             return Err(invalid("Not a folder session"));
         };
         panel.bound();
-        return Ok(SessionUpdate {
-            session: Session {
-                folder: Some(Folder { panel, ..folder }),
-                ..previous
-            },
-            replaces: Some(id),
+        return Ok(Session {
+            folder: Some(Folder { panel, ..folder }),
+            ..previous
         });
     }
     let (target, expected, name, folder) = match change {
@@ -560,17 +649,14 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
     let mut highest = 0u64;
     let mut previous = None;
     let mut others = Vec::new();
-    for row in Reader::open(path)? {
-        let Record::Session(session) = row? else {
-            continue;
-        };
+    for session in rows.sessions() {
         highest = highest.max(session.ordinal);
         if target == Some(session.id) {
-            previous = Some(session);
-        } else if let Some(existing) = session.name {
+            previous = Some(session.clone());
+        } else if let Some(existing) = &session.name {
             if name
                 .as_ref()
-                .is_some_and(|proposed| UniCase::new(proposed.as_str()) == UniCase::new(&existing))
+                .is_some_and(|proposed| UniCase::new(proposed) == UniCase::new(existing))
             {
                 return Err(invalid("That session name is in use"));
             }
@@ -587,7 +673,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             }))
         })
     };
-    let session = if target.is_some() {
+    Ok(if target.is_some() {
         let previous = previous.ok_or_else(|| invalid("Session no longer exists"))?;
         if previous.ordinal == 0 {
             return Err(invalid("The default session cannot be renamed"));
@@ -604,7 +690,7 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
         let ordinal = highest
             .checked_add(1)
             .ok_or_else(|| invalid("Session ordinal overflow"))?;
-        let id = fresh_id(path)?;
+        let id = fresh_id(rows)?;
         let folder = folder.map(|root| {
             if root.is_absolute() {
                 Ok(Folder {
@@ -629,30 +715,14 @@ fn prepare_session(path: &Path, generation: u64, change: Change) -> io::Result<S
             focus: None,
             folder,
         }
-    };
-    Ok(SessionUpdate {
-        session,
-        replaces: target,
     })
 }
 
 /// An ID no session, tab or group of the catalog has.
-fn fresh_id(path: &Path) -> io::Result<Id> {
+fn fresh_id(rows: &Records) -> io::Result<Id> {
     loop {
         let candidate = Id::fresh()?;
-        let mut collision = false;
-        for row in Reader::open(path)? {
-            collision = match row? {
-                Record::Session(session) => session.id == candidate,
-                Record::Tab(tab) => tab.id == candidate,
-                Record::Group(group) => group.id == candidate,
-                Record::Receipt(_) => false,
-            };
-            if collision {
-                break;
-            }
-        }
-        if !collision {
+        if !rows.is_taken(candidate) {
             return Ok(candidate);
         }
     }
@@ -662,7 +732,8 @@ fn instance_directory(instances: &Path, instance: Id) -> PathBuf {
     instances.join(format!("{:032x}", instance.0))
 }
 
-fn instance_is_live(instances: &Path, instance: Id) -> io::Result<bool> {
+/// Whether the Instance runs: it holds the lock on its lease until it ends.
+pub(super) fn instance_is_live(instances: &Path, instance: Id) -> io::Result<bool> {
     let directory = instance_directory(instances, instance);
     match fs::symlink_metadata(&directory) {
         Ok(meta) if !meta.is_dir() => return Err(invalid("Invalid session instance directory")),
@@ -682,3 +753,8 @@ fn instance_is_live(instances: &Path, instance: Id) -> io::Result<bool> {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod rewrite;
+#[cfg(test)]
+mod store_tests;

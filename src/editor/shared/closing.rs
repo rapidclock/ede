@@ -1874,12 +1874,12 @@ pub(in crate::editor) mod tests {
     fn falling_back_to_default_retries_after_a_failure() {
         use std::sync::atomic::AtomicBool;
 
-        /// Fail every directory sync while set.
+        /// The disk confirms no change of the catalog while set.
         #[derive(Debug, Default)]
         struct FailSyncs(AtomicBool);
         impl crate::document::FaultInjector for FailSyncs {
             fn check(&self, point: document::IoPoint) -> io::Result<()> {
-                if point == document::IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+                if point.confirms_catalog() && self.0.load(Ordering::Acquire) {
                     return Err(io::Error::other("injected directory sync failure"));
                 }
                 Ok(())
@@ -1898,6 +1898,8 @@ pub(in crate::editor) mod tests {
         shared.selected = None;
         shared.fallback = Some("Work was closed. Switched to default.".into());
         fault.0.store(true, Ordering::Release);
+        // Another window's change, which has to be confirmed first.
+        crate::editor::shared::tests::create_elsewhere(&root, "Other");
         // A second failure of the same kind is not told again.
         local.fall_back_to_default().unwrap();
         local.shared.as_mut().unwrap().due = Instant::now();
@@ -1990,9 +1992,9 @@ pub(in crate::editor) mod tests {
                     document::IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
                         self.renamed.store(true, Ordering::Release);
                     }
-                    document::IoPoint::DirectorySync
-                        if self.renamed.load(Ordering::Acquire)
-                            && !self.release.load(Ordering::Acquire) =>
+                    _ if point.confirms_catalog()
+                        && self.renamed.load(Ordering::Acquire)
+                        && !self.release.load(Ordering::Acquire) =>
                     {
                         self.failures.fetch_add(1, Ordering::AcqRel);
                         return Err(io::Error::other("injected directory sync failure"));

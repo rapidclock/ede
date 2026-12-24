@@ -1032,7 +1032,7 @@ mod tests {
 
     impl FaultInjector for BlockState {
         fn check(&self, point: IoPoint) -> io::Result<()> {
-            if point == IoPoint::DirectorySync && self.armed.swap(false, Ordering::AcqRel) {
+            if point == IoPoint::JournalSync && self.armed.swap(false, Ordering::AcqRel) {
                 let state = self.state.get().unwrap();
                 std::fs::rename(state, state.with_extension("kept"))?;
                 std::fs::create_dir(state)?;
@@ -1251,9 +1251,9 @@ mod tests {
                 IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
                     self.renamed.store(true, Ordering::Release);
                 }
-                IoPoint::DirectorySync
-                    if self.renamed.load(Ordering::Acquire)
-                        && !self.release.load(Ordering::Acquire) =>
+                _ if point.confirms_catalog()
+                    && self.renamed.load(Ordering::Acquire)
+                    && !self.release.load(Ordering::Acquire) =>
                 {
                     return Err(io::Error::other("injected directory sync failure"));
                 }

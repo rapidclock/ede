@@ -2050,14 +2050,24 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Counts how often the disk is asked to confirm the catalog, which every
-    /// full look at it does.
-    #[derive(Debug, Default)]
-    struct CountSyncs(std::sync::atomic::AtomicUsize);
+    /// Create the session `name` from another window, whose disk works.
+    pub(super) fn create_elsewhere(root: &tempfile::TempDir, name: &str) {
+        let options = super::placement::tests::options(root);
+        let mut peer = crate::recovery::catalog::registry::Registry::open(options).unwrap();
+        let create = Change::Create {
+            name: name.into(),
+            folder: None,
+        };
+        transact(&mut peer, create).unwrap();
+    }
 
-    impl crate::document::FaultInjector for CountSyncs {
+    /// Counts how often the catalog is looked at for more than its generation.
+    #[derive(Debug, Default)]
+    struct CountLooks(std::sync::atomic::AtomicUsize);
+
+    impl crate::document::FaultInjector for CountLooks {
         fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
-            if point == crate::document::IoPoint::DirectorySync {
+            if point == crate::document::IoPoint::CatalogLook {
                 self.0.fetch_add(1, Ordering::AcqRel);
             }
             Ok(())
@@ -2091,9 +2101,9 @@ pub(in crate::editor) mod tests {
         use super::placement::tests::{loaded, open, options, pin};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
-        let syncs = Arc::new(CountSyncs::default());
+        let looks = Arc::new(CountLooks::default());
         let mut local = window(&Options {
-            faults: Some(syncs.clone()),
+            faults: Some(looks.clone()),
             ..options.clone()
         });
         open(&mut local, &root, "ab");
@@ -2134,13 +2144,13 @@ pub(in crate::editor) mod tests {
         // While nothing changes it reads nothing, also with the list of
         // sessions open, which follows every look at the catalog.
         local.action(Action::ListSessions(None)).unwrap();
-        let before = syncs.0.load(Ordering::Acquire);
+        let before = looks.0.load(Ordering::Acquire);
         let start = Instant::now();
         while start.elapsed() < 2 * POLL {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(syncs.0.load(Ordering::Acquire), before);
+        assert_eq!(looks.0.load(Ordering::Acquire), before);
         // Nothing in the session tells that there is room now.
         drop(held);
         follow(&mut local, "*b *a *c d");

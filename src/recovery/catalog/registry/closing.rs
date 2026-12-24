@@ -10,18 +10,14 @@
 //! them to an existing destination.
 
 use super::{
-    Placement, Reader, Record, Registry, ScratchCheckpoint, Session, SessionUpdate, Tab,
-    TabAuthority, TabUpdate, Update, instance_is_live, invalid, placement::session_groups, tabs,
+    Placement, Records, Registry, ScratchCheckpoint, Session, Tab, TabAuthority, TabUpdate, Update,
+    instance_is_live, invalid, placement::session_groups, tabs,
 };
-use crate::{
-    document::Cancellation,
-    recovery::{
-        Id, View,
-        catalog::{TabKind, groups::DisplayOrder},
-        lock_file,
-    },
+use crate::recovery::{
+    Id, View,
+    catalog::{TabKind, groups::DisplayOrder},
 };
-use std::{collections::HashMap, error, fmt, io, path::Path};
+use std::{collections::HashMap, error, fmt, io};
 
 /// A Move All refusal that choosing a destination again can fix.
 ///
@@ -115,14 +111,12 @@ pub(crate) struct CloseBatch {
 impl Registry {
     /// Read the target and peer activity without reserving anything.
     pub(crate) fn close_survey(&self, id: Id) -> io::Result<CloseSurvey> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let session = tabs::require_session(&path, id)?;
+        let catalog = self.catalog.verify()?;
+        let session = tabs::require_session(catalog.records(), id)?;
         if session.ordinal == 0 {
             return Err(invalid("The default session cannot be closed"));
         }
-        let rows = session_rows(&path, id)?;
+        let rows = session_rows(catalog.records(), id)?;
         let mut viewers = Vec::new();
         let mut blockers = Vec::new();
         let mut attaching = false;
@@ -177,19 +171,19 @@ impl Registry {
     /// Revalidate the approved plan and build one generation without the session.
     pub(super) fn prepare_close(
         &self,
-        path: &Path,
+        records: &Records,
         generation: u64,
         batch: CloseBatch,
     ) -> io::Result<Update> {
         let (id, membership) = batch.session;
-        let session = tabs::require_session(path, id)?;
+        let session = tabs::require_session(records, id)?;
         if session.ordinal == 0 {
             return Err(invalid("The default session cannot be closed"));
         }
         if session.membership != membership {
             return Err(changed());
         }
-        let rows = session_rows(path, id)?;
+        let rows = session_rows(records, id)?;
         // A peer that pins or groups a tab reorders the rows but changes
         // nothing the user approved, so compare them by identity.
         let approved: HashMap<_, _> = batch
@@ -251,7 +245,7 @@ impl Registry {
             .iter()
             .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
             .collect();
-        let display = DisplayOrder::new(&session_groups(path, id)?);
+        let display = DisplayOrder::new(&session_groups(records, id));
         moving.sort_by_key(|row| display.key(row.placement, row.order));
         if checkpoints
             .iter()
@@ -260,7 +254,7 @@ impl Registry {
             return Err(invalid("Checkpoint does not belong to a moving scratch"));
         }
         if let Some((destination, expected)) = batch.destination {
-            let mut target = tabs::require_session(path, destination)?;
+            let mut target = tabs::require_session(records, destination)?;
             if target.id == id {
                 return Err(invalid("Choose another session"));
             }
@@ -272,8 +266,8 @@ impl Registry {
             let mut order = 0u64;
             let mut ordinary = 0usize;
             let mut first = None;
-            let display = DisplayOrder::new(&session_groups(path, destination)?);
-            for row in session_rows(path, destination)? {
+            let display = DisplayOrder::new(&session_groups(records, destination));
+            for row in session_rows(records, destination)? {
                 order = order.max(tabs::order_after(row.order)?);
                 if !row.kind.is_retained() {
                     ordinary += 1;
@@ -344,10 +338,7 @@ impl Registry {
             }
             target.focus = target.focus.or(first);
             target.membership = generation;
-            sessions.push(SessionUpdate {
-                replaces: Some(target.id),
-                session: target,
-            });
+            sessions.push(target);
         } else if !checkpoints.is_empty() {
             return Err(invalid("Discarded scratches need no checkpoint"));
         }
@@ -372,7 +363,7 @@ impl Registry {
 
     /// Drop local claims and presence that named the closed session.
     pub(crate) fn finish_close(&mut self, session: Id) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         state.claims.retain(|_, claim| claim.at.session != session);
         if state.active == Some(session) {
@@ -385,10 +376,8 @@ impl Registry {
 
     /// A peer that observed the close forgets its presence before attaching `default`.
     pub(crate) fn forget_session(&mut self, session: Id) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        if tabs::require_session(&path, session).is_ok() {
+        let catalog = self.catalog.verify()?;
+        if catalog.records().session(session).is_some() {
             return Err(invalid("Session still exists"));
         }
         let mut state = self.state.clone();
@@ -405,17 +394,11 @@ impl Registry {
 
 /// Every row of one session, sorted by its catalog order, which changes when
 /// tabs are pinned or grouped.
-fn session_rows(path: &Path, session: Id) -> io::Result<Vec<Tab>> {
-    let mut rows = Vec::new();
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && tab.session == session
-        {
-            if rows.len() == MAX_CLOSE_ROWS {
-                return Err(invalid("Session has too many rows to close at once"));
-            }
-            rows.push(tab);
-        }
+fn session_rows(records: &Records, session: Id) -> io::Result<Vec<Tab>> {
+    let rows = records.tabs().filter(|tab| tab.session == session);
+    let mut rows: Vec<_> = rows.cloned().collect();
+    if rows.len() > MAX_CLOSE_ROWS {
+        return Err(invalid("Session has too many rows to close at once"));
     }
     rows.sort_unstable_by_key(|tab| (tab.order, tab.id));
     Ok(rows)
@@ -439,15 +422,18 @@ fn plural(count: usize) -> &'static str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::recovery::{
-        Options,
-        catalog::{
-            publish,
-            registry::{Change, ChangeStatus, NewTab, TabChange, Work},
+    use crate::{
+        document::Cancellation,
+        recovery::{
+            Options,
+            catalog::{
+                Reader, Record, publish,
+                registry::{Change, ChangeStatus, NewTab, TabChange, Work},
+            },
+            profile::{transact, transact_request, transact_tab},
         },
-        profile::{transact, transact_request, transact_tab},
     };
-    use std::fs;
+    use std::{fs, path::Path};
 
     pub(in super::super) fn options(directory: &Path) -> Options {
         Options {
@@ -467,7 +453,7 @@ pub(super) mod tests {
         )
         .unwrap();
         let id = registry.created_at(generation).unwrap();
-        tabs::require_session(&registry.path(), id).unwrap()
+        tabs::require_session(&registry.saved(), id).unwrap()
     }
 
     pub(in super::super) fn scratch(registry: &mut Registry, session: Id, text: &str) -> Tab {
@@ -703,7 +689,7 @@ pub(super) mod tests {
                 &fixture.path().join(format!("d{n}")),
             );
         }
-        let full = tabs::require_session(&owner.path(), destination.id).unwrap();
+        let full = tabs::require_session(&owner.saved(), destination.id).unwrap();
         let survey = owner.close_survey(source.id).unwrap();
         let before = fs::read(options.root.join("catalog")).unwrap();
         let error = transact(&mut owner, batch(&survey, Some(&full))).unwrap_err();
@@ -724,7 +710,7 @@ pub(super) mod tests {
             }),
         )
         .unwrap();
-        let roomy = tabs::require_session(&owner.path(), destination.id).unwrap();
+        let roomy = tabs::require_session(&owner.saved(), destination.id).unwrap();
         // An uncertain acknowledgement resolves to the single published close.
         let mut interrupted = Registry::open(Options {
             faults: Some(std::sync::Arc::new(FailSync::default())),
@@ -791,7 +777,7 @@ pub(super) mod tests {
                 color: 1,
             };
             let order = |work: &Fixture| {
-                let rows = session_rows(&work.registry.path(), source).unwrap();
+                let rows = session_rows(&work.registry.saved(), source).unwrap();
                 rows.iter().map(|row| row.id).collect::<Vec<_>>()
             };
             let survey = work.registry.close_survey(source).unwrap();
@@ -809,7 +795,7 @@ pub(super) mod tests {
             if !target_tabs.is_empty() {
                 work.place("z", PlaceTo::Pinned).unwrap();
             }
-            let target = tabs::require_session(&work.registry.path(), work.session).unwrap();
+            let target = tabs::require_session(&work.registry.saved(), work.session).unwrap();
             assert_eq!(target.focus, None);
             // The survey was taken before the tabs were placed. That reorders
             // the rows but changes nothing the user approved.
@@ -840,6 +826,9 @@ pub(super) mod tests {
             use std::sync::atomic::Ordering;
             match point {
                 crate::document::IoPoint::Publish => self.0.store(true, Ordering::Release),
+                crate::document::IoPoint::JournalSync if self.0.load(Ordering::Acquire) => {
+                    return Err(io::Error::other("injected journal sync failure"));
+                }
                 crate::document::IoPoint::DirectorySync if self.0.swap(false, Ordering::AcqRel) => {
                     return Err(io::Error::other("injected directory sync failure"));
                 }
