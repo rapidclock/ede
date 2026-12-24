@@ -31,8 +31,14 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// The least height of the pane, borders included, in a window with room for
+/// it.
+const MIN_HEIGHT: u16 = 20;
 /// The shortest pane, borders included, with blank rows around the list.
 const MIN_AIRY_HEIGHT: u16 = 12;
+/// The cells that **Back** and the longest row of short action buttons take,
+/// which is that of an ungrouped tab. A narrower pane can need a second row.
+const WIDEST_ACTIONS: u16 = 45;
 /// Fewest blank cells between the buttons above the list and the tab count.
 const COUNT_GAP: u16 = 2;
 /// The dim note after the active tab's name.
@@ -138,10 +144,19 @@ fn span(buttons: &[(Control, u16)]) -> u16 {
 }
 
 impl LayoutSnapshot {
-    /// Up to 72 cells wide, and as tall as the window less a row above and
-    /// below.
-    pub(super) fn tabs_rect(&self) -> Rect {
-        self.overlay_rect(76, u16::MAX)
+    /// Up to 72 cells wide, and as tall as the whole list needs: at least
+    /// [`MIN_HEIGHT`] rows, and at most the window less a row above and below.
+    ///
+    /// Only the session's tabs and the window decide this. A click on a row or
+    /// a box, which brings other buttons, leaves the pane as it is, so a pane
+    /// that can need a second row of action buttons always has room for it.
+    pub(super) fn tabs_rect(&self, screen: &Screen) -> Rect {
+        let inner = self.overlay_rect(76, MIN_HEIGHT).width - 2;
+        let actions = if inner < WIDEST_ACTIONS { 2 } else { 1 };
+        let list = lines(screen, u16::MAX).len() as u16;
+        // The borders, the buttons above the list and two blank rows.
+        let height = (list + actions + 5).max(MIN_HEIGHT);
+        self.overlay_rect(76, height + 2)
     }
 
     pub(super) fn add_tabs_pane(&mut self, overlay: Rect, app: &AppState, pane: &Pane) {
@@ -445,18 +460,36 @@ mod tests {
         );
     }
 
-    /// C1: the pane is as tall as the window allows. Blank rows separate the
-    /// list from the buttons in a pane of 12 rows or more.
+    /// C1: the pane is as tall as its list needs, at least 20 rows and at most
+    /// what the window allows. Blank rows separate the list from the buttons
+    /// in a pane of 12 rows or more.
     #[test]
-    fn the_frame_fills_the_window() {
-        let tabs: Vec<_> = (0..70).map(|n| format!("t{n}")).collect();
-        let mut app = session(&tabs.join(" "), "t0");
-        app.open_tabs();
-        for (width, height) in [(80, 24), (80, 40), (200, 60), (76, 14), (76, 13), (60, 8)] {
+    fn the_frame_follows_the_list() {
+        for (tabs, width, height, expected) in [
+            (0, 80, 40, 20),
+            (14, 80, 40, 20),
+            (15, 80, 40, 21),
+            (31, 80, 40, 37),
+            (32, 80, 40, 38),
+            (33, 80, 40, 38),
+            (150, 200, 60, 58),
+            (150, 80, 24, 22),
+            (16, 80, 24, 22),
+            (3, 80, 24, 20),
+            (3, 80, 22, 20),
+            (3, 80, 21, 19),
+            (3, 76, 14, 12),
+            (3, 76, 13, 11),
+            (3, 60, 8, 6),
+        ] {
+            let names: Vec<_> = (0..tabs).map(|n| format!("t{n}")).collect();
+            let mut app = session(&names.join(" "), "t0");
+            app.open_tabs();
             let layout = layout(&mut app, Rect::new(0, 0, width, height));
             let overlay = layout.overlay.unwrap();
-            let expected = (width.min(76) - 4, height - 2);
-            assert_eq!((overlay.width, overlay.height), expected);
+            assert_eq!(overlay.width, width.min(76) - 4);
+            assert_eq!(overlay.height, expected, "{tabs} in {height} rows");
+            assert_eq!(overlay.y, (height - expected) / 2);
             let list = layout.target_area(Control::TabList).unwrap();
             let above = list.y - (overlay.y + 1);
             let below = layout.target_area(Control::TabListBack).unwrap().y - list.bottom();
@@ -466,6 +499,47 @@ mod tests {
                 layout.list_rows(),
                 overlay.height - if airy { 6 } else { 4 }
             );
+        }
+    }
+
+    /// C1: headings and blank lines count, and the pane follows the session.
+    /// Whatever is highlighted or checked, it keeps its size, and every row is
+    /// in view when the window has room, also in a pane whose buttons need a
+    /// second row.
+    #[test]
+    fn choosing_keeps_the_size() {
+        let mut tabs = "*p *q Docs:a Docs:b Text:c Text:d ~v".to_owned();
+        for n in 0..9 {
+            tabs += &format!(" t{n}");
+        }
+        for (width, expected) in [(80, 28), (51, 28), (50, 29), (40, 29)] {
+            let area = Rect::new(0, 0, width, 40);
+            let mut app = session(&tabs, "t0");
+            app.open_tabs();
+            let rows = lines(&app.screen, 20);
+            assert_eq!((rows.len(), rows.iter().flatten().count()), (22, 19));
+            let mut wrapped = false;
+            let mut look = |app: &mut AppState| {
+                let layout = layout(app, area);
+                assert_eq!(layout.overlay.unwrap().height, expected, "{width}");
+                for row in rows.iter().flatten() {
+                    assert!(layout.contains(Control::TabsRow(*row)), "{width}: {row:?}");
+                }
+                wrapped |= layout.dialog_button_rows > 1;
+            };
+            for row in rows.iter().flatten() {
+                crate::app::tabs::tests::highlight(&mut app, *row);
+                look(&mut app);
+            }
+            let every = "p q a b c d v t0 t1 t2 t3 t4 t5 t6 t7 t8";
+            for names in ["", "p q", "a c", "t0", "a t0", "v t0", every] {
+                check_tabs(&mut app, names);
+                look(&mut app);
+            }
+            assert_eq!(wrapped, width < 51, "{width}");
+            // Another window closes tabs.
+            update(&mut app, "*p *q Docs:a Docs:b Text:c t0 t1");
+            assert_eq!(layout(&mut app, area).overlay.unwrap().height, 20);
         }
     }
 

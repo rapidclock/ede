@@ -1037,7 +1037,7 @@ impl LayoutSnapshot {
         } else if matches!(app.surface(), Some(Modal::RenameGroup(_))) {
             result.group_rename_rect()
         } else if matches!(app.surface(), Some(Modal::Tabs(_))) {
-            result.tabs_rect()
+            result.tabs_rect(&app.screen)
         } else if matches!(app.surface(), Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = app.surface() {

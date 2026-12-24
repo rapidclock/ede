@@ -703,8 +703,8 @@ fn tabs_details_preserves_active_document() {
     process.send(b"\x1b[A");
     process.expect(" active.txt · active ");
     // The highlighted row (inactive.rs) gets the shared cyan bar; the active row does not.
-    background_color(&mut process, 4, 12, vt100::Color::Idx(6));
-    background_color(&mut process, 5, 12, vt100::Color::Default);
+    background_color(&mut process, 5, 12, vt100::Color::Idx(6));
+    background_color(&mut process, 6, 12, vt100::Color::Default);
     process.click_label("[Details]", 1);
     process.expect("Language: Rust (Auto)");
     process.expect("Highlighting: analysis runs when the tab is active");

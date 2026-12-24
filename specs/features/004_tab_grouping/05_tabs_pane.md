@@ -10,16 +10,22 @@ on. A **Multi Select** switch chooses between one highlighted row and checked
 rows; the two never mix. Pinned tabs and groups are shown as trees above the
 ungrouped tabs. The pane gains Pin, Unpin, Add to Group, Ungroup, Rename
 Group, Ungroup All, Close Group, Unpin All and Close Pinned, keeps Details,
-switching, Move to Session and Close with their existing flows, and uses the
-window's full height.
+switching, Move to Session and Close with their existing flows, and grows with
+its list up to the window's height.
 
 What goes away: the `>` marker, the **Switch** button, and checkboxes while
 Multi Select is off.
 
 ## Frame
 
-- Width as today: the window's width, at most 76, less 4. Height: the
-  window's height less 2, with no 22-row cap.
+- Width as today: the window's width, at most 76, less 4.
+- Height: what the whole list needs, blank rows included, but at least 20 rows
+  and at most the window's height less 2. In a window too small for 20 rows it
+  is the window's height less 2. A pane narrower than 47 cells, where the
+  bottom buttons can wrap, always has room for a second row of them. So only
+  the session's tabs and the window's size change the height. Highlighting a
+  row, checking a box and the Multi Select switch do not, and nothing moves
+  under the pointer between two clicks.
 - Inside, top to bottom: the top button row, a blank row, the list, a blank
   row, the bottom button row. When the pane, borders included, is under 12
   rows, both blank rows are dropped.
@@ -294,7 +300,7 @@ status row and leave the pane as it was.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | Frame: full window height at 24, 40 and 60 rows; width unchanged; blank rows dropped under 12 rows; titles and their fallback; the tab count in the top row and its omission when the row is full; the pane for a session with no tabs. |
+| C1 | Frame: as high as the list needs, at least 20 rows and at most the window's height less 2, at 24, 40 and 60 rows and in windows too small for 20 rows; every row in view when there is room; the same height whatever is highlighted or checked, also where the buttons wrap; width unchanged; blank rows dropped under 12 rows; titles and their fallback; the tab count in the top row and its omission when the row is full; the pane for a session with no tabs. |
 | C2 | List fixtures: no pins or groups (plain rows, no glyphs, no `>`), pins only, groups only, both, a collapsed group, 150 tabs with ten groups. Tree glyph colors, chip colors, `· N tabs`, `· collapsed`, `· active`, blank rows and clipping match the rules. |
 | C3 | Off: exactly one highlighted row; no checkbox is drawn; navigation keys cover every row type and skip blanks; click highlights. |
 | C4 | Off: Enter and double-click switch on a tab row and do nothing on group and Pinned rows; switching to a tab in a collapsed group expands it. |
@@ -319,14 +325,16 @@ confirm C6 fails; let Close N include the keyboard's unchecked row and
 confirm C11 fails; let Move to Session accept a mixed selection and confirm
 C10 fails.
 
-Live checks pending for stage 08: the pane at full height in macOS Terminal
-and Ubuntu Ptyxis; reverse-video checkbox visibility on dark and light
+Live checks pending for stage 08: the pane at its least and at its full height
+in macOS Terminal and Ubuntu Ptyxis; reverse-video checkbox visibility on dark and light
 themes; double-click timing.
 
 ## Implementation notes and amendments
 
 ### Pane
 
+- **Height.** Until `0.4.0-dev.10` the pane always had the window's full height.
+  The user changed that after using it ([decision 36](overview.md#decisions)).
 - **Scrolling.** The list scrolls only as far as it must to show the current
   row, so a click in a scrolled list leaves the rows in place.
 - **Double-clicks.** In a small pane the first click can wrap the buttons, or
@@ -396,7 +404,7 @@ Tests are inline in the file they test. `tabs` below is `app::tabs`, `draw` is
 
 | Check | Evidence |
 | --- | --- |
-| C1 | `draw`: `the_pane_looks_as_specified`, `the_frame_fills_the_window`, `the_title_tells_how_to_choose`, `the_tab_count_needs_room`, `a_session_without_tabs_has_an_empty_pane`. |
+| C1 | `draw`: `the_pane_looks_as_specified`, `the_frame_follows_the_list`, `choosing_keeps_the_size`, `the_title_tells_how_to_choose`, `the_tab_count_needs_room`, `a_session_without_tabs_has_an_empty_pane`. |
 | C2 | `draw`: `the_pane_looks_as_specified`, `rows_show_pins_and_groups`, `rows_show_the_tabs_markers`, `rows_use_the_groups_colors`, `a_long_name_is_cut_before_its_notes`, `a_large_session_scrolls`. |
 | C3 | `tabs`: `one_row_is_highlighted_and_the_keys_move_it`, `paging_ends_on_a_row`. |
 | C4 | `tabs`: `enter_and_double_click_switch_only_to_a_tab`, `a_double_click_works_in_a_scrolled_list`, `a_double_click_stays_on_its_row`; `placement`: `switching_from_the_pane_expands_the_group`. |
@@ -420,6 +428,8 @@ Mutation checks, each on an isolated copy. The named test fails:
 
 | Mutation | Fails |
 | --- | --- |
+| The pane always has the window's height, or no least height | C1, `the_frame_follows_the_list` |
+| Its height leaves out the blank lines, or a second row of buttons | C1, `choosing_keeps_the_size` |
 | Close with Multi Select off uses the checks from before | C6, `a_button_acts_on_the_highlighted_tab` |
 | Close N includes the keyboard's unchecked row | C11, `a_button_acts_on_the_checked_tabs` |
 | Move to Session accepts a mixed selection | C10, `a_mixed_selection_is_not_moved` |
