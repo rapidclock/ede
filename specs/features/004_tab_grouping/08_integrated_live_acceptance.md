@@ -341,6 +341,12 @@ text or of a tab, and:
 | An edit of a scratch was made, but where its caret goes could not be read. The scratch was stored again and again until it was, and Quit did not end, as in `0.3.2` | It is stored once, and Quit ends. In the next window the caret is where it was before the edit | `an_edit_without_its_caret_is_stored` |
 | A terminal test failed on macOS now and then. A frame comes in pieces there, and the test took a part of it for the whole: its next key followed an Escape within 40 ms, which makes it that key with Alt | The tests keep a key apart from an Escape, and eight wait for the last row of what they read. The terminal tests also pass when the screen arrives in random pieces | `move_tabs_private_comparison_rejected` |
 
+Random keys and clicks ran on the result of all this once more, and found:
+
+| Found | Now | Test |
+| --- | --- | --- |
+| `ede` ended with a stack overflow, as `0.3.2` does there: in a window smaller than 40×8 nothing takes the focus from the button of a dialog that has gone, and Enter on that button called itself without end. On the heading of a tab, which is not drawn there either, Enter switched to that tab | Enter presses nothing that is not drawn | `enter_presses_nothing_that_is_not_drawn` |
+
 Two observations are left as they are; `0.3.2` has them too:
 
 - A save that fails while the Tabs pane is open is told in the status row and by

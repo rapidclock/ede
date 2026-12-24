@@ -3398,7 +3398,9 @@ impl AppState {
             Command::Activate | Command::Newline
                 if self.help || self.focus != Some(Control::Content) =>
             {
-                match self.focus {
+                // A window too small to draw keeps the focus where it was, maybe on
+                // a button of a dialog that has gone since. Nothing hidden is pressed.
+                match self.focus.filter(|focus| layout.contains(*focus)) {
                     Some(Control::Tab(tab)) => self.strip_switch(tab, layout),
                     Some(Control::TabGroup(id)) => {
                         let intent = self.toggle_group(id, layout);
@@ -5711,6 +5713,39 @@ mod coverage_tests {
         for command in [Command::Tabs, Command::CloseTab, Command::Settings] {
             assert!(app.input(Input::Command(command), &layout).is_none());
             assert!(app.modal.is_none(), "{command:?}");
+        }
+    }
+
+    /// Enter presses nothing in a window too small to draw: not a button of a
+    /// dialog that has gone, for which it once called itself without end, and
+    /// no tab.
+    #[test]
+    fn enter_presses_nothing_that_is_not_drawn() {
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // Close asks from the pane. A click beside the pane closes it, the window
+        // shrinks, and the end of the close gives the focus back to the button.
+        let mut app = two_tabs();
+        tabs::tests::open_on(&mut app, TabId(2));
+        app.focus = Some(Control::TabsButton(tabs::Button::Close));
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(enter(), &wide).is_some());
+        app.expect_guard(1);
+        app.modal = None;
+        let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
+        app.event(Event::CloseSkipped(1, TabId(2)));
+        app.sync_layout(&tiny);
+        assert_eq!(app.focus, Some(Control::TabsButton(tabs::Button::Close)));
+        assert!(app.input(enter(), &tiny).is_none());
+        for focus in [
+            Control::ConfirmDiscard,
+            Control::Search(search::RESTORE),
+            Control::TabClose(TabId(1)),
+            Control::Tab(TabId(2)),
+            Control::Menu,
+        ] {
+            app.focus = Some(focus);
+            assert!(app.input(enter(), &tiny).is_none(), "{focus:?}");
+            assert!(app.modal.is_none(), "{focus:?}");
         }
     }
 
