@@ -445,7 +445,6 @@ pub(super) fn clears_anchor(action: &Action) -> bool {
             | Action::ToggleFollow(_)
             | Action::Switch(_)
             | Action::CycleTab(_)
-            | Action::CollapseGroup { .. }
             | Action::Command(
                 Command::Move(..)
                     | Command::SelectAll
@@ -503,6 +502,12 @@ impl State {
 
     pub(super) fn clear_stream_anchor(&mut self) {
         self.stream_anchor = None;
+    }
+
+    /// Forget the current match, which belongs to the tab that was shown.
+    pub(super) fn leave_match(&mut self) {
+        self.status.current = None;
+        self.clear_stream_anchor();
     }
 
     /// At most one stream can hold publication. If All Open had to release an

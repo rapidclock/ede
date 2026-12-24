@@ -29,10 +29,8 @@ mod search;
 mod strip;
 mod tab_menu;
 mod tabs;
-#[cfg(test)]
-pub(crate) use strip::StripAnchor;
 use strip::tab_label_width;
-pub(crate) use strip::{StripStart, TabScroll, anchor_at, edge, has_anchor};
+pub(crate) use strip::{StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor};
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;

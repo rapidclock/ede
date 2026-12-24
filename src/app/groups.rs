@@ -176,7 +176,9 @@ impl AppState {
     }
 
     /// A chip was clicked or activated: collapse its group, or expand it. The
-    /// strip moves only as far as the tab shown afterwards needs.
+    /// strip stays where it is, also when the tabs of an expanded group are the
+    /// first that do not fit. It moves only as far as it takes to show the chip,
+    /// with its first tab when expanded, or a tab that is shown instead.
     pub(super) fn toggle_group(&mut self, id: Id, layout: &LayoutSnapshot) -> Option<Intent> {
         let group = self.screen.groups.iter().find(|group| group.id == id)?;
         let action = Action::CollapseGroup {
@@ -184,8 +186,21 @@ impl AppState {
             id,
             collapsed: !group.collapsed,
         };
-        self.hold_strip(layout, None);
+        self.hold_strip(layout, None, Some(id));
         self.tab_change(action)
+    }
+
+    /// Whether collapsing or expanding a group shows another tab: collapsing the
+    /// active tab's group does, and expanding while no tab is shown. After any
+    /// other toggle the user can type on.
+    pub(crate) fn toggle_switches(&self, group: Id, collapsed: bool) -> bool {
+        if self.switching.is_some() {
+            return true;
+        }
+        match self.settled_tab() {
+            Some(tab) => collapsed && tab.placement == Placement::Group(group),
+            None => !collapsed,
+        }
     }
 
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or

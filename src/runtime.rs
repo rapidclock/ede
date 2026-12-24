@@ -650,10 +650,15 @@ fn effect(
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
-                        | Action::CollapseGroup { .. }
                         | Action::CancelOpen(_)
                         | Action::CancelActiveOpen(_)
-                ) || matches!(action, Action::RemoveTab(tab) if Some(tab) == app.screen.tab);
+                ) || match action {
+                    Action::RemoveTab(tab) => Some(tab) == app.screen.tab,
+                    Action::CollapseGroup { id, collapsed, .. } => {
+                        app.toggle_switches(id, collapsed)
+                    }
+                    _ => false,
+                };
                 let search_page = match &action {
                     Action::SearchPage(request) => Some(*request),
                     _ => None,
@@ -1319,6 +1324,61 @@ mod tests {
         let cycle = Intent::Editor(Action::CycleTab(true));
         assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
         assert_eq!(app.strip_first(), None);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// After a group is toggled the user can type on, unless that shows
+    /// another tab, for which typing has to wait.
+    #[test]
+    fn typing_waits_only_for_a_toggle_that_switches() {
+        use crate::{
+            editor::{GroupSummary, TabId, TabSummary},
+            recovery::{Id, catalog::Placement},
+        };
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        let [session, id] = [(); 2].map(|()| Id::fresh().unwrap());
+        app.screen.groups = [GroupSummary {
+            id,
+            name: "Docs".into(),
+            color: 0,
+            tabs: 1,
+            collapsed: false,
+        }]
+        .into();
+        app.screen.tabs = [(1, Placement::Group(id)), (2, Placement::Ungrouped)]
+            .map(|(tab, placement)| TabSummary {
+                placement,
+                ..TabSummary::sample(TabId(tab), "t.txt")
+            })
+            .into();
+        for (shown, collapsed, waits) in [
+            (Some(1), true, true),
+            (Some(2), true, false),
+            (Some(2), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            app.screen.tab = shown.map(TabId);
+            app.switching = None;
+            let toggle = Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            };
+            // The shown tab may change, so a paste on its way is dropped.
+            assert!(toggle.invalidates_clipboard_target());
+            let toggle = Intent::Editor(toggle);
+            assert!(!effect(toggle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            assert_eq!(app.switching.is_some(), waits, "{shown:?} {collapsed}");
+        }
+        // While another tab is on its way, the window cannot tell.
+        app.screen.tab = Some(TabId(2));
+        app.switching = Some(1);
+        assert!(app.toggle_switches(id, true));
         editor.shutdown().unwrap().join().unwrap();
     }
 

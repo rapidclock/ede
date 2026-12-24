@@ -5531,8 +5531,8 @@ fn a_group_moves_to_another_session() {
 
 /// Tab grouping stage 04, C15: a pinned heading stays while the wheel scrolls
 /// the strip. A click on a group's chip collapses it and shows the next visible
-/// tab, another one expands it and shows its first tab, and a group that was
-/// left collapsed still is after a relaunch.
+/// tab, another one expands it beside the tab that is shown, and a group that
+/// was left collapsed still is after a relaunch.
 #[test]
 fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
     let root = tempfile::tempdir().unwrap();
@@ -5575,8 +5575,7 @@ fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
     first.expect_body("body of c1.txt", support::timeout());
     first.click_label(" Docs 2 ▾ ", 1);
     first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
-    first.expect_active_tab("a.txt");
-    first.expect_body("body of a.txt", support::timeout());
+    first.expect_body("body of c1.txt", support::timeout());
 
     // One notch hides the chip with its first tab, the next one the other tab.
     for (hidden, shown) in [("‹1│", "│b.txt ×│"), ("‹2│", "│c1.txt ×│")] {
@@ -5587,7 +5586,8 @@ fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
         assert!(strip.starts_with("│▪pin.txt║"), "{strip}");
         assert!(!strip.contains("Docs"), "{strip}");
     }
-    first.expect_body("body of a.txt", support::timeout());
+    first.expect_active_tab("c1.txt");
+    first.expect_body("body of c1.txt", support::timeout());
     for _ in 0..2 {
         first.send(b"\x1b[<64;3;1M");
     }

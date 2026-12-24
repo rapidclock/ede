@@ -453,6 +453,7 @@ impl Action {
                             | Self::Guard(_)
                             | Self::GuardInSection(..)
                             | Self::RemoveTab(_)
+                            | Self::CollapseGroup { .. }
                             | Self::New
                             | Self::Open(_)
                             | Self::OpenSavedVersion(_)
@@ -2409,8 +2410,7 @@ impl Coordinator {
             return Ok(());
         }
         if search::clears_anchor(&action) {
-            self.search.status.current = None;
-            self.search.clear_stream_anchor();
+            self.search.leave_match();
         }
         if matches!(
             action,

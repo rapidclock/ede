@@ -1608,8 +1608,10 @@ pub(crate) mod tests {
         let chip = heading(&app, "Docs");
         right_click_on(&mut app, chip);
         assert!(choose(&mut app, "Collapse Group").is_some());
-        let held = |strip: Option<TabStrip>| strip.map(|strip| (strip.toggled, strip.active));
-        assert_eq!(held(app.tab_strip), held(clicked));
+        let docs = Control::TabGroup(app.tab_strip.unwrap().toggled.unwrap());
+        assert_eq!(docs, chip);
+        let active = |strip: Option<TabStrip>| strip.map(|strip| strip.active);
+        assert_eq!(active(app.tab_strip), active(clicked));
     }
 
     /// C7: the items for the checked tabs act on those, not on the row under

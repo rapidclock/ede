@@ -219,7 +219,7 @@ fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
     })
 }
 
-/// Where the user scrolled the tab strip to.
+/// Where the user scrolled the tab strip to, or used a chip in it.
 ///
 /// The position applies while `active` is the active tab, and while a switch
 /// requested from the strip is still pending (`from` is active). It is
@@ -232,15 +232,15 @@ pub(crate) struct TabStrip {
     /// The active tab the position belongs to. While `toggled` it is whatever
     /// tab the editor shows once it has handled `switch`.
     active: Option<TabId>,
-    /// The active tab when a heading was clicked, until the switch lands.
+    /// The active tab when a heading or chip was used, until the switch lands.
     from: Option<TabId>,
-    /// The editor sequence of the heading's switch, once submitted.
+    /// The editor sequence of the strip's own switch, once submitted.
     switch: Option<u64>,
-    /// A heading's switch was requested and not yet submitted, so the next
-    /// submitted switch is the strip's own.
+    /// The strip's own switch was requested and not yet submitted, so it is the
+    /// next one that is.
     requested: bool,
-    /// The switch is a chip's: collapsing or expanding a group.
-    toggled: bool,
+    /// The switch is the chip's of this group: collapsing or expanding it.
+    toggled: Option<crate::recovery::Id>,
     /// Where the strip starts.
     start: StripStart,
 }
@@ -943,11 +943,14 @@ impl AppState {
         }
         self.folder_deferred_menu(layout);
         // Once every tab fits, a scroll position means nothing; keeping it
-        // would hide the active tab again after the window narrows.
+        // would hide the active tab again after the window narrows. A group
+        // that is being expanded can still need the position.
         if layout
             .tab_scroll
             .is_some_and(|scroll| scroll.last_start == 0)
-            && self.tab_strip.is_some_and(|strip| !strip.requested)
+            && self
+                .tab_strip
+                .is_some_and(|strip| !strip.requested && strip.toggled.is_none())
         {
             self.tab_strip = None;
         }
@@ -1696,19 +1699,23 @@ impl AppState {
             Some(strip) if strip.requested && acknowledged.is_none() => {}
             Some(strip) if strip.requested => self.tab_strip = None,
             Some(strip)
-                if strip.toggled
+                if let Some(group) = strip.toggled
                     && strip.switch.is_some_and(|switch| {
                         acknowledged.is_some_and(|acknowledged| acknowledged >= switch)
                     }) =>
             {
-                strip.toggled = false;
-                // Only a tab that was not shown before has to come into view.
-                strip.start.reveal = strip.from != active;
+                strip.toggled = None;
+                // A tab that was not shown before comes into view. Otherwise the
+                // chip stays there, an expanded one with its first heading.
+                strip.start.reveal = Some(match active {
+                    Some(tab) if strip.from != active => ui::StripAnchor::Tab(tab),
+                    _ => ui::StripAnchor::Group(group),
+                });
                 strip.active = active;
                 strip.from = active;
                 strip.switch = None;
             }
-            Some(strip) if strip.active == active && !strip.toggled => {
+            Some(strip) if strip.active == active && strip.toggled.is_none() => {
                 strip.from = active;
                 strip.switch = None;
             }
@@ -1731,10 +1738,10 @@ impl AppState {
             from: Some(from),
             switch: None,
             requested: true,
-            toggled: false,
+            toggled: None,
             start: StripStart {
                 first: ui::StripAnchor::Tab(to),
-                reveal: false,
+                reveal: None,
             },
         });
     }
@@ -1789,10 +1796,10 @@ impl AppState {
                 from: self.screen.tab,
                 switch: None,
                 requested: false,
-                toggled: false,
+                toggled: None,
                 start: StripStart {
                     first,
-                    reveal: false,
+                    reveal: None,
                 },
             });
             self.dirty = true;
@@ -1804,24 +1811,32 @@ impl AppState {
     /// The switch is always sent, even to the tab shown as active, because an
     /// earlier switch may still be pending.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
-        self.hold_strip(layout, Some(tab));
+        // Nothing is held when every tab fits, so a later, narrower window
+        // still follows the active tab.
+        if layout
+            .tab_scroll
+            .is_some_and(|scroll| scroll.last_start > 0)
+        {
+            self.hold_strip(layout, Some(tab), None);
+        }
         self.tab_change(Action::Switch(tab))
     }
 
-    /// Hold the strip where it is through the switch requested next, to `tab`
-    /// or, for a chip, to the tab that the editor shows then.
-    ///
-    /// Nothing is held when every tab fits, so a later, narrower window still
-    /// follows the active tab. The switch is marked as the strip's own so it
-    /// keeps the position.
-    fn hold_strip(&mut self, layout: &LayoutSnapshot, tab: Option<TabId>) {
-        if let Some(scroll) = layout.tab_scroll
-            && (scroll.start > 0 || scroll.end < scroll.total)
-        {
+    /// Hold the strip where it is through the switch requested next: to `tab`
+    /// or, for the chip of a group that is `toggled`, to the tab that the editor
+    /// shows then. The switch is marked as the strip's own so it keeps the
+    /// position.
+    fn hold_strip(
+        &mut self,
+        layout: &LayoutSnapshot,
+        tab: Option<TabId>,
+        toggled: Option<crate::recovery::Id>,
+    ) {
+        if let Some(scroll) = layout.tab_scroll {
             self.pin_tab_strip(&scroll, scroll.start, tab.or(self.screen.tab));
             if let Some(strip) = &mut self.tab_strip {
                 strip.requested = true;
-                strip.toggled = tab.is_none();
+                strip.toggled = toggled;
             }
         }
     }

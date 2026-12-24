@@ -83,6 +83,11 @@ Eight pinned tabs in a strip of 86 cells (the area is 43):
   fit is decided once for three-digit counts, as today for two.
 - Switching tabs brings the active tab's heading into view, and its chip
   with it when it is the group's first tab.
+- Using a chip leaves the strip where it is, also when a group's tabs are the
+  first that do not fit. It moves only as far as it must to keep the chip in
+  view, an expanded one with its first heading, or to show another tab that
+  became active. An active tab that the group's headings push out of view
+  stays active, and the next switch shows its heading again.
 
 ```text
 │▪main.rs│▪lib.rs║  ‹3│build.rs ×│ci.yml ×│app.rs ×│ui.rs ×│config.toml ×│todo.md ×│  │ [Session 1] [Tabs] [Menu] [Quit]
@@ -118,8 +123,10 @@ The window's collapsed set for the session comes from
   next visible tab after the group in display order, or else the nearest
   visible tab before it. If there is none, the active tab is parked as on a
   tab switch and the window shows no tab ([below](#no-tab-shown)).
-- **Expand.** Left click on a collapsed chip expands the group and switches
-  to its first tab.
+- **Expand.** Left click on a collapsed chip expands the group. The active
+  tab stays as it is, with its content, caret and current match, and typing
+  goes on in it. While no tab is shown, the group's first tab is shown
+  ([below](#no-tab-shown)).
 - **Invariant.** The active tab is never in a collapsed group.
 
 `collapse_tab_group`, label **Collapse Tab Group**, joins **Menu → Tabs**
@@ -146,12 +153,13 @@ a group. When a fallback finds no visible tab the window shows no tab.
 | A batch close removes the active tab | Fallback; Close Tabs to the Left or Right first prefers its target tab when that is visible ([stage 03](03_group_chooser_and_commands.md#close-tabs-to-the-left-and-right)) |
 | Attaching to a session whose focus tab exists | Explicit: the focus tab, expanding its group even when saved as collapsed |
 | A placement change, here or in another window, that puts the active tab into a group collapsed in this window | The group expands; the tab stays active |
+| Expanding a group from its chip or its menu | The active tab stays active |
 | Previous and Next tab (F7, F8) | Walk visible tabs in display order and wrap; nothing with no visible tab |
 | The active tab closes | Fallback |
 | Another window closes or moves the active tab; this window moves it | Fallback |
 | A tab fails to open and is dropped | Fallback |
 | Attaching to a session with no usable focus tab; startup without a requested tab | Fallback: the first visible tab |
-| No tab is shown and a visible tab exists | Fallback: the first visible tab in display order is shown as soon as one exists, whether it was opened here, added by another window, or made visible by a placement change (Remove from Group, Ungroup All, or a move into a group that is expanded in this window) |
+| No tab is shown and a visible tab exists | Fallback: the first visible tab in display order is shown as soon as one exists, whether it was opened here, added by another window, or made visible by expanding its group or by a placement change (Remove from Group, Ungroup All, or a move into a group that is expanded in this window) |
 
 A scratch shown by Save Individually stays active afterwards if it survives,
 with its group expanded.
@@ -192,10 +200,10 @@ click is stage 07.
 | C2 | The pinned area never exceeds half the strip counting its dividers, never scrolls, shows the active pinned tab whenever any heading is shown, and its slot counts the pinned tabs not shown; the slot-alone form appears when no heading fits and is bold reverse video while the active tab is pinned. |
 | C3 | Pinned labels keep markers when cut; wide characters are never split. |
 | C4 | Chips: expanded and collapsed forms, count, `!` and `*` on a collapsed chip, name shrinking, color per index. |
-| C5 | Scroll units and arrow counts: an expanded chip never scrolls apart from its first heading; counts equal hidden tabs including those behind hidden collapsed chips; three-digit counts fit the slot; wheel and arrow clicks move one unit; switching brings the active heading into view. |
+| C5 | Scroll units and arrow counts: an expanded chip never scrolls apart from its first heading; counts equal hidden tabs including those behind hidden collapsed chips; three-digit counts fit the slot; wheel and arrow clicks move one unit; switching brings the active heading into view; using a chip moves the strip only as far as the chip needs, with its first heading when expanded, or the tab that is shown instead. |
 | C6 | The group rule spans exactly the specified cells, for expanded, collapsed and partly scrolled groups, and adjacent groups meet without a gap. |
 | C7 | Collapsing a group without the active tab hides its headings only. Collapsing the active tab's group switches to the next visible tab, else the nearest before, else shows no tab; the parked tab keeps its caret, selection, undo history and unsaved edits. |
-| C8 | Expanding from the chip shows the group's first tab. |
+| C8 | Expanding from the chip or its menu leaves the active tab, its content, caret and current match as they are, wherever that tab sits, and typing can go on. With no tab shown it shows the group's first tab. |
 | C9 | One test per row of the table in *Which tab is shown*: each explicit path expands the group before showing the tab; each fallback picks a visible tab, never expands a group, and shows no tab when none is visible. |
 | C10 | With every tab in a collapsed group: F7, F8 and Ctrl+W do nothing; polling does not show a collapsed tab; Ungroup All, Remove from Group, another window moving a tab into a new group and a tab added by another window each make a tab visible and it is shown; quitting and relaunching returns to the same screen. |
 | C11 | No tab shown: screen, strip and status row as specified; Open File and New Scratch work and the new tab is shown. |
@@ -267,8 +275,14 @@ session name, as before this stage.
 - **Status row.** With no tab shown it says why: `Build collapsed · 3 tabs`, or
   `N tabs in collapsed groups` for several groups. A report of the change that
   makes a tab visible, such as `Removed b from Build`, stays on that tab.
-- **Scrolled strip.** A click on a chip leaves the strip where it is, unless
-  another tab is shown afterwards and would be out of view.
+- **Expanding keeps the active tab.** Until `0.4.0-dev.10` it switched to the
+  group's first tab. The user changed that after using it
+  ([decision 35](overview.md#decisions)).
+- **The strip's place.** The window holds the strip while the editor collapses
+  or expands a group, also when every tab fits before. Once every tab fits
+  again it lets go, so a narrower window follows the active tab.
+- **Typing after a chip.** Input waits for the editor only when the chip changes
+  which tab is shown.
 
 ### For later stages
 
@@ -299,10 +313,10 @@ is `editor::shared::shown` and `groups` is `app::groups`.
 | C2 | `strip`: `every_strip_follows_the_rules`, `the_active_pin_is_reversed`. |
 | C3 | `strip`: `pinned_headings_shrink_and_keep_their_markers`. |
 | C4 | `strip`: `chips_show_name_count_marks_and_color`, `sections_tell_width_changes_from_others`. |
-| C5 | `strip`: `every_strip_follows_the_rules`, `the_strip_follows_the_active_tab`, `a_chip_keeps_the_strip_in_place`, `a_chip_does_not_bring_an_unchanged_active_tab_into_view`, `a_chip_brings_the_tab_shown_instead_into_view`. |
+| C5 | `strip`: `every_strip_follows_the_rules`, `the_strip_follows_the_active_tab`, `a_chip_keeps_the_strip_in_place`, `a_chip_does_not_bring_an_unchanged_active_tab_into_view`, `a_chip_brings_the_tab_shown_instead_into_view`, `a_group_expands_beside_its_chip`, `an_expanded_group_comes_into_view`, `a_group_that_fits_holds_nothing`. |
 | C6 | `strip`: `every_strip_follows_the_rules`, `the_specified_rows_are_drawn`. |
 | C7 | `shown`: `collapsing_the_active_group_shows_the_nearest_visible_tab`, `a_collapsed_tab_keeps_its_state`. |
-| C8 | `shown`: `a_collapsed_tab_keeps_its_state`. |
+| C8 | `shown`: `expanding_keeps_the_shown_tab`, `expanding_shows_a_tab_when_none_is_shown`, `a_match_stays_while_its_tab_is_shown`; `runtime`: `typing_waits_only_for_a_toggle_that_switches`; `app::tab_menu`: `every_item_runs_on_the_menus_target`. |
 | C9, explicit | `shown`: `switching_and_opening_expand_the_group`, `a_search_result_expands_the_group`, `conflict_routes_expand_the_group`, `save_individually_expands_the_group`, `attaching_shows_the_focus_tab_or_the_first_visible_one`, `grouping_the_active_tab_expands_the_group`. |
 | C9, others | `shown`: `a_close_prompt_expands_nothing`, `previous_and_next_skip_collapsed_groups`, `fallbacks_show_visible_tabs_only`, `a_fallback_follows_the_changes_that_came_with_it`, `the_first_tab_to_become_visible_is_shown`. |
 | C10 | `shown`: `no_tab_is_shown_while_every_group_is_collapsed`, `the_first_tab_to_become_visible_is_shown`, `a_report_goes_to_the_tab_that_is_shown`. |
@@ -326,7 +340,10 @@ Mutation checks, each on an isolated copy. The named test fails:
 | That fallback uses the places before the change | C9, `a_fallback_follows_the_changes_that_came_with_it` |
 | A failed open shows a collapsed tab | C9, `fallbacks_show_visible_tabs_only` |
 | The first tab counts as the first visible one | C10, `no_tab_is_shown_while_every_group_is_collapsed` |
-| Expanding from the chip keeps the active tab | C8, `a_collapsed_tab_keeps_its_state` |
+| Expanding shows the group's first tab instead of the active one | C8, `expanding_keeps_the_shown_tab` |
+| Expanding shows none when none was shown | C8, `expanding_shows_a_tab_when_none_is_shown` |
+| Any use of a chip ends the current match, or none does | C8, `a_match_stays_while_its_tab_is_shown` |
+| Input waits after every use of a chip, or after none | C8, `typing_waits_only_for_a_toggle_that_switches` |
 | Pinned headings take the whole strip | C2, `every_strip_follows_the_rules` |
 | The active pinned tab is not kept | C2, `every_strip_follows_the_rules` |
 | A hidden collapsed chip counts one tab | C5, `every_strip_follows_the_rules` |
@@ -338,6 +355,9 @@ Mutation checks, each on an isolated copy. The named test fails:
 | The rule stops before the last divider | C6, `every_strip_follows_the_rules` |
 | A chip always brings the active tab into view | C5, `a_chip_does_not_bring_an_unchanged_active_tab_into_view` |
 | A chip never does | C5, `a_chip_brings_the_tab_shown_instead_into_view` |
+| The strip is held only while some tab does not fit | C5, `a_group_expands_beside_its_chip` |
+| It lets go before the editor has expanded the group | C5, `a_group_expands_beside_its_chip` |
+| It holds its place although the expanded chip leaves the view | C5, `an_expanded_group_comes_into_view` |
 | A chip works while a question is open | C13, `a_chip_waits_for_an_open_question` |
 | A chip used from the keyboard loses the focus | C13, `chips_and_the_slot_work_from_the_keyboard` |
 | It loses the focus when no tab was shown before, or keeps it when another tab appears | C13, `a_chip_keeps_the_focus_when_it_shows_a_tab` |
