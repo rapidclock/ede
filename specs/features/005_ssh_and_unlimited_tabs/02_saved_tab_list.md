@@ -179,7 +179,11 @@ rename can come back under its old number: seen on ext4.)
 
 When that `sync_data` fails, the Instance confirms by a compaction, as
 step 5 of [Writing](#writing) does. When that fails as well, the operation
-fails with the error and the Image does not advance. When the cut of step
+fails with the error and the Image does not advance. The Instance then
+remembers that this file's sync failed: a later `sync_data` of the same
+file that answers success proves nothing, so until a compaction has gone
+through, every refresh of that file ends with a compaction and not with a
+sync. When the cut of step
 3 fails, the operation fails with the error and nothing else changes; the
 next refresh meets the same bytes and tries again.
 
@@ -250,9 +254,14 @@ Under the lock, after refreshing the Image:
    - That cut fails too: the block stays and other Instances will read
      it. The Image takes the change, and the answer is
      `ChangeStatus::Uncertain` with the request ID. `resolve`, and every
-     later operation of this Instance before anything else, tries the
-     compaction again; until one succeeds, nothing is reported as
-     committed and nothing that the change replaced is reclaimed.
+     later operation of this Instance, first refreshes the Image and then
+     tries the compaction again, before anything else; until one
+     succeeds, nothing is reported as committed and nothing that the
+     change replaced is reclaimed. (Never without the refresh: a
+     compaction of an Image that is not current would drop what another
+     Instance appended meanwhile.)
+   - Every cut in this step is followed by `sync_data`. When that fails,
+     the cut counts as failed.
 
    `unconfirmed` answers from the Image, so `transact_made` sees the
    change it is asking about.
@@ -343,7 +352,7 @@ Where the README describes upgrading:
 | C1 | Every kind of change (`Change` in `registry.rs`: new, close, move, views, place, dissolve, group rename, group view, retarget, Session create, rename, close, folder panel) applied through the journal gives the same records, in the same order, as 0.4.0's rewrite gives for the same sequence, also when the catalog holds receipts of Instances that are no longer running. The existing catalog tests pass unchanged against the new store. |
 | C2 | For a sequence of at least 50 mixed changes, the file is cut at every byte position inside each newly appended block and loaded. Every cut gives exactly the state before that change, with the file cut back to the previous block's end; the complete block gives the state after. No cut gives an error or any other state. |
 | C3 | **Unfinished or damaged.** In the last block, each single byte is changed in turn, the header's bytes included: the load gives the state before that change and cuts the block. A tail of zeros is cut, and so is a tail whose first part is zeros and whose rest is the later part of a block. In **every** block that is not the last, each single byte is changed in turn, the header's bytes included: every case is refused as damage with the file left untouched (a run over all bytes of a journal of 50 blocks; none is cut). An unreadable tail of more than 4 MiB plus 12 bytes is refused. Also refused: a complete block with a generation that does not follow, a complete block holding a record of an unknown kind, and a complete block whose operations do not apply. A changed byte in the header, or one in the base that breaks a record or an invariant, is refused with the existing texts. In every refused case no object of the recovery store is removed. |
-| C4 | **Failed writes.** A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade. With the cut failing as well, and two `Registry` values A and B on the profile: A's write and cut fail; B's next change cuts the leftover and appends its block; A's following operations leave B's block in place, and both end with the same Image and all of B's changes. **Failed syncs.** With `sync_data` failing once and then answering success, as Linux does: the change is confirmed by a compaction (the catalog is a new file) and answers committed, and a restart finds it. With the compaction failing too: the block is cut off, the change is reported as failed, and a restart does not find it. With the compaction and the cut failing: `Uncertain`, the Image holds the change, `unconfirmed` reports it, nothing it replaced is reclaimed, and `resolve` answers committed only after a compaction went through. In no case is a change reported as committed and then absent after a restart. A refresh whose sync fails does the same and does not advance when the compaction fails. |
+| C4 | **Failed writes.** A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade. With the cut failing as well, and two `Registry` values A and B on the profile: A's write and cut fail; B's next change cuts the leftover and appends its block; A's following operations leave B's block in place, and both end with the same Image and all of B's changes. **Failed syncs.** With `sync_data` failing once and then answering success, as Linux does: the change is confirmed by a compaction (the catalog is a new file) and answers committed, and a restart finds it. With the compaction failing too: the block is cut off, the change is reported as failed, and a restart does not find it. With the compaction and the cut failing: `Uncertain`, the Image holds the change, `unconfirmed` reports it, nothing it replaced is reclaimed, and `resolve` answers committed only after a compaction went through. With two `Registry` values in that state: A is uncertain, B appends a change, A resolves; B's change is in both Images and in the file. In no case is a change reported as committed and then absent after a restart. A refresh whose sync fails does the same and does not advance when the compaction fails; when the next refresh's `sync_data` answers success, the Image still does not advance until a compaction went through. |
 | C5 | Two Instances (two `Registry` values on one profile, on their own threads, released together by a barrier) each make 500 changes. Both end with the same Image, all 1,000 changes are there, generations are consecutive, and each Instance observed every generation of the other in order. |
 | C6 | A compaction by one Instance while another holds an older Image: the other's next observation loads the new file and sees every change. A compaction killed before its rename leaves the old catalog valid, and the stage file is swept at the next start. A compaction whose folder sync fails answers `Uncertain` and resolves as today. |
 | C7 | With five Sessions of 2,000 Tabs: adding a Tab grows the file by no more than the Tab's record, its Session's record (which the change rewrites because `membership` changes; a folder Session's can be tens of KiB), the receipt's put and 64 bytes; over 1,000 such changes no full load happens (a test counter); the median time of one change in a release build is under 20 ms on the Linux CI runner. The numbers for 150, 2,000 and 10,000 Tabs are recorded. |

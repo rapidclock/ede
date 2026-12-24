@@ -209,7 +209,10 @@ evidence, of these claims:
   server's key was newly accepted.
 - A server can not choose which dialog ede shows: text it writes can
   neither open the New server nor the Passphrase dialog, and text printed
-  before the login can not change the result ede reports.
+  before the login can not change the result ede reports or become a
+  command that ede shows, directly or through a jump host. ede decides by
+  what `ssh` itself reports, which reaches it apart from everything a
+  server or another program writes.
 - A server can not make ede write outside its own folders, or loop, or
   use unbounded memory. A server that accepts and drops is tried on the
   schedule's times, not faster.

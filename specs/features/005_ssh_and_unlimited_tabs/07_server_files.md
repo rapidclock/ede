@@ -403,9 +403,8 @@ The check runs before every save over an existing file.
   else on that target in the Instance shares the Connection. It ends when
   the last Session on the target is closed, or the Open Remote dialog
   closes without a Session using it, and when ede quits.
-- A command that stops with status 255 while the Connection's `ssh` is
-  alive (its socket is gone, [stage 05](05_ssh_settings.md#edes-ssh-folder))
-  ends the Connection like a lost one.
+- A Connection whose socket is gone
+  ([stage 05](05_ssh_settings.md#edes-ssh-folder)) ends like a lost one.
 - **Until stage 08**, a lost connection is reported once, `Connection to
   web1 lost: REASON`. Tabs stay as they are, with their working copies.
   The next Save or Open Remote in that Session logs in again and may show

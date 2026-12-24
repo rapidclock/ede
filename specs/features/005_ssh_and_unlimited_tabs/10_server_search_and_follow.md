@@ -76,12 +76,18 @@ them:
    then ends the command; the Summary says `Stopped after 100,000 files
    with a possible match`. Names of files that are open as Tabs are
    dropped. A file reached twice through a link is kept once (by the path
-   the server reports for it). Hidden names and `.git` are judged by the
-   names on the way from the opened folder, as `find` does and as the
-   local walk does
-   ([`search/folder.rs`](../../../src/editor/search/folder.rs)): a link
-   with a plain name that leads into a hidden folder is searched in both.
-   The list is put in tree order.
+   the server reports for it). Hidden names are judged by the names on
+   the way from the opened folder, as `find` does and as the local walk
+   does ([`search/folder.rs`](../../../src/editor/search/folder.rs)): a
+   link with a plain name that leads into a hidden folder is searched in
+   both. `.git` is judged by where a file really is, as locally
+   (`into_git` there): a candidate whose reported path has a part named
+   `.git` that is not part of the opened folder's own real path is
+   dropped. `find` judges only the name of a link, and a link with a
+   plain name can lead into Git's own files, which Replace All must never
+   rewrite. When ede walks the tree itself (no commands), it makes the
+   same check with `REALPATH` for every link it follows. The list is put
+   in tree order.
 5. **Reading.** ede reads each listed file over SFTP, up to 4 at a time,
    and searches it with its own matcher, applying its own rules for
    binary and non-UTF-8 files. Results are added in tree order after the
@@ -208,7 +214,7 @@ file, and a matching file behind a chain of four links.
 | C1 | **Same results as locally.** For a table of queries (ASCII and not, Match case on and off, Whole Word on and off, with Tab and line break, with a single quote, `$(reboot)` and a backslash), the results in the server's folder Session equal, entry for entry and in order, the results of the same tree in a local folder Session, with one stated exception: the file behind the chain of four links is found on the server with commands and not locally. Run against the server with commands and the one without (which walks as the local search does and gives the local result exactly). |
 | C2 | **Only candidates are read.** With commands, a search in a tree of 3,000 files of which 4 match sends read requests for at most the candidate files (counted by the fault hook); without commands every file that is not left out is read. |
 | C3 | **Folding.** With Match case off, `ks` finds a file that holds only `ſ` and the Kelvin sign forms; a unit test derives, from ede's matcher, every character outside ASCII that matches an ASCII letter and fails when the list in the code differs. A query with `é` and Match case off is not given to `grep` and still finds `É`. |
-| C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode. The files behind the links `vendor` and `conf` are found in both modes, as the local search finds them: names are judged on the way from the opened folder. The Summary's skip counts for files ede read are right. |
+| C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode. The file behind the link `vendor` gives no result in either mode, as locally: it lies in a `.git` folder. The file behind the link `conf` is found in both modes, as locally: hidden names are judged on the way from the opened folder. The Summary's skip counts for files ede read are right. |
 | C5 | **Links.** A file reached through a link and directly gives one result; the loop ends the walk of that branch in both modes. |
 | C6 | **Quoting.** The folder `it's $(touch /tmp/x) here` and the queries of C1 run nothing but the search (the marker file is never created) and find their matches. |
 | C7 | **Limits and cancel.** With the limit lowered in the test, the list stops with its Summary line; Cancel ends the server's command within 2 seconds (no `find` or `grep` of the test user is left, checked while a slow stand-in `grep` is in the middle of a batch) and keeps the results. Quitting ede, and `kill -9` of ede, during a search leave none either. |
@@ -236,6 +242,8 @@ Mutation checks:
   case fails.
 - With any difference between the two answers taken as "replaced", C12's
   busy-file case fails (lines appear twice).
+- With candidates not checked against their reported path, C4's `vendor`
+  case fails.
 
 ## Validation record
 

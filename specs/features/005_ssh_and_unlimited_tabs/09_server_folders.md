@@ -126,7 +126,8 @@ server:
     place.** SFTP names every entry by its full path, so a folder that
     someone swaps for a link during the deletion would lead ede elsewhere.
     At the confirmation ede notes the real path of the entry to delete
-    (`REALPATH`). Before it removes the entries of any folder inside,
+    (`REALPATH`). Before it removes the entries of a folder, the entry
+    itself when it is a folder and every folder inside,
     `LSTAT` must say that folder is a folder and not a link, and its
     `REALPATH` must be exactly the noted path, a `/`, and the folder's
     path below the entry. A link put in the place of the folder, or of

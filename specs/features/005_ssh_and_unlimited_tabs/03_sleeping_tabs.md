@@ -131,6 +131,7 @@ open with their paths; the checks use it.
 | The saved file's identity and version (the baseline), so that Save still finds a conflict | The owner's record |
 | Lengths, line count, tree size, history positions, revision, document ID, whether unsaved, the retained-edits counter | The owner's record, in memory |
 | A scratch's retention and checkpoint identity | The editor's small state |
+| The marks of a Tab that needs the user: a conflict, a failed save, an uncertain save | The editor's small state |
 | Language chosen for highlighting, when the user chose one | `view` |
 
 Not kept, and built again on waking: the layout, highlighting, the
@@ -217,7 +218,7 @@ that a full editing run never does.
 | --- | --- |
 | Show it in the strip, the Tabs pane and the Sessions pane, with its unsaved mark | From the small state |
 | Pin, unpin, add to a group, ungroup | Catalog changes only |
-| Move to another Session | A Tab that is not loaded moves by its row alone; it has no document and no claim, and the guard of today's move (`Tab busy. Retry Move when ready.`) applies to it only while it is loading. A sleeping Tab moves asleep: it has no unsaved text outside its working files, and everything a move asks about a Tab (its kind, its path, its unsaved mark, its claim) is in the small state. Its sleeping record and its saved view go with it. A move is one change of the catalog, however many Tabs it holds, so none of them is woken for it. |
+| Move to another Session | A Tab that is not loaded moves by its row alone; it has no document and no claim, and the guard of today's move (`Tab busy. Retry Move when ready.`) applies to it only while it is loading. A sleeping Tab moves asleep: it has no unsaved text outside its working files, and everything a move asks about a Tab is in the small state: its kind, its path, its unsaved mark, its claim, and the three marks for which `0.4.0` refuses a move with `Resolve tab errors before moving` (a conflict, a failed save that waits for the user, an uncertain save). Its sleeping record and its saved view go with it. A move is one change of the catalog, however many Tabs it holds, so none of them is woken for it. |
 | Save the Session's view (Quit, Session switch, checkpoints) | From the `BoundView` in the small state |
 | Close a Tab without unsaved edits | The owner closes the sleeping document and removes its folder |
 | Rename or move its file in the folder panel | `Request::Retarget` updates the owner's record |
@@ -269,7 +270,7 @@ sleeping document, and shutdown, remove its folder as for an awake one.
 | C9 | The operations of the "without waking" table leave the Tab asleep (or not loaded) and work: pin, group, move to another Session and back, close, rename of its file in the folder panel followed by a wake and Save to the new path. |
 | C10 | Wake failures: with descriptors exhausted (hard limit lowered in the test) the Tab reports `Too many open files`, stays intact and wakes after descriptors are freed. With `text` shortened, or `tree` removed, the Tab becomes a failed Tab with the message above and Retry loads the file from disk. With `view` removed the Tab wakes with its text and undo steps and the notice. |
 | C11 | A sleep that the owner refuses (`Error::Busy` because of a lease) changes nothing, and the Tab sleeps after the lease is released. Controlled with a snapshot held by the test. |
-| C12 | Two Instances on one profile: a scratch edited and checkpointed in one, asleep in the other, shows the new text in the other when shown, with the saved caret limited to the new text, and the other's sleeping folder is gone. A named Tab asleep in one and saved from the other is refreshed on waking. |
+| C12 | Two Instances on one profile: a scratch that has undo steps and is asleep in one is edited and checkpointed in the other. It stays asleep in the first (its sleeping folder is still there, and no document was loaded for it). When shown there it has the new text, the saved caret is limited to the new text, and Undo steps back through the text it had before it slept. A sleeping Tab whose save failed moves to no other Session: `Resolve tab errors before moving`. A named Tab asleep in one and saved from the other is refreshed on waking. |
 | C13 | A sleep and a wake of a 200 MiB Tab each complete in under 20 ms (release build), and the charge of the buffer pool returns to its value before the Tab was opened while it sleeps. |
 | C14 | `Error::Asleep` is never produced in the runs of C1, C5, C9 and the terminal tests (a counter that the tests read). |
 | C15 | SIGKILL with sleeping Tabs, then a start: the dead Instance's folder is removed (stage 01), restored Tabs load from their files, scratches from their last checkpoints. A scratch that is edited and then left (with `awake_tabs` 1) is checkpointed within the usual five seconds and only then sleeps; after a SIGKILL following that interval its text is restored. |
@@ -294,6 +295,11 @@ Mutation checks:
   its text.
 - With the `BoundView` dropped from the small state, C16 fails.
 - With any one reason removed from the list, its row of C5 fails.
+
+- With a sleeping scratch closed, in place of marked, when another
+  Instance changes it, C12 fails (its undo steps are gone).
+- With the three error marks left out of the small state, C12's move
+  case fails (the Tab moves).
 
 ## Validation record
 

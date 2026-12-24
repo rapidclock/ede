@@ -53,10 +53,9 @@ share its state.
   when the network reports the connection gone.
 - A request is in flight and no byte arrives from the server for 60
   seconds (stage 07).
-- A command of [stage 06](06_logging_in.md#commands-on-the-server) stops
-  with status 255 while the Connection's `ssh` is alive: its socket is
-  gone ([stage 05](05_ssh_settings.md#edes-ssh-folder)), so no command
-  could reach it again.
+- The Connection's socket is gone when ede is about to run a command
+  ([stage 05](05_ssh_settings.md#edes-ssh-folder)): no command could
+  reach that `ssh` again.
 - After the computer wakes (below), a server that gives no sign of life
   within 10 seconds.
 
@@ -92,10 +91,12 @@ Times are measured from the drop.
   | Not trusted, Bad options, No file transfer, Garbled start | The first sentence of stage 06's text |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
 
-- The same holds through a jump host: stage 06 reads the jump's own
-  reason and not the line the outer `ssh` adds after it, so a jump host
-  that refuses the login or whose key changed ends the schedule and is
-  not tried for an hour.
+- The same holds through a jump host: stage 06 reads the reason that the
+  jump host's `ssh` gave, so a jump host that refuses the login or whose
+  key changed ends the schedule and is not tried for an hour. The reasons
+  then read `a jump host refused the login` and `a jump host's key
+  changed`. (With two or more jump hosts in a row this holds for the last
+  one only; see stage 06.)
 - A changed key that the user's options accept is not a failure: the try
   succeeds with the warning of stage 06.
 - **The schedule starts again from step 1**, with a try at once, when:
