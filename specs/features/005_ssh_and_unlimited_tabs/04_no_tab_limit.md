@@ -24,7 +24,7 @@ removed, with every use:
 | `run_launch_with_config`, `run_session` in `src/lib.rs` | `Maximum 150 startup tabs, including Stdin`, `Expected at most 150 startup paths` | No maximum. Every file argument becomes a Tab; stage 03 loads only the one shown. |
 | `reserve_room` in `src/editor/session.rs` | `150 open tabs` | Only the Tab allowance decides (below). |
 | `new_order` and `check_capacity` in `registry/tabs.rs` | `150 open tabs` when the Session's ordinary Tabs reach 150 | Checks removed. |
-| The audit in `catalog/audit.rs` | `Session has too many ordinary tabs` | Check removed. |
+| The rules of the catalog in `catalog/records.rs` (`check_record`; they were in `catalog/audit.rs` before stage 02) | `Session has too many ordinary tabs` | Check removed. |
 | `prepare_move` in `registry/movement.rs` | At most 150 Tabs per move; `Destination exceeds 150 open tabs` | Any number, no refusal for room. |
 | Close Session's Move All in `registry/closing.rs` | `NAME has room for N more tabs; M scratches need to move` | No refusal for room. |
 | `session_rows` in `registry/closing.rs` (`MAX_CLOSE_ROWS` 4,096) | `Session has too many rows to close at once` | Bound and message removed: a Session of any size can be closed, with Move All too. |
@@ -61,8 +61,8 @@ What still bounds the number of Tabs:
   would be changed, M more can hold unsaved changes. Save tabs or narrow
   the search.` The README names the bound.
 - **Disk**, with the existing reserve and messages.
-- **The catalog's memory**, about 250 bytes per Tab of the profile
-  (stage 02).
+- **The catalog's memory**, about 760 bytes per Tab of the profile
+  (measured in stage 02; about 8 MB for 10,000 Tabs).
 
 ## Older versions
 
@@ -260,14 +260,14 @@ of them pinned and two hundred in ten groups.
 | C5 | Opening a 2,001st, then Tabs up to 2,200: no refusal. No source, test or README text names a Tab limit, and `git grep TAB_LIMIT -- src tests benches README.md` finds nothing. Close Session on a Session of 5,000 Tabs works, and so does its Move All with 5,000 scratches. `reap_streams` ends when a peer's change keeps answering `NotFound` for the same Tab (a test double). |
 | C6 | With `tab_bytes` set to 2 MiB in the test's limits, opening Tabs until the allowance is used up reports `Storage resource limit: memory for open tabs` on the Tab that does not fit; the others work; closing Tabs frees room. |
 | C7 | Move: 1,500 checked Tabs move to another Session in one action and back. Close Session with Move All moves 2,000 Tabs. Both keep order, pins and groups as the 0.4.0 rules say. |
-| C8 | The catalog audit accepts a Session with 2,000 ordinary Tabs. After a clean quit the at-rest catalog is refused by the frozen 0.4.0 audit (stage 02, C12) with `Session has too many ordinary tabs`; with 150 it is accepted. |
+| C8 | The catalog audit accepts a Session with 2,000 ordinary Tabs. After a clean quit the at-rest catalog is refused by a frozen copy of 0.4.0's audit with `Session has too many ordinary tabs`; with 150 it is accepted. Stage 02's frozen 0.4.0 code (`registry/ede_0_4.rs`, its C12) has the reader and the start but not the audit, so this stage adds 0.4.0's check of the count there. |
 | C9 | Strip: with 2,000 Tabs the arrows show four-digit counts without clipping at 80 and at 15 columns of strip; with 999 Tabs the layout equals 0.4.0's cell for cell (the existing strip tests, extended). Wheel and arrow scrolling from end to end stay in budget. |
 | C10 | Filter: each rule of the section is a unit test on the pane's state (`src/app/tabs.rs`) and the drawn rows (`src/ui/tabs.rs`): matching ignoring case, path hints, group-name match, section rows, counts, no match, highlight move, focus order, type-to-filter from the list, keys in the field, Escape, Multi Select with hidden checks, Select All on shown Tabs, section actions, fixed height, empty on reopen. |
 | C11 | A terminal test with 2,000 Tabs: open the pane, type a name, Enter switches to that Tab. Opening the pane and each key stay within the pane's frame budget. |
 | C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab that the scanner can read; never more than 100 open descriptors. Among the not loaded Tabs are a file of 17 MiB, a file named `.env` and a file inside a `.git` folder, each with matches: each gives the same matches as in 0.4.0, where every Tab is loaded. A file with a NUL byte and a file that is not valid UTF-8 give no result, as their failed Tabs give none in 0.4.0; they are not loaded and no dialog opens. With the result list scrolled from its first to its last row, the rows of every Tab are right and the descriptor bound holds throughout. |
 | C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. The three special Tabs of C12 that have matches are replaced like the others. After the Replace All over 400 files, with the result list still open: under 100 open descriptors; every changed Tab that is not on screen can sleep and does; scrolling the list shows the replaced text of the first and of the last changed Tab. With 4,090 Tabs holding unsaved changes (limits lowered for the test where that is cheaper), a Replace All that would change 10 more Tabs changes nothing and gives the message above; one that would change 6 goes through. |
 | C14 | The legacy migration fixture with more than 150 entries migrates all of them as ordinary Tabs. |
-| C15 | The numbers of this stage are recorded: first text, last descriptor count, idle CPU, switch time, pane open time, filter key time, memory in use, for 150, 2,000 and 10,000 Tabs, beside 0.4.0's for 150. |
+| C15 | The numbers of this stage are recorded: first text, last descriptor count, idle CPU, switch time, pane open time, filter key time, memory in use, for 150, 2,000 and 10,000 Tabs, beside 0.4.0's for 150. [Stage 02's C7](02_saved_tab_list.md#acceptance-and-checks) is repeated with five Sessions of 2,000 Tabs: stage 02 could only measure with Sessions of at most 150 Tabs. Its test `changes_cost_the_same_with_many_tabs` spreads the Tabs by `TAB_LIMIT` and is changed to build five Sessions of 2,000; over 1,000 changes no full load happens, the median time of one change in a release build stays under 20 ms on the Linux CI runner, and the number is recorded beside stage 02's (0.36 ms with 10,000 Tabs in 67 Sessions) and 0.4.0's 570 ms. |
 | Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them, and the CI benchmarks. The full-session benchmark runs at 150 Tabs with its cap unchanged, and a new one at 2,000 Tabs under the same 256 MiB cap. Tests that asserted a limit are rewritten to assert its absence. |
 
 Mutation checks:

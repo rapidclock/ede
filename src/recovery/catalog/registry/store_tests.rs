@@ -758,9 +758,9 @@ fn a_change_that_the_file_loses_was_not_made() {
         transact(&mut reader, creation("Read")).unwrap();
         assert_eq!(names(&saved(&options).1), [other, "Read"], "{length}");
         assert_eq!(one.unconfirmed(request), None);
+        assert_eq!(one.pending(), None);
         let error = one.resolve(request).unwrap_err();
         assert_eq!(error.to_string(), "The disk did not keep the change");
-        assert_eq!(one.pending(), None);
         assert!(object.exists());
         // The same request makes the change when it comes again.
         let status = one.change(request, creation("One")).unwrap();
@@ -1223,11 +1223,16 @@ fn a_catalog_at_rest_beside_an_older_ede_stays_so() {
     let error = transact(&mut registry, creation("Refused")).unwrap_err();
     assert_eq!(error.to_string(), Older::REFUSAL);
     assert_eq!(registry.pending(), None);
-    // What the older one saves is read, and not given the other form either.
-    let mut image = Image::read(&catalog(&options)).unwrap();
-    image.compact(&options, Form::AtRest).unwrap();
-    assert_eq!(registry.page(None).unwrap().len(), 1);
-    assert!(bytes(&options) == before);
+    // What the older one saves is read, and not given the other form either,
+    // also when the disk has to be asked twice to keep it.
+    for refused in [0, 1] {
+        let mut image = Image::read(&catalog(&options)).unwrap();
+        image.compact(&options, Form::AtRest).unwrap();
+        script.refuse(IoPoint::JournalSync, 0, refused);
+        assert_eq!(registry.page(None).unwrap().len(), 1);
+        assert!(script.is_over());
+        assert!(bytes(&options) == before);
+    }
     drop(older);
     transact(&mut registry, creation("Kept")).unwrap();
     assert_eq!(&bytes(&options)[..8], b"EDECAT03");

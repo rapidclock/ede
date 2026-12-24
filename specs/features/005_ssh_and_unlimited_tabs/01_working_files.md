@@ -418,9 +418,12 @@ Rust 1.100.0) unless they say otherwise.
   after the lock is released. Whatever a later stage must read from a
   dead Instance's folder (stage 05's `ssh-folder`) must be read under
   the lock, before the folder is handed over.
-- A start that is refused after `work` exists (stage 02's refusal beside
-  an older ede) must call `remove_work` before `remove_instance`, or its
-  folder stays until the next start.
+- A start that is refused after `work` exists must call `remove_work`
+  before `remove_instance`, or its folder stays until the next start.
+  (This note named stage 02's refusal beside an older ede. Stage 02 made
+  that unnecessary: its refusal comes before the Instance's folder
+  exists. The start that fails because the catalog can not be confirmed
+  is such a start.)
 
 ## Validation record
 
@@ -444,7 +447,7 @@ Tests are in `tests/terminal.rs` unless a file is named.
 | C9 | `a_start_without_a_work_folder_is_refused` (`src/recovery/catalog/tests.rs`, fault `WorkFolder`). The message and the restored terminal are those of every profile that cannot be opened (`unusable_profile_root_is_reported_after_restoration`, unchanged). |
 | C10 | `no_working_file_goes_to_the_temporary_folder` (`src/working_folder.rs`). |
 | C11 | `a_start_finishes_what_an_older_ede_left_of_a_dead_instance` (`src/recovery/catalog/tests.rs`). Once by hand with the real 0.4.0 release binary: it removed `state` and `lease` of a killed 0.5.0 Instance and left `work`; the next 0.5.0 start removed the folder. |
-| C12 | `working_files_benchmark` (on demand, release), numbers and decision under [Speed and the 8 MiB sync](#speed-and-the-8-mib-sync). The interaction budgets of the terminal tests hold (regression line). Memory-capped benchmarks: pending: runs in CI on the pull request. |
+| C12 | `working_files_benchmark` (on demand, release), numbers and decision under [Speed and the 8 MiB sync](#speed-and-the-8-mib-sync). The interaction budgets of the terminal tests hold (regression line). Memory-capped benchmarks: passed in CI on pull request 73, commit `da9ee62`. |
 
 Before the code was written, the new terminal tests and eight unit tests
 failed on 0.4.0's code for the expected reasons.
@@ -468,7 +471,9 @@ Regression, Linux container: `cargo fmt --all -- --check`, `cargo clippy
 --workspace --locked` with `ulimit -Sn 256` pass: 1,356 unit, 211 terminal
 and 97 other tests, none failed. Ignored tmux and X11 clipboard tests:
 7 and 6, all pass (tmux 3.4, Xvfb). Memory-capped benchmarks and macOS:
-pending, both run in CI on the pull request.
+passed in CI on pull request 73, commit `da9ee62`, with all 20 checks
+(macOS: "Format, lint, and test (macos-latest)" and "tmux integration
+tests (macOS)"). Pull request 73 is merged as `c8e8b8b`.
 
 Separate review: nothing that endangers a user's file or a running
 Instance's files, also under 72 short-lived Instances (some killed) beside

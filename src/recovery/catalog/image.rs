@@ -261,7 +261,12 @@ impl Image {
         #[cfg(test)]
         options.check(IoPoint::CatalogLook)?;
         if self.unconfirmed.contents {
-            return self.compact(options, Form::Journal)?.confirmed();
+            // In the form it has, which an older ede may be reading.
+            let form = match self.at_rest {
+                true => Form::AtRest,
+                false => Form::Journal,
+            };
+            return self.compact(options, form)?.confirmed();
         }
         if self.unconfirmed.name {
             synchronize(options)?;
