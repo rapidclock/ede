@@ -12526,6 +12526,8 @@ fn working_files_stay_in_the_profile() {
         std::fs::read_to_string(&two).unwrap(),
         "pear two\npear again\n"
     );
+    let saved = std::fs::read_to_string(&one).unwrap();
+    assert!(saved.ends_with("PASTE_ENDpear one\n"));
 
     process.send(b"\x11");
     process.expect("discard retained stream history");

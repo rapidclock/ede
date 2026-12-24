@@ -85,15 +85,19 @@ everything already in the profile (`catalog`, `objects`, `registry.lock`).
   set once and read-only after that. The editor thread fills it with the
   `work` path as soon as the profile is open (`set`), or marks it failed
   when the profile cannot be opened (`fail`). A paste that begins while
-  the cell is still empty waits for it (`wait`) and checks the thread's
-  stop flag every 5 ms. With the cell marked failed the paste is rejected
-  with `No folder for working files`. A thread that is told to stop while
-  it waits rejects the paste too.
-- **A paste that starts before the profile is open** is staged in `work`
-  once the folder is known. It does not land in a Tab: 0.4.0 already
-  refuses a paste that starts while no Tab is on screen, with `Paste
-  requires editor or path field focus`, and that is unchanged. The paste
-  is staged, refused, and its file closed. The next paste is taken.
+  the cell is still empty is reported first. Its next byte then waits for
+  the cell (`wait`) and checks the thread's stop flag every 5 ms. With the
+  cell marked failed the paste is rejected with `No folder for working
+  files`. A thread that is told to stop while it waits rejects the paste
+  too.
+- **A paste that starts before the profile is open** is reported to the
+  app at once, so the app chooses its target from what is on screen when
+  the paste starts, as in 0.4.0. The paste's file is made in `work` with
+  the paste's next byte, and that byte waits until the folder is known.
+  The paste does not land in a Tab: 0.4.0 already refuses a paste that
+  starts while no Tab is on screen, with `Paste requires editor or path
+  field focus`, and that is unchanged. The paste is staged, refused, and
+  its file closed. The next paste is taken.
 - **The desktop clipboard has no thread of its own that creates spools.**
   A desktop paste is read on behalf of the editor thread
   (`Coordinator::native_paste` in
@@ -305,7 +309,11 @@ Rust 1.100.0) unless they say otherwise.
   a Tab. It is staged in `work`, and then refused with `Paste requires
   editor or path field focus`, because 0.4.0 already refuses a paste that
   starts while no Tab is on screen. That rule is not part of this stage
-  and was left alone.
+  and was left alone. A review found one more point. The first build waited
+  for the folder before it reported the start of the paste, so the app
+  chose the paste's target only after the folder was known. Now the start
+  is reported at once, and the file is made with the paste's next byte
+  (`Parser::stage` in `src/ingress.rs`).
 - **`Startup::Legacy`.** The first text let tests and `Startup::Legacy`
   fill the cell with the system's temporary folder. `Startup::Legacy`
   now uses its store's own profile folder, so no shipped code names the
@@ -425,7 +433,7 @@ Tests are in `tests/terminal.rs` unless a file is named.
 
 | Check | Evidence |
 | --- | --- |
-| C1 | `working_files_stay_in_the_profile`, run 20 times in a row without a failure (a 240 KiB paste; the early paste behind the held `registry.lock`). Stdin: `piped_input_is_kept_in_the_profile`. Desktop clipboard: `paste_helper_output_is_staged_in_the_given_folder` (`src/clipboard.rs`). The cell: `a_paste_before_the_profile_is_open_waits_for_the_folder` (`src/ingress.rs`), `a_waiter_gets_the_folder_once_it_is_known` and `a_waiter_goes_on_without_a_folder` (`src/working_folder.rs`). |
+| C1 | `working_files_stay_in_the_profile`, run 72 times beside 12 to 16 busy loops on 4 cores without a failure (a 240 KiB paste; the early paste behind the held `registry.lock`). Stdin: `piped_input_is_kept_in_the_profile`. Desktop clipboard: `paste_helper_output_is_staged_in_the_given_folder` (`src/clipboard.rs`). The cell: `a_paste_before_the_profile_is_open_waits_for_the_folder` (`src/ingress.rs`; it also checks that the start is reported before the folder is known), `a_waiter_gets_the_folder_once_it_is_known` and `a_waiter_goes_on_without_a_folder` (`src/working_folder.rs`). |
 | C2 | The same two terminal tests check the modes at every step; `an_instance_has_a_private_work_folder_until_it_ends` (`src/recovery/catalog/tests.rs`). |
 | C3 | `working_files_stay_in_the_profile`: after Quit `instances/` is empty, and the profile holds the entries that a run without Tabs of the same build left, plus `file-save.lock`, which a Save makes as in earlier versions. `quitting_while_following_leaves_no_working_directory` (Quit and SIGTERM, 8 runs). |
 | C4 | `a_killed_instance_is_cleared_by_the_next_start`: all six cases. The 5 seconds count from the next start. Also `a_start_removes_the_work_folders_of_dead_instances_only` (`src/recovery/catalog/tests.rs`). |
@@ -459,5 +467,12 @@ Regression, Linux container: `cargo fmt --all -- --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings` and `cargo test
 --workspace --locked` with `ulimit -Sn 256` pass: 1,356 unit, 211 terminal
 and 97 other tests, none failed. Ignored tmux and X11 clipboard tests:
-7 and 6, all pass (tmux 3.4, Xvfb). Memory-capped benchmarks: pending: runs in CI on the pull
-request. macOS: pending: runs in CI on the pull request.
+7 and 6, all pass (tmux 3.4, Xvfb). Memory-capped benchmarks and macOS:
+pending, both run in CI on the pull request.
+
+Separate review: nothing that endangers a user's file or a running
+Instance's files, also under 72 short-lived Instances (some killed) beside
+a long-lived one. Two findings were fixed and inspected again: C1's test
+could fail on a busy computer, and an early paste chose its target too late
+(see "Early paste"). Not covered by a test: the order of shutdown after a
+file monitor error or a failed attach at startup.

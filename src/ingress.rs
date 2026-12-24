@@ -995,9 +995,10 @@ mod tests {
             "an unchanged size must not produce a startup resize"
         );
     }
-    /// A paste can start before the profile is open. The reader waits for the
-    /// folder and loses nothing of the paste. If the profile cannot be opened,
-    /// the paste is rejected; if the reader should stop, it does not wait on.
+    /// A paste can start before the profile is open. Its start is reported at
+    /// once. Then the reader waits for the folder and loses nothing of the
+    /// paste. If the profile cannot be opened, the paste is rejected; if the
+    /// reader should stop, it does not wait on.
     #[test]
     fn a_paste_before_the_profile_is_open_waits_for_the_folder() {
         const PASTE: &[u8] = b"\x1b[200~early\x1b[201~a";
