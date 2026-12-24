@@ -1429,7 +1429,6 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.expect_absent("Close —");
     process.click_label_until("×", "Close —");
     process.expect("one.txt");
-    process.expect(">Cancel<");
     process.send(b"\r");
     process.expect_absent("Save your changes before continuing?");
     process.expect_body("second document", support::timeout());
@@ -1489,6 +1488,7 @@ fn inactive_scratch_close_names_save_as_target() {
     process.expect_body("active body", support::timeout());
     process.expect_active_tab("other");
     process.expect_absent("Untitled");
+    process.expect_status("saved.txt — Saved");
     process.expect_status("Col 2");
     assert_eq!(std::fs::read(destination).unwrap(), b"parked content");
     assert_eq!(std::fs::read(other).unwrap(), b"active body");
@@ -2086,6 +2086,9 @@ struct PtyChild {
     slave: File,
     original: Termios,
     output: Vec<u8>,
+    /// Output that the screen model has not taken in yet, and when it came.
+    pending: Vec<u8>,
+    received: Instant,
     parser: vt100::Parser,
     keep_alive: bool,
     restored: Option<Termios>,
@@ -2167,6 +2170,8 @@ impl PtyChild {
             slave,
             original,
             output: Vec::new(),
+            pending: Vec::new(),
+            received: Instant::now(),
             parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
@@ -2221,14 +2226,21 @@ impl PtyChild {
     }
 
     /// Read all currently available output without blocking.
+    ///
+    /// The screen model takes in whole frames only. A frame can arrive in
+    /// pieces, on macOS of at most 1 KiB, and half of one mixes two states: a
+    /// button that has moved is still at its old place, a list still has its old
+    /// rows. Output without a frame, such as a shell's, is taken in once nothing
+    /// has followed it for a while.
     fn drain(&mut self) {
         let mut bytes = [0; 8192];
         loop {
             match self.master.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(count) => {
-                    self.parser.process(&bytes[..count]);
                     self.output.extend_from_slice(&bytes[..count]);
+                    self.pending.extend_from_slice(&bytes[..count]);
+                    self.received = Instant::now();
                     assert!(
                         self.output.len() < 1024 * 1024,
                         "runaway terminal output\n{}",
@@ -2245,6 +2257,17 @@ impl PtyChild {
                 Err(error) => panic!("PTY read: {error}"),
             }
         }
+        if self.received.elapsed() > Duration::from_millis(250) {
+            self.take_in_all();
+        } else if let Some(end) = end_of_frames(&self.pending) {
+            self.parser.process(&self.pending[..end]);
+            self.pending.drain(..end);
+        }
+    }
+
+    /// Show the screen model everything that was read, whole frame or not.
+    fn take_in_all(&mut self) {
+        self.parser.process(&std::mem::take(&mut self.pending));
     }
 
     /// Wait for actual displayed text; cursor positioning can split words in the raw stream.
@@ -2260,10 +2283,9 @@ impl PtyChild {
         loop {
             self.drain();
             let screen = self.parser.screen().contents();
-            // The answers are below the question, and drawn after it.
-            let mut rows = screen.lines();
-            if rows.any(|row| row.contains("Quit — ") && row.contains(filename))
-                && rows.any(|row| row.contains("Cancel"))
+            if screen
+                .lines()
+                .any(|row| row.contains("Quit — ") && row.contains(filename))
             {
                 return;
             }
@@ -2564,6 +2586,7 @@ impl PtyChild {
     /// Separate subsequent assertions from text drawn by earlier frames.
     fn reset_output(&mut self) {
         self.drain();
+        self.take_in_all();
         self.output.clear();
     }
 
@@ -2836,6 +2859,7 @@ impl PtyChild {
             .unwrap_or_else(|| termios::tcgetattr(&self.slave).unwrap());
         assert_eq!(restored, self.original);
         self.drain();
+        self.take_in_all();
         for sequence in [
             "\x1b[?1049l",
             "\x1b[?25h",
@@ -2997,32 +3021,14 @@ impl PtyChild {
     /// Wait for a complete frame drawn after a resize, in output after `start`.
     ///
     /// A resize makes the editor clear the screen (`ESC [ J`) before drawing
-    /// at the new size, and every frame ends by hiding the cursor or by
-    /// showing it and moving it into place.
+    /// at the new size.
     #[track_caller]
     fn expect_redraw_since(&mut self, start: usize) {
-        fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
-            bytes
-                .windows(sequence.len())
-                .position(|window| window == sequence)
-                .map(|at| at + sequence.len())
-        }
         let complete = |output: &[u8]| {
-            let Some(cleared) = find(output, b"\x1b[J") else {
-                return false;
-            };
-            let frame = &output[cleared..];
-            find(frame, b"\x1b[?25l").is_some()
-                || find(frame, b"\x1b[?25h").is_some_and(|shown| {
-                    // The move ends in `H` after `ESC [ row ; column`.
-                    let after = &frame[shown..];
-                    find(after, b"\x1b[").is_some_and(|at| {
-                        after[at..]
-                            .iter()
-                            .find(|byte| !byte.is_ascii_digit() && **byte != b';')
-                            == Some(&b'H')
-                    })
-                })
+            output
+                .windows(3)
+                .position(|window| window == b"\x1b[J")
+                .is_some_and(|cleared| end_of_frames(&output[cleared..]).is_some())
         };
         let deadline = support::deadline();
         loop {
@@ -3039,6 +3045,24 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Where the last whole frame in `output` ends. Every frame ends by hiding the
+/// cursor, or by showing it and moving it into place.
+fn end_of_frames(output: &[u8]) -> Option<usize> {
+    const HIDE: &[u8] = b"\x1b[?25l";
+    const SHOW_AND_MOVE: &[u8] = b"\x1b[?25h\x1b[";
+    (0..output.len()).rev().find_map(|at| {
+        if output[at..].starts_with(HIDE) {
+            return Some(at + HIDE.len());
+        }
+        // The move ends in `H` after `ESC [ row ; column`.
+        let place = output[at..].strip_prefix(SHOW_AND_MOVE)?;
+        let end = place
+            .iter()
+            .position(|byte| !byte.is_ascii_digit() && *byte != b';')?;
+        (place[end] == b'H').then_some(at + SHOW_AND_MOVE.len() + end + 1)
+    })
 }
 
 /// A vt100 screen dimension for a terminal dimension, which may be zero.
