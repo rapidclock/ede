@@ -384,7 +384,9 @@ Each correction in these tables was switched off once, and its test failed.
 
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`), with corrections at `0.4.0-dev.10`,
-which have [a record of their own](#record-of-the-corrections) below.
+which have [a record of their own](#record-of-the-corrections) below. The user
+approved `0.4.0` on 2026-12-23. `Cargo.toml` and the `ede` entry in `Cargo.lock`
+were then finalized, with no other change to the code.
 
 The *final build* is the release build of the last change to the code
 (`d49e52d` in pull request 68), with all corrections made until then. What ran on
@@ -505,10 +507,10 @@ double-click now, it clicks the other end of the scope.
 
 What changed in `0.4.0-dev.10`, listed under
 [Corrections after the second review of the whole feature](#corrections-after-the-second-review-of-the-whole-feature),
-was checked in the same way: on Linux with the release build of `9a2a906` in pull
-request 70, which lacks only the last two rows of the tables there, and on macOS with
-that of `7e06cbc`, which lacks only the last three. Every scenario gave the result it
-has above.
+was checked in the same way: on Linux with the release build of the last change to
+the code (`ea227d3` in pull request 70), on macOS with that of `7e06cbc`, which lacks
+only the last three rows of the tables there. Every scenario gave the result it has
+above.
 
 | Environment | Scenarios |
 | --- | --- |
