@@ -150,7 +150,8 @@ confirm C5 fails.
 ## Validation record
 
 Status: implemented on `stage/group_move` at `0.4.0-dev.6` (`ede --version`
-reports `ede 0.4.0-dev.6`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.6`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `registry` below is
 `recovery::catalog::registry::movement`, `names` is `recovery::catalog::groups`,

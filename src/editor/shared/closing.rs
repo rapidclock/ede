@@ -447,10 +447,11 @@ impl Coordinator {
         let restored = shared.profile.call(move |registry| {
             let content = content_of(&row).ok_or_else(|| io::Error::other("Expected scratch"))?;
             let _pinned = registry.pin_scratch(at, content)?;
-            transact_tab(registry, TabChange::RestoreRetained(at))
+            transact_tab_made(registry, TabChange::RestoreRetained(at))
         });
         match restored {
-            Ok(row) => {
+            // The close that follows confirms it, or says what is wrong.
+            Ok((row, _)) => {
                 shared.refresh_after_publication();
                 self.configure_shared_row(local, row, true)?;
                 Ok(Some(local))
@@ -819,12 +820,16 @@ impl Coordinator {
     /// close, so its buffer is current. Any other moved row reloads when its
     /// content differs from the loaded buffer, because it holds a peer's newer
     /// checkpoint, or when its load had not finished.
+    ///
+    /// The moved tabs take the place in their new session that their rows have.
     fn release_closed_tabs(
         &mut self,
         target: Id,
         moved: &[CatalogTab],
         captured: &[Id],
     ) -> Result<(), Error> {
+        let destination = moved.first().map(|row| row.session);
+        let standing = destination.map(|session| self.standing(session, &[]));
         let local: Vec<_> = self
             .tabs
             .iter()
@@ -859,6 +864,9 @@ impl Coordinator {
                 continue;
             }
             self.remove_tab(id)?;
+        }
+        if let Some((session, standing)) = destination.zip(standing) {
+            self.arrange(session, &standing);
         }
         Ok(())
     }
@@ -1029,6 +1037,72 @@ pub(in crate::editor) mod tests {
     fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
+    }
+
+    /// The disk refuses twice in a row to confirm what becomes of a session. It is
+    /// made all the same, and once: the window goes on with it, and the user hears
+    /// what is open, except when it is only where the caret was.
+    #[test]
+    fn a_session_change_that_stays_uncertain_is_made() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        // `ede FILE` starts in a session of its own. Attaching to a new session
+        // reads the catalog, which confirms it.
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options).unwrap());
+        fail.arm();
+        local.attach_startup(true, None).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        let labels = |local: &Coordinator| {
+            let labels: Vec<_> = sessions(local).iter().map(Session::label).collect();
+            labels
+        };
+        let shown = |local: &Coordinator| local.session_row().unwrap().label.clone();
+        let first = local.session_scope().unwrap();
+        assert_eq!(labels(&local), ["default", &shown(&local)]);
+
+        fail.arm();
+        local.action(Action::NewSession("Work".into())).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        assert_eq!(shown(&local), "Work");
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        fail.arm();
+        local.action(Action::OpenFolder(folder)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        assert_eq!(shown(&local), "project");
+        assert_eq!(sessions(&local).len(), 4);
+
+        fail.arm();
+        let id = local.session_scope().unwrap();
+        let name = Some("project".into());
+        local
+            .action(Action::RenameSession(id, name, "Docs".into()))
+            .unwrap();
+        assert!(fail.is_over());
+        let renamed = format!("Renamed the session. {}", FailSync::OPEN);
+        assert_eq!(notices(&inbox), [&*renamed]);
+        assert_eq!(labels(&local)[3], "Docs");
+
+        // Leaving a session stores where its tabs were.
+        let path = root.path().join("a");
+        fs::write(&path, "a\n").unwrap();
+        local.action(Action::Open(path)).unwrap();
+        fail.arm();
+        local.action(Action::SelectSession(first)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(local.session_scope(), Some(first));
+        assert_eq!(notices(&inbox), [""; 0]);
     }
 
     /// F12. A catalog view whose reconcile meets a busy profile worker
@@ -1373,6 +1447,33 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// Tabs that Move All brings into the session on the screen are at once where
+    /// every other window sees them: behind its pins, its groups and its tabs.
+    #[test]
+    fn move_all_into_the_shown_session_keeps_its_order() {
+        use crate::editor::shared::placement::tests::{new_group, open, pin, shown};
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        // This tab comes before all the others in the window's own list.
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("moved".into())).unwrap();
+        local.attach_session(None).unwrap();
+        open(&mut local, &root, "abc");
+        pin(&mut local, "b");
+        new_group(&mut local, "c", "Docs");
+        assert_eq!(shown(&mut local), "*b Docs:c a");
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        closed(&mut local, &inbox).unwrap();
+        assert_eq!(shown(&mut local), "*b Docs:c a Untitled 2");
     }
 
     /// F13: Move All refuses a folder session whose folder is missing, which
@@ -2106,15 +2207,28 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
+    /// Q2. A retained scratch is restored for Save As, also when the disk does
+    /// not confirm that. One that cannot load is reported.
     #[test]
     fn save_individually_restores_retained_and_reports_unloadable() {
-        use crate::recovery::catalog::registry::Registry;
+        for uncertain in [false, true] {
+            restore_retained_for_save_as(uncertain);
+        }
+    }
+
+    fn restore_retained_for_save_as(uncertain: bool) {
+        use crate::{editor::shared::tests::FailSync, recovery::catalog::registry::Registry};
         let root = tempfile::tempdir().unwrap();
-        let options = profile(&root);
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
         let (mut local, inbox) = window(&options, true);
         let target = local.session_scope().unwrap();
-        local.attach_session(None).unwrap();
+        if !uncertain {
+            local.attach_session(None).unwrap();
+        }
         let mut registry = Registry::open(options.clone()).unwrap();
         let object = registry
             .writer()
@@ -2133,6 +2247,9 @@ pub(in crate::editor) mod tests {
         crate::recovery::catalog::retain_for_test(&options, row.id, "");
         let summary = survey(&mut local, &inbox, target);
         assert_eq!((summary.scratches, summary.retained), (1, 1));
+        if uncertain {
+            fail.arm();
+        }
         local.close_command(CloseCommand::Choose(
             summary.plan,
             CloseChoice::SaveIndividually,
@@ -2145,6 +2262,7 @@ pub(in crate::editor) mod tests {
             Event::Closed(_, result) => panic!("{result:?}"),
             _ => None,
         });
+        assert!(fail.is_over());
         let path = root.path().join("retained.txt");
         local
             .action(Action::SaveGuard(

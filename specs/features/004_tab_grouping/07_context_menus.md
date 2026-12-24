@@ -204,7 +204,8 @@ unless configured) and Ubuntu Ptyxis; Shift+F10 delivery in the Tabs pane.
 ## Validation record
 
 Status: implemented on `stage/tab_menus` at `0.4.0-dev.7` (`ede --version`
-reports `ede 0.4.0-dev.7`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.7`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `menu` below is `app::tab_menu`, `draw`
 is `ui::tab_menu`, `window` is `editor::shared::placement`, which runs a window's

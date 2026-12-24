@@ -29,10 +29,8 @@ mod search;
 mod strip;
 mod tab_menu;
 mod tabs;
-#[cfg(test)]
-pub(crate) use strip::StripAnchor;
 use strip::tab_label_width;
-pub(crate) use strip::{StripStart, TabScroll, anchor_at, edge, has_anchor};
+pub(crate) use strip::{StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor};
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;
@@ -1037,7 +1035,7 @@ impl LayoutSnapshot {
         } else if matches!(app.surface(), Some(Modal::RenameGroup(_))) {
             result.group_rename_rect()
         } else if matches!(app.surface(), Some(Modal::Tabs(_))) {
-            result.tabs_rect()
+            result.tabs_rect(&app.screen)
         } else if matches!(app.surface(), Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = app.surface() {

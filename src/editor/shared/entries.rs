@@ -558,8 +558,9 @@ impl Coordinator {
         }
         self.search.invalidate_documents();
         if let Some(error) = unconfirmed {
-            self.tab.screen.message =
-                format!("Renamed. The session update is not yet confirmed: {error}");
+            self.event(Event::Notice(format!(
+                "Renamed. The session update is not yet confirmed: {error}"
+            )));
         }
         Ok(to)
     }
@@ -2576,6 +2577,8 @@ pub(in crate::editor::shared) mod tests {
 
         let notes = root.path().join("notes");
         let moved = notes.join("a.txt");
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
         assert_eq!(
             local.rename_entry(&docs, OsStr::new("notes")),
             Ok(notes.clone())
@@ -2587,10 +2590,10 @@ pub(in crate::editor::shared) mod tests {
         );
         assert!(notes.exists() && !docs.exists(), "the rename was undone");
         assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        let told: Vec<_> = inbox.try_iter().collect();
         assert!(
-            local.tab.screen.message.contains("not yet confirmed"),
-            "{}",
-            local.tab.screen.message
+            matches!(&told[..], [Event::Notice(text)] if text.contains("not yet confirmed")),
+            "{told:?}"
         );
         // The catalog names the new path: a peer and a new window follow.
         settle(&mut peer, |peer| {

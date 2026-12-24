@@ -153,7 +153,8 @@ track pathname replacement and common truncations. Tab Details reports the
 latest detected boundary. Up to four live sources share an 8 GiB payload cap,
 with a 2 GiB cap per source. A stopped capture keeps its committed prefix and
 offers **Export Retained Copy** to a new path. A failed EOF conversion also
-offers **Retry Finish**.
+offers **Retry Finish**. Other windows of the session show a live tab without its
+text, and cannot close it while the window that reads it is running.
 
 ### Remote files
 
@@ -217,6 +218,9 @@ followed files are not restored. On exit, ede waits up to 200 ms for stdin,
 followed files and downloads to stop and remove their working files under
 `TMPDIR`; one still blocked reading, such as a stalled download, may leave its
 folder behind.
+
+As with a live tab, other windows of the session show a remote tab without its
+text, and cannot close it while the window that opened it is running.
 
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
@@ -287,6 +291,11 @@ columns, Up/Down to navigate, and Enter to activate. The wheel scrolls the
 column under the pointer. Suspend is under **Menu → Help** and in the Help pane.
 Resume with the shell's `fg` command.
 
+The status row at the bottom says what became of an action, or why nothing
+happened, and keeps saying it at least until your next key or click, unless the
+tab has something new to report. Otherwise it shows the state of the tab, such as
+`Ready`.
+
 A session holds up to 150 tabs. Each tab uses four of the files a process may have
 open; when the system's hard limit is too low for another tab, that tab reports
 `Too many open files` and the others keep working.
@@ -329,14 +338,15 @@ In the strip, each group's tabs follow a chip with the group's name on its
 color, such as ` Docs ▸ `, and the line under them has the same color. Click the
 chip to collapse the group: the chip then stands for its tabs, as in
 ` Docs 3 ▾ `, with `!` or `*` when one of them needs attention or is modified.
-Click it again to expand the group and show its first tab.
+Click it again to expand the group; the active tab stays the same.
 **Menu → Tabs → Collapse Tab Group** collapses the active tab's group. When that
 hides the active tab, the next visible tab is shown. Previous and Next Tab (F7
 and F8) skip collapsed groups; opening one of their tabs from the Tabs pane, or
 its file, expands the group. When every tab is in a collapsed group, the window
-offers **Open File** and **New Scratch** as an empty session does. Each window
-collapses groups for itself. A window that opens the session later, also after a
-relaunch, starts with the groups collapsed as in the window that last changed them.
+offers **Open File** and **New Scratch** as an empty session does, and expanding a
+group shows its first tab. Each window collapses groups for itself. A window that
+opens the session later, also after a relaunch, starts with the groups collapsed as
+in the window that last changed them.
 
 From the keyboard, Shift+Tab moves from the text to the controls around it. Tab and
 Shift+Tab then go through them, the chips and `▪+3` included, and Enter or Space
@@ -346,7 +356,8 @@ works like a click.
 side of the active tab, but only in its own part of the strip: from a grouped
 tab, tabs of the same group, and otherwise ungrouped tabs. Pinned tabs are never
 closed this way. Unsaved tabs ask first, as they do when you close tabs from the
-Tabs pane.
+Tabs pane. A tab stays open while another window has unsaved work in it or reads
+it as a live or remote tab; ede closes the others and then names it.
 
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
 all fit, headings shrink to 16 cells, and group names to 8, before any tab is
@@ -443,8 +454,8 @@ to `default`. Cancel is selected initially. A session with scratches offers:
   that session lacks room for the whole set, nothing moves and you can pick another.
 
 Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
-work, a running save, or a live stream in another window blocks the close until
-it is resolved there. Other windows viewing the session switch to `default`
+work, a running save, or a live or remote tab in another window blocks the close
+until it is resolved there. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
 

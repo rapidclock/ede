@@ -151,8 +151,11 @@ pub(crate) struct TabCloseBatch {
     /// The tab that **Close Tabs to the Left** or **Right** was chosen for. It
     /// is shown when the window's own tab is closed.
     beside: Option<TabId>,
-    /// How many removals were asked for and not refused.
-    closed: usize,
+    /// The tabs whose removal was asked for and not refused.
+    closed: Vec<TabId>,
+    /// The tabs that another window keeps open, with their names. The batch
+    /// goes on without them and tells of them when it is over.
+    kept: Vec<(TabId, String)>,
 }
 
 impl TabCloseBatch {
@@ -173,7 +176,8 @@ impl TabCloseBatch {
             pane,
             from_menu: false,
             beside: None,
-            closed: 0,
+            closed: Vec::new(),
+            kept: Vec::new(),
         };
         Some((batch, first))
     }
@@ -197,7 +201,25 @@ impl TabCloseBatch {
     }
 }
 
-/// Where the user scrolled the tab strip to.
+/// Why these tabs are still open, if there are any: another window keeps them.
+fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
+    const NAMED: usize = 3;
+    let names: Vec<_> = kept.iter().map(|(_, name)| name.as_str()).collect();
+    let (named, more) = names.split_at(names.len().min(NAMED));
+    let named = named.join(", ");
+    Some(match (names.len(), more.len()) {
+        (0, _) => return None,
+        (1, _) => format!("Another window keeps {named} open. Save or close it in that window."),
+        (count, 0) => format!(
+            "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+        ),
+        (count, more) => format!(
+            "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+        ),
+    })
+}
+
+/// Where the user scrolled the tab strip to, or used a chip in it.
 ///
 /// The position applies while `active` is the active tab, and while a switch
 /// requested from the strip is still pending (`from` is active). It is
@@ -210,15 +232,15 @@ pub(crate) struct TabStrip {
     /// The active tab the position belongs to. While `toggled` it is whatever
     /// tab the editor shows once it has handled `switch`.
     active: Option<TabId>,
-    /// The active tab when a heading was clicked, until the switch lands.
+    /// The active tab when a heading or chip was used, until the switch lands.
     from: Option<TabId>,
-    /// The editor sequence of the heading's switch, once submitted.
+    /// The editor sequence of the strip's own switch, once submitted.
     switch: Option<u64>,
-    /// A heading's switch was requested and not yet submitted, so the next
-    /// submitted switch is the strip's own.
+    /// The strip's own switch was requested and not yet submitted, so it is the
+    /// next one that is.
     requested: bool,
-    /// The switch is a chip's: collapsing or expanding a group.
-    toggled: bool,
+    /// The switch is the chip's of this group: collapsing or expanding it.
+    toggled: Option<crate::recovery::Id>,
     /// Where the strip starts.
     start: StripStart,
 }
@@ -486,6 +508,8 @@ pub(crate) struct AppState {
     error_return: Option<(tabs::Pane, Control)>,
     /// Remaining work of a request to close several tabs.
     pub(crate) tab_close: Option<TabCloseBatch>,
+    /// The tabs that the status row last named as kept by another window.
+    kept: Vec<(TabId, String)>,
     /// What the window itself wrote to the status row (see [`notice`]).
     notices: notice::Notices,
     /// A placement change sent from the Tabs pane is not on the screen yet.
@@ -593,6 +617,7 @@ impl AppState {
             guard_return: None,
             error_return: None,
             tab_close: None,
+            kept: Vec::new(),
             notices: Default::default(),
             placing: false,
             last_press: None,
@@ -918,11 +943,14 @@ impl AppState {
         }
         self.folder_deferred_menu(layout);
         // Once every tab fits, a scroll position means nothing; keeping it
-        // would hide the active tab again after the window narrows.
+        // would hide the active tab again after the window narrows. A group
+        // that is being expanded can still need the position.
         if layout
             .tab_scroll
             .is_some_and(|scroll| scroll.last_start == 0)
-            && self.tab_strip.is_some_and(|strip| !strip.requested)
+            && self
+                .tab_strip
+                .is_some_and(|strip| !strip.requested && strip.toggled.is_none())
         {
             self.tab_strip = None;
         }
@@ -1199,9 +1227,7 @@ impl AppState {
                 self.message(&message);
                 if self.modal.is_none() || self.guard_request.is_some() {
                     let had_guard = self.guard_request.is_some();
-                    self.keep_error_return();
-                    self.abort_guard();
-                    self.guard_return = None;
+                    self.stop_guard(&message);
                     self.help = false;
                     self.capture = None;
                     self.modal = Some(Modal::ScratchConflict(conflict, message));
@@ -1218,9 +1244,7 @@ impl AppState {
             }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
-                self.keep_error_return();
-                self.abort_guard();
-                self.guard_return = None;
+                self.stop_guard(&message);
                 self.save_error_tab = Some(tab);
                 self.persistence_retry = after;
                 self.help = false;
@@ -1252,12 +1276,38 @@ impl AppState {
                 if let Some(batch) = &self.tab_close {
                     self.guard_return = batch.surface(tab);
                 }
-                return self.event(Event::Failure(message));
+                let next = self.event(Event::Failure(message));
+                // A dialog that shows the failure itself leaves the batch open.
+                self.forget_tab_close();
+                return next;
+            }
+            Event::RemoveKept { tab, name, reason } => {
+                let batch = self.tab_close.as_mut().filter(|batch| batch.total > 1);
+                let Some(batch) = batch.filter(|batch| batch.closed.contains(&tab)) else {
+                    if self.has_moved_on() || self.names_kept() {
+                        let last = |batch: &TabCloseBatch| batch.removing == Some(tab);
+                        if self.tab_close.as_ref().is_some_and(last) {
+                            self.forget_tab_close();
+                        }
+                        // A batch that is over can have left other tabs before.
+                        self.tell_kept(vec![(tab, name)]);
+                        return None;
+                    }
+                    self.message(&reason);
+                    return self.event(Event::RemoveFailed(tab, reason));
+                };
+                batch.closed.retain(|closed| *closed != tab);
+                batch.kept.push((tab, name));
+                if batch.removing == Some(tab) {
+                    self.finish_tab_close();
+                }
             }
             Event::RemoveSkipped(tab, open) => {
                 if let Some(batch) = &mut self.tab_close {
                     // A stream tab is gone as soon as its prompt is answered.
-                    batch.closed = batch.closed.saturating_sub(open.into());
+                    if open {
+                        batch.closed.retain(|closed| *closed != tab);
+                    }
                     if batch.removing == Some(tab) {
                         self.finish_tab_close();
                     }
@@ -1273,9 +1323,7 @@ impl AppState {
             }
             Event::Failure(message) => {
                 let guarded = self.guard_request.is_some();
-                self.keep_error_return();
-                self.abort_guard();
-                self.guard_return = None;
+                self.stop_guard(&message);
                 self.field_paste = None;
                 self.field_submit = None;
                 self.search_submit_field = None;
@@ -1366,9 +1414,7 @@ impl AppState {
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
                     let had_guard = self.guard_request.is_some();
-                    self.keep_error_return();
-                    self.abort_guard();
-                    self.guard_return = None;
+                    self.stop_guard(&message);
                     self.save_error_tab = Some(tab);
                     self.capture = None;
                     self.help = false;
@@ -1458,8 +1504,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|batch| batch.removing.is_some())
         {
-            self.tab_close = None;
-            self.guard_return = None;
+            self.forget_tab_close();
         }
         self.expect_guard(sequence);
         self.guard_after = Some(after);
@@ -1487,12 +1532,11 @@ impl AppState {
             .take()
             .filter(|batch| batch.removing.is_none());
         self.abort_guard();
-        self.guard_return = None;
         let remove = authorized.then_some(Intent::Editor(Action::RemoveTab(tab)));
         let Some(mut batch) = batch else {
             return remove;
         };
-        batch.closed += usize::from(authorized);
+        batch.closed.extend(authorized.then_some(tab));
         let tabs = &self.screen.tabs;
         let next = std::iter::from_fn(|| batch.remaining.pop_front())
             .find(|&id| id != tab && tabs.iter().any(|t| t.id == id));
@@ -1531,6 +1575,7 @@ impl AppState {
 
     /// Begin a batch with its `first` tab.
     fn begin_tab_close(&mut self, batch: TabCloseBatch, first: TabId) -> Intent {
+        self.forget_tab_close();
         self.modal = None;
         self.guard_return = batch.surface(first);
         let guard = Intent::Editor(batch.guard(first));
@@ -1542,18 +1587,67 @@ impl AppState {
 
     /// The last tab of a batch was closed or skipped. Close Tabs to the Left
     /// and Right say how many they closed. A section's batch says when that is
-    /// none, because another window put them all elsewhere.
+    /// none, because another window put them all elsewhere. A batch without the
+    /// tabs that another window keeps ends as one that stopped at the first.
     fn finish_tab_close(&mut self) {
         self.guard_return = None;
-        let Some(batch) = self.tab_close.take() else {
+        let Some(mut batch) = self.tab_close.take() else {
             return;
         };
-        match batch.closed {
+        match batch.closed.len() {
             _ if batch.section.is_none() => {}
-            0 => self.message(groups::TABS_CHANGED),
+            0 if batch.kept.is_empty() => self.message(groups::TABS_CHANGED),
+            0 => {}
             _ if batch.beside.is_none() => {}
             1 => self.message("Closed 1 tab"),
             closed => self.message(&format!("Closed {closed} tabs")),
+        }
+        let kept = std::mem::take(&mut batch.kept);
+        if self.has_moved_on() {
+            self.tell_kept(kept);
+            return;
+        }
+        if let Some((&(first, _), text)) = kept.first().zip(kept_text(&kept)) {
+            self.guard_return = batch.surface(first);
+            self.tab_close = Some(batch);
+            self.event(Event::Failure(text));
+        }
+    }
+
+    /// Whether the user is doing something else by now, which an answer to an
+    /// earlier close must leave as it is.
+    fn has_moved_on(&self) -> bool {
+        self.guard_request.is_some() || self.modal.is_some() || self.help
+    }
+
+    /// Name the tabs that another window keeps open, in the status row. Those
+    /// that it names already stay in it.
+    fn tell_kept(&mut self, kept: Vec<(TabId, String)>) {
+        if !self.names_kept() {
+            self.kept.clear();
+        }
+        for (tab, name) in kept {
+            // A second Close Tab before the answer has an answer of its own.
+            if self.kept.iter().all(|(named, _)| *named != tab) {
+                self.kept.push((tab, name));
+            }
+        }
+        if let Some(text) = kept_text(&self.kept) {
+            self.message(&text);
+        }
+    }
+
+    /// Whether the status row names tabs that another window keeps open.
+    pub(crate) fn names_kept(&self) -> bool {
+        kept_text(&self.kept).is_some_and(|text| self.is_notice(&text))
+    }
+
+    /// Give up the rest of a batch of closes, if there is one, and the way back
+    /// to where it began.
+    fn forget_tab_close(&mut self) {
+        self.guard_return = None;
+        if let Some(batch) = self.tab_close.take() {
+            self.tell_kept(batch.kept);
         }
     }
 
@@ -1578,7 +1672,7 @@ impl AppState {
         self.guard_busy = false;
         self.discarding = false;
         self.guard_after = None;
-        self.tab_close = None;
+        self.forget_tab_close();
         self.focus = self.guard_focus.take().or(self.focus);
     }
 
@@ -1605,19 +1699,27 @@ impl AppState {
             Some(strip) if strip.requested && acknowledged.is_none() => {}
             Some(strip) if strip.requested => self.tab_strip = None,
             Some(strip)
-                if strip.toggled
+                if let Some(group) = strip.toggled
                     && strip.switch.is_some_and(|switch| {
                         acknowledged.is_some_and(|acknowledged| acknowledged >= switch)
                     }) =>
             {
-                strip.toggled = false;
-                // Only a tab that was not shown before has to come into view.
-                strip.start.reveal = strip.from != active;
+                strip.toggled = None;
+                // A tab that was not shown before comes into view, where a pinned
+                // one always is. Otherwise the chip stays there, an expanded one
+                // with its first heading.
+                let mut tabs = self.screen.tabs.iter();
+                let scrolls =
+                    tabs.any(|tab| Some(tab.id) == active && tab.placement != Placement::Pinned);
+                strip.start.reveal = Some(match active {
+                    Some(tab) if strip.from != active && scrolls => ui::StripAnchor::Tab(tab),
+                    _ => ui::StripAnchor::Group(group),
+                });
                 strip.active = active;
                 strip.from = active;
                 strip.switch = None;
             }
-            Some(strip) if strip.active == active && !strip.toggled => {
+            Some(strip) if strip.active == active && strip.toggled.is_none() => {
                 strip.from = active;
                 strip.switch = None;
             }
@@ -1640,10 +1742,10 @@ impl AppState {
             from: Some(from),
             switch: None,
             requested: true,
-            toggled: false,
+            toggled: None,
             start: StripStart {
                 first: ui::StripAnchor::Tab(to),
-                reveal: false,
+                reveal: None,
             },
         });
     }
@@ -1698,10 +1800,10 @@ impl AppState {
                 from: self.screen.tab,
                 switch: None,
                 requested: false,
-                toggled: false,
+                toggled: None,
                 start: StripStart {
                     first,
-                    reveal: false,
+                    reveal: None,
                 },
             });
             self.dirty = true;
@@ -1713,24 +1815,32 @@ impl AppState {
     /// The switch is always sent, even to the tab shown as active, because an
     /// earlier switch may still be pending.
     fn strip_switch(&mut self, tab: TabId, layout: &LayoutSnapshot) -> Option<Intent> {
-        self.hold_strip(layout, Some(tab));
+        // Nothing is held when every tab fits, so a later, narrower window
+        // still follows the active tab.
+        if layout
+            .tab_scroll
+            .is_some_and(|scroll| scroll.last_start > 0)
+        {
+            self.hold_strip(layout, Some(tab), None);
+        }
         self.tab_change(Action::Switch(tab))
     }
 
-    /// Hold the strip where it is through the switch requested next, to `tab`
-    /// or, for a chip, to the tab that the editor shows then.
-    ///
-    /// Nothing is held when every tab fits, so a later, narrower window still
-    /// follows the active tab. The switch is marked as the strip's own so it
-    /// keeps the position.
-    fn hold_strip(&mut self, layout: &LayoutSnapshot, tab: Option<TabId>) {
-        if let Some(scroll) = layout.tab_scroll
-            && (scroll.start > 0 || scroll.end < scroll.total)
-        {
+    /// Hold the strip where it is through the switch requested next: to `tab`
+    /// or, for the chip of a group that is `toggled`, to the tab that the editor
+    /// shows then. The switch is marked as the strip's own so it keeps the
+    /// position.
+    fn hold_strip(
+        &mut self,
+        layout: &LayoutSnapshot,
+        tab: Option<TabId>,
+        toggled: Option<crate::recovery::Id>,
+    ) {
+        if let Some(scroll) = layout.tab_scroll {
             self.pin_tab_strip(&scroll, scroll.start, tab.or(self.screen.tab));
             if let Some(strip) = &mut self.tab_strip {
                 strip.requested = true;
-                strip.toggled = tab.is_none();
+                strip.toggled = toggled;
             }
         }
     }
@@ -1762,10 +1872,23 @@ impl AppState {
     }
 
     fn restore_guard_surface(&mut self) {
+        let back = self.guard_return.take();
         self.abort_guard();
-        self.modal = self.guard_return.take();
+        self.modal = back;
         self.follow_tabs();
     }
+
+    /// Stop what is under way at a failure, which an alert is about to tell. The
+    /// message of its tab tells it too, and must not end the names of the tabs
+    /// that another window keeps.
+    fn stop_guard(&mut self, message: &str) {
+        self.keep_error_return();
+        self.abort_guard();
+        if self.names_kept() {
+            self.heard(message);
+        }
+    }
+
     /// Clear pending field input before creating a new modal.
     fn reset_path_field(&mut self) {
         self.field_generation = self.field_generation.wrapping_add(1);
@@ -3018,7 +3141,11 @@ impl AppState {
                 return None;
             }
             let from_menu = self.modal.take();
-            if matches!(command, Command::CloseTab | Command::Quit) && self.switching.is_none() {
+            let closes = match command {
+                Command::CloseTab => self.screen.tab.is_some(),
+                _ => command == Command::Quit,
+            };
+            if closes && self.switching.is_none() {
                 self.guard_return = from_menu;
                 self.guard_focus = self.focus;
             }
@@ -3290,7 +3417,9 @@ impl AppState {
             Command::Activate | Command::Newline
                 if self.help || self.focus != Some(Control::Content) =>
             {
-                match self.focus {
+                // A window too small to draw keeps the focus where it was, maybe on
+                // a button of a dialog that has gone since. Nothing hidden is pressed.
+                match self.focus.filter(|focus| layout.contains(*focus)) {
                     Some(Control::Tab(tab)) => self.strip_switch(tab, layout),
                     Some(Control::TabGroup(id)) => {
                         let intent = self.toggle_group(id, layout);
@@ -5606,6 +5735,39 @@ mod coverage_tests {
         }
     }
 
+    /// Enter presses nothing in a window too small to draw: not a button of a
+    /// dialog that has gone, for which it once called itself without end, and
+    /// no tab.
+    #[test]
+    fn enter_presses_nothing_that_is_not_drawn() {
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // Close asks from the pane. A click beside the pane closes it, the window
+        // shrinks, and the end of the close gives the focus back to the button.
+        let mut app = two_tabs();
+        tabs::tests::open_on(&mut app, TabId(2));
+        app.focus = Some(Control::TabsButton(tabs::Button::Close));
+        let wide = layout(&mut app, WIDE);
+        assert!(app.input(enter(), &wide).is_some());
+        app.expect_guard(1);
+        app.modal = None;
+        let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
+        app.event(Event::CloseSkipped(1, TabId(2)));
+        app.sync_layout(&tiny);
+        assert_eq!(app.focus, Some(Control::TabsButton(tabs::Button::Close)));
+        assert!(app.input(enter(), &tiny).is_none());
+        for focus in [
+            Control::ConfirmDiscard,
+            Control::Search(search::RESTORE),
+            Control::TabClose(TabId(1)),
+            Control::Tab(TabId(2)),
+            Control::Menu,
+        ] {
+            app.focus = Some(focus);
+            assert!(app.input(enter(), &tiny).is_none(), "{focus:?}");
+            assert!(app.modal.is_none(), "{focus:?}");
+        }
+    }
+
     /// Keys sent to a dialog the terminal is too small to draw do nothing:
     /// no invisible button is pressed and focus does not move.
     #[test]
@@ -6256,7 +6418,8 @@ mod coverage_tests {
             pane: None,
             from_menu: false,
             beside: None,
-            closed: 1,
+            closed: vec![TabId(2)],
+            kept: Vec::new(),
         };
         let mut app = two_tabs();
         app.tab_close = Some(batch());

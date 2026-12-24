@@ -1305,4 +1305,66 @@ mod tests {
             "outside a move a failure is shown on its own"
         );
     }
+
+    /// The answer to the last close comes while the user chooses where to move
+    /// tabs. The chooser says why it failed, and the status row that another
+    /// window keeps the tab. Nothing is said again when the tab goes.
+    #[test]
+    fn a_close_that_fails_during_a_move_is_told_once() {
+        use crate::editor::After;
+        let tab = TabId(2);
+        let failed = Event::RemoveFailed(tab, "why".into());
+        let kept = Event::RemoveKept {
+            tab,
+            name: "b".into(),
+            reason: "why".into(),
+        };
+        let named = "Another window keeps b open. Save or close it in that window.";
+        for (answer, told, row) in [(failed, Some("why"), None), (kept, None, Some(named))] {
+            let mut app = session("a b", "a");
+            open_at(&mut app, "b");
+            press(&mut app, tabs::Button::Close);
+            app.expect_guard_for(2, After::Close(tab));
+            app.event(Event::Guard(2, After::Close(tab), false));
+            app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)])),
+                ..Default::default()
+            })));
+            let before = app.status.text().to_owned();
+            let row = row.unwrap_or(&before);
+            app.event(answer);
+            assert!(app.tab_close.is_none() && app.guard_return.is_none());
+            assert_eq!(app.status.text(), row);
+            app.update(follow(&app, "a"), false);
+            assert_eq!(app.status.text(), row);
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("the chooser closed: {:?}", app.modal);
+            };
+            assert_eq!(dialog.error.as_deref(), told);
+        }
+    }
+
+    /// A close that began in the Tabs pane is over when the user closes Help
+    /// before its answer. A later Cancel goes back to the text, not to the pane.
+    #[test]
+    fn a_close_that_is_over_has_no_way_back_to_the_pane() {
+        use crate::app::groups::tests::key;
+        use crossterm::event::KeyCode;
+        let mut app = session("a b", "a");
+        open_at(&mut app, "b");
+        press(&mut app, tabs::Button::Close);
+        let tab = TabId(2);
+        app.expect_guard_for(2, After::Close(tab));
+        app.event(Event::Guard(2, After::Close(tab), false));
+        key(&mut app, KeyCode::F(1));
+        assert!(app.help);
+        key(&mut app, KeyCode::Esc);
+        app.update(follow(&app, "a"), false);
+        app.expect_guard_for(3, After::Quit);
+        app.event(Event::Guard(3, After::Quit, true));
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.focus, Some(Control::Content));
+    }
 }

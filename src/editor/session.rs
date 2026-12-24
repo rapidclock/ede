@@ -610,11 +610,7 @@ impl Coordinator {
         if scope.is_none() && self.stranded() {
             return Err(Error::Busy);
         }
-        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
-            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
-        }
-        let metadata = self.service.reserve_tab(TAB_CHARGE)?;
-        let path_charge = path.as_ref().map(|p| self.reserve_path(p)).transpose()?;
+        let (metadata, path_charge) = self.reserve_room(path.as_deref(), scope)?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
         let label = path.as_ref().map_or_else(
@@ -699,6 +695,21 @@ impl Coordinator {
             self.cache = Checkpoints::default();
         }
         Ok(())
+    }
+
+    /// Memory for one more tab in `scope` and for its path, or why there is no
+    /// room for it.
+    pub(super) fn reserve_room(
+        &self,
+        path: Option<&Path>,
+        scope: Option<crate::recovery::Id>,
+    ) -> Result<(document::Permit, Option<document::Permit>), Error> {
+        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
+            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
+        }
+        let tab = self.service.reserve_tab(TAB_CHARGE)?;
+        let path = path.map(|path| self.reserve_path(path)).transpose()?;
+        Ok((tab, path))
     }
 
     pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
@@ -1019,13 +1030,7 @@ impl Coordinator {
                     .map(|path| (t.id, path, None, Some(reopen), None));
             }
             if let Some(shared) = self.pending_shared_load(t) {
-                return Some((
-                    t.id,
-                    state.screen.path.clone().unwrap_or_default(),
-                    None,
-                    None,
-                    Some(shared),
-                ));
+                return Some((t.id, PathBuf::new(), None, None, Some(shared)));
             }
             if state.screen.loading && state.live.is_none() {
                 if let Some(scratch) = &state.scratch
@@ -1051,8 +1056,8 @@ impl Coordinator {
             }
             self.counter += 1;
             let request = if shared.is_some() {
-                match self.shared_restore(tab) {
-                    Ok(request) => request.unwrap_or_else(|| Request::Open(path.clone())),
+                match self.shared_load(tab) {
+                    Ok(request) => request,
                     Err(error) => {
                         self.shared_open_failed(tab, &error);
                         return Ok(true);
@@ -1642,9 +1647,10 @@ impl Coordinator {
             return Ok(());
         };
         let result = match &pending.settlement {
-            SaveSettlement::ConfirmedCopy(path) => {
-                self.confirm_shared_save_as(id, pending.reservation, path)
-            }
+            // What the caller does next reads the catalog, which confirms it.
+            SaveSettlement::ConfirmedCopy(path) => self
+                .confirm_shared_save_as(id, pending.reservation, path)
+                .map(drop),
             SaveSettlement::UncertainFile if !acknowledge_uncertain => Err(Error::SaveAsRequired(
                 "an earlier Save As needs acknowledgement",
             )),
@@ -1770,24 +1776,32 @@ impl Coordinator {
             self.yield_refresh_for_edit(id)?;
         }
         self.refresh_tab(id, completion.document)?;
+        let mut unconfirmed = None;
         if let Some(reservation) = saving.reservation {
             if result == SaveResult::Saved {
                 let path = self
                     .state(id)
                     .and_then(|state| state.screen.path.clone())
                     .ok_or(Error::StaleRevision)?;
-                if let Err(error) = self.confirm_shared_save_as(id, reservation, &path) {
-                    result = SaveResult::Uncertain;
-                    message = format!(
-                        "Saved {}. Session membership could not be confirmed: {error}",
-                        crate::text::safe(&path.to_string_lossy())
-                    );
-                    if let Some(state) = self.state_mut(id) {
-                        state.uncertain = Some(completion.job);
-                        state.pending_shared_save = Some(PendingSave {
-                            reservation,
-                            settlement: SaveSettlement::ConfirmedCopy(path),
-                        });
+                match self.confirm_shared_save_as(id, reservation, &path) {
+                    Ok(None) => {}
+                    Ok(error) => {
+                        message = format!("Saved {}", crate::text::safe(&path.to_string_lossy()));
+                        unconfirmed = error;
+                    }
+                    Err(error) => {
+                        result = SaveResult::Uncertain;
+                        message = format!(
+                            "Saved {}. Session membership could not be confirmed: {error}",
+                            crate::text::safe(&path.to_string_lossy())
+                        );
+                        if let Some(state) = self.state_mut(id) {
+                            state.uncertain = Some(completion.job);
+                            state.pending_shared_save = Some(PendingSave {
+                                reservation,
+                                settlement: SaveSettlement::ConfirmedCopy(path),
+                            });
+                        }
                     }
                 }
             } else if result != SaveResult::Uncertain {
@@ -1807,6 +1821,11 @@ impl Coordinator {
             && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
+        }
+        if let Some(error) = unconfirmed {
+            message.push_str(&format!(
+                ". Not confirmed on disk yet that the session has it: {error}"
+            ));
         }
         if let Some(pending) = pending {
             message.push('.');
@@ -2062,7 +2081,7 @@ impl Coordinator {
         false
     }
 
-    fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
+    pub(super) fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
         let info = self.read_info(document)?;
         let config = self.syntax.config();
         if let Some(state) = self.state_mut(id) {
@@ -2136,6 +2155,9 @@ impl TabState {
         self.screen.modified =
             info.dirty && (info.path.is_some() || info.len != 0 || self.uncertain.is_some());
         self.info = Some(info);
+        if let Some(edit) = &mut self.pending_edit {
+            edit.known = true;
+        }
         // A tab whose document is in hand is no longer a failed open.
         self.open_failed = false;
     }

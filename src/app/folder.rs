@@ -2286,6 +2286,12 @@ impl AppState {
                 self.focus = layout.next_folder(self.focus, command == Command::FocusPrevious);
                 Some(None)
             }
+            // In a window too small to draw the panel. Nothing hidden is pressed.
+            Command::Activate | Command::Newline
+                if !self.focus.is_some_and(|focus| layout.contains(focus)) =>
+            {
+                Some(None)
+            }
             Command::Activate | Command::Newline => Some(match self.focus {
                 Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
                 Some(Control::FolderOptions) => {
@@ -4303,6 +4309,43 @@ mod tests {
         assert_eq!(app.focus, Some(Control::Content));
     }
 
+    /// Enter and Space press nothing in a window too small to draw the panel,
+    /// where it can still have the focus.
+    #[test]
+    fn a_panel_that_is_not_drawn_is_not_pressed() {
+        let root = fixture();
+        for focus in [
+            Control::FolderTree,
+            Control::FolderOptions,
+            Control::FolderCollapse,
+            Control::FolderAction(0),
+            Control::FolderAction(1),
+            Control::FolderAction(2),
+            Control::FolderAction(3),
+        ] {
+            for (width, height) in [(120, 24), (39, 7)] {
+                for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+                    let mut app = folder_app(root.path(), None);
+                    app.focus = Some(focus);
+                    let (layout, _) = frame(&mut app, width, height);
+                    assert_eq!(app.focus, Some(focus));
+                    let input = match key {
+                        KeyCode::Enter => Input::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                        _ => Input::Text(" ".into()),
+                    };
+                    let before = labels(&app);
+                    let intent = app.input(input, &layout);
+                    let pressed = intent.is_some()
+                        || app.modal.is_some()
+                        || app.folder_naming()
+                        || app.folder.as_ref().unwrap().collapsed
+                        || labels(&app) != before;
+                    assert_eq!(pressed, !layout.too_small(), "{focus:?}, {key:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn folder_commands_are_rebindable_listed_and_refused_outside_folder_sessions() {
         assert!(
@@ -5149,6 +5192,31 @@ mod tests {
         );
         assert!(matches!(app.modal, Some(Modal::FolderMenu(_))));
         assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
+    }
+
+    /// The menu stays whole and inside a window that becomes smaller while it
+    /// is open, wherever in the panel it was opened.
+    #[test]
+    fn the_context_menu_stays_inside_a_smaller_window() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let tree = frame(&mut app, 80, 24).0.folder.unwrap().tree;
+        assert!(tree.height > 10);
+        for y in tree.y..tree.bottom() {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            right_click(&mut app, &layout, 6, y);
+            assert!(matches!(app.modal, Some(Modal::FolderMenu(_))), "{y}");
+            for (width, height) in [(80, 24), (72, 13), (40, 8), (120, 40)] {
+                let (layout, _) = frame(&mut app, width, height);
+                let menu = layout.overlay.unwrap();
+                assert_eq!(menu.intersection(layout.area), menu, "{y} {width}x{height}");
+                for item in 0..5 {
+                    let item = Control::FolderMenuItem(item);
+                    assert!(layout.contains(item), "{y} {width}x{height} {item:?}");
+                }
+            }
+        }
     }
 
     /// The selected row is reverse video while the panel has focus, and

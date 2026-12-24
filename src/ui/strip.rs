@@ -86,8 +86,8 @@ pub(crate) enum StripAnchor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StripStart {
     pub(crate) first: StripAnchor,
-    /// Move on from `first` as far as it takes to show the active tab.
-    pub(crate) reveal: bool,
+    /// Move on from `first` as far as it takes to show this.
+    pub(crate) reveal: Option<StripAnchor>,
 }
 
 /// One thing in the scrolling area.
@@ -685,9 +685,9 @@ impl LayoutSnapshot {
     /// everything fits, labels shrink toward [`MIN_TAB_LABEL`] cells first and
     /// chip names toward [`MIN_CHIP_NAME`]; then a window of units is shown
     /// with a counted arrow (`‹N`, `N›`) on each side that hides tabs. The
-    /// window starts at [`AppState::strip_first`] when the strip was scrolled,
-    /// and otherwise ends with the active tab. Spare cells go back to shrunk
-    /// labels evenly.
+    /// window starts at [`AppState::strip_first`] when the strip was scrolled
+    /// or a chip was used, and otherwise ends with the active tab. Spare cells
+    /// go back to shrunk labels evenly.
     pub(super) fn add_tab_strip(&mut self, app: &AppState) {
         let screen = &app.screen;
         let strip_right = self
@@ -801,12 +801,13 @@ impl LayoutSnapshot {
                 .unwrap_or(unit)
         };
         let position = app.strip_first().and_then(|position| {
-            let first = strip.unit_of(position.first, screen)?;
-            Some((first.min(last_start), position.reveal))
+            let first = strip.unit_of(position.first, screen)?.min(last_start);
+            let reveal = position.reveal;
+            Some((first, reveal.and_then(|it| strip.unit_of(it, screen))))
         });
         let start = match (position, active) {
-            (Some((first, true)), Some(active)) => showing(first.min(active), active),
-            (Some((first, _)), _) => first,
+            (Some((first, Some(unit))), _) => showing(first.min(unit), unit),
+            (Some((first, None)), _) => first,
             (None, Some(active)) => showing(0, active),
             (None, None) => 0,
         };
@@ -2271,7 +2272,7 @@ mod tests {
     }
 
     /// Collapsing or expanding a group from its chip leaves a scrolled strip
-    /// where it is, unless the tab shown then would be out of view.
+    /// where it is, unless what comes up would be out of view.
     #[test]
     fn a_chip_keeps_the_strip_in_place() {
         let tabs = twelve_groups();
@@ -2303,14 +2304,13 @@ mod tests {
         assert_eq!(layout.tab_scroll.unwrap().start, start);
         assert!(layout.contains(chip));
 
-        // Expanding shows the group's first tab, still from the same start.
+        // Expanding leaves that tab active, still from the same start.
         assert!(click_on(&mut app, &layout, chip).is_some());
         app.tab_switch_submitted(6);
         let mut groups = screen.groups.to_vec();
         groups[4].collapsed = false;
         screen.groups = groups.into();
         screen.acknowledged = 6;
-        screen.tab = Some(tab(&app, "t5.rs"));
         app.update(screen.clone(), false);
         assert_eq!(layout_scroll(&mut app, 100).start, start);
         // A switch made elsewhere forgets the position.
@@ -2372,6 +2372,124 @@ mod tests {
             let (layout, _) = draw(&mut app, width);
             assert!(layout.contains(shown), "{width} columns");
         }
+    }
+
+    /// Use the chip of the group `name` and let the editor answer, after which
+    /// the tab `active` is shown. The window is also drawn before the answer.
+    fn toggle(app: &mut AppState, width: u16, name: &str, active: &str) {
+        let chip = Control::TabGroup(group(app, name).id);
+        let (layout, _) = draw(app, width);
+        assert!(click_on(app, &layout, chip).is_some());
+        let sequence = app.screen.acknowledged + 1;
+        app.tab_switch_submitted(sequence);
+        draw(app, width);
+        let mut screen = app.screen.clone();
+        let mut groups = screen.groups.to_vec();
+        let used = groups.iter_mut().find(|group| &*group.name == name);
+        let used = used.unwrap();
+        used.collapsed = !used.collapsed;
+        screen.groups = groups.into();
+        screen.acknowledged = sequence;
+        screen.tab = Some(tab(app, active));
+        app.update(screen, false);
+    }
+
+    /// C5, C8: a group expands beside its chip, also when its tabs are the
+    /// first that do not fit and push the active one out of view. That comes
+    /// back when the group is collapsed again, or a switch is made.
+    #[test]
+    fn a_group_expands_beside_its_chip() {
+        let tabs = "a.rs b.rs Docs-:t1.rs Docs-:t2.rs Docs-:t3.rs Docs-:t4.rs Docs-:t5.rs x.rs";
+        for collapse_again in [true, false] {
+            let mut app = session("Session 1", tabs, "x.rs");
+            let chip = Control::TabGroup(group(&app, "Docs").id);
+            let [first, active] = ["t1.rs", "x.rs"].map(|label| Control::Tab(tab(&app, label)));
+            let (layout, _) = draw(&mut app, 90);
+            assert_eq!(layout.tab_scroll.unwrap().last_start, 0);
+            assert!(layout.contains(chip) && layout.contains(active));
+
+            toggle(&mut app, 90, "Docs", "x.rs");
+            let (layout, _) = draw(&mut app, 90);
+            assert_eq!(layout.tab_scroll.unwrap().start, 0);
+            assert!(layout.contains(chip) && layout.contains(first));
+            assert!(!layout.contains(active));
+
+            if collapse_again {
+                toggle(&mut app, 90, "Docs", "x.rs");
+                let (layout, _) = draw(&mut app, 90);
+                assert!(layout.contains(chip) && layout.contains(active));
+            } else {
+                app.tab_switch_submitted(9);
+                assert!(draw(&mut app, 90).0.contains(active));
+            }
+        }
+    }
+
+    /// C5, C8: a chip at the end of the strip moves only as far as its first
+    /// heading needs. A pinned tab stays active, or none was shown and the
+    /// group's first tab is.
+    #[test]
+    fn an_expanded_group_comes_into_view() {
+        let tabs = format!("*pin.rs {}", twelve_groups());
+        for (width, active) in (60..=110).flat_map(|width| [(width, "pin.rs"), (width, "")]) {
+            let mut app = session("Session 1", &tabs, active);
+            collapse(&mut app.screen, 1..=12);
+            wheel(&mut app, width, true);
+            let before = layout_scroll(&mut app, width);
+            assert!(before.start == 1 && before.end < before.total);
+            // The last chip in view, and the group's first tab.
+            let name = format!("Group{}", before.end);
+            let first = format!("t{}.rs", before.end);
+            let shown = if active.is_empty() { &first } else { active };
+            toggle(&mut app, width, &name, shown);
+            let chip = Control::TabGroup(group(&app, &name).id);
+            let first = Control::Tab(tab(&app, &first));
+            let (layout, _) = draw(&mut app, width);
+            let scroll = layout.tab_scroll.unwrap();
+            if scroll.split {
+                // There is only room for one of them at a time.
+                let one = if active.is_empty() { first } else { chip };
+                assert!(layout.contains(one), "{width}");
+                continue;
+            }
+            assert!(layout.contains(chip) && layout.contains(first), "{width}");
+            if scroll.start > before.start {
+                wheel(&mut app, width, false);
+                let (layout, _) = draw(&mut app, width);
+                assert!(!layout.contains(first), "{width}: moved too far");
+            }
+        }
+    }
+
+    /// C5: when a pinned tab is shown instead of one in the collapsed group, the
+    /// chip stays in view, also in a window that becomes narrower.
+    #[test]
+    fn a_chip_stays_in_view_beside_a_pinned_tab() {
+        let tabs = format!("*pin.rs {}", twelve_groups());
+        let mut app = session("Session 1", &tabs, "t4.rs");
+        collapse(&mut app.screen, 1..=12);
+        let mut groups = app.screen.groups.to_vec();
+        groups[3].collapsed = false;
+        app.screen.groups = groups.into();
+        let chip = Control::TabGroup(group(&app, "Group4").id);
+        assert!(draw(&mut app, 150).0.contains(chip));
+        toggle(&mut app, 150, "Group4", "pin.rs");
+        for width in (60..=150).rev() {
+            assert!(draw(&mut app, width).0.contains(chip), "{width}");
+        }
+    }
+
+    /// C5: a position kept for a group that fits is forgotten, so a narrower
+    /// window follows the active tab.
+    #[test]
+    fn a_group_that_fits_holds_nothing() {
+        let mut app = session("Session 1", "Docs-:a.rs Docs-:b.rs x.rs y.rs z.rs", "z.rs");
+        toggle(&mut app, 120, "Docs", "z.rs");
+        let (layout, _) = draw(&mut app, 120);
+        assert_eq!(layout.tab_scroll.unwrap().last_start, 0);
+        assert!(app.strip_first().is_none());
+        let last = Control::Tab(tab(&app, "z.rs"));
+        assert!(draw(&mut app, 60).0.contains(last));
     }
 
     /// A chip whose marks change keeps a press on Find's buttons, and any

@@ -105,8 +105,10 @@ impl Coordinator {
     /// Collapse or expand a group from its chip or by command.
     ///
     /// Collapsing the active tab's group shows the next visible tab after the
-    /// group, or else the nearest one before it, or else none. Expanding shows
-    /// the group's first tab. The caller lays the active tab out again.
+    /// group, or else the nearest one before it, or else none. Nothing else
+    /// changes which tab is shown: expanding only shows the group's headings.
+    /// While no tab is shown, `settle_shown` then shows the group's first one.
+    /// The caller lays the active tab out again.
     pub(in crate::editor) fn collapse_group(
         &mut self,
         session: Id,
@@ -123,22 +125,13 @@ impl Coordinator {
         if !groups.collapse(id, collapsed) || self.session_scope() != Some(session) {
             return Ok(());
         }
-        if !collapsed {
-            let first = self.tabs.iter().find(|tab| {
-                let row = tab.shared.as_ref().map(|tab| tab.row.placement);
-                tab.scope == Some(session) && row == Some(Placement::Group(id))
-            });
-            return match first.map(|tab| tab.id) {
-                Some(first) => self.switch_tab(first),
-                None => Ok(()),
-            };
-        }
         let active = self.tabs.iter().position(|tab| {
             Some(tab.id) == self.tab.screen.tab && self.collapsed_group(tab) == Some(id)
         });
         let Some(active) = active else {
             return Ok(());
         };
+        self.search.leave_match();
         match self.visible_beside(active) {
             Some(next) => self.switch_tab(next),
             None => {
@@ -150,13 +143,8 @@ impl Coordinator {
 
     /// Bring the shown tab and the collapsed groups back in line after an
     /// action or a poll: expand the active tab's group, or show the first
-    /// visible tab when none is shown. `report` is what the action told the
-    /// user while no tab was shown; the tab that is shown now goes on saying
-    /// it. Returns whether anything changed.
-    pub(in crate::editor) fn settle_shown(
-        &mut self,
-        report: Option<String>,
-    ) -> Result<bool, Error> {
+    /// visible tab when none is shown. Returns whether anything changed.
+    pub(in crate::editor) fn settle_shown(&mut self) -> Result<bool, Error> {
         if let Some(active) = self.tab.screen.tab {
             let tab = self.tabs.iter().find(|tab| tab.id == active);
             let Some((session, group)) =
@@ -175,9 +163,6 @@ impl Coordinator {
         }
         if let Some(first) = self.first_visible() {
             self.switch_tab(first)?;
-            if let Some(report) = report {
-                self.tab.screen.message = report;
-            }
             return Ok(true);
         }
         // Tabs may have come, gone or moved inside the collapsed groups.
@@ -203,7 +188,7 @@ mod tests {
             shared::{
                 placement::tests::{
                     collapse, collapsed, group, new_group, open, options, pin, place, quit, shown,
-                    tab,
+                    tab, told,
                 },
                 tests::{settle, window},
             },
@@ -310,7 +295,7 @@ mod tests {
     }
 
     /// C7, C8: a tab hidden by its group keeps its caret, selection, undo
-    /// history and unsaved text, and expanding shows the group's first tab.
+    /// history and unsaved text. Expanding the group does not bring it back.
     #[test]
     fn a_collapsed_tab_keeps_its_state() {
         for names in ["abc", "ab"] {
@@ -328,7 +313,7 @@ mod tests {
             assert_eq!(active(&local), if names == "abc" { "c" } else { "-" });
             poll(&mut local);
             collapse(&mut local, docs, false);
-            assert_eq!(active(&local), "a", "the group's first tab");
+            assert_eq!(active(&local), if names == "abc" { "c" } else { "a" });
             assert_eq!(collapsed(&local), [false]);
             switch(&mut local, "b");
             assert_eq!(contents(&mut local), "new b\n");
@@ -337,6 +322,87 @@ mod tests {
             local.action(Action::Command(Command::Undo)).unwrap();
             assert_eq!(contents(&mut local), "b\n");
         }
+    }
+
+    /// C8: expanding a group changes nothing about the tab that is shown,
+    /// wherever that tab sits.
+    #[test]
+    fn expanding_keeps_the_shown_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = files(&root, "abcd");
+        let docs = new_group(&mut local, "ab", "Docs");
+        switch(&mut local, "d");
+        let lines = "line\n".repeat(80);
+        let insert = Action::Insert(format!("{lines}new "));
+        local.action(insert).unwrap();
+        let select = Command::Move(Movement::Left, true);
+        local.action(Action::Command(select)).unwrap();
+        let sits: [fn(&mut Coordinator); 3] = [
+            |_| {},
+            |local| pin(local, "d"),
+            |local| {
+                pin(local, "d");
+                new_group(local, "d", "Own");
+            },
+        ];
+        for sit in sits {
+            sit(&mut local);
+            collapse(&mut local, docs, true);
+            let state = |local: &Coordinator| {
+                let screen = &local.tab.screen;
+                assert!(!screen.loading);
+                let view = screen.view.as_ref().unwrap();
+                assert!(view.top > 0, "scrolled to the caret");
+                let seen = (screen.position, screen.modified, screen.message.clone());
+                (screen.tab, screen.document, view.top, view.left, seen)
+            };
+            let before = state(&local);
+            assert_eq!(active(&local), "d");
+            collapse(&mut local, docs, false);
+            assert_eq!(state(&local), before);
+            poll(&mut local);
+            assert_eq!(state(&local), before);
+            assert!(!collapsed(&local).contains(&true));
+        }
+        assert_eq!(contents(&mut local), format!("{lines}new d\n"));
+    }
+
+    /// C8: with no tab shown, expanding a group shows its first tab.
+    #[test]
+    fn expanding_shows_a_tab_when_none_is_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = files(&root, "abcd");
+        let one = new_group(&mut local, "ab", "One");
+        let two = new_group(&mut local, "cd", "Two");
+        for group in [one, two] {
+            collapse(&mut local, group, true);
+        }
+        assert_eq!(active(&local), "-");
+        collapse(&mut local, two, false);
+        assert_eq!(active(&local), "c");
+        assert_eq!(collapsed(&local), [true, false]);
+        collapse(&mut local, one, false);
+        assert_eq!(active(&local), "c");
+    }
+
+    /// C8: Find's current match stays as long as its tab is shown.
+    #[test]
+    fn a_match_stays_while_its_tab_is_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = files(&root, "abc");
+        let docs = new_group(&mut local, "a", "Docs");
+        let own = new_group(&mut local, "b", "Own");
+        local.action(Action::Search(find(Operation::Next))).unwrap();
+        settle(&mut local, |local| {
+            active(local) == "b" && !local.search.busy()
+        });
+        for hide in [true, false] {
+            collapse(&mut local, docs, hide);
+            assert!(local.search.status.current.is_some());
+        }
+        collapse(&mut local, own, true);
+        assert_eq!(active(&local), "c");
+        assert!(local.search.status.current.is_none());
     }
 
     /// C9: a click or Enter on a tab, and Open or the folder panel on a file
@@ -874,12 +940,14 @@ mod tests {
 
     /// The report of the change that brings a tab back stays readable.
     #[test]
-    fn a_report_goes_to_the_tab_that_is_shown() {
+    fn a_report_outlasts_the_tab_that_comes_with_it() {
         let root = tempfile::tempdir().unwrap();
         let (mut local, _) = all_collapsed(&root);
-        place(&mut local, "b", PlaceTo::Ungrouped);
+        let report = told(&mut local, |local| {
+            place(local, "b", PlaceTo::Ungrouped);
+        });
         assert_eq!(active(&local), "b");
-        assert_eq!(local.tab.screen.message, "Removed b from Build");
+        assert_eq!(report, "Removed b from Build");
     }
 
     /// C11: Open File and New Scratch work while no tab is shown.

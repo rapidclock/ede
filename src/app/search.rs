@@ -855,7 +855,7 @@ impl AppState {
         }
         if !matches!(focus, Control::Search(_)) {
             return match command {
-                Command::Activate | Command::Newline => {
+                Command::Activate | Command::Newline if layout.contains(focus) => {
                     let row = match focus {
                         Control::SearchResult(row) => Some(row),
                         _ => self.search.result_focus,
@@ -1359,5 +1359,15 @@ mod tests {
             Some(0),
             "stops at the top"
         );
+        // Enter goes to the result, but not in a window too small to show it.
+        for (area, goes) in [(area, true), (Rect::new(0, 0, 39, 7), false)] {
+            let geometry = LayoutSnapshot::for_app(area, &app, 1);
+            for command in [Command::Newline, Command::Activate] {
+                let page = app.command(command, &geometry);
+                let asked = matches!(page, Some(Intent::Editor(Action::SearchPage(_))));
+                assert_eq!(asked, goes);
+                assert_eq!(app.focus, Some(Control::SearchList));
+            }
+        }
     }
 }

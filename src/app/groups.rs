@@ -20,7 +20,7 @@ mod rename;
 pub(crate) use rename::Rename;
 
 /// Another window closed, moved or placed every tab that a command was about.
-pub(super) const TABS_CHANGED: &str = "Tabs changed in another window.";
+pub(crate) const TABS_CHANGED: &str = "Tabs changed in another window.";
 
 /// The dialog to return to and the control that had its focus, or `None` for
 /// the editor.
@@ -107,7 +107,7 @@ pub(super) fn beside(
 
 impl AppState {
     /// The active tab, unless another one is on its way to the front.
-    fn settled_tab(&self) -> Option<&TabSummary> {
+    pub(super) fn settled_tab(&self) -> Option<&TabSummary> {
         if self.switching.is_some() {
             return None;
         }
@@ -176,7 +176,9 @@ impl AppState {
     }
 
     /// A chip was clicked or activated: collapse its group, or expand it. The
-    /// strip moves only as far as the tab shown afterwards needs.
+    /// strip stays where it is, also when the tabs of an expanded group are the
+    /// first that do not fit. It moves only as far as it takes to show the chip,
+    /// with its first tab when expanded, or a tab that is shown instead.
     pub(super) fn toggle_group(&mut self, id: Id, layout: &LayoutSnapshot) -> Option<Intent> {
         let group = self.screen.groups.iter().find(|group| group.id == id)?;
         let action = Action::CollapseGroup {
@@ -184,8 +186,21 @@ impl AppState {
             id,
             collapsed: !group.collapsed,
         };
-        self.hold_strip(layout, None);
+        self.hold_strip(layout, None, Some(id));
         self.tab_change(action)
+    }
+
+    /// Whether collapsing or expanding a group shows another tab: collapsing the
+    /// active tab's group does, and expanding while no tab is shown. After any
+    /// other toggle the user can type on.
+    pub(crate) fn toggle_switches(&self, group: Id, collapsed: bool) -> bool {
+        if self.switching.is_some() {
+            return true;
+        }
+        match self.settled_tab() {
+            Some(tab) => collapsed && tab.placement == Placement::Group(group),
+            None => !collapsed,
+        }
     }
 
     /// `close_tabs_to_left` and `close_tabs_to_right`: close the tabs before or
@@ -1673,5 +1688,208 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Some(Modal::Details(..))));
         key(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none() && app.tab_close.is_none());
+    }
+
+    /// Stage 08: a batch goes on without the tabs that another window keeps, and
+    /// names them at its end, up to three of them.
+    #[test]
+    fn a_batch_names_the_tabs_that_another_window_keeps() {
+        // Close the tabs right of `a`, of which another window keeps `kept`.
+        let close = |tabs: &str, kept: &str, meanwhile: fn(&mut AppState)| {
+            let mut app = session(tabs, "a");
+            app.screen.message = "Ready".into();
+            from_menu(&mut app, Command::CloseTabsToRight);
+            let names: Vec<_> = tabs.split(' ').collect();
+            for (index, name) in names.iter().enumerate().skip(1) {
+                let tab = TabId(index as u64 + 1);
+                app.expect_guard_for(tab.0, After::Close(tab));
+                app.event(Event::Guard(tab.0, After::Close(tab), false));
+                if name == names.last().unwrap() {
+                    meanwhile(&mut app);
+                }
+                if kept.contains(name) {
+                    app.event(Event::RemoveKept {
+                        tab,
+                        name: name.to_string(),
+                        reason: "why".into(),
+                    });
+                }
+            }
+            let left = names[1..].iter().filter(|name| kept.contains(**name));
+            let left: Vec<_> = ["a"].iter().chain(left).copied().collect();
+            // The screen keeps the numbers of the tabs that are left.
+            let mut screen = app.screen.clone();
+            screen.tabs = screen
+                .tabs
+                .iter()
+                .filter(|tab| left.contains(&&*tab.label))
+                .cloned()
+                .collect();
+            app.update(screen, false);
+            app
+        };
+        for (tabs, kept, count, expected) in [
+            (
+                "a b c",
+                "b",
+                "Closed 1 tab",
+                "Another window keeps b open. Save or close it in that window.",
+            ),
+            (
+                "a b c d e",
+                "bde",
+                "Closed 1 tab",
+                "Another window keeps 3 tabs open: b, d, e. Save or close them in that window.",
+            ),
+            (
+                "a b c d e f",
+                "bcdef",
+                "Ready",
+                "Another window keeps 5 tabs open: b, c, d and 2 more. \
+                 Save or close them in that window.",
+            ),
+        ] {
+            let mut app = close(tabs, kept, |_| {});
+            let Some(Modal::Details(text, None)) = &app.modal else {
+                panic!("no alert: {:?}", app.modal);
+            };
+            assert_eq!(text, expected);
+            assert_eq!(app.status.text(), count);
+            assert!(app.tab_close.is_none());
+            key(&mut app, KeyCode::Esc);
+            assert!(app.modal.is_none());
+            assert_eq!(app.focus, Some(Control::Content));
+        }
+
+        // What the user has begun before the last answer goes on, be the last
+        // tab one that is kept or not. The status row tells it then.
+        const ONE: &str = "Another window keeps b open. Save or close it in that window.";
+        const BOTH: &str =
+            "Another window keeps 2 tabs open: b, c. Save or close them in that window.";
+        let last = ONE.replace(" b ", " c ");
+        for (tabs, kept, told) in [
+            ("a b", "b", ONE),
+            ("a b c", "b", ONE),
+            ("a b c", "c", &last),
+            ("a b c", "bc", BOTH),
+        ] {
+            let quit: fn(&mut AppState) = |app| app.expect_guard_for(9, After::Quit);
+            let close_session: fn(&mut AppState) = |app| app.expect_guard(9);
+            for begin in [quit, close_session] {
+                let app = close(tabs, kept, begin);
+                assert!(app.modal.is_none() && app.tab_close.is_none());
+                assert_eq!(app.guard_request, Some(9));
+                assert_eq!(app.status.text(), told);
+            }
+
+            let app = close(tabs, kept, |app| {
+                app.modal = Some(Modal::OpenUrl("mine".into()));
+            });
+            assert!(matches!(&app.modal, Some(Modal::OpenUrl(text)) if text == "mine"));
+            assert!(app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+
+            let app = close(tabs, kept, |app| app.help = true);
+            assert!(app.help && app.modal.is_none() && app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+        }
+        for (kept, told) in [("b", ONE), ("bc", BOTH)] {
+            let app = close("a b c", kept, |app| {
+                key(app, KeyCode::F(1));
+                assert!(app.help);
+                key(app, KeyCode::Esc);
+            });
+            assert!(!app.help && app.modal.is_none() && app.tab_close.is_none());
+            assert_eq!(app.status.text(), told);
+
+            let app = close("a b c", kept, |app| {
+                from_menu(app, Command::CloseTabsToRight);
+            });
+            assert!(app.modal.is_none());
+            assert_eq!(app.status.text(), told);
+            assert_eq!(app.tab_close.map(|batch| batch.position), Some(1));
+        }
+
+        // Close Tab once more before the answer: both answers name one tab.
+        let mut app = close("a b", "b", |app| {
+            app.expect_guard_for(9, After::Close(TabId(2)));
+        });
+        app.event(Event::Guard(9, After::Close(TabId(2)), false));
+        app.event(Event::RemoveKept {
+            tab: TabId(2),
+            name: "b".into(),
+            reason: "why".into(),
+        });
+        assert!(app.modal.is_none() && app.guard_request.is_none());
+        assert_eq!(app.status.text(), ONE);
+    }
+
+    /// Close Tab in the Actions menu does nothing while no tab is shown. A later
+    /// Cancel does not go back to the menu then.
+    #[test]
+    fn a_close_without_a_tab_has_no_way_back_to_the_menu() {
+        let mut app = session("Docs:a Docs:b", "");
+        assert!(from_menu(&mut app, Command::CloseTab).is_none());
+        app.expect_guard_for(5, After::Quit);
+        app.event(Event::Guard(5, After::Quit, true));
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// A batch that stops at a question or an error still says which tabs it has
+    /// left to another window.
+    #[test]
+    fn a_stopped_batch_names_the_tabs_that_another_window_keeps() {
+        const OLD: &str = "Changed on disk; local edits preserved";
+        let stops: [fn(&mut AppState) -> bool; 3] = [
+            |app| {
+                key(app, KeyCode::Esc);
+                app.modal.is_none()
+            },
+            |app| {
+                app.event(Event::Saved(TabId(3), SaveResult::Failed, "why".into()));
+                matches!(&app.modal, Some(Modal::SaveError(text)) if text == "why")
+            },
+            |app| {
+                app.event(Event::Failure("why".into()));
+                matches!(&app.modal, Some(Modal::Details(text, None)) if text == "why")
+            },
+        ];
+        for (stop, shown) in stops
+            .into_iter()
+            .flat_map(|stop| [(stop, false), (stop, true)])
+        {
+            let mut app = session("a b c d", "a");
+            let mut screen = app.screen.clone();
+            screen.message = OLD.into();
+            app.update(screen.clone(), false);
+            from_menu(&mut app, Command::CloseTabsToRight);
+            for (tab, modified) in [(TabId(2), false), (TabId(3), true)] {
+                app.expect_guard_for(tab.0, After::Close(tab));
+                app.event(Event::Guard(tab.0, After::Close(tab), modified));
+            }
+            app.event(Event::RemoveKept {
+                tab: TabId(2),
+                name: "b".into(),
+                reason: "why".into(),
+            });
+            assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+            assert!(stop(&mut app), "{:?}", app.modal);
+            assert!(app.guard_request.is_none() && app.tab_close.is_none());
+            let told = "Another window keeps b open. Save or close it in that window.";
+            assert_eq!(app.status.text(), told);
+            // The next screen tells the failure too when it is one of the shown
+            // tab. That tab can also come back to what it told before.
+            if shown && app.modal.is_some() {
+                screen.message = "why".into();
+            } else {
+                screen.report_routine("Scratch checkpoint retained");
+                app.update(screen.clone(), false);
+                screen.message = OLD.into();
+            }
+            app.update(screen, false);
+            assert_eq!(app.status.text(), told);
+        }
     }
 }

@@ -304,6 +304,70 @@ mod tests {
             .collect()
     }
 
+    /// The disk refuses twice in a row to confirm the cached download, and then
+    /// that the tab shows the local copy. The catalog has both all the same:
+    /// the download counts as saved, and the tab becomes the file for good.
+    #[test]
+    fn a_local_copy_that_stays_uncertain_takes_the_tab() {
+        use crate::editor::shared::tests::FailSync;
+        let server = Server::http(vec![Route::ok("/files/feed.txt", None, BODY)]);
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            faults: Some(fail.clone()),
+            ..Default::default()
+        };
+        let (mut owner, inbox) = window(&options);
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/files/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Default::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        fail.arm();
+        let tab = owner.tab.screen.tab.unwrap();
+        pump(&mut owner, "the download", |owner| {
+            stream(owner, tab).is_some_and(|status| status.stopped) && owner.remote_cache_saved(tab)
+        });
+        assert!(fail.is_over());
+        fail.arm();
+        let target = root.path().join("copy.txt");
+        owner
+            .action(Action::SaveRemoteCopy(tab, target.clone()))
+            .unwrap();
+        pump(&mut owner, "the local tab", |owner| {
+            let state = owner.state(tab).unwrap();
+            owner.export.is_none() && state.info.is_some() && state.screen.path.is_some()
+        });
+        assert!(fail.is_over());
+        let state = owner.state(tab).unwrap();
+        assert!(state.live.is_none() && state.screen.stream.is_none());
+        assert_eq!(state.screen.path.as_ref(), Some(&target));
+        assert_eq!(std::fs::read(&target).unwrap(), BODY);
+        let rows = owner.catalog_rows();
+        assert!(
+            matches!(&rows[..], [row] if matches!(&row.kind, TabKind::Named { path, .. } if *path == target))
+        );
+        let (mut told, mut saved) = (Vec::new(), Vec::new());
+        for event in inbox.try_iter() {
+            match event {
+                Event::Notice(message) | Event::Failure(message) => told.push(message),
+                Event::Exported(message) => saved.push(message),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            told,
+            [format!("The tab shows the local copy. {}", FailSync::OPEN)]
+        );
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].starts_with("Saved local copy"), "{saved:?}");
+    }
+
     /// Save As of a remote tab refuses while a check runs and refuses an
     /// existing file; a new file gets the exact download, and the same tab,
     /// in the same place and session row, becomes that editable file.

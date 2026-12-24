@@ -650,10 +650,15 @@ fn effect(
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
-                        | Action::CollapseGroup { .. }
                         | Action::CancelOpen(_)
                         | Action::CancelActiveOpen(_)
-                ) || matches!(action, Action::RemoveTab(tab) if Some(tab) == app.screen.tab);
+                ) || match action {
+                    Action::RemoveTab(tab) => Some(tab) == app.screen.tab,
+                    Action::CollapseGroup { id, collapsed, .. } => {
+                        app.toggle_switches(id, collapsed)
+                    }
+                    _ => false,
+                };
                 let search_page = match &action {
                     Action::SearchPage(request) => Some(*request),
                     _ => None,
@@ -730,7 +735,10 @@ fn effect(
                     } else {
                         app.event(crate::editor::Event::Failure(message.into()));
                     }
-                    app.show_notice(StatusMessage::new(Severity::Warning, message));
+                    // A batch that stops here can have more to say than its alert.
+                    if !app.names_kept() {
+                        app.show_notice(StatusMessage::new(Severity::Warning, message));
+                    }
                 }
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
@@ -916,9 +924,15 @@ mod tests {
     }
 
     /// A busy editor that refuses a batch's removal never receives the next
-    /// tab's guard, so no guard is expected and the batch is dropped.
+    /// tab's guard, so no guard is expected and the batch is dropped. The status
+    /// row names the tab that another window keeps, and the alert the refusal.
     #[test]
     fn refused_batch_removal_does_not_guard_the_next_tab() {
+        use crate::app::{
+            Modal,
+            groups::tests::{from_menu, session},
+        };
+        use crate::editor::{Event, TabId};
         crate::provide_descriptor_headroom();
         let root = tempfile::tempdir().unwrap();
         let store = crate::recovery::Store::open(crate::recovery::Options {
@@ -941,15 +955,29 @@ mod tests {
         )
         .unwrap();
         let mut host = Fake::new(Vec::new());
-        let mut app = AppState::new();
+        let mut app = session("a b c d", "a");
+        from_menu(&mut app, Command::CloseTabsToRight);
+        let answer = |app: &mut AppState, tab| {
+            app.expect_guard_for(tab, After::Close(TabId(tab)));
+            app.event(Event::Guard(tab, After::Close(TabId(tab)), false))
+        };
+        answer(&mut app, 2);
+        app.event(Event::RemoveKept {
+            tab: TabId(2),
+            name: "b".into(),
+            reason: "why".into(),
+        });
+        let batch = answer(&mut app, 3).unwrap();
+        assert!(matches!(&batch, Intent::Sequence(steps) if steps.len() == 2));
         editor.set_queue_full(true);
-        let batch = Intent::Sequence(vec![
-            Intent::Editor(Action::RemoveTab(crate::editor::TabId(1))),
-            Intent::Editor(Action::Guard(After::Close(crate::editor::TabId(2)))),
-        ]);
         assert!(!effect(batch, &mut host, &mut app, Some(&mut editor), None).unwrap());
         assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
         assert!(app.tab_close.is_none());
+        assert!(matches!(&app.modal, Some(Modal::Details(text, None)) if text.starts_with("Busy")));
+        assert_eq!(
+            app.status.text(),
+            "Another window keeps b open. Save or close it in that window."
+        );
         editor.set_queue_full(false);
         editor.shutdown().unwrap().join().unwrap();
     }
@@ -1296,6 +1324,61 @@ mod tests {
         let cycle = Intent::Editor(Action::CycleTab(true));
         assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
         assert_eq!(app.strip_first(), None);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// After a group is toggled the user can type on, unless that shows
+    /// another tab, for which typing has to wait.
+    #[test]
+    fn typing_is_ignored_only_during_a_toggle_that_switches() {
+        use crate::{
+            editor::{GroupSummary, TabId, TabSummary},
+            recovery::{Id, catalog::Placement},
+        };
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        let [session, id] = [(); 2].map(|()| Id::fresh().unwrap());
+        app.screen.groups = [GroupSummary {
+            id,
+            name: "Docs".into(),
+            color: 0,
+            tabs: 1,
+            collapsed: false,
+        }]
+        .into();
+        app.screen.tabs = [(1, Placement::Group(id)), (2, Placement::Ungrouped)]
+            .map(|(tab, placement)| TabSummary {
+                placement,
+                ..TabSummary::sample(TabId(tab), "t.txt")
+            })
+            .into();
+        for (shown, collapsed, switches) in [
+            (Some(1), true, true),
+            (Some(2), true, false),
+            (Some(2), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            app.screen.tab = shown.map(TabId);
+            app.switching = None;
+            let toggle = Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            };
+            // The shown tab may change, so a paste on its way is dropped.
+            assert!(toggle.invalidates_clipboard_target());
+            let toggle = Intent::Editor(toggle);
+            assert!(!effect(toggle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            assert_eq!(app.switching.is_some(), switches, "{shown:?} {collapsed}");
+        }
+        // While another tab is on its way, the window cannot tell.
+        app.screen.tab = Some(TabId(2));
+        app.switching = Some(1);
+        assert!(app.toggle_switches(id, true));
         editor.shutdown().unwrap().join().unwrap();
     }
 

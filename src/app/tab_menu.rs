@@ -198,10 +198,11 @@ impl AppState {
 
     /// `tab_context_menu` in the editor: the active tab's menu, below its
     /// heading, which the strip brings into view. A pinned tab without a
-    /// heading has it below the slot that counts it.
+    /// heading has it below the slot that counts it. While another tab is on
+    /// its way to the front, the key does nothing: the menu would be about the
+    /// tab that is being left.
     pub(super) fn active_tab_menu(&mut self, layout: &LayoutSnapshot) {
-        let mut tabs = self.screen.tabs.iter();
-        let Some(tab) = tabs.find(|tab| Some(tab.id) == self.screen.tab) else {
+        let Some(tab) = self.settled_tab() else {
             return;
         };
         let (row, heading) = (Row::Tab(tab.id), Control::Tab(tab.id));
@@ -1220,6 +1221,16 @@ pub(crate) mod tests {
             assert!(run(&mut app, Command::TabContextMenu).is_none());
             assert!(app.modal.is_none(), "no tab is shown");
         }
+
+        // Another tab is on its way to the front. The menu would be about the
+        // one that is being left.
+        let mut app = session("a b", "a");
+        app.switching = Some(1);
+        assert!(from_binding(&mut app, Command::TabContextMenu).is_none());
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        app.switching = None;
+        assert!(from_binding(&mut app, Command::TabContextMenu).is_none());
+        assert_eq!(target(&app), Some(row(&app, "a")));
     }
 
     /// C5: a pinned tab whose heading does not fit has its menu below the slot
@@ -1597,8 +1608,10 @@ pub(crate) mod tests {
         let chip = heading(&app, "Docs");
         right_click_on(&mut app, chip);
         assert!(choose(&mut app, "Collapse Group").is_some());
-        let held = |strip: Option<TabStrip>| strip.map(|strip| (strip.toggled, strip.active));
-        assert_eq!(held(app.tab_strip), held(clicked));
+        let docs = Control::TabGroup(app.tab_strip.unwrap().toggled.unwrap());
+        assert_eq!(docs, chip);
+        let active = |strip: Option<TabStrip>| strip.map(|strip| strip.active);
+        assert_eq!(active(app.tab_strip), active(clicked));
     }
 
     /// C7: the items for the checked tabs act on those, not on the row under

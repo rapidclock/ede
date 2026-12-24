@@ -17,7 +17,7 @@ use std::{
 use unicase::UniCase;
 
 mod closing;
-pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey};
+pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
 mod maintenance;
 mod movement;
@@ -366,11 +366,15 @@ impl Registry {
         Ok(receipt.generation)
     }
 
-    /// Whether this request is in the catalog and only its directory sync is
-    /// open, so that it is made for every reader and must not be repeated.
-    pub(crate) fn awaits_confirmation(&self, request: Id) -> bool {
-        self.uncertain == Some(request)
-            && matches!(self.receipt(&self.path(), request), Ok(Some(_)))
+    /// The generation of this request when the catalog has it and only its
+    /// directory sync is open. It is made for every reader then, and must not be
+    /// repeated.
+    pub(crate) fn unconfirmed(&self, request: Id) -> Option<u64> {
+        if self.uncertain != Some(request) {
+            return None;
+        }
+        let receipt = self.receipt(&self.path(), request).ok()??;
+        Some(receipt.generation)
     }
 
     /// Take the exact row built by this publication, even if a peer has already advanced it.

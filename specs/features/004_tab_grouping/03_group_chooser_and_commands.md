@@ -127,7 +127,11 @@ While the dialog is open it follows the session:
 - **How.** The tabs close through the existing batch close: in display order,
   with the normal checks; an unsaved tab asks Save / Discard / Cancel with
   progress such as `Close 2 of 5`; Cancel stops there and that tab and the
-  later ones stay open; a failed save shows its error and stops.
+  later ones stay open; a failed save shows its error and stops. A tab that
+  another window keeps, by its unsaved work or as its live or remote tab, stays
+  open and does not stop the others. An alert names it at the end; when the
+  batch stops before, or the user has begun something else by then, the status
+  row does (stage 08).
 - **Moved meanwhile.** The tabs to close are fixed when the batch begins,
   and each tab's placement is checked again at its turn. A tab that another
   window moved out of the target's section after the batch began (pinned,
@@ -224,7 +228,8 @@ No requirement changed.
 ## Validation record
 
 Status: implemented on `stage/tab_commands` at `0.4.0-dev.3` (`ede --version`
-reports `ede 0.4.0-dev.3`). Live checks pending for stage 08.
+reports `ede 0.4.0-dev.3`). The live checks are in
+[stage 08](08_integrated_live_acceptance.md#validation-record).
 
 Tests are inline in the file they test. `groups` below is `app::groups` and
 `windows` is `editor::shared::placement`, whose tests run the commands through

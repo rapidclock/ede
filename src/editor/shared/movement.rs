@@ -189,12 +189,7 @@ impl Coordinator {
         let visible: Vec<_> = visible.map(|tab| tab.id).collect();
         self.park_departing(&local, &request.tabs, &visible);
         if let Some(group) = moved_group {
-            let text = report(&group);
-            // The tab shown now may still be loading, which ends with a message.
-            if self.tab.screen.loading {
-                self.tab.loaded_message = Some(text.clone());
-            }
-            self.tab.screen.message = text;
+            self.event(Event::Notice(report(&group)));
         }
         Ok(())
     }
@@ -914,14 +909,15 @@ mod tests {
         assert_eq!(window.app.focus, Some(Control::Content));
         let report = "Moved group Docs to Other as Docs (2)";
         assert_eq!(window.app.status.text(), report);
+        for _ in 0..20 {
+            window.local.poll_background();
+        }
+        window.show();
+        assert_eq!(window.app.status.text(), report, "it is not replaced");
         let mut local = window.local;
         assert_eq!(shown(&mut local), "d e");
         assert_eq!(active(&local), "d");
         assert!(local.tab.screen.groups.is_empty());
-        for _ in 0..20 {
-            local.poll_background();
-        }
-        assert_eq!(local.tab.screen.message, report, "it is not replaced");
 
         select(&mut local, other);
         let moved = "docs:f docs:g Docs (2):a Docs (2):b Docs (2):c";
@@ -1007,7 +1003,8 @@ mod tests {
         assert_eq!(active(&window.local), "b");
         assert!(window.local.tab.screen.loading);
         settle(&mut window.local, loaded);
-        assert_eq!(window.local.tab.screen.message, "Moved group Docs to Other");
+        window.show();
+        assert_eq!(window.app.status.text(), "Moved group Docs to Other");
     }
 
     /// C6: a group that another window changed since the list opened is not

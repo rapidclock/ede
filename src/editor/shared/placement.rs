@@ -9,13 +9,10 @@
 use super::*;
 use crate::{
     editor::session::GroupSummary,
-    recovery::{
-        catalog::{
-            Group,
-            groups::DisplayOrder,
-            registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
-        },
-        profile::transact_request,
+    recovery::catalog::{
+        Group,
+        groups::DisplayOrder,
+        registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -191,9 +188,12 @@ impl SessionGroups {
 type Standing = Vec<(TabId, Option<Placement>)>;
 
 impl Coordinator {
-    /// Change pins or groups for the user, and report the outcome in the
-    /// status row or to the pane or dialog that waits for it. When none does, a
-    /// storage failure is an error.
+    /// Change pins or groups for the user, and report the outcome as a notice or
+    /// to the pane or dialog that waits for it. When none does, a storage failure
+    /// is an error.
+    ///
+    /// Pins and groups belong to the session. Said by the tab that is shown, the
+    /// outcome would go with that tab's next message, or stay for good.
     pub(in crate::editor) fn change_placement(
         &mut self,
         request: PlacementRequest,
@@ -208,7 +208,7 @@ impl Coordinator {
             }
         };
         let Some(session) = self.session_scope() else {
-            self.tab.screen.message = NEEDS_SESSION.into();
+            self.event(Event::Notice(NEEDS_SESSION.into()));
             answer(self, Ok(()));
             return Ok(());
         };
@@ -218,13 +218,13 @@ impl Coordinator {
                 let published = self.publish_placement(session, change)?;
                 let mut text = report.text(&published.groups, published.created);
                 if let Some(error) = published.unconfirmed {
-                    text = format!("{text}. Not confirmed on disk yet: {error}");
+                    text = unconfirmed_text(&text, &error);
                 }
                 Ok(text)
             });
         let error = match result {
             Ok(text) => {
-                self.tab.screen.message = text;
+                self.event(Event::Notice(text));
                 answer(self, Ok(()));
                 return Ok(());
             }
@@ -239,7 +239,7 @@ impl Coordinator {
         if let Some(reason) = reason {
             answer(self, Err(reason));
         } else if refused {
-            self.tab.screen.message = error.to_string();
+            self.event(Event::Notice(error.to_string()));
             answer(self, Ok(()));
         } else {
             return Err(error.into());
@@ -384,20 +384,14 @@ impl Coordinator {
         let shared = self.shared.as_mut().expect("a session has a profile");
         let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
-            let unconfirmed = match transact_request(registry, request, change) {
-                Ok(_) => None,
-                // Every window reads the change already. The next publication
-                // resolves it before it does anything else.
-                Err(error) if registry.awaits_confirmation(request) => Some(error),
-                Err(error) => return Err(error),
-            };
+            let (_, unconfirmed) = transact_made(registry, request, change)?;
             // The change is made; if it cannot be read back now, the next
-            // observation shows it.
+            // observation shows it. Reading it confirms it on disk, too.
             let view = registry.snapshot(Some(session), None).ok().flatten();
             let published = Published {
                 groups: Vec::new(),
                 created: registry.published_group(request).ok(),
-                unconfirmed,
+                unconfirmed: unconfirmed.filter(|_| view.is_none()),
             };
             Ok((published, view))
         })?;
@@ -657,16 +651,12 @@ impl Coordinator {
             return;
         };
         let flags = collapsed.clone();
-        match shared.profile.call(move |registry| {
-            let request = Id::fresh()?;
-            let change = Change::GroupView { session, collapsed };
-            match transact_request(registry, request, change) {
-                // The next publication confirms it.
-                Err(_) if registry.awaits_confirmation(request) => Ok(()),
-                result => result.map(drop),
-            }
-        }) {
-            Ok(()) => groups.saved = flags.into_iter().collect(),
+        let change = Change::GroupView { session, collapsed };
+        match shared
+            .profile
+            .call(move |registry| transact_made(registry, Id::fresh()?, change))
+        {
+            Ok(_) => groups.saved = flags.into_iter().collect(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 groups.due = Some(Instant::now() + SAVE_DELAY);
             }
@@ -674,9 +664,9 @@ impl Coordinator {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 shared.groups.remove(&session);
             }
-            Err(error) => {
-                self.tab.screen.message = format!("Collapsed groups were not saved: {error}");
-            }
+            Err(error) => self.event(Event::Notice(format!(
+                "Collapsed groups were not saved: {error}"
+            ))),
         }
     }
 }
@@ -830,13 +820,14 @@ pub(in crate::editor::shared) mod tests {
     use crate::{
         app::{
             AppState, Intent, Modal,
+            groups::TABS_CHANGED,
             tab_menu::{Item, tests::open_for},
             tabs::{
                 self, Button, Row,
-                tests::{check, current, open_at, row},
+                tests::{check, checked, current, open_at, row},
             },
         },
-        command::Command,
+        command::{Command, Movement},
         document::{FaultInjector, IoPoint},
         editor::{
             shared::tests::{settle, window},
@@ -925,6 +916,22 @@ pub(in crate::editor::shared) mod tests {
         local.action(Action::Placement(request)).unwrap();
     }
 
+    /// The last notice the window gets while `act` runs, empty without one.
+    pub(in crate::editor::shared) fn told(
+        local: &mut Coordinator,
+        act: impl FnOnce(&mut Coordinator),
+    ) -> String {
+        let (events, inbox) = sync_channel(256);
+        let events = std::mem::replace(&mut local.events, events);
+        act(local);
+        local.events = events;
+        let notices = inbox.try_iter().filter_map(|event| match event {
+            Event::Notice(message) => Some(message),
+            _ => None,
+        });
+        notices.last().unwrap_or_default()
+    }
+
     pub(in crate::editor::shared) fn place(local: &mut Coordinator, labels: &str, to: PlaceTo) {
         place_from(local, labels, to, None);
     }
@@ -996,11 +1003,12 @@ pub(in crate::editor::shared) mod tests {
         (flags.collect(), view.generation)
     }
 
-    /// Make a waiting save of the collapsed groups due now.
-    fn elapse(local: &mut Coordinator) {
+    /// Make a waiting save of the collapsed groups due now. It was put off
+    /// after `start`.
+    fn elapse(local: &mut Coordinator, start: Instant) {
         for groups in local.shared.as_mut().unwrap().groups.values_mut() {
             if let Some(due) = &mut groups.due {
-                assert!(*due > Instant::now(), "the save is delayed");
+                assert!(*due >= start + SAVE_DELAY, "the save is delayed");
                 *due = Instant::now();
             }
         }
@@ -1016,11 +1024,30 @@ pub(in crate::editor::shared) mod tests {
     /// `more` syncs after that one, so the publication has to be resolved by
     /// its receipt.
     #[derive(Debug, Default)]
-    pub(in crate::editor::shared) struct FailSync {
+    pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
+        /// The syncs after the publication that succeed before any fails.
+        pub(in crate::editor::shared) passes: AtomicUsize,
         /// The syncs that are still to fail.
         pub(in crate::editor::shared) left: AtomicUsize,
+    }
+
+    impl FailSync {
+        /// What a change says that the disk refuses to confirm twice in a row.
+        pub(in crate::editor) const OPEN: &str =
+            "Not confirmed on disk yet: injected directory sync failure";
+
+        /// Leave the next publication without the disk's confirmation.
+        pub(in crate::editor) fn arm(&self) {
+            self.more.store(1, Ordering::Release);
+            self.armed.store(true, Ordering::Release);
+        }
+
+        /// Whether a publication has met that since.
+        pub(in crate::editor) fn is_over(&self) -> bool {
+            !self.armed.load(Ordering::Acquire) && self.left.load(Ordering::Acquire) == 0
+        }
     }
 
     impl FaultInjector for FailSync {
@@ -1031,6 +1058,11 @@ pub(in crate::editor::shared) mod tests {
             }
             let left = self.left.load(Ordering::Acquire);
             if point == IoPoint::DirectorySync && left > 0 {
+                let passes = self.passes.load(Ordering::Acquire);
+                if passes > 0 {
+                    self.passes.store(passes - 1, Ordering::Release);
+                    return Ok(());
+                }
                 self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
@@ -1059,14 +1091,12 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options(&root));
         open(&mut local, &root, "abc");
         let active = local.tab.screen.tab;
-        pin(&mut local, "c");
-        assert_eq!(local.tab.screen.message, "Pinned c");
+        assert_eq!(told(&mut local, |local| pin(local, "c")), "Pinned c");
         assert_eq!(shown(&mut local), "*c a b");
         assert_eq!(local.tab.screen.tab, active);
         pin(&mut local, "b");
         assert_eq!(shown(&mut local), "*c *b a");
-        pin(&mut local, "c");
-        assert_eq!(local.tab.screen.message, "Unpinned c");
+        assert_eq!(told(&mut local, |local| pin(local, "c")), "Unpinned c");
         assert_eq!(shown(&mut local), "*b c a", "first of the others");
         // Previous and Next tab follow the order that is shown.
         local.switch_tab(tab(&local, "b")).unwrap();
@@ -1077,9 +1107,8 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(local.tab.screen.tab, Some(tab(&local, "a")));
 
         new_group(&mut local, "a", "Docs");
-        pin(&mut local, "a");
         assert_eq!(
-            local.tab.screen.message,
+            told(&mut local, |local| pin(local, "a")),
             "Remove a from its group before pinning it."
         );
         assert_eq!(shown(&mut local), "*b Docs:a");
@@ -1095,8 +1124,9 @@ pub(in crate::editor::shared) mod tests {
         let private = local.admit_tab(None).unwrap();
         let toggle = |local: &mut Coordinator, tab| {
             let request = PlacementRequest::TogglePin(tab);
-            local.action(Action::Placement(request)).unwrap();
-            local.tab.screen.message.clone()
+            told(local, |local| {
+                local.action(Action::Placement(request)).unwrap();
+            })
         };
         let refused = "This tab cannot be pinned or grouped.";
         assert_eq!(toggle(&mut local, private), refused, "row not committed");
@@ -1128,19 +1158,22 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options(&root));
         open(&mut local, &root, "abcde");
         let session = local.session_scope().unwrap();
-        let docs = new_group(&mut local, "ab", " Docs ");
-        assert_eq!(local.tab.screen.message, "Created Docs with 2 tabs");
+        let created = told(&mut local, |local| {
+            new_group(local, "ab", " Docs ");
+        });
+        assert_eq!(created, "Created Docs with 2 tabs");
         let summary = group(&mut local, "Docs");
+        let docs = summary.id;
         assert_eq!(summary.tabs, 2);
         assert!(summary.color < COLORS);
         let send = |local: &mut Coordinator, request, message: &str, tabs: &str| {
-            local.action(Action::Placement(request)).unwrap();
-            assert_eq!(local.tab.screen.message, message);
+            let request = Action::Placement(request);
+            let told = told(local, |local| local.action(request).map(drop).unwrap());
+            assert_eq!(told, message);
             assert_eq!(shown(local), tabs);
         };
         let placed = |local: &mut Coordinator, labels, to, message: &str, tabs: &str| {
-            place(local, labels, to);
-            assert_eq!(local.tab.screen.message, message);
+            assert_eq!(told(local, |local| place(local, labels, to)), message);
             assert_eq!(shown(local), tabs);
         };
         let to = PlaceTo::Group(docs);
@@ -1424,11 +1457,12 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(saved_flags(&peer).0, [true, false]);
 
         // Once it has, its flags are the ones a third window starts with.
+        let start = Instant::now();
         collapse(&mut peer, two, true);
-        elapse(&mut peer);
+        elapse(&mut peer, start);
         assert_eq!(saved_flags(&peer).0, [false, true]);
         let generation = saved_flags(&peer).1;
-        elapse(&mut peer);
+        elapse(&mut peer, start);
         peer.save_all_collapsed();
         assert_eq!(saved_flags(&peer).1, generation, "saved once");
         let third = window(&options);
@@ -1462,6 +1496,7 @@ pub(in crate::editor::shared) mod tests {
         let first = profile.submit(move |_| Ok(held.recv().is_ok())).unwrap();
         let mut queued = Vec::new();
         settle_busy(profile, &mut queued);
+        let start = Instant::now();
         collapse(&mut local, one, true);
         local.save_collapsed(session);
         release.send(()).unwrap();
@@ -1470,20 +1505,15 @@ pub(in crate::editor::shared) mod tests {
             reply.recv().unwrap().unwrap();
         }
         assert_eq!(saved_flags(&local).0, [false]);
-        elapse(&mut local);
+        elapse(&mut local, start);
         assert_eq!(saved_flags(&local).0, [true]);
 
         fail.0.store(true, Ordering::Release);
         collapse(&mut local, one, false);
-        elapse(&mut local);
+        let told = told(&mut local, |local| elapse(local, start));
         assert!(
-            local
-                .tab
-                .screen
-                .message
-                .starts_with("Collapsed groups were not saved: "),
-            "{}",
-            local.tab.screen.message
+            told.starts_with("Collapsed groups were not saved: "),
+            "{told}"
         );
         fail.0.store(false, Ordering::Release);
         assert_eq!(saved_flags(&local).0, [true]);
@@ -1533,7 +1563,6 @@ pub(in crate::editor::shared) mod tests {
         let generation = saved_flags(&local).1;
         armed(&fail);
         let docs = new_group(&mut local, "b", "Docs");
-        assert_eq!(local.tab.screen.message, "Created Docs with b");
         assert_eq!(shown(&mut local), "Docs:b a");
         armed(&fail);
         let request = PlacementRequest::RenameGroup {
@@ -1544,11 +1573,15 @@ pub(in crate::editor::shared) mod tests {
             gate: None,
         };
         local.action(Action::Placement(request)).unwrap();
-        assert_eq!(local.tab.screen.message, "Renamed Docs to Text");
         assert_eq!(shown(&mut local), "Text:b a");
         assert!(!fail.armed.load(Ordering::Acquire), "both were uncertain");
         assert_eq!(saved_flags(&local).1, generation + 2);
-        assert_eq!(inbox.try_iter().count(), 0, "no alert");
+        let told: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            matches!(&told[..], [Event::Notice(created), Event::Notice(renamed)]
+                if created == "Created Docs with b" && renamed == "Renamed Docs to Text"),
+            "no alert: {told:?}"
+        );
     }
 
     /// C13: when the disk refuses the sync again and again, the change is in
@@ -1563,49 +1596,60 @@ pub(in crate::editor::shared) mod tests {
             ..options(&root)
         };
         let mut local = window(&options);
-        open(&mut local, &root, "ab");
+        open(&mut local, &root, "abc");
         let (events, inbox) = sync_channel(256);
         local.events = events;
         let arm = |more| {
             fail.more.store(more, Ordering::Release);
             fail.armed.store(true, Ordering::Release);
         };
-        let open = "Not confirmed on disk yet: injected directory sync failure";
-
-        arm(1);
-        let gate = Arc::new(RequestGate::default());
-        let to = PlaceTo::NewGroup {
-            name: "Docs".into(),
-            color: 0,
+        let new_group = |local: &mut Coordinator, tab: &str, name: &str| {
+            let gate = Arc::new(RequestGate::default());
+            let to = PlaceTo::NewGroup {
+                name: name.into(),
+                color: 0,
+            };
+            place_from(local, tab, to, Some(gate.clone()));
+            let (answer, message) = answered(&inbox, &gate);
+            assert_eq!(answer, [Ok(())], "the dialog closes");
+            message
         };
-        place_from(&mut local, "b", to, Some(gate.clone()));
-        let expected = format!("Created Docs with b. {open}");
-        assert_eq!(local.tab.screen.message, expected);
-        assert_eq!(shown(&mut local), "Docs:b a");
-        assert_eq!(answers(&inbox, &gate), [Ok(())], "the dialog closes");
+
+        // The window reads the change back, which confirms it.
+        arm(1);
+        assert_eq!(new_group(&mut local, "a", "Text"), "Created Text with a");
+        assert!(fail.is_over());
+        assert_eq!(shown(&mut local), "Text:a b c");
+
+        // It cannot do that either, and shows it with its next look.
+        arm(2);
+        let expected = format!("Created the group with b. {}", FailSync::OPEN);
+        assert_eq!(new_group(&mut local, "b", "Docs"), expected);
+        assert!(fail.is_over());
+        settle(&mut local, |local| local.viewed_groups().len() == 2);
+        assert_eq!(shown(&mut local), "Text:a Docs:b c");
 
         // Still no sync: the next change is not made, and the first one stays.
         fail.left.store(1, Ordering::Release);
-        let request = PlacementRequest::TogglePin(tab(&local, "a"));
+        let request = PlacementRequest::TogglePin(tab(&local, "c"));
         assert!(local.action(Action::Placement(request)).is_err());
-        assert_eq!(shown(&mut local), "Docs:b a");
+        assert_eq!(shown(&mut local), "Text:a Docs:b c");
 
-        pin(&mut local, "a");
-        assert_eq!(local.tab.screen.message, "Pinned a");
-        assert_eq!(shown(&mut local), "*a Docs:b");
+        while inbox.try_recv().is_ok() {}
+        assert_eq!(told(&mut local, |local| pin(local, "c")), "Pinned c");
+        assert_eq!(shown(&mut local), "*c Text:a Docs:b");
 
         // The collapsed groups are saved, too, and nobody has to know more.
         arm(1);
         let docs = group(&mut local, "Docs").id;
+        let start = Instant::now();
         collapse(&mut local, docs, true);
-        let message = local.tab.screen.message.clone();
-        elapse(&mut local);
-        assert_eq!(local.tab.screen.message, message);
-        assert_eq!(saved_flags(&local).0, [true]);
+        assert_eq!(told(&mut local, |local| elapse(local, start)), "");
+        assert_eq!(saved_flags(&local).0, [false, true]);
         quit(local);
         let mut again = window(&options);
         settle(&mut again, loaded);
-        assert_eq!(shown(&mut again), "*a Docs:b");
+        assert_eq!(shown(&mut again), "*c Text:a Docs:b");
     }
 
     /// Stage 08: another window groups a tab, and before this window has seen
@@ -1954,15 +1998,26 @@ pub(in crate::editor::shared) mod tests {
         }
     }
 
-    /// The answers a dialog got, in order.
-    fn answers(inbox: &Receiver<Event>, gate: &Arc<RequestGate>) -> Vec<Result<(), String>> {
-        let events = inbox.try_iter().filter_map(|event| match event {
-            Event::Placed(of, result) if Arc::ptr_eq(&of, gate) => {
-                Some(result.map_err(|error| error.to_string()))
+    /// The answers a dialog got, in order, and the last notice beside them.
+    fn answered(
+        inbox: &Receiver<Event>,
+        gate: &Arc<RequestGate>,
+    ) -> (Vec<Result<(), String>>, String) {
+        let (mut answers, mut notice) = (Vec::new(), String::new());
+        for event in inbox.try_iter() {
+            match event {
+                Event::Placed(of, result) if Arc::ptr_eq(&of, gate) => {
+                    answers.push(result.map_err(|error| error.to_string()));
+                }
+                Event::Notice(message) => notice = message,
+                _ => {}
             }
-            _ => None,
-        });
-        events.collect()
+        }
+        (answers, notice)
+    }
+
+    fn answers(inbox: &Receiver<Event>, gate: &Arc<RequestGate>) -> Vec<Result<(), String>> {
+        answered(inbox, gate).0
     }
 
     /// C5, C6, C8: a dialog that waits for its request is told when the change
@@ -1983,15 +2038,11 @@ pub(in crate::editor::shared) mod tests {
         local.events = events;
         let ask = |local: &mut Coordinator, labels: &str, to: PlaceTo| {
             let gate = Arc::<RequestGate>::default();
-            local.tab.screen.message.clear();
             place_from(local, labels, to, Some(gate.clone()));
             assert!(!gate.dismiss(), "taken up");
-            let answers = answers(&inbox, &gate);
+            let (answers, notice) = answered(&inbox, &gate);
             assert_eq!(answers.len(), 1, "{answers:?}");
-            (
-                answers.into_iter().next().unwrap(),
-                local.tab.screen.message.clone(),
-            )
+            (answers.into_iter().next().unwrap(), notice)
         };
         let named = |name: &str| PlaceTo::NewGroup {
             name: name.into(),
@@ -2082,6 +2133,8 @@ pub(in crate::editor::shared) mod tests {
         pub(in crate::editor::shared) local: Coordinator,
         inbox: Receiver<Event>,
         sequence: u64,
+        /// Whether an action may fail. The window hears of it then.
+        may_fail: bool,
     }
 
     impl Window {
@@ -2096,6 +2149,7 @@ pub(in crate::editor::shared) mod tests {
                 local,
                 inbox,
                 sequence: 0,
+                may_fail: false,
             };
             window.show();
             window
@@ -2142,7 +2196,11 @@ pub(in crate::editor::shared) mod tests {
                     }
                     _ => {}
                 }
-                self.local.action(action).unwrap();
+                let subject = action.subject();
+                if let Err(error) = self.local.action(action) {
+                    assert!(self.may_fail, "{error}");
+                    self.local.report_failure(subject, &error);
+                }
                 self.show();
                 for event in self.inbox.try_iter().collect::<Vec<_>>() {
                     intents.extend(self.app.event(event));
@@ -2343,6 +2401,109 @@ pub(in crate::editor::shared) mod tests {
             assert_eq!(window.local.tab.screen.tab, target);
             assert_eq!(fs::read_to_string(root.path().join("c")).unwrap(), "c\n");
         }
+    }
+
+    /// Stage 08: another window keeps the text of its stream and its unsaved
+    /// edits. A batch closes the other tabs all the same, from the strip and from
+    /// the pane, and then says what is still open. So does the next one.
+    #[test]
+    fn a_batch_goes_on_past_what_another_window_keeps() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut owner = window(&options);
+        open(&mut owner, &root, "a");
+        let (_stream, _writer) = stream(&mut owner);
+        open(&mut owner, &root, "bcde");
+        owner.switch_tab(tab(&owner, "c")).unwrap();
+        owner.action(Action::Insert("mine ".into())).unwrap();
+        let mut peer = window(&options);
+        let theirs = "Stdin (another window)";
+        settle(&mut peer, |peer| {
+            peer.tabs.iter().all(|entry| {
+                &*entry.label == theirs || peer.state(entry.id).unwrap().info.is_some()
+            })
+        });
+        let mut window = Window::new(peer, "d");
+        window.may_fail = true;
+        assert_eq!(shown(&mut window.local), format!("a {theirs} b c d e"));
+        let alert = |window: &Window| match &window.app.modal {
+            Some(Modal::Details(text, _)) => text.clone(),
+            other => panic!("no alert: {other:?}"),
+        };
+        let both = "Another window keeps 2 tabs open: Stdin, c. Save or close them in that window.";
+        let one = "Another window has the text of Stdin. Close it in that window.";
+
+        // `c`, the last one, stays.
+        window.command(Command::CloseTabsToLeft, |_, _| {});
+        assert_eq!(alert(&window), both);
+        assert_eq!(window.app.status.text(), "Closed 2 tabs");
+        assert!(window.app.tab_close.is_none());
+        window.command(Command::Cancel, |_, _| {});
+        assert!(window.app.modal.is_none());
+        assert_eq!(window.app.focus, Some(Control::Content));
+        assert_eq!(shown(&mut window.local), format!("{theirs} c d e"));
+
+        // Nothing is left that can be closed, and the tabs are where they were.
+        window.command(Command::CloseTabsToLeft, |_, _| {});
+        assert_eq!(alert(&window), both);
+        assert_ne!(window.app.status.text(), TABS_CHANGED);
+        window.command(Command::Cancel, |_, _| {});
+
+        // `e`, the last one, is closed.
+        open_at(&mut window.app, theirs);
+        let all: Vec<_> = window.app.screen.tabs.iter().map(|tab| tab.id).collect();
+        check(&mut window.app, &all);
+        window.app.focus = Some(Control::TabsButton(Button::Close));
+        window.command(Command::Activate, |_, _| {});
+        assert_eq!(alert(&window), both);
+        assert_eq!(shown(&mut window.local), format!("{theirs} c"));
+        window.command(Command::Cancel, |_, _| {});
+        let kept = tab(&window.local, theirs);
+        assert_eq!(current(&window.app), Some(Row::Tab(kept)));
+        assert_eq!(checked(&window.app).len(), 2);
+
+        // On its own, a tab is refused with the reason.
+        window.command(Command::Cancel, |_, _| {});
+        window.press(theirs, Button::Close, |_, _| {});
+        assert_eq!(alert(&window), one);
+        assert_eq!(window.app.status.text(), one);
+        window.command(Command::Cancel, |_, _| {});
+        assert_eq!(current(&window.app), Some(Row::Tab(kept)));
+        assert_ne!(window.app.status.text(), one);
+        assert_eq!(fs::read_to_string(root.path().join("c")).unwrap(), "c\n");
+    }
+
+    /// C13: a pin or a close that fails says so in an alert and in the status row,
+    /// and once the user has gone on from it nothing says so any more.
+    #[test]
+    fn a_refused_change_is_not_the_message_of_a_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailPublish(AtomicBool::default()));
+        let mut local = window(&Options {
+            faults: Some(fail.clone()),
+            ..options(&root)
+        });
+        open(&mut local, &root, "ab");
+        let mut window = Window::new(local, "a");
+        window.may_fail = true;
+        let before = window.app.status.text().to_owned();
+        let error = "injected publish failure";
+
+        fail.0.store(true, Ordering::Release);
+        for command in [Command::TogglePinTab, Command::CloseTab] {
+            window.command(command, |_, _| {});
+            assert!(matches!(&window.app.modal, Some(Modal::Details(text, _)) if text == error));
+            assert_eq!(window.app.status.text(), error);
+            window.command(Command::Cancel, |_, _| {});
+            assert_eq!(window.app.status.text(), before);
+        }
+
+        fail.0.store(false, Ordering::Release);
+        window.command(Command::TogglePinTab, |_, _| {});
+        assert_eq!(shown(&mut window.local), "*a b");
+        assert_eq!(window.app.status.text(), "Pinned a");
+        window.command(Command::Move(Movement::Right, false), |_, _| {});
+        assert_eq!(window.app.status.text(), before);
     }
 
     /// C11: a stream tab asks its own question and is gone as soon as that is
