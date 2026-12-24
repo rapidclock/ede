@@ -463,7 +463,7 @@ mod tests {
                 }
             }
             if cover == "paste" {
-                let spool = crate::spool::Spool::new().unwrap();
+                let spool = crate::spool::Spool::temporary();
                 app.input(Input::Paste(spool.into()), &layout);
             }
             app.guard_request = None;
@@ -711,7 +711,7 @@ mod tests {
         app.input(Input::PasteStarted(Cancellation::default()), &layout);
         app.message(NOTICE);
         assert!(app.receiving_paste_status().is_some());
-        let spool = crate::spool::Spool::new().unwrap();
+        let spool = crate::spool::Spool::temporary();
         app.input(Input::Paste(spool.into()), &layout);
         assert!(app.receiving_paste_status().is_none());
         assert_eq!(app.status.text(), NOTICE);

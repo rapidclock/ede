@@ -3501,7 +3501,7 @@ mod tests {
 
     /// Paste `text` into the focused field; the editor has not answered yet.
     fn paste(app: &mut AppState, layout: &LayoutSnapshot, text: &str) -> u64 {
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(text.as_bytes()).unwrap();
         let intent = app.input(Input::Paste(std::sync::Arc::new(spool)), layout);
         let Some(Intent::Editor(Action::FieldPaste(_, generation))) = intent else {

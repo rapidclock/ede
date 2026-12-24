@@ -13,7 +13,7 @@ use super::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -400,6 +400,8 @@ pub struct StorageService {
     entries: Arc<AtomicUsize>,
     resources: Arc<Resources>,
     limits: StorageLimits,
+    /// As given in the options: where every document keeps its working files.
+    working_directory: Option<PathBuf>,
     captures: super::CaptureFactory,
     stopping: Arc<AtomicBool>,
 }
@@ -428,6 +430,11 @@ impl Shutdown {
     }
 }
 impl StorageService {
+    /// The folder for working files that this service was given. `None` means
+    /// the system's temporary folder, which an editor never uses.
+    pub(crate) fn working_directory(&self) -> Option<&Path> {
+        self.working_directory.as_deref()
+    }
     /// Share document resource pools with independent stream owners.
     pub(crate) fn captures(&self) -> super::CaptureFactory {
         self.captures.clone()
@@ -497,6 +504,7 @@ impl StorageService {
             .spawn(move || prepare_opens(open_inbox, prepared, open_options, open_resources))?;
         let captures = super::CaptureFactory::new(options.clone(), resources.clone());
         Ok(Self {
+            working_directory: options.working_directory,
             mutations,
             reads,
             inbox,

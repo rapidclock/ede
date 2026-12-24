@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     os::unix::fs::FileExt,
+    path::Path,
 };
 
 /// Maximum number of previews prepared at once.
@@ -88,10 +89,13 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(enabled: bool) -> Self {
-        let file = enabled.then(tempfile::tempfile).and_then(Result::ok);
+    /// A list kept in a file without a name in `folder`, or one that keeps
+    /// nothing when there is none to keep. A file that cannot be created only
+    /// loses the list, not the search.
+    pub(super) fn new(folder: Option<&Path>) -> Self {
+        let file = folder.and_then(|folder| tempfile::tempfile_in(folder).ok());
         Self {
-            failed: enabled && file.is_none(),
+            failed: folder.is_some() && file.is_none(),
             file: file.map(BufWriter::new),
             count: 0,
             first_match: 0,

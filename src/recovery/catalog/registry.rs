@@ -158,9 +158,12 @@ impl Registry {
         if !try_lock(&lease)? {
             return Err(invalid("New session instance lease was already held"));
         }
+        maintenance::create_work(&options, &directory)?;
         // A cleanup error preserves the verified catalog and can be retried on next attach.
-        let _ = maintenance::sweep(&options, instance);
+        let mut dead = Vec::new();
+        let _ = maintenance::sweep(&options, instance, &mut dead);
         drop(guard);
+        maintenance::remove_dead(options.clone(), dead);
         Ok(Self {
             options,
             lock,
@@ -416,10 +419,28 @@ impl Registry {
     fn path(&self) -> PathBuf {
         self.options.root.join("catalog")
     }
+
+    /// This Instance's own folder. Its lease in there is locked while it runs.
+    fn directory(&self) -> PathBuf {
+        instance_directory(&self.options.root.join("instances"), self.instance)
+    }
+
+    /// Where this Instance keeps its working files: a folder that exists, and
+    /// that only the user can enter, until the registry is dropped.
+    pub(crate) fn work(&self) -> PathBuf {
+        maintenance::work_folder(&self.directory())
+    }
 }
 
 impl Drop for Registry {
+    /// Take this Instance's folder out of the profile. What cannot be removed
+    /// is left to the next start.
+    ///
+    /// The working files go first, while the lease still says that the
+    /// Instance runs and without the registry lock, so that others need not
+    /// wait however much there is to remove.
     fn drop(&mut self) {
+        let _ = maintenance::remove_work(&self.options, &self.directory());
         if try_lock(&self.lock).unwrap_or(false) {
             let _ = maintenance::remove_instance(&self.options, self.instance);
             unlock(&self.lock);

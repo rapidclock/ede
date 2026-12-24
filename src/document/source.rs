@@ -76,6 +76,13 @@ impl Source {
     }
     /// Check working filesystem space, including configured reserve.
     pub fn reserve(&self, bytes: u64) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.check(IoPoint::Reserve).is_err() {
+            return platform::free_space_override::with(
+                |_| Some(0),
+                || platform::reserve(&self.file, bytes, self.limits.disk_reserve_bytes),
+            );
+        }
         platform::reserve(&self.file, bytes, self.limits.disk_reserve_bytes)
     }
     /// Append immutable bytes, or only index bytes already copied by a filesystem clone.

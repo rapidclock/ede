@@ -114,12 +114,12 @@ impl Drop for Slot {
 
 /// The capture threads of one editor that are still running.
 ///
-/// A capture thread owns working files (a `TMPDIR` directory per capture)
-/// and hands them to the storage reclaimer only as it ends, which can be
-/// shortly after its [`Reader`] is dropped. If the storage shuts down, or the
-/// process exits, first, the files are left behind. The editor therefore
-/// waits, with a bound, for its capture threads after it cancels its sources
-/// and before it shuts its storage down.
+/// A capture thread owns working files (a directory per capture in the
+/// Instance's `work` folder) and hands them to the storage reclaimer only as
+/// it ends, which can be shortly after its [`Reader`] is dropped. If the
+/// storage shuts down, or the process exits, first, the files are left behind.
+/// The editor therefore waits, with a bound, for its capture threads after it
+/// cancels its sources and before it shuts its storage down.
 #[derive(Default)]
 pub(crate) struct Threads {
     live: Mutex<usize>,

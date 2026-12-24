@@ -662,7 +662,7 @@ pub(crate) mod tests {
             (key(unbound, KeyEventKind::Repeat), true),
             (key(unbound, KeyEventKind::Release), false),
             (Input::Text("a".into()), true),
-            (Input::Paste(Arc::new(Spool::new().unwrap())), true),
+            (Input::Paste(Arc::new(Spool::temporary())), true),
             (Input::Command(Command::Copy), true),
             (Input::FocusLost, false),
             (Input::FocusGained, false),

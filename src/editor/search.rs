@@ -2038,10 +2038,11 @@ impl State {
                 _ => return Err(Error::CorruptStorage),
             };
             let exact = run.exact.clone();
+            let folder = owner.list_folder(request.browse)?;
             let handle = thread::Builder::new()
                 .name("ede-search-plan".into())
                 .spawn(move || {
-                    let mut index = Writer::new(request.browse);
+                    let mut index = Writer::new(folder.as_deref());
                     let record_change = |index: &mut Writer, range: TextRange| {
                         if request.browse {
                             match replacement_changes(task.snapshot(), &request, range, &cancel) {
@@ -2124,11 +2125,12 @@ impl State {
                     snapshot.len()
                 );
             }
+            let folder =
+                owner.list_folder(request.browse && request.operation != Operation::Decorate)?;
             let handle = thread::Builder::new()
                 .name("ede-search-scan".into())
                 .spawn(move || {
-                    let mut index =
-                        Writer::new(request.browse && request.operation != Operation::Decorate);
+                    let mut index = Writer::new(folder.as_deref());
                     let mut before_change = 0;
                     let mut result = ScanResult {
                         document,

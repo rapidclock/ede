@@ -62,7 +62,7 @@ impl Coordinator {
         } else {
             ""
         };
-        let mut spool = Spool::new()?;
+        let mut spool = Spool::new(self.working_folder()?)?;
         for (index, range) in ranges.iter().enumerate() {
             if index != 0 {
                 spool.append(separator.as_bytes())?;
@@ -251,9 +251,12 @@ impl Coordinator {
             return;
         };
         let cancel = access.cancel.clone().with_authority(self.cancel.clone());
-        let read = {
-            let _in_flight = access.begin();
-            access.backend.read(&cancel)
+        let read = match self.working_folder() {
+            Ok(folder) => {
+                let _in_flight = access.begin();
+                access.backend.read(folder, &cancel)
+            }
+            Err(_) => Err("Could not stage desktop text"),
         };
         let spool = match read {
             Ok(spool) => spool,
@@ -352,7 +355,7 @@ mod tests {
             if let Some(gate) = &self.read_gate {
                 gate.hold();
             }
-            let mut spool = Spool::new().unwrap();
+            let mut spool = Spool::temporary();
             spool.append(&self.bytes.lock().unwrap()).unwrap();
             Ok(spool)
         }

@@ -20,6 +20,7 @@ use crate::{
     status::{Severity, StatusInbox, StatusMessage},
     terminal::{ClipboardWrite, Signals, TerminalOutput, TerminalSession, UnixTerminal},
     ui::{self, LayoutSnapshot},
+    working_folder::WorkingFolder,
 };
 
 /// Routine frames are limited to approximately 60 Hz; idle input waits never exceed 20 ms.
@@ -166,7 +167,10 @@ pub(crate) fn run(
         },
     )?;
     let picker = crate::picker::Picker::new()?;
-    let ingress = Ingress::new(session.driver().input()?, (width, height))?;
+    // Input is read before the editor has opened the profile, so the two
+    // share the folder for working files, which is known only then.
+    let folder = WorkingFolder::default();
+    let ingress = Ingress::new(session.driver().input()?, (width, height), folder.clone())?;
     let mut host = TerminalHost {
         terminal,
         session,
@@ -184,6 +188,7 @@ pub(crate) fn run(
             .config
             .user_directory()
             .map(std::path::Path::to_owned),
+        folder,
     )?;
     let highlighting = editor.highlighting_process();
     let mut app = AppState::new();
@@ -952,6 +957,7 @@ mod tests {
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap();
         let mut host = Fake::new(Vec::new());
@@ -1001,6 +1007,7 @@ mod tests {
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap()
     }
@@ -1462,6 +1469,7 @@ mod tests {
                     faults: Some(gate.clone()),
                     ..Default::default()
                 },
+                WorkingFolder::default(),
             )
             .unwrap();
             let mut app = AppState::new();
@@ -1572,6 +1580,7 @@ mod tests {
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap();
         let ack = |editor: &Editor| {
@@ -1814,7 +1823,7 @@ mod tests {
             Some(Intent::Picker(_))
         ));
         reconcile_layout(area, &mut app, &mut layout);
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         spool.append(b"destination").unwrap();
         let Some(Intent::Editor(Action::FieldPaste(_, generation))) =
             app.input(Input::Paste(Arc::new(spool)), &layout)
@@ -2258,7 +2267,7 @@ mod tests {
 
     /// Stage test bytes through the same disk-backed interface as the editor.
     fn test_spool(bytes: &[u8]) -> std::sync::Arc<crate::spool::Spool> {
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(bytes).unwrap();
         std::sync::Arc::new(spool)
     }
@@ -2491,6 +2500,7 @@ mod tests {
                 faults: Some(faults.clone()),
                 ..OpenOptions::default()
             },
+            WorkingFolder::default(),
         )
         .unwrap();
         let mut app = AppState::new();

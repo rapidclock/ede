@@ -312,11 +312,14 @@ Receipts of Instances that are no longer running are dropped, as today.
 
 - **Marker.** Every 0.5.0 Instance creates the file
   `instances/<id>/format` containing `3` and a line feed, after its `lease`
-  and before it releases the registry lock. From this stage on an
-  Instance's folder is removed, at exit and by the sweep, with everything
-  in it and without following links, under the liveness rule of
-  [stage 01](01_working_files.md); `remove_dir` alone would fail on
-  `format` and on a `state` file a crash left half written.
+  and before it releases the registry lock. The sweep of
+  [stage 01](01_working_files.md#removal) already removes a dead
+  Instance's folder with everything in it and without following links,
+  so `format` and a `state` file that a crash left half written go with
+  it. At exit stage 01 removes only `work`, `state`, `lease` and the
+  empty folder. This stage adds `format` to what
+  `maintenance::remove_instance` removes, at exit and for a dead
+  Instance, so that the folder is empty when its `remove_dir` runs.
 - **Refusing to start beside an older ede.** Under the registry lock, before
   the catalog is touched, the Instance looks at every other folder in
   `instances/`. One with a locked `lease` and no `format` file, or a number

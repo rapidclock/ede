@@ -281,6 +281,17 @@ pub enum IoPoint {
     /// buffer permit is acquired.
     #[cfg(test)]
     Adopt,
+    /// Tests only: an error here makes the check of the free disk space see
+    /// none left.
+    #[cfg(test)]
+    Reserve,
+    /// Tests only: create an Instance's folder for working files.
+    #[cfg(test)]
+    WorkFolder,
+    /// Tests only: remove an Instance's folder for working files; an error
+    /// leaves it for the next start.
+    #[cfg(test)]
+    WorkRemoval,
 }
 /// Optional failure/interleaving seam for deterministic filesystem tests.
 pub trait FaultInjector: Send + Sync + fmt::Debug {

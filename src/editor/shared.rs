@@ -269,6 +269,11 @@ impl Shared {
         })
     }
 
+    /// Where this Instance keeps its working files.
+    pub(super) fn work(&self) -> &Path {
+        &self.profile.work
+    }
+
     pub(super) fn shutdown(mut self) {
         if let Some(refresh) = self.scratch_refresh.take() {
             refresh.shutdown();

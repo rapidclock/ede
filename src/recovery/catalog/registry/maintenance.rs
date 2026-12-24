@@ -1,8 +1,16 @@
 //! Recovery cleanup performed only while the verified catalog is pinned by the registry lock.
 
 use super::{Id, Options, Reader, Record, Tab, instance_directory, instance_is_live};
+#[cfg(test)]
+use crate::document::IoPoint;
 use crate::recovery::catalog::TabKind;
-use std::{fs, io, path::Path};
+use std::{
+    fs::{self, DirBuilder},
+    io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    thread,
+};
 
 /// The recovery-store object a row keeps alive: a scratch's text or a
 /// remote tab's cached body.
@@ -33,6 +41,62 @@ pub(super) fn reclaim(options: &Options, path: &Path, object: (Id, Id)) -> io::R
     remove_file(&options.object_path(object.0, object.1))
 }
 
+/// The folder for the working files of the Instance whose own folder is
+/// `directory`. What goes in it is described in `crate::working_folder`.
+pub(super) fn work_folder(directory: &Path) -> PathBuf {
+    directory.join("work")
+}
+
+/// Create the folder for working files in a new Instance's `directory`. Only
+/// the user can enter it.
+pub(super) fn create_work(_options: &Options, directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    _options.check(IoPoint::WorkFolder)?;
+    DirBuilder::new().mode(0o700).create(work_folder(directory))
+}
+
+/// Remove the working files of the Instance whose own folder is `directory`.
+///
+/// This can take seconds when there is much to remove, so the caller must
+/// not hold the registry lock: every other Instance would wait for it. Nobody
+/// else touches the folder. A running Instance removes only its own, when it
+/// ends, and a dead one's belongs to whoever removed its lease.
+///
+/// Links in it are removed, never followed.
+pub(super) fn remove_work(_options: &Options, directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    _options.check(IoPoint::WorkRemoval)?;
+    match fs::remove_dir_all(work_folder(directory)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Remove what `sweep` found of dead Instances, on a thread of its own, so
+/// that the start goes on meanwhile. What cannot be removed now, also because
+/// ede ends first, is left to the next start.
+pub(super) fn remove_dead(_options: Options, dead: Vec<PathBuf>) {
+    if dead.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("ede-sweep".into())
+        .spawn(move || {
+            for directory in dead {
+                #[cfg(test)]
+                if _options.check(IoPoint::WorkRemoval).is_err() {
+                    continue;
+                }
+                // Not only `work`: an Instance that was killed while it
+                // replaced its state has left the new one as well.
+                let _ = fs::remove_dir_all(directory);
+            }
+        });
+}
+
+/// Remove an Instance's state, lease and folder. The folder stays, and this
+/// fails, while its working files are still in it (see [`remove_work`]).
+/// Without a lease the Instance counts as dead from then on.
 pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()> {
     let directory = instance_directory(&options.root.join("instances"), instance);
     remove_file(&directory.join("state"))?;
@@ -49,9 +113,13 @@ pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()>
 /// that lock too, so a catalog stage found here was left by a process that
 /// stopped part way through publishing, and is removed.
 ///
+/// The folders of dead Instances that still have working files are added to
+/// `dead`. Removing those can take long, so it is left to [`remove_dead`],
+/// once the lock is released.
+///
 /// An entry that cannot be removed or checked does not stop the sweep: the
 /// rest is still cleaned, and the first error is returned at the end.
-pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
+pub(super) fn sweep(options: &Options, current: Id, dead: &mut Vec<PathBuf>) -> io::Result<()> {
     let instances = options.root.join("instances");
     let catalog = options.root.join("catalog");
     let mut first = Ok(());
@@ -111,13 +179,17 @@ pub(super) fn sweep(options: &Options, current: Id) -> io::Result<()> {
                 continue;
             }
         };
+        // A link by such a name is no Instance: nothing behind it is removed.
         if let Some(instance) = entry.file_name().to_str().and_then(parse_id)
             && instance != current
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             match instance_is_live(&instances, instance) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let _ = remove_instance(options, instance);
+                    if remove_instance(options, instance).is_err() {
+                        dead.push(entry.path());
+                    }
                 }
                 Err(error) => note(Err(error)),
             }
