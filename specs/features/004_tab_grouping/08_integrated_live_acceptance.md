@@ -341,11 +341,14 @@ text or of a tab, and:
 | An edit of a scratch was made, but where its caret goes could not be read. The scratch was stored again and again until it was, and Quit did not end, as in `0.3.2` | It is stored once, and Quit ends. In the next window the caret is where it was before the edit | `an_edit_without_its_caret_is_stored` |
 | A terminal test failed on macOS now and then. A frame comes in pieces there, and the test took a part of it for the whole: its next key followed an Escape within 40 ms, which makes it that key with Alt | The tests keep a key apart from an Escape, and read the screen only when a frame is whole. They also pass when the screen arrives in random pieces | `move_tabs_private_comparison_rejected` |
 
-Random keys and clicks ran on the result of all this once more, and found:
+Random keys and clicks ran on the result of all this once more and found the first
+of these. A short review of its fix found the others:
 
 | Found | Now | Test |
 | --- | --- | --- |
 | `ede` ended with a stack overflow, as `0.3.2` does there: in a window smaller than 40×8 nothing takes the focus from the button of a dialog that has gone, and Enter on that button called itself without end. On the heading of a tab, which is not drawn there either, Enter switched to that tab | Enter presses nothing that is not drawn | `enter_presses_nothing_that_is_not_drawn` |
+| Enter and Space still pressed the folder panel and the list of results of **Find** in such a window, as in `0.3.2`: a file opened, the panel collapsed, a name field began | They press nothing there either | `a_panel_that_is_not_drawn_is_not_pressed`, `result_list_pages_and_jumps_within_its_rows` |
+| When closing several tabs had stopped at an error, and the same error came again after other news, it waited behind the next notice | It takes the row as any news does | `what_an_event_told_is_news_after_other_news` |
 
 Two observations are left as they are; `0.3.2` has them too:
 
@@ -502,9 +505,10 @@ double-click now, it clicks the other end of the scope.
 
 What changed in `0.4.0-dev.10`, listed under
 [Corrections after the second review of the whole feature](#corrections-after-the-second-review-of-the-whole-feature),
-was checked in the same way: on Linux with the release build of the last change to
-the code (`9a2a906` in pull request 70), on macOS with that of `7e06cbc`, which lacks
-only the last of the tables there. Every scenario gave the result it has above.
+was checked in the same way: on Linux with the release build of `9a2a906` in pull
+request 70, which lacks only the last two rows of the tables there, and on macOS with
+that of `7e06cbc`, which lacks only the last three. Every scenario gave the result it
+has above.
 
 | Environment | Scenarios |
 | --- | --- |
@@ -514,7 +518,7 @@ only the last of the tables there. Every scenario gave the result it has above.
 | Terminal.app on macOS 26.7.3 and 15.8.3, iTerm2 on macOS 26.7.3 (GitHub runners), dark | A2 to A9, A13, A15; N7 of stage 09; the same closing of several tabs |
 
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and all
-  1,636 tests with `ulimit -Sn 256` pass in the Linux container. The results of CI,
+  1,638 tests with `ulimit -Sn 256` pass in the Linux container. The results of CI,
   on Linux and macOS and with the benchmarks under a memory cap, are on pull
   request 70.
 - The terminal tests pass as well when the screen arrives in random pieces of at most

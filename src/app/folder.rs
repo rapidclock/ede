@@ -2286,6 +2286,12 @@ impl AppState {
                 self.focus = layout.next_folder(self.focus, command == Command::FocusPrevious);
                 Some(None)
             }
+            // In a window too small to draw the panel. Nothing hidden is pressed.
+            Command::Activate | Command::Newline
+                if !self.focus.is_some_and(|focus| layout.contains(focus)) =>
+            {
+                Some(None)
+            }
             Command::Activate | Command::Newline => Some(match self.focus {
                 Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
                 Some(Control::FolderOptions) => {
@@ -4301,6 +4307,43 @@ mod tests {
         // Ctrl+B in the panel collapses it and returns focus.
         key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert_eq!(app.focus, Some(Control::Content));
+    }
+
+    /// Enter and Space press nothing in a window too small to draw the panel,
+    /// where it can still have the focus.
+    #[test]
+    fn a_panel_that_is_not_drawn_is_not_pressed() {
+        let root = fixture();
+        for focus in [
+            Control::FolderTree,
+            Control::FolderOptions,
+            Control::FolderCollapse,
+            Control::FolderAction(0),
+            Control::FolderAction(1),
+            Control::FolderAction(2),
+            Control::FolderAction(3),
+        ] {
+            for (width, height) in [(120, 24), (39, 7)] {
+                for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+                    let mut app = folder_app(root.path(), None);
+                    app.focus = Some(focus);
+                    let (layout, _) = frame(&mut app, width, height);
+                    assert_eq!(app.focus, Some(focus));
+                    let input = match key {
+                        KeyCode::Enter => Input::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                        _ => Input::Text(" ".into()),
+                    };
+                    let before = labels(&app);
+                    let intent = app.input(input, &layout);
+                    let pressed = intent.is_some()
+                        || app.modal.is_some()
+                        || app.folder_naming()
+                        || app.folder.as_ref().unwrap().collapsed
+                        || labels(&app) != before;
+                    assert_eq!(pressed, !layout.too_small(), "{focus:?}, {key:?}");
+                }
+            }
+        }
     }
 
     #[test]

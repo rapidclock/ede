@@ -104,6 +104,9 @@ impl Notices {
         } else {
             ![&self.told, &self.heard, &last.message].contains(&&next.message)
         };
+        if news {
+            self.heard.clear();
+        }
         if news || !routine {
             self.told.clone_from(&next.message);
         }
@@ -339,6 +342,24 @@ mod tests {
             screen.message = NEWS.into();
             app.update(screen.clone(), false);
             assert_eq!(app.status.text(), shown);
+        }
+    }
+
+    /// N3: what an event told is no news on the next screen. After other news it
+    /// is news again.
+    #[test]
+    fn what_an_event_told_is_news_after_other_news() {
+        const FAILED: &str = "Scratch persistence failed: No space left";
+        const OTHER: &str = "Changed on disk; local edits preserved";
+        let (mut app, _) = window("Ready");
+        app.message(NOTICE);
+        app.heard(FAILED);
+        for (message, shown) in [(FAILED, NOTICE), (OTHER, OTHER), (FAILED, FAILED)] {
+            let mut screen = app.screen.clone();
+            screen.message = message.into();
+            app.update(screen, false);
+            assert_eq!(app.status.text(), shown);
+            app.message(NOTICE);
         }
     }
 
