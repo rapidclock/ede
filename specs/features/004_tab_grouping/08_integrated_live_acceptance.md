@@ -34,9 +34,9 @@ version becomes `0.4.0`; the user merges `feat/tab-grouping` into `main`.
 | A1 | Open 150 files. Scroll the strip by wheel and arrows through three-digit counts. Switch, edit and save at both ends. Open a 151st and read the refusal. Visit three full sessions in one window. |
 | A2 | Pin tabs from the Actions menu, a context menu and the Tabs pane. Pinned headings stay while the rest scrolls. Pin until the area reaches half the strip and the `▪+N` slot appears; click it. Resize the window from 120 to 40 columns and back. |
 | A3 | Create groups from the chooser by keyboard and by mouse. Check name errors, the color preview and that eight groups get eight colors. Read every color under bold black text on the dark and the light profile; note any shade that should change. |
-| A4 | Collapse and expand by clicking chips. Collapse the active tab's group with and without another visible tab; reach the empty screen; recover with Open File, New Scratch and the Tabs pane. F7 and F8 over collapsed groups. |
+| A4 | Collapse and expand by clicking chips. Expanding keeps the active tab, also when its heading leaves the view. Collapse the active tab's group with and without another visible tab; reach the empty screen; recover with Open File, New Scratch and the Tabs pane. F7 and F8 over collapsed groups. |
 | A5 | Every route that activates a tab in a collapsed group: Tabs pane, folder panel, Open of an open file, a search result, Find Next wrapping into another tab. |
-| A6 | Tabs pane, Multi Select off: each row type's buttons, Details, Enter and double-click, Rename Group, Ungroup All, Close Group, Unpin All, Close Pinned. At full height, at 24 rows and at 40×8. |
+| A6 | Tabs pane, Multi Select off: each row type's buttons, Details, Enter and double-click, Rename Group, Ungroup All, Close Group, Unpin All, Close Pinned. With a short and a long list, at 24 rows and at 40×8. |
 | A7 | Tabs pane, Multi Select on: checking by Space, Enter and click; group boxes; Select All and Clear Selection; each button's appearance rule; the mixed-selection Move refusal; a cancelled Close returning with boxes kept; the checked-tabs context menu. |
 | A8 | Context menus by right-click on pinned headings, headings, `×` and chips, and by Shift+F10 in the pane. Close Tabs to the Left and Right from a grouped and from an ungrouped tab with unsaved tabs in range, cancelling midway; tabs of other sections stay open, and the items are absent on a pinned tab. |
 | A9 | Move a group to another session: plain, with a name collision, into a nearly full session (refused), and with an unsaved tab. Confirm single grouped tabs and pinned tabs cannot move. Close Session with Move All from a session with pinned and grouped scratches. |
@@ -360,6 +360,16 @@ Two observations are left as they are; `0.3.2` has them too:
 
 Each correction in these tables was switched off once, and its test failed.
 
+### Changes after the user's test
+
+The user tried the finished feature on 2026-12-23 and asked for two changes
+([decisions 35 and 36](overview.md#decisions)):
+
+| Before | Now | Test |
+| --- | --- | --- |
+| Expanding a group switched from the tab on the screen to the group's first tab | The tab stays, with its caret and **Find**'s current match, and typing goes on in it at once. The group opens beside its chip, which stays where it was clicked. The strip moves only when the chip and its first tab would not both be in view. With no tab on the screen, the group's first tab is shown as before | `expanding_keeps_the_shown_tab`, `expanding_shows_a_tab_when_none_is_shown`, `a_match_stays_while_its_tab_is_shown`, `typing_waits_only_for_a_toggle_that_switches`, `a_group_expands_beside_its_chip`, `an_expanded_group_comes_into_view`, `a_group_that_fits_holds_nothing` |
+| The Tabs pane took the window's full height, however short its list was | It is as high as its list needs, from 20 rows up to the window's height less 2. Highlighting and checking rows does not change its size, so a double-click hits the same row twice | `the_frame_follows_the_list`, `choosing_keeps_the_size` |
+
 ## Decisions
 
 - **A running older window cannot save at all** (A16; amends decision 21).
@@ -469,8 +479,8 @@ percentile in milliseconds:
   took 41 to 47 ms against 34 to 37 ms in `0.3.2` (medians), which was
   investigated. macOS hands a program's output over in pieces of 1 KiB, and the
   benchmark sleeps for a millisecond between two looks, which lasts 5 to 10 ms on
-  that runner. The pane now fills the window, so its frame is about a tenth
-  longer and can need one look more. A reader that waits for the output, as a
+  that runner. With 64 tabs the pane now fills the window, so its frame is about a
+  tenth longer and can need one look more. A reader that waits for the output, as a
   terminal does, had the whole frame after 23 to 28 ms from either version (three
   runs of 60 each), and both used 14 ms of processor time to open and close the
   pane.
@@ -564,7 +574,7 @@ the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
 | No session, no pins or groups | 02 C12 (`only_tabs_of_an_attached_session_are_placed`); 03 C1; 05 C5 |
 | Collapsing hides the headings in this window only; the chip counts the tabs | 04 C4, C7, C12; A4, A10 |
 | Collapsing the active tab's group shows the next visible tab, else the nearest before, else the empty screen without an error | 04 C7, C10, C11; A4 |
-| Expanding from the chip shows the group's first tab | 04 C8; A4 |
+| Expanding a group keeps the active tab, and shows the group's first one only while none is shown | 04 C8; A4 |
 | A request for one tab expands its group | 04 C9, explicit rows; 05 C4; A5, A14 |
 | Previous and Next walk the visible tabs and wrap | 04 C9 (`previous_and_next_skip_collapsed_groups`); A4 |
 | A replacement tab is chosen among the visible ones, and no group is expanded for it | 04 C9, other rows, C10; 06 C7 |
@@ -595,7 +605,7 @@ the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
 | 8 Moves; Move All | 02 C8; 06 C1, C9; A9 |
 | 9 150 tabs | 01 C1 to C5; A1 |
 | 10 No Switch button; no collapse control in the pane | 05 C4, C5; A6 |
-| 11 Height and width of the pane | 05 C1 (`the_frame_fills_the_window`); A6 |
+| 11 Height and width of the pane | 05 C1 (`the_frame_follows_the_list`); A6 |
 | 12 Squash merges | Pull requests 60 to 67 and this stage's |
 | 13 `collapse_tab_group` | 04 C14; A13 |
 | 14 Name and color of a moved group; all or nothing | 06 C2 to C5; A9 |
@@ -616,3 +626,5 @@ the tests; `A3` is a live scenario above. Every numbered check of stages 01 to
 | 32 Order of Move All; the replacement focus tab | 02 C8 (`move_all_drops_placement_and_keeps_the_display_order`, `focus_falls_back_to_the_first_tab_shown`); A9 |
 | 33 Close to the side stays in the section | 03 C10; 07 C1, C7; A8 |
 | 34 Very narrow strips | 04 C1 (`a_narrow_strip_shows_a_chip_and_its_heading_in_turn`) |
+| 35 Expanding keeps the active tab | 04 C5, C8; A4 |
+| 36 The pane's height follows its list | 05 C1; A6 |

@@ -23,7 +23,7 @@ Requirements as given by the user, with the decisions agreed during review.
 2. **Tab groups.** A group is created by naming it. The name appears in the
    strip as a colored pseudo-tab (a *chip*) that has no content of its own.
    Clicking the chip collapses the group's tabs into it; clicking it again
-   expands them and shows the group's first tab. Each group gets a random
+   expands them, and the active tab stays the same. Each group gets a random
    color. There is no color picker.
 3. **One placement.** A tab is pinned, in exactly one group, or neither. A
    grouped tab cannot be pinned and a pinned tab cannot be grouped; the action
@@ -42,7 +42,7 @@ Requirements as given by the user, with the decisions agreed during review.
    trees, then the ungrouped tabs. Everything the pane does today stays
    possible, and it gains Pin, Unpin, Add to Group, Ungroup and the group
    actions Rename Group, Ungroup All, Move to Session and Close Group. The pane
-   uses the window's full height.
+   is as high as its list needs, from 20 rows up to the window's height.
 7. **Context menu.** Right-click on a tab offers Pin or Unpin, Add to Group or
    Remove from Group, Close Tab, and Close Tabs to the Left and to the Right.
    A group chip has its own menu. Adding to a group opens a dialog that
@@ -110,7 +110,9 @@ Requirements as given by the user, with the decisions agreed during review.
   nearest visible tab before it. If no tab is visible, the window shows the
   empty-session screen with **Open File** (Ctrl+O) and **New Scratch**
   (Ctrl+N), and no error.
-- Expanding a group from its chip shows the group's first tab.
+- Expanding a group shows its headings beside the chip and leaves the active
+  tab as it is. Only while no tab is shown does it bring up the group's first
+  tab.
 - A request for one particular tab (Tabs pane, folder panel, Open of a file
   that is already open, a search result, a prompt that must show the tab)
   expands its group first.
@@ -361,7 +363,7 @@ after the final review and explicit approval. The user merges
 | [02 — Placement model](02_placement_model.md) | `0.4.0-dev.2` | Pins and groups are shared, persisted session state. **Pin / Unpin Tab** works from the Actions menu, and every window orders its tabs pinned, groups, ungrouped. | [02 results](02_placement_model.md#validation-record) |
 | [03 — Group chooser and tab commands](03_group_chooser_and_commands.md) | `0.4.0-dev.3` | Add Tab to Group opens the chooser and creates or joins a group. Remove Tab from Group and Close Tabs to the Left and Right work from the Actions menu. | [03 results](03_group_chooser_and_commands.md#validation-record) |
 | [04 — Tab strip](04_tab_strip.md) | `0.4.0-dev.4` | The strip shows the pinned area and colored chips. Chips collapse and expand, and navigation follows visible tabs. | [04 results](04_tab_strip.md#validation-record) |
-| [05 — Tabs pane](05_tabs_pane.md) | `0.4.0-dev.5` | The redesigned pane: Multi Select switch, trees, per-row buttons, group rename, full height. | [05 results](05_tabs_pane.md#validation-record) |
+| [05 — Tabs pane](05_tabs_pane.md) | `0.4.0-dev.5` | The redesigned pane: Multi Select switch, trees, per-row buttons, group rename, a height that follows the list. | [05 results](05_tabs_pane.md#validation-record) |
 | [06 — Group move](06_group_move.md) | `0.4.0-dev.6` | A whole group moves to another session from its row in the Tabs pane. | [06 results](06_group_move.md#validation-record) |
 | [07 — Context menus](07_context_menus.md) | `0.4.0-dev.7` | Right-click and Shift+F10 open the tab and chip menus in the strip and the Tabs pane. | [07 results](07_context_menus.md#validation-record) |
 | [08 — Integrated live acceptance](08_integrated_live_acceptance.md) | `0.4.0-dev.8`, later corrections `0.4.0-dev.10`, then `0.4.0` | The complete feature passes live checks in real terminals, across windows and across versions, and the README describes it. | [08 results](08_integrated_live_acceptance.md#validation-record) |
@@ -385,7 +387,8 @@ Points 1 to 12 were approved by the user before the specification was
 written. Points 13 to 32 were added while writing and reviewing it, to close
 gaps, and the user approved them on 2026-12-21, together with keeping the
 limit at 150 tabs. Point 33 is the user's own rule of the same day. Point 34
-came up in stage 04.
+came up in stage 04. Points 35 and 36 are changes that the user asked for on
+2026-12-23, after using the finished feature.
 
 1. `0.3.x` binaries refuse a profile in which a session has a pinned tab or
    a group. They report the catalog as invalid and leave the data in place.
@@ -407,6 +410,7 @@ came up in stage 04.
 10. The Tabs pane has no Switch button; Enter or a double-click switches.
     It has no collapse or expand control.
 11. The Tabs pane grows to the window's height; its width stays 72 cells.
+    Point 36 says when it grows.
 12. Stage PRs are squash-merged into `feat/tab-grouping` and their branches
     deleted.
 13. `collapse_tab_group` exists so the keyboard can collapse the
@@ -477,6 +481,14 @@ came up in stage 04.
     by side, the arrows stay and the chip and the heading scroll one after the
     other ([stage 04](04_tab_strip.md#very-narrow-strips)). Chosen by the user
     on 2026-12-22.
+35. Expanding a group, from its chip or its menu, only brings up the group's
+    tabs. The active tab and its content stay as they are. Before, the group's
+    first tab became active each time. It still does while no tab is shown, so
+    that the window does not stay empty
+    ([stage 04](04_tab_strip.md#collapse-and-expand)).
+36. The Tabs pane is as high as its list needs, but at least 20 rows. Its
+    greatest height is the window's less 2, which it always had before
+    ([stage 05](05_tabs_pane.md#frame)).
 
 ## Amendments
 

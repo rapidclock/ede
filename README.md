@@ -338,14 +338,15 @@ In the strip, each group's tabs follow a chip with the group's name on its
 color, such as ` Docs ▸ `, and the line under them has the same color. Click the
 chip to collapse the group: the chip then stands for its tabs, as in
 ` Docs 3 ▾ `, with `!` or `*` when one of them needs attention or is modified.
-Click it again to expand the group and show its first tab.
+Click it again to expand the group; the active tab stays the same.
 **Menu → Tabs → Collapse Tab Group** collapses the active tab's group. When that
 hides the active tab, the next visible tab is shown. Previous and Next Tab (F7
 and F8) skip collapsed groups; opening one of their tabs from the Tabs pane, or
 its file, expands the group. When every tab is in a collapsed group, the window
-offers **Open File** and **New Scratch** as an empty session does. Each window
-collapses groups for itself. A window that opens the session later, also after a
-relaunch, starts with the groups collapsed as in the window that last changed them.
+offers **Open File** and **New Scratch** as an empty session does, and expanding a
+group shows its first tab. Each window collapses groups for itself. A window that
+opens the session later, also after a relaunch, starts with the groups collapsed as
+in the window that last changed them.
 
 From the keyboard, Shift+Tab moves from the text to the controls around it. Tab and
 Shift+Tab then go through them, the chips and `▪+3` included, and Enter or Space
