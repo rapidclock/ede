@@ -1108,8 +1108,8 @@ pub(super) mod tests {
     fn an_uncertain_change_is_resolved_by_its_receipt() {
         let directory = tempfile::tempdir().unwrap();
         drop(Registry::open(options(directory.path())).unwrap());
-        // Every later publication's directory sync fails, so none is
-        // confirmed when it is made.
+        // The disk refuses every later change, so none is confirmed when it is
+        // made.
         let options = Options {
             faults: Some(std::sync::Arc::new(FailSync::default())),
             ..options(directory.path())

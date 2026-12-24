@@ -2,8 +2,8 @@
 //! rules for names, colors and display order that every window shares.
 //!
 //! These are plain values and functions. The transactions that change them are
-//! in [`registry::placement`](super::registry), and the audit in
-//! [`audit`](super::audit) holds every published catalog to their invariants.
+//! in [`registry::placement`](super::registry), and [`records`](super::records)
+//! holds every catalog and every change to their rules.
 
 use super::Id;
 use std::{collections::HashMap, error, fmt, io};

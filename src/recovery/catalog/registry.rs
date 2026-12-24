@@ -138,7 +138,8 @@ impl Cursor {
     }
 }
 
-/// Mutations are authorized against a freshly opened and verified catalog.
+/// Each is prepared from the catalog as all Instances have it, once the disk has
+/// confirmed that, and refused when it no longer fits.
 pub(crate) enum Change {
     /// Create a session and attach this window to it. A blank name uses the
     /// generated `Session N` label, or for a folder session the folder's
@@ -193,7 +194,8 @@ pub(crate) enum Change {
     },
 }
 
-/// A post-rename failure keeps the original request and its local work alive.
+/// A change that is in the catalog without the disk's confirmation keeps its
+/// request and its local work alive.
 #[derive(Debug)]
 pub(crate) enum ChangeStatus {
     Committed(u64),

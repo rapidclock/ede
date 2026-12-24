@@ -817,7 +817,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Fail only the directory sync that follows a catalog rename.
+    /// Lets the disk confirm no change: neither the block that was appended nor
+    /// the new file that is written when that fails.
     #[derive(Debug, Default)]
     pub(in super::super) struct FailSync(std::sync::atomic::AtomicBool);
 

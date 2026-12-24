@@ -1236,7 +1236,7 @@ mod tests {
         }
     }
 
-    /// Fails every directory sync after an armed catalog rename until
+    /// Lets the disk confirm nothing after an armed catalog change until
     /// released, so the publication is in place but unconfirmed.
     #[derive(Debug, Default)]
     struct UnconfirmedSync {

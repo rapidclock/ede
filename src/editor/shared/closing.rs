@@ -1972,13 +1972,13 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Q3. A peer polling between catalog rename and a failing sync keeps its view,
+    /// Q3. A peer polling between a catalog change and a failing sync keeps its view,
     /// then switches exactly once after the sync succeeds.
     #[test]
     fn peer_keeps_its_view_until_a_failing_close_sync_is_confirmed() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-        /// Fail every directory sync after the armed catalog rename until released.
+        /// Let the disk confirm nothing after the armed catalog change until released.
         #[derive(Debug, Default)]
         struct SyncGate {
             armed: AtomicBool,

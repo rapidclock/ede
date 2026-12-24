@@ -1020,14 +1020,14 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.quit_ready);
     }
 
-    /// Fails the directory sync of the next publication after it is armed, and
-    /// `more` syncs after that one, so the publication has to be resolved by
+    /// Lets the disk refuse to confirm the next publication after it is armed,
+    /// and `more` times after that, so the publication has to be resolved by
     /// its receipt.
     #[derive(Debug, Default)]
     pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
-        /// The syncs that are still to fail.
+        /// How often it is still to refuse.
         pub(in crate::editor::shared) left: AtomicUsize,
     }
 
