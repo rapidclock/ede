@@ -10,8 +10,9 @@ are **not connected**. ede connects to none of them by itself. Each has a
 **Reconnect** button, and each must be reconnected before it can be used.
 When the user quits while a server is not connected, unsaved edits to that
 server's files can be **kept**: they are stored on this computer and come
-back when the Session is reconnected, with a warning before they overwrite
-a file that changed on the server meanwhile.
+back when the Session is reconnected. ede never writes them over a file
+that changed on the server meanwhile: Save then stops with the choices of
+a save conflict.
 
 This replaces the "Until stage 11" texts of stages 07 and 08.
 
@@ -52,6 +53,15 @@ pane are dimmed. In place of text the window shows:
   connected`.
 - Everything in the Session waits for Reconnect, also its untitled Tabs
   and its HTTP(S) Tabs.
+- **One way out without the server.** Text that is stored on this
+  computer must not depend on a server that may never come back. While
+  the Session is not connected, **Save Copy to This Computer…** is
+  enabled for a Tab with kept edits and for an untitled Tab. It writes
+  the kept text, or the untitled Tab's text, to a new file on this
+  computer, without connecting and without loading the Tab, and changes
+  nothing else: the kept edits stay kept. On the page, a Tab with kept
+  edits adds the dim line `This Tab has kept edits. Save Copy to This
+  Computer (File menu) writes them to a file here.`
 - The Session can be renamed and closed, and its Tabs can be closed,
   pinned, grouped and moved by the rules of stage 07, without connecting.
 
@@ -120,9 +130,12 @@ on. If the connection drops during that save, the question below follows.
 
 **What is stored.** Two files in the profile's recovery store, as an
 untitled Tab's text is stored there: the file as ede last read or saved it
-(the *base*), and the Tab's text as it is now. Both are complete, private
-to the user, and synced to disk before the Tab's row in the catalog points
-to them. The row also holds the Tab's path and what ede noted about the
+(the *base*), and the Tab's text as it is now. When a save of the Tab was
+cut off and has not been checked yet ([stage
+08](08_dropped_connections.md#a-save-that-was-cut-off)), the text that
+save was writing is stored as a third file, because the server may hold
+it. All are complete, private to the user, and synced to disk before the
+Tab's row in the catalog points to them. The row also holds the Tab's path and what ede noted about the
 server's file (size, time, permissions, owner, group) and its line endings
 and byte-order mark. The undo history is not kept.
 
@@ -145,8 +158,14 @@ shown:
    | The server's file is | Then |
    | --- | --- |
    | The same as the base | Status: `Restored your kept edits to NAME`. Save works as usual. |
-   | The same as the kept text | The edits are already there (a save that was cut off had happened, or someone made the same change). The Tab is clean: `NAME on web1 already has your kept edits`. |
-   | Different from both, or gone | Status: `Restored your kept edits to NAME. The file changed on web1 meanwhile; Save will ask before overwriting.` Save then shows the conflict dialog of stage 07. |
+   | The same as the text of the cut-off save | That save had happened. Its text becomes the base, the kept text stays on top of it as unsaved edits, and the status is the same. Save works as usual. |
+   | The same as the kept text | The edits are already there (someone made the same change, or the cut-off save wrote exactly this text). The Tab is clean: `NAME on web1 already has your kept edits`. |
+   | Different from all of them, or gone | Status: `Restored your kept edits to NAME. The file changed on web1 meanwhile, so Save will not replace it.` Save then stops with the conflict dialog of stage 07 (**Keep Editing**, **Open Saved Version**, **Save As**). There is no choice that writes over the changed file, as there is none in 0.4.0. |
+
+   In the first three cases ede notes the values the server's file has
+   **now** (size, time, permissions, owner, group) for the next save's
+   check; the content was just compared in full, and a time that moved
+   without a change of content must not cause a conflict.
 
 3. The check in step 2 waits like any other request when the connection
    drops again.
@@ -160,13 +179,17 @@ shown:
 **How kept edits end.** The row stops pointing to them, and the store
 removes them, when:
 
-- the Tab is saved to the server, or by Save As;
+- the Tab is saved to the server, or by Save As, **by an Instance that
+  had restored them into the Tab**. A save by another Instance, which had
+  the Tab loaded without them, writes that Instance's text and leaves the
+  kept edits kept;
 - step 2 finds the server's file equal to the kept text;
 - the user discards: closing the Tab asks `This Tab has kept edits that
-  are not on web1. Discard them?` with `[Discard] >Cancel<`; closing the
-  Session lists them in the Close Session dialog as it lists unsaved
-  Tabs, with the line `N Tabs have kept edits that are not on web1.
-  Closing discards them.`;
+  are not on web1. Discard them?` with `[Save Copy to This Computer…]
+  [Discard] >Cancel<`; closing the Session lists them in the Close
+  Session dialog as it lists unsaved Tabs, with the line `N Tabs have
+  kept edits that are not on web1. Closing discards them.` Save Copy
+  writes the copy and returns to the question;
 - the user quits again in the same situation and keeps again: the newer
   text replaces the older.
 
@@ -176,19 +199,22 @@ kept. Edits made after that and never kept are lost with the crash, as
 unsaved edits to any named file are.
 
 **Several windows.** Kept edits belong to the Tab's row. Each Instance
-that loads the Tab restores them into its own copy; the first save ends
-them, and another window's later save meets the conflict check, as two
-windows on one file do today.
+that loads the Tab while the row has them restores them into its own
+copy. The first save by such an Instance ends them, and another window's
+later save meets the conflict check, as two windows on one file do today.
+An Instance that had the Tab loaded before the edits were kept (a second
+window that stayed open while the first quit) does not get them and does
+not end them.
 
 ## Saved state
 
 - A Tab with kept edits is written as a new kind of Tab row, `5`: the
-  path, the two stored files (creator, object and length each, as a
-  scratch names its content), their CRC-32 values, the format, and the
+  path, the two or three stored files (creator, object and length each, as
+  a scratch names its content), their CRC-32 values, the format, and the
   noted values. It exists only in Sessions on a target, which ede 0.4.x
   already refuses.
 - The audit accepts kind `5` only in a Session on a target and requires
-  both files to exist. The sweep keeps files that a row points to.
+  every stored file it names to exist. The sweep keeps files that a row points to.
 
 ## Quit and kill in every state
 
@@ -208,8 +234,10 @@ remembered is gone, and the next launch shows the Sessions not connected.
 
 "Sessions": a part on servers after a restart (dimmed, Reconnect per
 Session, nothing connects by itself). "Quit": keeping edits, where they
-are stored, the three outcomes when they come back, how they end, and that
-a crash still loses edits that were never kept.
+are stored, the outcomes when they come back, that Save never replaces a
+file that changed meanwhile, how they end, Save Copy to This Computer as
+the way to get kept text out without the server, and that a crash still
+loses edits that were never kept.
 
 ## Acceptance and checks
 
@@ -221,15 +249,15 @@ a crash still loses edits that were never kept.
 | C4 | **No schedule before Reconnect.** With the server refused, a not connected Session makes no attempt for an hour of controlled clock. |
 | C5 | **Rename, close, move while not connected** work and send nothing. |
 | C6 | **Keep and restore.** Cut the connection, edit two server Tabs, Quit, Keep Edits for both; the profile holds the four stored files, synced (fault hook order: files before row). Relaunch: both Tabs show the unsaved mark while not connected. Reconnect: each shows the kept text when shown, one Undo returns to the base, Save writes it, and the stored files are removed. |
-| C7 | **The three outcomes.** With the server's file unchanged, equal to the kept text, changed otherwise, and removed: each status text, the clean Tab in the second case, and the conflict dialog at Save in the third and fourth. |
-| C8 | **Cut-off save, then Quit.** A save cut after the swap was sent (both cases of stage 08's stand-in), then Quit with Keep Edits, relaunch, Reconnect: when the swap had happened the Tab is clean; when not, the edits are restored. |
-| C9 | **Discard and Cancel.** Discard at the question leaves no stored file. Cancel keeps ede running with the edits. Closing a Tab with kept edits asks and discards; Close Session lists them with its line. |
+| C7 | **The outcomes.** With the server's file unchanged, equal to the kept text, changed otherwise, and removed: each status text, the clean Tab in the second case, and the conflict dialog at Save in the third and fourth, after which the server's file is still the other party's. With the server's file unchanged in content but with a newer time (`touch`), the edits are restored and Save succeeds without a conflict. |
+| C8 | **Cut-off save, then Quit.** A save cut after the swap was sent (both cases of stage 08's stand-in), then Quit with Keep Edits, relaunch, Reconnect: when the swap had happened the Tab is clean; when not, the edits are restored. **With further edits after the cut-off save**, then Quit and Keep: three files are stored; when the swap had happened, the Tab comes back with the saved text as its base and the further edits unsaved, and Save succeeds without a conflict; when not, the base is the old text and Save succeeds too. |
+| C9 | **Discard and Cancel.** Discard at the question leaves no stored file. Cancel keeps ede running with the edits. Closing a Tab with kept edits asks and discards; Close Session lists them with its line. **Without the server:** in a not connected Session, with the server unreachable, Save Copy to This Computer writes a Tab's kept text and an untitled Tab's text to local files byte for byte, starts no `ssh`, and leaves the kept edits kept; the same from the discard question, which then is still open. |
 | C10 | **Kept twice.** Keep, relaunch, Reconnect, edit further, cut, Quit, Keep: one pair of stored files, with the newer text. |
 | C11 | **Crash after restore.** Keep, relaunch, Reconnect, show the Tab, `kill -9`: the next Reconnect restores the kept text again. |
 | C12 | **Failures.** No room for the stored files: the question stays with the reason and nothing is half stored. A stored file shortened or with a flipped bit: the Tab opens from the server with its status text and the files stay. |
 | C13 | **Every row of the table** "Quit and kill in every state", each ended by Quit and by `kill -9`, followed by a relaunch: Sessions not connected, no `ssh` left, working files gone after the next start, and the server's files whole. |
 | C14 | **Saved state.** Round trip of Tab kind `5`; the audit refuses it in a local Session and with a missing stored file; the sweep keeps referenced files and removes them once the row is plain again. |
-| C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. |
+| C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. **A window that never had them:** Instances A and B have the Tab loaded, the connection is cut, A edits, quits and keeps; B reconnects and saves its own text: the row still has the kept edits and the stored files; A's relaunch and Reconnect restores them and reports that the file changed meanwhile. |
 | C16 | **Nothing secret stored.** After a run with a remembered password and kept edits, the profile holds the kept text and no trace of the password (the search of stage 06). |
 | C17 | Terminal tests: quit while cut with Keep Edits, relaunch, Reconnect from the Sessions pane, see the text, save. |
 | Regression | The commands of stage 05; the 0.4.0 tests of Quit, Close Session and the Sessions pane. |
@@ -244,6 +272,13 @@ Mutation checks:
   and C8's first case fail.
 - With stored files removed at restore instead of at the ending, C11
   fails.
+- With any Instance's save ending kept edits, C15's last case fails (the
+  kept text is gone).
+- With the third stored file left out, C8's further-edits case meets a
+  conflict.
+- With the old noted values kept after a restore, C7's `touch` case
+  meets a conflict.
+- With Save Copy disabled while not connected, C9's last case fails.
 
 ## Validation record
 

@@ -171,7 +171,9 @@ Approved by the user on 2026-12-22, with the decisions and corrections of
 - Quitting while not connected can keep unsaved edits to server files:
   they are stored on this computer and return after Reconnect, with a
   warning before they overwrite a file that changed on the server.
-  Discard and Cancel stay.
+  Discard and Cancel stay. *(As specified in stage 11: the warning is
+  shown, and Save then stops with the conflict choices of `0.4.0`, which
+  have no "overwrite". See decision 24.)*
 - The server file on screen is checked for changes by others every 5
   seconds, other server Tabs when they are shown.
 - Working copies are readable only by the user and are deleted when the
@@ -275,6 +277,23 @@ Measured on `0.4.0` with its limits raised, on a 4-core Linux machine:
 - One login whose own channel is the file transfer serves further
   commands in 0.01 s each and ends by itself 2 seconds after its parent
   is killed.
+- A command sent to `sh` in the form of [stage
+  06](06_logging_in.md#commands-on-the-server) returned its output and
+  status in 0.01 s; closing its input ended it on the server at once;
+  after `kill -9` of the parent with a command in flight the command was
+  gone within 0.5 s and both `ssh` processes within 1.5 s; with the
+  login gone, a command stopped with status 255 and did not log in
+  (`-o BatchMode=yes -o ProxyCommand=false`). Tried with `dash` and
+  `bash`.
+- `ssh` hands the path of its `-F` file to a jump host's `ssh` without
+  quoting, so that path must hold no blank; a jump host that is an ede
+  target is found only when its block is in that same file.
+- Found in review, on OpenSSH 9.6: after about 5,500 keystrokes a
+  document of `0.4.0` holds working files that have no name any more
+  (compaction); a catalog replaced twice by rename can come back under
+  its old inode number; a wrong passphrase prints nothing before the
+  question is asked again; the two size answers of a busy log differed
+  in 7 of 300 rounds; `ls -ldn` shows no sign of a `user.*` attribute.
 - SFTP at 100 ms round trip: open 0.5 s, save 1.2 s, a folder of 5,000
   entries 1.0 s with 8 requests in flight, 18 MiB/s.
 - `ServerAliveInterval 2` with `ServerAliveCountMax 3` ended a frozen
@@ -292,9 +311,9 @@ Measured on `0.4.0` with its limits raised, on a 4-core Linux machine:
 | "This Instance is 0.5.0" | `instances/<instance id>/format` | 02 | Not read. 0.5.0 refuses to start beside an Instance without it. |
 | A Session with more than 150 Tabs | Ordinary rows | 04 | `Session has too many ordinary tabs`. |
 | A Session on a target, and a folder Session on a target | Record kinds `7` and `8` | 07, 09 | `Unknown session record kind`. |
-| A Tab with kept edits | Tab kind `5`, two files in the recovery store | 11 | Only inside kinds `7` and `8`. |
+| A Tab with kept edits | Tab kind `5`, two or three files in the recovery store | 11 | Only inside kinds `7` and `8`. |
 | Targets, Global options, the drop time | `config.toml`, `[ssh]` | 05 | Rejects the file's unknown table and runs on defaults, with a warning. |
-| The socket folder | `instances/<instance id>/s/`, or a short folder named in `instances/<instance id>/sockets` | 06 | Not read. |
+| ede's ssh folder (generated ssh files, sockets) | `instances/<instance id>/s`, or a folder with a short plain path named in `instances/<instance id>/ssh-folder` | 05 | Not read. |
 | Passwords, passphrases, codes | Nowhere on disk | 06 | |
 
 ## Stages
@@ -373,16 +392,16 @@ finds one of them wrong amends the stage and lists it under Amendments.
 | # | Stage | Choice |
 | --- | --- | --- |
 | 14 | 01 | Working files are under `<profile>/instances/<instance id>/work/`; a background thread removes the trees a crash left. |
-| 15 | 02 | The catalog is a base plus appended changes while 0.5.0 runs (`EDECAT03`) and is written back in the 0.4.0 form when the last Instance quits, so that 0.4.x still opens profiles that hold nothing new. |
-| 16 | 03 | At most 12 Tabs are awake in an Instance (`AWAKE_TABS`). Files named on the command line are checked at launch only for existing and being readable; errors in their content show when the Tab is first shown. |
-| 17 | 04 | The filter's details: it matches the name and group name without regard to case, shows `3 of 2,000 tabs`, is empty when the pane reopens. A path that starts with `-` without `--` is refused with a shorter message now that no count is named. |
-| 18 | 05 | SSH is its own top-level section of Settings with the pages Targets, Global Options and Connection. The drop time S becomes `ServerAliveInterval` S/3 (rounded up) and `ServerAliveCountMax` 3, from 5 to 3,600 seconds. A target's name allows letters, digits, `.`, `_` and `-`. OpenSSH 8.4 or newer is required. Restore Defaults keeps the targets. |
-| 19 | 06 | One `ssh` process per Connection whose own channel is the file transfer. ssh's questions reach ede through a helper mode of the `ede` program and a socket in a private folder. Remember is offered on the passphrase dialog too (not ticked). A remembered answer is given at most once per login attempt. On Linux the process is marked not dumpable when the first answer is remembered. Settings shows what is remembered for a target, with Forget. Test also reports whether the login allows commands. The dialogs of ssh's questions have the padding of Open Remote. |
-| 20 | 07 | "Same target" means the same name with the same typed user and port. A typed path is taken byte for byte, with nothing decoded. Before every save ede reads the server's file and compares it; this costs a read of the file per save. ede does not save over files on a server without `posix-rename@openssh.com`. ACLs are looked for with `ls -ldn` (and `getfattr` where present); on a login that allows only file transfer they can not be seen. A file made by Save As on a server has mode 0600, as locally. Folder listings in dialogs stop at 50,000 entries. |
-| 21 | 08 | The state words `(reconnecting)`, `(paused)`, `(needs you)`, `(disconnected)` after the Session's name, and the Reconnect button in the Sessions pane. No dialog ever opens by itself during a drop; the user chooses Reconnect to answer a question. Typing restarts the schedule only when it is paused. Restarts are at least 5 seconds apart. Menu commands Disconnect from Server and Reconnect to Server. A wake is noticed by a jump of the clock. A changed drop time applies at the next login. |
-| 22 | 09 | New, Rename and Delete on a server are refused while not connected and never run later. A delete or rename cut off by a drop is never retried; ede reports what the server shows. Folders on screen are checked every 5 seconds. The server follows link chains (no three-link limit). |
-| 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP and recognizes a replaced file by its values and by comparing the last 4 KiB. |
-| 24 | 11 | Kept edits are two complete files in the recovery store (the file as last read, and the text), without the undo history. They stay until the Tab is saved or discarded, so a crash after they came back does not lose them. Everything in a Session that is not connected waits, untitled Tabs included. Keeping is offered only at Quit. |
+| 15 | 02 | The catalog is a base plus appended changes while 0.5.0 runs (`EDECAT03`) and is written back in the 0.4.0 form when the last Instance quits, so that 0.4.x still opens profiles that hold nothing new. Only an incomplete last change is cut away after a crash; any other fault in the file is damage and is refused with the file untouched. |
+| 16 | 03 | At most 12 Tabs are awake in an Instance (`AWAKE_TABS`). Files named on the command line are checked at launch only for existing and being readable; errors in their content show when the Tab is first shown. Every working file of a document gets and keeps a name, so that a sleeping Tab can always be woken; a document that has one without a name does not sleep. |
+| 17 | 04 | The filter's details: it matches the name and group name without regard to case, shows `3 of 2,000 tabs`, is empty when the pane reopens. A path that starts with `-` without `--` is refused with a shorter message now that no count is named. **One bound of `0.4.0` stays: 4,096 Tabs with unsaved changes per running ede.** A Replace All that would go past it changes nothing and says so. |
+| 18 | 05 | SSH is its own top-level section of Settings with the pages Targets, Global Options and Connection. The drop time S becomes `ServerAliveInterval` S/3 (rounded up) and `ServerAliveCountMax` 3, from 5 to 3,600 seconds. A target's name allows letters, digits, `.`, `_` and `-`; its user those and `@`, `+`. **OpenSSH 8.5 or newer is required.** Restore Defaults keeps the targets. Every ede target is written into every generated file, so that a jump host can be an ede target. The generated files and the sockets live in a folder with a short path without blanks, which for a profile under `Application Support` on a Mac is a private folder under `/tmp`. When `ssh` does not answer the check of options within 5 seconds, Settings saves and says that they were not checked. |
+| 19 | 06 | One `ssh` process per Connection whose own channel is the file transfer. ssh's questions reach ede through a helper mode of the `ede` program and a socket in a private folder; the helper is answered only when the login's own `ssh` started it. **A key's passphrase is never remembered** (the approved rule names password logins; ssh-agent is the place for keys). A remembered password is given at most once per login attempt, only for the same target, server and question, and not in an attempt in which the server's key was newly accepted. A question whose text the server wrote can only be a password or an "other" question. On Linux the process is marked not dumpable when the first password is remembered. Settings shows what is remembered for a target, with Forget. Test also reports whether the login allows commands. Commands on the server run through `sh` in a form that ends them when ede closes their input or dies, and they can not log in by themselves. The dialogs of ssh's questions have the padding of Open Remote. |
+| 20 | 07 | "Same target" means the same name with the same typed user and port. A typed path is taken byte for byte, with nothing decoded. Before every save ede reads the server's file and compares it; this costs a read of the file per save. ede does not save over files on a server without `posix-rename@openssh.com`. ACLs are looked for with `ls -ldn` (`ls -lden` on a Mac server); on a login that allows only file transfer they can not be seen. **Extended attributes and security labels are not checked on a server, and a save there does not keep them** (a local save refuses such files; over SFTP they can not be seen dependably). When the check for hard links and ACLs gives no usable answer, ede does not save over the file. A file made by Save As on a server has mode 0600, as locally. Folder listings in dialogs stop at 50,000 entries. A Session made from an ede target does not connect after that target was deleted from Settings. |
+| 21 | 08 | The state words `(reconnecting)`, `(paused)`, `(needs you)`, `(disconnected)` after the Session's name, and the Reconnect button in the Sessions pane. No dialog ever opens by itself during a drop; the user chooses Reconnect to answer a question. Restarts of the schedule are at least 5 seconds apart, and typing causes one at most once in 30 seconds. After a restart the schedule's times count from the restart. A login that drops again within 60 seconds does not reset the schedule. An answer ede can not read stops the tries. Menu commands Disconnect from Server and Reconnect to Server. A wake is noticed by a jump of the clock. A changed drop time applies at the next login. |
+| 22 | 09 | New, Rename and Delete on a server are refused while not connected and never run later. A delete or rename cut off by a drop is never retried; ede reports what the server shows. A delete removes only what was counted for the confirmation, and checks every folder before it goes in. Folders on screen are checked every 5 seconds. The server follows link chains (no three-link limit). |
+| 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search, except that the server follows longer chains of links. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP; when the answers differ it opens the path anew and compares the last 4 KiB, and only a mismatch means a replaced file. |
+| 24 | 11 | Kept edits are complete files in the recovery store (the file as last read, the text, and the text of a save that was cut off), without the undo history. They stay until the Tab is saved by a window that restored them, or discarded, so a crash after they came back does not lose them. **Save never writes over a file that changed on the server**: as in `0.4.0`, the conflict dialog offers Keep Editing, Open Saved Version and Save As, and no "overwrite". Everything in a Session that is not connected waits, untitled Tabs included; Save Copy to This Computer still works there for kept edits and untitled Tabs, so that text on this computer never depends on a server. Keeping is offered only at Quit. |
 
 ## Amendments
 
@@ -399,5 +418,11 @@ None yet.
 - Approval, 2026-12-22: the user approved the rules.
 - Approval, 2026-12-24: the user accepted the mockups and approved the
   staged plan, with decisions 6 to 13.
-- Specification review: pending.
+- Specification review, 2026-12-24: two separate reviews of the committed
+  draft, one of stages 01 to 04 and one of stages 05 to 12 with this
+  overview, each with experiments on `0.4.0` and OpenSSH 9.6. They
+  reported 6 blocking, 19 major and 23 minor findings. Every one was
+  corrected in the stage files; where a correction is a choice, it is in
+  the table of decisions 14 to 24 above. A further review of the
+  corrections: pending.
 - Stages: see each stage's validation record.

@@ -31,7 +31,11 @@ rule the user approved stops the work on it until the user decides.
     allows only file transfer (`ForceCommand internal-sftp`), and a second
     server reached through the first as a jump host;
   - a host entry in `~/.ssh/config` with `User`, `Port`, `IdentityFile`
-    and `ServerAliveInterval`, and one with `RemoteCommand`.
+    and `ServerAliveInterval`, one with `RemoteCommand`, and one reached
+    with `CanonicalizeHostname` or a `Match final` block;
+  - an account whose start-up file on the server prints a line;
+  - where one can be had, a computer or container with OpenSSH 8.4 (ede
+    says it is too old) and one with 8.5 or 8.6 (the oldest it accepts).
 - **A laptop** that can sleep and can lose its network (Wi-Fi off, and a
   change from one network to another).
 - An `ede 0.4.0` binary built from `main` at `49f8224` for the
@@ -76,12 +80,18 @@ server and the result.
   and delete an ede target; Global options; a bad option shows ssh's own
   words; Values in effect match `ssh -G` typed in a terminal for three
   targets. The ssh config's bytes and times are unchanged afterwards.
-- L8. Test on each account: ssh-agent (no question), passphrase,
-  password, file transfer only, through the jump host. A new server's
-  question; Cancel; Accept.
+- L8. Test on each account: ssh-agent (no question), passphrase (asked
+  every time, no box), password, file transfer only, through the jump
+  host. The jump host from the Mac with its default profile folder, whose
+  path holds a blank, with the jump host as an ede target and as an ssh
+  config host. A new server's question; Cancel; Accept. The account whose
+  start-up file prints a line: Test reports commands correctly, and with
+  a file transfer program that runs through that shell, the "prints text"
+  result.
 - L9. A remembered password: asked once, not again after a drop; gone
-  after Disconnect and after quitting. Search the profile, the settings
-  folder and the socket folder for it. On macOS and on Linux.
+  after Disconnect and after quitting; asked again at the first login
+  after the server's key was newly accepted. Search the profile, the
+  settings folder and ede's ssh folder for it. On macOS and on Linux.
 - L10. Replace the server's host key: the default refusal with its
   dialog; `StrictHostKeyChecking=no` with a key (warning shown) and with a
   password (refused with the text); `/dev/null` as well.
@@ -92,19 +102,24 @@ server and the result.
   command line, with mouse and keys, in both terminals.
 - L12. Edit and save files on the Linux and on the Mac server; a file
   changed there by another program before Save (conflict choices); a
-  linked file; a file with a second hard link; a set-group-ID file; Save
-  As; Save Copy to This Computer; a name with wide characters; names that
+  linked file; a file with a second hard link; a set-group-ID file; a
+  file with an ACL on each server (refused); a file with an extended
+  attribute (saved; the attribute is gone, as the README says); Save As;
+  Save Copy to This Computer; a name with wide characters; names that
   differ only in capitals on the Mac server.
 - L13. The 200 MiB file: open, edit, save; times recorded.
 - L14. A folder Session on each server: expand, New File, New Folder,
-  Rename with open Tabs inside, Delete of a folder; a change made on the
-  server appears; the 5,001-entry folder.
+  Rename with open Tabs inside, a rename that changes only capitals on
+  the Mac server, Delete of a folder; a change made on the server
+  appears; the 5,001-entry folder.
 - L15. Pins, groups, moving Tabs between Sessions on the same target and
   the refusals, highlighting, line numbers, copy in a local Session and
   paste in a server's and back, with the system clipboard.
 - L16. Folder search on the Linux server, on the Mac server and on the
-  account that allows only file transfer; Replace All; Follow Remote File
-  on the growing log through a rotation.
+  account that allows only file transfer; Replace All; cancelling a
+  search of a large tree and quitting during one (no `find` or `grep` is
+  left on the server); Follow Remote File on the growing log through a
+  rotation, and for ten minutes on a busy log without a false "replaced".
 
 **Dropped connections**
 
@@ -131,7 +146,9 @@ server and the result.
   page.
 - L24. Network off, edit two files, Quit, Keep Edits; reopen, Reconnect:
   the edits return; with one of the files changed on the server meanwhile,
-  Save asks.
+  Save stops with the conflict choices and the server's file stays. With
+  the server switched off for good: Save Copy to This Computer gets the
+  kept text out.
 - L25. Two windows on one profile, each with its own connection; quit
   one.
 
@@ -174,11 +191,30 @@ evidence, of these claims:
 - Nothing typed by the user or sent by a server reaches a shell on either
   side except through the one quoting function, and nothing reaches `ssh`
   as an option.
-- No `ssh` process and no socket outlives ede.
-- Working copies, kept edits and the socket folder are readable by the
-  user only.
+- No `ssh` process that ede started and no socket outlives ede, with or
+  without a command in flight. Stated exception: a shared connection that
+  the user's own ssh config keeps open for a jump host
+  (`ControlPersist`), which is `ssh`'s doing and the user's setting.
+- A command on the server can only use the Connection; it can not log in
+  by itself.
+- Working copies, kept edits and ede's ssh folder are readable by the
+  user only. The ssh folder's path is plain and short on every system.
+- ede's helper answers only a program that the login's own `ssh` started.
+  A remembered password is given only for the same target, server and
+  question, at most once per attempt, and never in an attempt in which
+  the server's key was newly accepted.
+- A server can not choose which dialog ede shows: text it writes can
+  neither open the New server nor the Passphrase dialog, and text printed
+  before the login can not change the result ede reports.
 - A server can not make ede write outside its own folders, or loop, or
-  use unbounded memory.
+  use unbounded memory. A server that accepts and drops is tried on the
+  schedule's times, not faster.
+- Deleting a folder removes only what was counted and enters only real
+  folders in their place; the one gap that SFTP leaves is named in the
+  README.
+- What "Remember until ede closes" does and does not protect against is
+  stated per system in the README, without a claim that goes further
+  than the checks.
 
 ## README
 
@@ -187,7 +223,9 @@ A final pass over the whole README: every section that mentions the
 Quit, Settings and the upgrade notes; the new "SSH" section; the list of
 what 0.5.0 does not do (a terminal inside ede, port forwarding, saving
 with `sudo`, Windows servers, files of two places in one Session,
-reconnecting by itself after reopening). No reference to these
+reconnecting by itself after reopening, remembering a key's passphrase,
+keeping extended attributes and security labels when saving on a server,
+writing over a file that changed since it was opened). No reference to these
 specifications. Every link resolves.
 
 ## Regression and handoff

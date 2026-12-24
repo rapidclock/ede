@@ -117,7 +117,8 @@ left and right edges; the highlight bar and the rule run from edge to edge.
 
 - `SERVER` is a target's name, or any host name or address; IPv6 in `[ ]`.
   It follows the rules of a target's Name in stage 05, so it can not start
-  with `-`. `USER` follows the rules of User, `PORT` is 1 to 65,535.
+  with `-`. `USER` follows the rules of User, `PORT` is 1 to 65,535. An
+  IPv6 address is given to `ssh` without the brackets.
 - `PATH` starts at the top of the server and is taken as typed, byte for
   byte. Nothing is decoded: `%20` is those three characters, and `?` and
   `#` are part of the name.
@@ -225,11 +226,13 @@ Save on a server Tab follows the steps of a local save
 ([`src/document/save.rs`](../../../src/document/save.rs)), carried out on
 the server. The old file stays whole until the new one is complete.
 
-1. **Is it still the file that was opened?** `LSTAT` the path the Tab
-   leads to. It must be a regular file with the size, time, permissions,
-   owner and group ede noted. If so, ede reads the file from the server and
-   compares it with what it noted, byte for byte, because a time in whole
-   seconds can hide a change. Any difference: [conflict](#conflicts).
+1. **Is it still the file that was opened?** `REALPATH` of the path as
+   given must still answer the path the Tab leads to (a link that now
+   points elsewhere is a change). `LSTAT` of that path must show a regular
+   file with the size, time, permissions, owner and group ede noted. If
+   so, ede reads the file from the server and compares it with what it
+   noted, byte for byte, because a time in whole seconds can hide a
+   change. Any difference: [conflict](#conflicts).
 2. **Can ede replace it faithfully?** See [Files ede does not
    replace](#files-ede-does-not-replace).
 3. **Room.** When the server answers `statvfs@openssh.com`, the free space
@@ -243,8 +246,14 @@ the server. The old file stays whole until the new one is complete.
    when they are not as asked: `Save As required: unable to preserve
    ownership or permissions`.
 6. `fsync@openssh.com` when the server offers it, then `CLOSE`.
-7. **Check again.** `LSTAT` the old file: unchanged since step 1, else
-   conflict.
+7. **Check again.** ede takes the profile's file-save lock, which a local
+   save holds for the same steps
+   (`open_file_save_lock` in [`src/recovery.rs`](../../../src/recovery.rs)),
+   and keeps it through step 9, so that two Instances can not both pass
+   this check for one file. Then `REALPATH` and `LSTAT` as in step 1:
+   unchanged since step 1, else conflict. The lock is released when step 9
+   ends or the Connection does; the 60-second rule of [the SFTP
+   client](#the-sftp-client) bounds that.
 8. **Swap.** `posix-rename@openssh.com` of the new file onto the old path.
    This is the one step that changes the user's file.
 9. **Confirm.** `LSTAT` the path: a regular file of the size written, with
@@ -261,7 +270,12 @@ the server. The old file stays whole until the new one is complete.
   ede does not save over files there: `Save As required: web1 cannot
   replace a file in one step`. Save As to a new name works.
 - A `.ede-save-` file that a cut connection left behind is removed by the
-  Tab's next save. One left by a crash of ede stays, as locally.
+  Connection at its next login, before anything else is done: the
+  Connection keeps the paths of the files it created and could not remove,
+  and removes those that are still regular files. This does not wait for
+  the Tab's next save, and it works when the Tab was closed meanwhile. One
+  left by a crash or a quit of ede stays, as locally; the README says what
+  the name means.
 - Saves of several Tabs run one after another on one Connection.
 
 ### Save As
@@ -317,21 +331,41 @@ locally, ede refuses and offers Save As:
 | --- | --- | --- |
 | More than one hard link | Below | `Save As required: multiple hard links` |
 | Set-user-ID, set-group-ID or sticky bit | The permissions from `LSTAT` | `Save As required: special permissions or flags` |
-| An ACL, or extended attributes | Below | `Save As required: extended attributes, ACLs or filesystem flags` |
+| An ACL | Below | `Save As required: extended attributes, ACLs or filesystem flags` (the text of a local save) |
+| The check gave no usable answer | Below | `Save As required: unable to check hard links and ACLs on web1` |
 
-- **When the login allows commands**, ede runs one read-only command
-  before the first save of a Tab and again when the file's noted values
-  change: `LC_ALL=C ls -ldn -- PATH`. The path is written into the script
-  inside single quotes by one function, which turns each single quote of
-  the path into `'\''`; nothing else of a path can end the quotes. The
-  second field is the link count. A `+` or `@` after the ten permission characters means an ACL or
-  extended attributes. Where `getfattr` exists it is asked too. A `.`
-  (a security label) is accepted.
+This is the list of the approved rules: ACLs, several hard links, special
+permission bits. **Extended attributes and security labels are not
+checked on a server, and a save does not carry them**: the new file gets
+what the server gives a new file in that folder. A local save refuses
+such files; over SFTP there is no dependable way to see them (`ls` shows
+no sign of a `user.*` attribute on Linux, and `getfattr` is not installed
+on common systems). The README says so.
+
+The check runs before every save over an existing file.
+
+- **When the login allows commands**, ede runs one read-only command in
+  the form of [stage 06](06_logging_in.md#commands-on-the-server). The
+  Connection asks `uname -s` once. The command is `LC_ALL=C ls -ldn --
+  PATH`, and `LC_ALL=C ls -lden -- PATH` when the answer was `Darwin`.
+  The path is written into the script inside single quotes by one
+  function, which turns each single quote of the path into `'\''`;
+  nothing else of a path can end the quotes.
+  - The first line must be ten permission characters, at most one further
+    character, blanks, and a number, which is the link count.
+  - On every system but macOS, a `+` after the permission characters
+    means an ACL. A `.` (a security label) and no character are accepted.
+  - On macOS an `@` there means extended attributes and can hide the `+`,
+    which is why `-e` is added: it prints each ACL entry on a line of its
+    own after the first. Any further line means an ACL.
 - **When the login allows only file transfer**, ede reads the listing of
-  the file's folder (at most 50,000 entries) and takes the link count from
-  the file's line, when the line has the usual `ls -l` form. ACLs and
-  extended attributes can not be seen there; the README says so.
-- When neither gives an answer, ede saves.
+  the file's folder and takes the link count from the file's line, which
+  must begin as above. ACLs can not be seen there; the README says so.
+- **No usable answer** refuses the save with the text of the table: a
+  command that fails or prints a first line of another form; a folder with
+  more than 50,000 entries, or a line of another form, on a
+  file-transfer-only login. ede does not guess. Save As to a new name
+  always works.
 
 ## What works as it does locally
 
@@ -367,8 +401,17 @@ locally, ede refuses and offers Save As:
   closes without a Session using it, and when ede quits.
 - **Until stage 08**, a lost connection is reported once, `Connection to
   web1 lost: REASON`. Tabs stay as they are, with their working copies.
-  The next Save, Open Remote or refresh check in that Session logs in
-  again, asked by the user.
+  The next Save or Open Remote in that Session logs in again and may show
+  `ssh`'s questions; the refresh check does not log in. Stage 08 replaces
+  this paragraph.
+- **A target that is gone.** A Session remembers whether its target was an
+  ede target ([Saved state](#saved-state)). When it was, and Settings no
+  longer has an ede target of that name, no login is started for the
+  Session, by the user or otherwise: `buildbox is no longer a target in
+  Settings > SSH. Add it again to connect, or close this Session.` This
+  is a final result for stage 08. Otherwise the name would be handed to
+  `ssh` as a plain host name and could reach another machine. A host that
+  was removed from the ssh config fails in `ssh` with its own message.
 - When the server's key had changed and the user's options allowed the
   login (stage 06), the Session's name is followed by ` (key changed)` in
   the Sessions pane.
@@ -384,6 +427,10 @@ locally, ede refuses and offers Save As:
   in its greeting. Stage 09 adds `MKDIR` and `RMDIR`.
 - At most 64 requests in flight. Every answer must carry the number of a
   request in flight and a type that fits it.
+- When a request is in flight and no byte arrives from the server for 60
+  seconds, the Connection is ended and counts as dropped (stage 08). A
+  file transfer program that hangs while the connection itself still
+  answers is not noticed by `ssh`.
 - An answer longer than 256 KiB, an unknown number, a wrong type or a
   length that does not add up ends the Connection: `web1 sent an answer
   ede does not understand`.
@@ -395,8 +442,9 @@ locally, ede refuses and offers Save As:
 
 ## Saved state
 
-- A Session record gains the target: name, typed user (may be empty) and
-  typed port (0 for none). It is written as a new record kind, `7`, so a
+- A Session record gains the target: name, typed user (may be empty),
+  typed port (0 for none), and what the name was when the Session was
+  made: an ede target, a host of the ssh config, or neither. It is written as a new record kind, `7`, so a
   Session on a target makes ede 0.4.x refuse the profile with `Unknown
   session record kind`, as approved. Kind `8`, for folders, comes in
   stage 09. Local Sessions are written as before.
@@ -408,9 +456,13 @@ locally, ede refuses and offers Save As:
 
 Open and Open Remote; the address form with examples; the table of where
 things open; saving and its checks, including the full read before each
-save and what that costs for large files; what is not checked on
-file-transfer-only logins; Save Copy to This Computer; the renamed HTTP(S)
-setting; that 0.4.x does not open a profile with a server's Session.
+save and what that costs for large files; which files ede does not
+replace, that extended attributes and security labels are not kept by a
+save on a server, and what is not checked on file-transfer-only logins;
+that a file named `.ede-save-` followed by 8 characters is an unfinished
+save and can be deleted when no ede is saving there; Save Copy to This
+Computer; the renamed HTTP(S) setting; that 0.4.x does not open a profile
+with a server's Session.
 
 ## Acceptance and checks
 
@@ -425,18 +477,18 @@ the SFTP client names each step of Reading and Saving; a test can end the
 | C3 | **Addresses.** A table of addresses: each accepted form, IPv6, user and port, the literal `%`, `?` and `#`, every error text, a server name starting with `-`. `-l` and `-p` reach `ssh` only when typed. |
 | C4 | **Launch.** Two files on one server; a server file with an HTTP(S) address; the three refused mixes with their texts; no `ssh` is started by a launch without an address. |
 | C5 | **Changed on the server before Save.** Changed content with a new time; changed content with the same size and the same whole-second time (set back with `touch`); permissions changed; file removed; file replaced by a folder: each gives the conflict dialog and leaves the server's file as the other party left it. The three choices work. |
-| C6 | **Cut at every step.** For each step of Saving, the connection is ended at that step: the server's file is byte for byte the old or the new text, never anything else; the Tab keeps its edits; after logging in again, Save succeeds and removes the leftover file. The same for each step of Reading: the open fails cleanly and leaves no working file. |
-| C7 | **Files ede does not replace.** With commands: a second hard link, a set-group-ID bit and (where the test system supports them) an ACL each refuse with their text and leave the file untouched. Without commands: the hard link is refused; a file with an ACL is saved. A path with blanks, single and double quotes, a backslash, `$( )`, a backquote and a line break reaches `ls` as one argument and runs nothing. |
-| C8 | **Links.** Saving through a link replaces the file it leads to and keeps the link. A link that is redirected between open and save is a conflict. |
+| C6 | **Cut at every step.** For each step of Saving, the connection is ended at that step: the server's file is byte for byte the old or the new text, never anything else; the Tab keeps its edits; the leftover `.ede-save-` file is gone right after the next login, also when the Tab was closed before it; Save then succeeds. The same for each step of Reading: the open fails cleanly and leaves no working file. |
+| C7 | **Files ede does not replace.** With commands: a second hard link, a set-group-ID bit and an ACL (`setfacl` on the Linux CI runner, `chmod +a` on the macOS one, where the file also carries an extended attribute so that `@` hides the `+`) each refuse with their text and leave the file untouched. A file with only a `user.*` extended attribute is saved. Without commands: the hard link is refused; a file with an ACL is saved. **No usable answer:** a stand-in `ls` that prints nothing, prints a line of another form, or fails refuses the save with the "unable to check" text; so does a stand-in server whose listing lines have another form, and a folder of 50,001 entries on a file-transfer-only login. The parser is unit-tested on recorded lines of GNU, BusyBox, macOS and FreeBSD `ls` and of OpenSSH's listing. A path with blanks, single and double quotes, a backslash, `$( )`, a backquote and a line break reaches `ls` as one argument and runs nothing. |
+| C8 | **Links.** Saving through a link replaces the file it leads to and keeps the link. A link that is redirected between open and save is a conflict, also when the file it used to lead to is unchanged, and also when it is redirected between steps 4 and 7 (fault hook). |
 | C9 | **Names.** Names with bytes that are not UTF-8, blanks and a leading `-` open from the list and save back under the same bytes. On a server folder that ignores capital letters (macOS CI, or skipped with a reason), Save As to `README.MD` beside `README.md` is refused as an existing name. |
 | C10 | **Save As and Save Copy.** Save As of a server Tab, an untitled Tab and an HTTP(S) Tab in a server's Session creates the file on the server and the Tab becomes it; an existing name is refused, also when it appears during the save. Save Copy writes a local file and leaves the Tab, its path and its unsaved state as they were. |
 | C11 | **No posix-rename.** Against a stand-in server that does not name the extension, Save refuses with its text and Save As works. |
 | C12 | **Changes by others.** A file changed on the server refreshes a clean Tab on screen within 6 seconds and a clean Tab in the background when it is shown; a Tab with edits is not refreshed. No request is sent for Tabs that are not on screen. |
 | C13 | **Moving.** Each rule of Moving Tabs between Sessions, for a single Tab, a multiple selection and a group, with the texts. |
 | C14 | **Shared Connection.** Two Sessions on one target in one Instance use one `ssh` process; a second Instance uses its own. Closing the last Session ends the process within 5 seconds. |
-| C15 | **A hostile or broken server.** Against a stand-in: an answer of 300 KiB, an unknown request number, a wrong type, a listing with `../x` and an empty name, a file that grows while it is read, a size that does not match the bytes sent. ede ends the Connection or the open with its text and writes nothing outside its `work` folder. |
+| C15 | **A hostile or broken server.** Against a stand-in: an answer of 300 KiB, an unknown request number, a wrong type, a listing with `../x` and an empty name, a file that grows while it is read, a size that does not match the bytes sent, a server that stops answering a request while `ssh` stays up (the Connection ends after the 60 seconds, shortened for the test). ede ends the Connection or the open with its text and writes nothing outside its `work` folder. |
 | C16 | **As locally.** Pin, group, sleep and wake (stage 03's forced sleep after every editing step), highlight, Find and Replace across the Session, copy in a local Session and paste in a server's and back. |
-| C17 | **Saved state.** Round trip of record kind `7`; the audit refuses a relative path; a 0.4.0 reader refuses the catalog with `Unknown session record kind`; a profile without a server's Session is still written in the 0.4.x form at rest (stage 02). |
+| C17 | **Saved state.** Round trip of record kind `7` with each of the three kinds of name; a Session made from an ede target refuses to log in after the target is deleted or renamed in Settings, with its text, and starts no `ssh`; the same name as a plain host name does start one. The audit refuses a relative path; a 0.4.0 reader refuses the catalog with `Unknown session record kind`; a profile without a server's Session is still written in the 0.4.x form at rest (stage 02). |
 | C18 | **Dialogs.** Interface tests of both steps, the Server row, Change, the padding, the first lines, `Reading…`, the 50,000 entry line, Save As and Save Copy, at 100 and at 60 columns. |
 | C19 | Terminal tests: the whole path from the File menu to a saved server file; a launch with an address. |
 | Speed | Recorded, not gated: open and save of 1 MiB and 64 MiB against the local fixture. |
@@ -447,6 +499,12 @@ Mutation checks:
 - With the byte-for-byte comparison of step 1 removed, the same-second
   case of C5 fails.
 - With step 7 removed, a test that changes the file after step 4 fails.
+- With the `REALPATH` comparison removed from steps 1 and 7, C8 fails.
+- With "no usable answer" treated as "save", C7 fails.
+- With the file-save lock taken out of steps 7 to 9, a test with two
+  Instances that both stand before step 7 (fault hook) lets both swap;
+  with it, the second sees a conflict.
+- With the check for a deleted ede target removed, C17 fails.
 - With the swap done as remove-then-rename, C6 fails.
 - With the single-quote rule removed from the function that writes a
   path into a script, C7 fails.

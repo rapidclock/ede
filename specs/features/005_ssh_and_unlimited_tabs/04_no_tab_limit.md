@@ -23,17 +23,21 @@ removed, with every use:
 | --- | --- | --- |
 | `run_launch_with_config`, `run_session` in `src/lib.rs` | `Maximum 150 startup tabs, including Stdin`, `Expected at most 150 startup paths` | No maximum. Every file argument becomes a Tab; stage 03 loads only the one shown. |
 | `reserve_room` in `src/editor/session.rs` | `150 open tabs` | Only the Tab allowance decides (below). |
+| `new_order` and `check_capacity` in `registry/tabs.rs` | `150 open tabs` when the Session's ordinary Tabs reach 150 | Checks removed. |
 | The audit in `catalog/audit.rs` | `Session has too many ordinary tabs` | Check removed. |
-| `prepare_move` in `registry/movement.rs` | At most 150 Tabs per move | Any number. |
-| Close Session's Move All in `registry/closing.rs` | `NAME has room for N more tabs; M scratches need to move`, `Destination exceeds 150 open tabs` | No refusal for room. |
+| `prepare_move` in `registry/movement.rs` | At most 150 Tabs per move; `Destination exceeds 150 open tabs` | Any number, no refusal for room. |
+| Close Session's Move All in `registry/closing.rs` | `NAME has room for N more tabs; M scratches need to move` | No refusal for room. |
+| `session_rows` in `registry/closing.rs` (`MAX_CLOSE_ROWS` 4,096) | `Session has too many rows to close at once` | Bound and message removed: a Session of any size can be closed, with Move All too. |
 | `make_room_for_shared` in `src/editor/shared.rs` | Closes the oldest saved-version comparison Tabs to make room for shared Tabs | Removed; comparisons are closed only by the user. |
 | New File in the folder panel (`shared/entries.rs`) | Refused in a full Session | Not refused. |
 | Replace All over unopened files (`src/editor/search.rs`) | `Too many files: N need tabs, M free. Close tabs or narrow the search.` | Not refused ([below](#find-and-replace-across-a-session)). |
 | `restore_startup` in `src/editor/recovery.rs`, the legacy migration in `catalog.rs` | Rows beyond 150 stay in, or go to, Recovery | No overflow. Rows already in Recovery stay there until the user restores them, as today. |
-| `reap_streams` in `recovery/profile.rs` | Loops at most 150 times | Loops until no dead stream is left. |
+| `reap_streams` in `recovery/profile.rs` | Loops at most 150 times, and goes round again when a change answers `NotFound` | Loops until `dead_stream` finds none, or names a Tab it has already named in this call. |
 | The queue of open-error dialogs in `src/app.rs` | Capped at 150 | Capped at the new constant `OPEN_ERROR_LIMIT` = 150. |
 | `Action::bytes` in `src/editor.rs` | Adds `TAB_LIMIT` pointers to an action's charge | Charges the pointers the action really carries. |
-| `snapshot` in `registry/tabs.rs` | `Vec::with_capacity(TAB_LIMIT)` | Sized from the Session. |
+| `snapshot` in `registry/tabs.rs`, `Rows::read` in `registry/placement.rs` | `Vec::with_capacity(TAB_LIMIT)` | Sized from the Session. |
+| The compile-time check in `src/ui/strip.rs` | `TAB_LIMIT <= 1000` | Removed with the three-digit slot ([Tab strip](#tab-strip)). |
+| Tests that use `TAB_LIMIT` as a size (in `app.rs`, `ui.rs`, `editor.rs`, `app/tabs.rs`, `ui/strip.rs` and others) | Fill a Session to the limit | Use a constant of their own; those that asserted a refusal assert its absence. |
 | `main` in `src/bin/ede.rs` | Reads at most 153 arguments; `ede: expected at most 150 file paths; use -- before dash-prefixed paths` | Reads every argument. A path that starts with `-` without `--` before it is refused with `ede: use -- before dash-prefixed paths`. |
 
 `DESCRIPTOR_TARGET` stays 4,096.
@@ -46,6 +50,16 @@ What still bounds the number of Tabs:
   an Instance has visited. Past that, opening a Tab or attaching a Session
   is refused with the existing `Storage resource limit: memory for open
   tabs`, and nothing else changes.
+- **Tabs with unsaved changes: 4,096 per Instance** (`MAX_CLAIMS` in
+  [`registry/work.rs`](../../../src/recovery/catalog/registry/work.rs)).
+  This bound exists today and stays: every such Tab is listed in the
+  Instance's `state` file, which other Instances read. A further Tab that
+  would get unsaved changes is refused with the existing `Too many
+  protected tabs in this window`. Replace All counts first: when the Tabs
+  it would change, added to those that already have unsaved changes, come
+  to more than 4,096, it changes nothing and reports `Too many files: N
+  would be changed, M more can hold unsaved changes. Save tabs or narrow
+  the search.` The README names the bound.
 - **Disk**, with the existing reserve and messages.
 - **The catalog's memory**, about 250 bytes per Tab of the profile
   (stage 02).
@@ -161,6 +175,19 @@ What changes is how Tabs that are not awake are read:
 | Asleep | Woken, read, and left to sleep again. At most 4 Tabs are awake for a search at a time, beyond the 12 of stage 03. A Tab woken only for a search does not count as used. |
 | Not loaded, a named file | Read from the file on disk by the scanner that reads a folder's unopened files, without loading the Tab and without creating working files. |
 | Not loaded, a scratch or a cached HTTP(S) copy | Read from its object in the recovery store the same way. |
+| Not loaded, and the scanner would not read it in full | Loaded as a Tab, searched, and left to sleep. |
+
+The scanner is made for files nobody opened: it leaves out files over
+16 MiB, files that are not text (a NUL byte) and files that are not valid
+UTF-8, and its walk leaves out hidden entries and `.git`. A Tab is searched
+in full today whatever its file is, and that must stay so. Therefore:
+
+- The scanner is given a not loaded Tab's file directly, so the rules about
+  hidden names and `.git` never apply to a Tab.
+- When the scanner meets one of its other three limits on a Tab's file, it
+  reports that instead of a result, and the Tab is loaded like any Tab and
+  searched from its document. It counts among the 4 Tabs a search may have
+  in progress and sleeps afterwards.
 
 - Results, counts and messages do not say whether a Tab was awake. A match
   in a not loaded Tab is listed under the Tab, and choosing it loads the Tab
@@ -183,7 +210,9 @@ What changes is how Tabs that are not awake are read:
   not in use are kept on disk and reopened when shown; only a few Tabs use
   open files at a time.
 - The Replace All paragraph loses "If the files would not fit in the
-  session's 150 tabs, nothing is changed."
+  session's 150 tabs, nothing is changed." It gains the bound of 4,096
+  Tabs with unsaved changes per running ede, and that Replace All changes
+  nothing when it would go past it.
 - The Tabs pane section describes the filter and its keys.
 - The upgrade paragraph gains the 0.4.x refusal above.
 - The benchmark description is brought up to date.
@@ -197,18 +226,18 @@ of them pinned and two hundred in ten groups.
 | Check | Criterion |
 | --- | --- |
 | C1 | `ede` with 2,000 file arguments starts: text of the shown Tab within 0.5 s; under 100 open descriptors then and after 60 s idle; one working folder. |
-| C2 | Relaunch with the 2,000 Tabs restored: the same three numbers hold. Order, pins, groups, the active Tab and its caret are as before Quit. |
+| C2 | Relaunch with the 2,000 Tabs restored: the same three numbers hold. Order, pins, groups, the active Tab and its caret are as before Quit. A Tab that was asleep at Quit and a Tab that was never loaded in that run come back with the caret, selection and scroll position they had when last shown. |
 | C3 | Idle CPU over 60 s with 2,000 Tabs is within 1.5 times that with 10 Tabs. With five Sessions of 2,000 Tabs visited in turn, within 2 times. |
 | C4 | Visiting 200 of the 2,000 Tabs in turn (Next Tab), typing a character in every tenth: each switch shows text within the existing switch budget for a restored Tab; never more than 100 open descriptors (sampled every 10 ms); at the end every edited Tab still has its edit and Quit asks about each. |
-| C5 | Opening a 2,001st, then Tabs up to 2,200: no refusal. No source, test or README text names a Tab limit, and `git grep` finds no `TAB_LIMIT`. |
+| C5 | Opening a 2,001st, then Tabs up to 2,200: no refusal. No source, test or README text names a Tab limit, and `git grep TAB_LIMIT -- src tests benches README.md` finds nothing. Close Session on a Session of 5,000 Tabs works, and so does its Move All with 5,000 scratches. `reap_streams` ends when a peer's change keeps answering `NotFound` for the same Tab (a test double). |
 | C6 | With `tab_bytes` set to 2 MiB in the test's limits, opening Tabs until the allowance is used up reports `Storage resource limit: memory for open tabs` on the Tab that does not fit; the others work; closing Tabs frees room. |
 | C7 | Move: 1,500 checked Tabs move to another Session in one action and back. Close Session with Move All moves 2,000 Tabs. Both keep order, pins and groups as the 0.4.0 rules say. |
 | C8 | The catalog audit accepts a Session with 2,000 ordinary Tabs. After a clean quit the at-rest catalog is refused by the frozen 0.4.0 audit (stage 02, C12) with `Session has too many ordinary tabs`; with 150 it is accepted. |
 | C9 | Strip: with 2,000 Tabs the arrows show four-digit counts without clipping at 80 and at 15 columns of strip; with 999 Tabs the layout equals 0.4.0's cell for cell (the existing strip tests, extended). Wheel and arrow scrolling from end to end stay in budget. |
 | C10 | Filter: each rule of the section is a unit test on the pane's state (`src/app/tabs.rs`) and the drawn rows (`src/ui/tabs.rs`): matching ignoring case, path hints, group-name match, section rows, counts, no match, highlight move, focus order, type-to-filter from the list, keys in the field, Escape, Multi Select with hidden checks, Select All on shown Tabs, section actions, fixed height, empty on reopen. |
 | C11 | A terminal test with 2,000 Tabs: open the pane, type a name, Enter switches to that Tab. Opening the pane and each key stay within the pane's frame budget. |
-| C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab; never more than 100 open descriptors. |
-| C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. |
+| C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab that the scanner can read; never more than 100 open descriptors. Among the not loaded Tabs with matches are a file of 17 MiB, a file with a NUL byte, a file that is not valid UTF-8, a file named `.env` and a file inside a `.git` folder: each gives the same matches as in 0.4.0, where every Tab is loaded. |
+| C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. The five special Tabs of C12 are replaced like the others. With 4,090 Tabs holding unsaved changes (limits lowered for the test where that is cheaper), a Replace All that would change 10 more Tabs changes nothing and gives the message above; one that would change 6 goes through. |
 | C14 | The legacy migration fixture with more than 150 entries migrates all of them as ordinary Tabs. |
 | C15 | The numbers of this stage are recorded: first text, last descriptor count, idle CPU, switch time, pane open time, filter key time, memory in use, for 150, 2,000 and 10,000 Tabs, beside 0.4.0's for 150. |
 | Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them, and the CI benchmarks. The full-session benchmark runs at 150 Tabs with its cap unchanged, and a new one at 2,000 Tabs under the same 256 MiB cap. Tests that asserted a limit are rewritten to assert its absence. |
@@ -219,6 +248,10 @@ Mutation checks:
   bound fails.
 - With not loaded Tabs loaded for Find instead of read from disk, C12's
   working folder count fails.
+- With a not loaded Tab that the scanner cannot read in full skipped
+  instead of loaded, C12's special Tabs fail.
+- With Replace All's count of unsaved Tabs removed, C13's last case fails
+  part way instead of before any change.
 - With hidden checked Tabs dropped from the pane's actions, C10's Multi
   Select case fails.
 

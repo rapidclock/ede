@@ -117,6 +117,21 @@ server:
   - Just before deleting, ede asks about the entry again. When its kind,
     size, time or permissions differ from what the confirmation showed,
     nothing is deleted: `NAME changed on web1; nothing was deleted`.
+  - **ede removes only what it counted.** The count for the confirmation
+    keeps the list of entries (in a working file when it is long), and the
+    deletion removes those and nothing else. An entry that appeared since
+    is left; its folder then can not be removed, and the deletion stops
+    there with the server's reason.
+  - **A folder is entered only when it is still a real folder in its
+    place.** SFTP names every entry by its full path, so a folder that
+    someone swaps for a link during the deletion would lead ede elsewhere.
+    Before ede removes anything inside a folder, `LSTAT` must say it is a
+    folder and not a link, and `REALPATH` of it must be `REALPATH` of its
+    parent, a `/` and its name. Otherwise the deletion stops: `NAME
+    changed on web1; deletion stopped after N entries`.
+  - This check and the removal are two requests. A swap that lands
+    exactly between them is not caught; no SFTP client can close that
+    gap. The README says so, in the part about deleting on a server.
   - Files are removed with `REMOVE` and emptied folders with `RMDIR`,
     deepest first. The first error stops it; the status says how much was
     removed, and a long deletion shows its progress, as locally.
@@ -140,8 +155,18 @@ server:
 - Whether a name exists is always the server's answer (`LSTAT`), never a
   comparison of names by ede. On a server that ignores capital letters, a
   New or Rename to a name that differs only in capitals from an existing
-  entry is refused as existing; renaming an entry to another spelling of
-  its own name is passed to the server, which decides.
+  entry is refused as existing.
+- **Changing only the capitals of a name** (`readme.md` to `README.md`).
+  On such a server the new name "exists": it is the entry itself, and the
+  plain `RENAME` fails, because OpenSSH's server makes it from a link and
+  a removal. ede handles exactly this case: the two names are equal when
+  capitals are ignored, the server answers `LSTAT` for the new name, and
+  the folder's listing, read again, holds **no** entry spelled exactly as
+  the new name. Then ede uses `posix-rename@openssh.com`, which here can
+  only respell the entry. In every other case a name that exists is
+  refused. Without that extension: `web1 cannot change only the capitals
+  of a name`. On a server that tells capitals apart the new name does not
+  exist and the rename is the ordinary one.
 - Typed names are UTF-8. An entry whose name is not UTF-8 is listed,
   opened, renamed and deleted by its exact bytes.
 
@@ -156,7 +181,10 @@ not searched on web1` to the Summary.
 "Folder sessions" gains a part "On a server": opening, the name, the table
 of differences, the four actions with their rules, what happens on a
 dropped connection, and that nothing is installed or run on the server for
-the panel.
+the panel. About Delete it says plainly: ede removes what it counted, and
+checks each folder before it goes in; someone who can change that folder
+on the server at the very moment of the deletion could still redirect one
+removal, which is true of every program that deletes over SFTP.
 
 ## Acceptance and checks
 
@@ -168,11 +196,11 @@ the panel.
 | C4 | **Unreadable.** A folder without read permission shows the server's reason when expanded and does not break its siblings. The opened folder removed: `Folder not found`, Retry works after it is back, expanded folders return. |
 | C5 | **New File and New Folder.** Created on the server with the expected permissions for two different file-creation masks; an existing name is refused under the field; the new file opens in a Tab and saves. |
 | C6 | **Rename.** A file and a folder; an existing name is refused and nothing is replaced, also when the name appears between the question and the rename (fault hook); Tabs on the entry and inside a renamed folder follow with unsaved edits, in a second Session and a second Instance on the same target; a Session on another target with the same path is untouched; a file with a waiting save is refused with its text. |
-| C7 | **Delete.** A file; a folder of 300 entries with the count in the confirmation; a link to a folder (only the link goes); unsaved Tabs inside (second confirmation); the entry changed after the confirmation (nothing deleted); a file inside that can not be removed (stops, reports the count). |
+| C7 | **Delete.** A file; a folder of 300 entries with the count in the confirmation; a link to a folder (only the link goes); unsaved Tabs inside (second confirmation); the entry changed after the confirmation (nothing deleted); a file inside that can not be removed (stops, reports the count). **Swap:** a fault hook replaces a subfolder by a link to a folder outside the opened folder, once before ede enters it and once after two of its files are gone: the deletion stops with its text and the outside folder keeps every file. **Only what was counted:** a file created in a subfolder after the confirmation is still there afterwards, and the deletion stops at that subfolder. |
 | C8 | **Not Connected.** In each state of stage 08 the four actions are refused with their text and send nothing; expanding waits and fills after the reconnect; the tree is listed again after a reconnect. |
 | C9 | **Cut in the middle.** The proxy cuts during a delete of 300 entries: the status text with the count, no retry, the rest still there. A rename and a New whose answer is lost: both outcomes are reported correctly after the reconnect (the stand-in server decides which happened), and Tabs move only in the confirmed case. |
 | C10 | **Changes by others.** A file created, removed and renamed on the server appears in an expanded folder within 6 seconds; folders that are not on screen cause no request. |
-| C11 | **Names.** Entries with bytes that are not UTF-8, blanks, a leading `-` and a line break are listed, opened, renamed and deleted by their exact bytes. On a folder that ignores capital letters (macOS CI, or skipped with a reason): New `README.MD` beside `README.md` is refused; a rename that changes only capitals succeeds. |
+| C11 | **Names.** Entries with bytes that are not UTF-8, blanks, a leading `-` and a line break are listed, opened, renamed and deleted by their exact bytes. On a folder that ignores capital letters (macOS CI, or skipped with a reason): New `README.MD` beside `README.md` is refused; a rename that changes only capitals succeeds, the listing shows the new spelling, and an open Tab follows. On a folder that tells capitals apart, a rename to a name that differs only in capitals from **another** entry is refused and nothing is replaced, also against a stand-in server that answers `LSTAT` for the new name while its listing holds that exact spelling. |
 | C12 | **File transfer only.** C2, C5, C6 and C7 pass against the server that allows no commands, and no command is attempted. |
 | C13 | **Saved state.** Round trip of record kind `8` with the panel state; a 0.4.0 reader refuses the catalog; reopening ede restores the Session's panel width, options and expanded folders (shown after connecting; stage 11 adds the Reconnect button). |
 | C14 | **Slow link.** With 100 ms added to each direction by the proxy, a folder of 5,000 entries lists in under 5 seconds and the interface answers keys within 100 ms meanwhile. |
@@ -188,6 +216,11 @@ Mutation checks:
 - With the four actions allowed to wait while not Connected, C8 fails.
 - With links followed during a delete, C7 fails (the linked folder's
   contents would go).
+- With the folder check before entering removed, C7's swap case fails.
+- With the deletion listing folders afresh instead of using the counted
+  list, C7's last case fails.
+- With `posix-rename` used whenever the names differ only in capitals,
+  without the look at the listing, C11's last case fails.
 - With a retry after a cut delete, C9 fails.
 
 ## Validation record

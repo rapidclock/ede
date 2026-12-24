@@ -7,8 +7,8 @@ merged. Implementation branch `stage/logging_in`.
 
 ede can log in to a target. Every question `ssh` asks (a password, a key's
 passphrase, a one-time code, whether to trust a new server) appears as an
-ede dialog. A password or passphrase can be remembered until ede closes, in
-memory only. A server whose identity key changed is handled as the user's
+ede dialog. A password can be remembered until ede closes, in memory
+only; a key's passphrase is never remembered. A server whose identity key changed is handled as the user's
 ssh options say. Each target's Settings page gets a **Test** button, which
 is the only way to start a login in this stage; stage 07 opens files over
 the same connection.
@@ -22,8 +22,10 @@ the same connection.
   to "logged in" or to its failure.
 - **Question.** One request by `ssh` for an answer from the user.
 - **Asked by the user.** A login attempt is *asked by the user* when a
-  command of the user started it (Test here; Open Remote, Reconnect and
-  Save later). The automatic reconnects of stage 08 are not.
+  command of the user started it: Test here; Open Remote and Reconnect
+  later. Nothing else is. The automatic reconnects of stage 08 are not,
+  and neither is a Save or any other use of a Session whose connection is
+  down: those restart the automatic tries and never open a dialog.
 
 ## How ede connects
 
@@ -35,16 +37,20 @@ opened through it without a new login.
 ssh -F GENERATED
     -o RemoteCommand=none -o RequestTTY=no -o ClearAllForwardings=yes
     -o ForwardX11=no -o PermitLocalCommand=no -o EscapeChar=none
-    -o LogLevel=INFO
+    -o LogLevel=INFO [-o StdinNull=no -o ForkAfterAuthentication=no]
     -o ControlMaster=yes -o ControlPath=SOCKET -o ControlPersist=no
     [-l USER] [-p PORT]
     -s NAME sftp
 ```
 
-- `GENERATED` is the file of [stage 05](05_ssh_settings.md#order-of-options).
-  It is kept while the Connection lives, because the commands below read it
-  too, and removed when the Connection ends. A change to a target in
-  Settings takes effect at the next login.
+- `GENERATED` is the file of [stage 05](05_ssh_settings.md#order-of-options),
+  in [ede's ssh folder](05_ssh_settings.md#edes-ssh-folder). It is kept
+  while the Connection lives, because the commands below read it too, and
+  removed when the Connection ends. A change to a target in Settings takes
+  effect at the next login. The two options in brackets are given to
+  OpenSSH 8.7 and newer.
+- `SOCKET` is a file in the same folder, named by 8 random hexadecimal
+  digits.
 - `ssh` gets its input and output from ede through pipes, its messages
   through a third pipe, and runs in a session of its own (`setsid`), so it
   has no terminal: it can neither draw on ede's screen nor read the
@@ -55,43 +61,92 @@ ssh -F GENERATED
 - A login attempt is ended by ede when 120 seconds pass without progress
   while no question is open. `ConnectTimeout 15` from stage 05 limits the
   time to reach the server.
-- **Commands** on the server run as
-  `ssh -F GENERATED -o ControlMaster=no -o ControlPath=SOCKET -T NAME sh`
-  with the script on standard input. Measured: 0.01 s over a local
-  connection, against 0.2 s for a new login. A login that allows only file
-  transfer answers with exit status 1. This stage uses it for one probe
-  (`echo`), which Test reports; later stages run `grep` and `stat` this way.
-- **Ending.** ede closes the pipe to `ssh`; `ssh` exits by itself once its
-  commands have ended. ede waits 2 seconds, sends `SIGTERM`, waits 1 second,
-  sends `SIGKILL`. Commands in flight are ended the same way first.
-- **When ede dies** (crash or `kill -9`), the pipe closes with it and `ssh`
-  exits by itself. Measured: 2 seconds. No login outlives ede.
+- **Ending.** ede first ends the commands in flight (below), then closes
+  the pipe to `ssh`; `ssh` exits by itself. ede waits 2 seconds, sends
+  `SIGTERM`, waits 1 second, sends `SIGKILL`.
+- **When ede dies** (crash or `kill -9`), every pipe closes with it. `ssh`
+  exits by itself, and so do the commands, because of the form below.
+  Measured with a command in flight: the command on the server was gone
+  within 0.5 seconds and both `ssh` processes within 1.5. No login
+  outlives ede.
 
-### The socket folder
+### Commands on the server
 
-`SOCKET` must be short: `ssh` adds 17 characters of its own, and the
-system's limit is 104 bytes on macOS and 108 on Linux. ede allows 80.
+A command runs over the Connection, without a new login:
 
-- The folder is the first of these whose socket path is at most 80 bytes:
-  `<profile>/instances/<instance id>/s/`, `$XDG_RUNTIME_DIR/ede-XXXXXXXX/`,
-  `/tmp/ede-UID-XXXXXXXX/`, where `XXXXXXXX` is the start of the Instance id.
-- It is created with mode 0700. A folder outside the profile must be new
-  (`mkdir` fails if it exists; ede then tries the name with one more digit
-  of the id, up to 8 times). Before every use ede checks, without following
-  links, that it is a folder, owned by the user, with mode 0700.
-- A socket is named by 8 random hexadecimal digits.
-- When the folder is outside the profile, its path is written to
-  `instances/<instance id>/sockets`. `maintenance::remove_instance` and the
-  sweep of stage 01 remove the folder named there under the same checks,
-  and only when its name has the form above.
-- When no folder fits, logging in fails with `No place for ede's ssh socket:
-  the paths are too long. Set XDG_RUNTIME_DIR to a short folder.`
+```text
+ssh -F GENERATED
+    (the -o options of the first line group above)
+    -o ControlMaster=no -o ControlPath=SOCKET
+    -o BatchMode=yes -o ProxyCommand=false
+    -T NAME sh
+```
+
+- `BatchMode=yes` and `ProxyCommand=false` make sure that this `ssh` can
+  only use the Connection. Without them, an `ssh` that finds the
+  Connection gone logs in on its own, with questions of its own. With them
+  it stops at once with status 255 (seen: `Control socket connect(…):
+  Connection refused`, `Connection closed by UNKNOWN port 65535`).
+- The script is sent on standard input to `sh`, never as an argument,
+  because an argument would pass through the user's login shell on the
+  server, whatever that is. ede keeps the input **open** after the script;
+  closing it is how a command is cancelled.
+- Every script has this form, where `MARK` is 32 random hexadecimal digits
+  and `COMMAND` is the stage's command:
+
+  ```sh
+  {
+  printf '%s\n' MARK
+  exec 3<&0
+  COMMAND 3<&- </dev/null &
+  p=$!
+  ( cat <&3 >/dev/null 2>&1
+    c=$(ps -A -o pid= -o ppid= 2>/dev/null |
+        awk -v p="$p" '$2 == p { print $1 }')
+    kill "$p" $c 2>/dev/null ) &
+  w=$!
+  wait "$p"; s=$?
+  kill "$w" 2>/dev/null
+  exit "$s"
+  }
+  ```
+
+  - The braces make `sh` read the whole script before it runs any of it,
+    so nothing of the script is left in the input for `cat`.
+  - `cat` waits for the input to end. That happens when ede closes it,
+    when ede dies and when the connection is lost. The command is then
+    ended with `SIGTERM`, and with it the programs it started itself (a
+    `grep` under a `find`), which `ps` names. On a server whose `ps` does
+    not answer in this form, only the command is ended, and a program it
+    started finishes what it was doing.
+  - A `COMMAND` of several steps is written as `( STEPS; exec LAST )`, so
+    that the process ede ends is the last program and not a shell around
+    it.
+  - When the command ends by itself, its status is the script's status,
+    and the waiting part is ended.
+- **Output.** ede ignores everything before the line that is exactly
+  `MARK`. Text that a server's start-up files print (a greeting in
+  `.bashrc`, for example) can so never be taken for a command's result.
+  Output without the mark within 10 seconds counts as "commands are not
+  allowed" for this Connection, with the diagnostic `NAME: commands give
+  no usable answer`.
+- A login that allows only file transfer answers with exit status 1 and no
+  mark.
+- **Ending a command**: ede closes its input, waits 2 seconds for the
+  `ssh`, sends `SIGTERM`, waits 1 second, sends `SIGKILL`.
+- At most 4 commands run on a Connection at a time.
+- Measured: 0.01 s for a command over a local connection, against 0.2 s
+  for a new login. A cancelled command and its `ssh` were gone in under
+  0.1 s, and a cancelled `find` with a program under it left neither
+  behind. Tried with `dash` and `bash` as `sh`.
+- This stage uses a command for one probe (`echo`), which Test reports;
+  later stages run `ls`, `find` and `grep` this way.
 
 ## ssh's questions
 
 `ssh` is started with `SSH_ASKPASS` set to ede's own program,
 `SSH_ASKPASS_REQUIRE=force`, and two variables of ede's:
-`EDE_SSH_ASK` (the path of a socket in the socket folder) and
+`EDE_SSH_ASK` (the path of a socket in ede's ssh folder) and
 `EDE_SSH_ASK_TOKEN` (32 random hexadecimal digits, new for each login
 attempt). The rest of the environment is ede's own, so `SSH_AUTH_SOCK` and
 with it ssh-agent work as in a terminal. Whenever `ssh` wants an answer it
@@ -109,30 +164,58 @@ argument does nothing but this, before any other start-up work:
 
 Frames on the socket: `u32` length (big-endian, at most 16 KiB) then the
 bytes. Request: token, prompt kind, question. Reply: one byte (`0` answer,
-`1` no), then the answer. The Instance accepts a connection only when the
-token belongs to a login attempt that is running, and answers each token's
-questions one at a time. The socket folder is the access control; the token
-ties a question to its Connection.
+`1` no), then the answer.
+
+The Instance answers a connection only when all of these hold; otherwise
+it closes it without a reply:
+
+- The token belongs to a login attempt that is running.
+- The program at the other end runs as the same user, and descends from
+  the `ssh` process that ede started for that attempt (its parent, or the
+  parent of that, and so on, is that process). ede asks the system which
+  process is at the other end (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on
+  macOS) and follows the parents (`/proc/PID/stat`; `proc_pidinfo`). The
+  helper of a jump host's `ssh` passes, because that `ssh` was started by
+  the attempt's `ssh`.
+
+So the folder's mode keeps other users out, the token ties a question to
+its Connection, and the parent check keeps a program that only read the
+token from being handed a remembered password. Each token's questions are
+answered one at a time.
 
 **Which dialog.** `ssh` does not say what kind of question it asks (the
 prompt kind is empty for all of the ones below; verified with OpenSSH 9.6),
 so ede goes by the text:
 
-| The question | Dialog |
-| --- | --- |
-| Ends with `(yes/no/[fingerprint])? ` or `(yes/no)? ` | New server |
-| Is `Please type 'yes', 'no' or the fingerprint: ` | New server, again |
-| Starts with `Enter passphrase for ` | Passphrase |
-| Ends with `assword: ` or `assword:`, any case of the `P` | Password |
-| Prompt kind `none` | Notice (for example "Confirm user presence for key …"): the text and `[Cancel]`; closes when `ssh` ends the helper |
-| Prompt kind `confirm` | The text with `[Yes] [No]` |
-| Anything else | Other question |
+| Order | The question | Dialog |
+| --- | --- | --- |
+| 1 | Prompt kind `none` | Notice (for example "Confirm user presence for key …"): the text and `[Cancel]`; closes when `ssh` ends the helper |
+| 2 | Prompt kind `confirm` | The text with `[Yes] [No]` |
+| 3 | Starts with `(`, then text without a blank that holds an `@`, then `) `, and the rest is `Password:` or `Password: ` | Password |
+| 4 | Starts the same way, any other rest | Other question |
+| 5 | Starts with `The authenticity of host ` | New server |
+| 6 | Is `Please type 'yes', 'no' or the fingerprint: ` or `Please type 'yes' or 'no': ` | New server, again |
+| 7 | Starts with `Enter passphrase for ` | Passphrase |
+| 8 | Ends with `'s password: ` | Password |
+| 9 | Anything else | Other question |
+
+The first row that fits decides. Rows 3 and 4 are questions whose text the
+**server** wrote: `ssh` puts `(user@host) ` in front of those (OpenSSH 8.5
+and newer, which is why ede requires it). A server can so never make ede
+show the New server or the Passphrase dialog, whatever text it sends: its
+question is either the plain `Password:` or an Other question, which shows
+the text as the server's and remembers nothing.
 
 **When a question is shown.** At once, over whatever is on screen, when the
 login attempt was asked by the user. For any other attempt (stage 08) ede
-answers a password or passphrase question from what it remembers and
-refuses every other question; the attempt then ends as "needs you", and
+answers a password question from what it remembers, when the rules
+[below](#remembered-until-ede-closes) allow it, and refuses every other
+question; the attempt then ends as "needs you", and
 stage 08 shows that. ede never answers the new-server question by itself.
+
+When the same Passphrase question comes a second time in one attempt,
+`ssh` prints nothing in between, so ede adds a line of its own above the
+question: `ede: that passphrase did not open the key.`
 
 All dialogs have the title `SSH: NAME · KIND`, where `NAME` is the target,
 and the padding of one blank cell inside the left and right edges that the
@@ -164,19 +247,27 @@ above the question, at most 4 lines, each starting with `ssh: `. Text from
   box; Enter is OK; Escape is Cancel.
 - The box is ticked at first. [Remembering](#remembered-until-ede-closes)
   says when the box is not offered.
-- At most 1,024 bytes. The text is held only in the locked memory area. It
-  is never in the undo history, the clipboard, a file or a message.
+- At most 1,024 bytes. ede keeps the text in the locked memory area and
+  nowhere else of its own: not in the undo history, the clipboard, a file
+  or a message. The keys pass through the terminal library's input buffer
+  on the way, and a paste arrives as a string; ede overwrites the string
+  with zeros as soon as it is copied into the area, and can not do the
+  same for the library's buffer, which the next input overwrites.
 
 ### Passphrase
 
-The same dialog with the title `SSH: NAME · Key passphrase`, the field
-`Passphrase`, the box **not** ticked at first, and one more line under the
-box:
+The same dialog with the title `SSH: NAME · Key passphrase` and the field
+`Passphrase`. It has **no** box: a passphrase is never remembered. In the
+box's place it shows:
 
 ```text
 │ Tip: ssh-add in a terminal gives the key to ssh-agent, and nothing   │
 │ asks again.                                                          │
 ```
+
+ssh-agent is the place made for this, and it is what the approved rules
+rely on. Remembering is for servers that take only a password, where no
+agent can help.
 
 ### Other question
 
@@ -215,14 +306,21 @@ Show what I type`, and `[OK] [Cancel]`. Never remembered.
 
 ## Remembered until ede closes
 
-- **What.** The answer to a Password or a Passphrase question, when the box
-  was ticked and `ssh` then logged in or accepted the passphrase. Nothing
-  else.
-- **For whom.** It is kept for the server that `ssh -G` reports for the
-  target (user, host name and port) together with the exact text of the
-  question. It is given only to an `ssh` that this Instance started for
-  that server, only for that same question, and at most once per login
-  attempt.
+- **What.** The answer to a Password question (rows 3 and 8 of the table),
+  when the box was ticked and `ssh` then logged in. Nothing else: no
+  passphrase, no one-time code.
+- **For whom.** It is kept for the target as ede knows it (its name, and
+  whether it is an ede target or an ssh config host), the server that
+  `ssh -G` reports for it (user, host name and port) and the exact text of
+  the question. It is given only to an `ssh` that this Instance started
+  for that target and server, only for that same question, and at most
+  once per login attempt.
+- **Never to a server that was just accepted.** When, in the same attempt
+  and before the question, `ssh` printed a line that starts with `Warning:
+  Permanently added` or `Failed to add the host to the list of known
+  hosts`, the server's key was not known before this attempt. The
+  remembered answer is then not given. An attempt asked by the user shows
+  the dialog; any other ends as "needs you".
 - **Refused.** When `ssh` asks the same question again in the same
   attempt, or the attempt ends with a refused login after the remembered
   answer was given, the answer is wiped. An attempt asked by the user then
@@ -236,9 +334,9 @@ Show what I type`, and `[OK] [Cancel]`. Never remembered.
 - **Wiped** when ede quits, when the user disconnects the target (stages
   08 and 11), when the server refuses it, and with **Forget** below. Wiping
   overwrites the bytes with zeros in a way the compiler can not remove.
-- **Forget.** While something is remembered for a target, its Settings page
-  shows `Remembered until ede closes: password  [Forget]` (or `passphrase`,
-  or both) above the Server heading. An ssh config host's page shows it too.
+- **Forget.** While a password is remembered for a target, its Settings
+  page shows `Remembered until ede closes: password  [Forget]` above the
+  Server heading. An ssh config host's page shows it too.
 - **Where.** One memory area of 16 KiB, created when a question dialog
   first opens. It holds the text being typed and up to 12 remembered
   answers; when full, the oldest goes.
@@ -258,24 +356,35 @@ Show what I type`, and `[OK] [Cancel]`. Never remembered.
 
 ## How a login attempt ends
 
-ede keeps the last 8 KiB that `ssh` printed. A line counts only when it
-starts at the beginning of a line. Whatever `ssh` printed last is shown with
-ede's own sentence; ede never hides `ssh`'s reason.
+ede keeps the last 8 KiB that `ssh` printed, as lines; a line ends with a
+line feed, and a carriage return before it is dropped. Whatever `ssh`
+printed last is shown with ede's own sentence; ede never hides `ssh`'s
+reason.
+
+- A sign fits a line when the line **contains** it (`ssh` puts the host or
+  its own name in front of most messages).
+- The result is taken from the **last** line that is not empty, after
+  `ssh` has ended. A server can print any text before the login (its
+  banner), so earlier lines never decide; `ssh`'s own reason always comes
+  last. The two exceptions are in the table: Changed key also needs the
+  warning that `ssh` prints before, and Bad options shows the line before
+  the last.
 
 | Sign | Result | Shown (Test, and later every login asked by the user) |
 | --- | --- | --- |
 | The SFTP answer arrives | Logged in | `Logged in to NAME as USER.` |
 | The user chose Cancel or No | Cancelled | `Login to NAME cancelled` |
-| `REMOTE HOST IDENTIFICATION HAS CHANGED` and `Host key verification failed.` | Changed key | The [dialog below](#a-changed-server-key) |
+| The first bytes from the server are not an SFTP answer (a length over 256 KiB, or another type than `SSH_FXP_VERSION`) | Garbled start | `NAME prints text when a program logs in, which breaks file transfer. Look for a line that prints in a start-up file on the server, such as .bashrc. It began with: TEXT` (the first 60 bytes, without control characters) |
+| Last line `Host key verification failed.`, and an earlier line holds `REMOTE HOST IDENTIFICATION HAS CHANGED` | Changed key | The [dialog below](#a-changed-server-key) |
 | `Host key verification failed.` otherwise | Not trusted | `ssh does not trust NAME:` and its line (for example `No ED25519 host key is known for web1 and you have requested strict checking.`) |
 | `Permission denied`, `Too many authentication failures`, `Authentication failed` | Refused | `NAME refused the login:` and its line |
-| `Bad configuration option`, `terminating,` | Bad options | `ssh refused the options:` and its line |
+| `terminating,` | Bad options | `ssh refused the options:` and the line before the last, which names the option |
 | `subsystem request failed` | No file transfer | `NAME does not offer file transfer (SFTP), which ede needs.` |
 | `Could not resolve hostname`, `Connection refused`, `Connection timed out`, `Operation timed out`, `No route to host`, `Network is unreachable`, `Connection reset`, `Connection closed`, `kex_exchange_identification`, `Timeout, server`, `Broken pipe`, the 120 second limit | Unreachable | `Could not reach NAME:` and its line |
 | Anything else | Other | `ssh stopped:` and its last line, or `ssh stopped without a message (status N)` |
 
-Changed key, Not trusted, Refused, Bad options, No file transfer and
-Cancelled are **final**: stage 08 never retries them by itself.
+Changed key, Not trusted, Refused, Bad options, No file transfer, Garbled
+start and Cancelled are **final**: stage 08 never retries them by itself.
 Unreachable is the only result it retries. Other is retried only when the
 attempt was not asked by the user.
 
@@ -295,7 +404,7 @@ options say otherwise, stops.
 │ administrator which it is. If the new key is right, remove the old   │
 │ one in a terminal and connect again:                                 │
 │                                                                      │
-│   ssh-keygen -R web1.example.com                                     │
+│   ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'web1.example.com'    │
 │                                                                      │
 │ ssh: Offending ED25519 key in /home/rt/.ssh/known_hosts:12           │
 │                                                                      │
@@ -303,17 +412,20 @@ options say otherwise, stops.
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- The host in the command is the `hostname` that `ssh -G` reports, as
-  `[host]:port` when the port is not 22.
+- The command is the one `ssh` itself printed, on the line after `remove
+  with:`. It names the right file and the right form of the host. Only
+  when `ssh` printed none does ede write `ssh-keygen -R HOST`, with the
+  `hostname` that `ssh -G` reports, as `[host]:port` when the port is not
+  22.
 - With `StrictHostKeyChecking` set to `no` or `off` in effect, `ssh`
   prints the warning and connects when a key or ssh-agent logs in. ede then
   reports `Logged in to NAME as USER. Warning: the server's key changed;
   your ssh options allow that.` and keeps the warning for the Connection
-  (stages 07 and 11 show it with the Session).
+  ([stage 07](07_server_files.md) shows it with the Session).
 - `ssh` turns password and one-time-code logins off in that case. A login
   that needed one ends as Refused with this text in place of the usual one:
   `The key that identifies NAME changed, so ssh turned password login off.
-  If the new key is right, run: ssh-keygen -R HOST`.
+  If the new key is right, run:` and the same command as in the dialog.
 - With `UserKnownHostsFile=/dev/null` as well, `ssh` has nothing to compare
   with and gives no warning. ede can not notice either; this is the user's
   choice, and the reason ede remembers no password for such a target.
@@ -344,8 +456,8 @@ values, even when a Session of this Instance is connected to the target.
 
 ## Code
 
-- `src/ssh/connect.rs`: the socket folder, starting and ending `ssh`, the
-  result table. `src/ssh/ask.rs`: the socket, the frames, the helper's
+- `src/ssh/connect.rs`: starting and ending `ssh`, the result table.
+  `src/ssh/command.rs`: commands on the server, their script and mark. `src/ssh/ask.rs`: the socket, the frames, the helper's
   entry point. `src/ssh/secret.rs`: the memory area. `src/ssh/sftp.rs`: the
   greeting only.
 - [`src/bin/ede.rs`](../../../src/bin/ede.rs) calls the helper's entry
@@ -355,16 +467,26 @@ values, even when a Session of this Instance is connected to the target.
 - Threads: `ede-ssh` per Connection (owns the `ssh` process and its three
   pipes), `ede-ssh-ask` per Instance (the socket), started when first
   needed. They report to the editor through events, as `ede-open` does.
-- `nix` gains the features `mman` and `socket`. No new crate.
+- `nix` gains the features `mman` and `socket`. The parent of a process
+  on macOS is read with `libc::proc_pidinfo`. No new crate.
 - `EDE_SSH_ASK` and `EDE_SSH_ASK_TOKEN` are removed from the environment of
   every other program ede starts.
 
 ## README
 
 In the "SSH" section: how ede logs in (your `ssh`, your ssh-agent, your
-`known_hosts`); the four dialogs; what "Remember until ede closes" does and
-does not protect against, per system; the changed-key behaviour with the
-three option combinations; Test.
+`known_hosts`); the four dialogs; that a key's passphrase is never
+remembered and ssh-agent is the way; the changed-key behaviour with the
+three option combinations; Test; that the user's login shell on the server
+is not used for ede's commands and that text printed by start-up files
+breaks file transfer.
+
+What "Remember until ede closes" protects, said plainly: the password is
+not written to any file, is not swapped to disk, and is not in a crash
+dump. On Linux other programs of the same user can not read ede's memory
+after a password was remembered; on macOS they can. A program that runs as
+the same user and can control the terminal or the keyboard is outside what
+ede can defend against on either system.
 
 ## Acceptance and checks
 
@@ -383,20 +505,21 @@ the account; macOS gets it in stage 12.
 | --- | --- |
 | C1 | **Key login.** Test on a target with a key file logs in, reports the user, `Commands on the server: allowed`, and leaves no `ssh` process and no socket. Against the file-transfer-only server it reports `not allowed`. |
 | C2 | **New server.** With an empty known-hosts file the New server dialog shows `ssh`'s text. Accept logs in and the key is in the file; a second Test asks nothing. Cancel ends as Cancelled, the file stays empty. With `UserKnownHostsFile=/dev/null` the dialog comes at every Test. |
-| C3 | **Passphrase.** A key with a passphrase: the dialog appears with the box not ticked; a wrong passphrase brings the dialog again with `ssh`'s message; the right one logs in. With the key in an ssh-agent started by the test, nothing is asked. |
+| C3 | **Passphrase.** A key with a passphrase: the dialog appears without a box; a wrong passphrase brings the dialog again with ede's line `that passphrase did not open the key`; the right one logs in; a second Test asks again. With the key in an ssh-agent started by the test, nothing is asked. |
 | C4 | **Password** (stand-in, and `ssh_password_login` with a real server): the dialog, the box ticked; wrong then right; Cancel. |
-| C5 | **Remembering.** After a login with the box ticked, a second attempt asks nothing. A remembered answer is given once per attempt: when the stand-in asks the same question twice, the second is not answered from memory and the answer is wiped. It is not given for another target, another user, another port or another question text. Forget wipes; quitting wipes (the area is all zeros before exit, checked through a test hook). With `UserKnownHostsFile=/dev/null` the box is not offered. With locking refused (limit set to 0 in the test) the second line is shown and nothing is remembered. |
-| C6 | **The password is nowhere else.** With a remembered password of a unique 24-byte string, the test searches every file under the profile, the config folder, the socket folder and the test's temporary folder, plus the command line and environment of ede and of every `ssh` it started: no match. On Linux it also raises `RLIMIT_CORE`, ends ede with `SIGQUIT`, and finds no core file, or one without the string. |
+| C5 | **Remembering.** After a login with the box ticked, a second attempt asks nothing. A remembered answer is given once per attempt: when the stand-in asks the same question twice, the second is not answered from memory and the answer is wiped. It is not given for another target (also not for a second target with the same host, user and port), another user, another port or another question text. It is not given in an attempt in which the stand-in first printed `Warning: Permanently added 'h' (ED25519) to the list of known hosts.`, or the `Failed to add the host` line. Forget wipes; quitting wipes (the area is all zeros before exit, checked through a test hook). With `UserKnownHostsFile=/dev/null` the box is not offered. With locking refused (limit set to 0 in the test) the second line is shown and nothing is remembered. |
+| C6 | **The password is nowhere else.** With a remembered password of a unique 24-byte string, the test searches every file under the profile, the config folder, ede's ssh folder and the test's temporary folder, plus the command line and environment of ede and of every `ssh` it started: no match. On Linux, a second process of the same user then fails to open `/proc/PID/mem` and `/proc/PID/environ` of ede, and `/proc/PID/status` shows the process as not dumpable (a core file is not used as evidence: where one is written depends on the machine). On macOS `getrlimit` in a test hook shows the core limit at 0. |
 | C7 | **Changed key.** After the server's host key is replaced: default options give the dialog with the `ssh-keygen -R` line and the result is final. With `StrictHostKeyChecking=no` and a key, the login succeeds with the warning. With `StrictHostKeyChecking=no` and a password only (stand-in), the result is Refused with the "turned password login off" text. With `/dev/null` as well, the login succeeds with no warning. |
-| C8 | **Results.** For each row of the result table, a real cause where one exists (closed port, unknown host name, a key the server does not know, a bad option, a server without the SFTP subsystem, a server that accepts the connection and stays silent past a shortened limit) and a stand-in otherwise, gives the result and the text of the table. |
+| C8 | **Results.** For each row of the result table, a real cause where one exists (closed port, unknown host name, a key the server does not know, a bad option, a server without the SFTP subsystem, a server that accepts the connection and stays silent past a shortened limit, an account whose start-up file prints a line before a non-internal file transfer program) and a stand-in otherwise, gives the result and the text of the table. Lines that end with a carriage return and a line feed are recognized. **Banner:** a server whose banner holds `Permission denied` and `REMOTE HOST IDENTIFICATION HAS CHANGED` and which then can not be reached further gives Unreachable, not Refused or Changed key; with a successful login after such a banner the result is Logged in. |
 | C9 | **Attempts not asked by the user** (through the module's interface): a password question is answered from memory or refused; a new-server question is refused and the result is "needs you"; no dialog opens. |
-| C10 | **Helper.** Started with one variable, or two arguments, ede runs normally. With both it prints exactly the answer and a line break, or nothing with status 1 on refusal, on a wrong token, and when the socket is gone. A frame over 16 KiB is refused. A second program connecting to the socket with a wrong token gets nothing. |
-| C11 | **Socket folder.** Each candidate is chosen when the ones before it are too long (profile paths of 60, 90 and 200 bytes); mode 0700; an existing folder of another owner, a link and a folder with mode 0755 are refused; the `sockets` file names an outside folder and the sweep removes it after a killed Instance, and removes nothing whose name has another form. |
-| C12 | **No leftovers.** After a normal quit with a Connection open, and after `kill -9` of ede, no `ssh` started by ede is alive 5 seconds later. |
-| C13 | **No terminal for ssh.** A stand-in that writes to `/dev/tty` fails to open it; ede's screen is unchanged. |
+| C10 | **Helper.** Started with one variable, or two arguments, ede runs normally. With both it prints exactly the answer and a line break, or nothing with status 1 on refusal, on a wrong token, and when the socket is gone. A frame over 16 KiB is refused. A second program connecting to the socket with a wrong token gets nothing. A program that the test starts itself, which is not a child of the attempt's `ssh`, gets nothing with the **right** token while a password is remembered. A helper two levels below the `ssh` (the stand-in starts a shell that starts it, as a jump host does) is answered. **Classes:** a table of question texts gives the dialog of each row, among them `(rt@web1) Password: `, `(rt@web1) Enter passphrase for key '/x': `, `(rt@web1) The authenticity of host 'a' can't be established. (yes/no)? `, `Please type 'yes' or 'no': ` and a text ending in `password: ` without `'s`; the server-made ones never give New server or Passphrase and are never remembered except the plain `Password:`. |
+| C11 | **Jump host and plain paths.** With the profile in a folder whose path holds a blank, a target whose `ProxyJump` names a second ede target (a second fixture server) logs in: the generated file and the socket are in a folder without a blank, and the jump's own question (the stand-in asks for the jump host's password) appears as a dialog. The folder checks themselves are [stage 05](05_ssh_settings.md)'s C9. |
+| C12 | **No leftovers.** After a normal quit with a Connection open, and after `kill -9` of ede, no `ssh` started by ede is alive 5 seconds later. The same with a command in flight on the server (`sleep 600` through the module's interface): after 5 seconds no `ssh` of ede is alive and the `sleep` is gone on the server. |
+| C13 | **No terminal for ssh.** Run in the terminal test harness, so that ede has a terminal of its own: a stand-in `ssh` that opens `/dev/tty` fails to open it, and ede's screen is unchanged. The same stand-in started without `setsid` does open it (the test's own control). |
 | C14 | **Not dumpable, still working.** On Linux, after a password is remembered, the X11 clipboard tests and the syntax helper still work. |
 | C15 | **Dialogs.** Interface tests of each dialog: layout with the padding, wrapping at 60 columns, focus order, keys, `*` for typed text, the `ssh:` lines, sanitized control characters, the Notice closing when the helper is ended. |
 | C16 | A terminal test: Settings, a target for the fixture server, Test, accept the new server, see both result lines. |
+| C17 | **Commands.** A command's output and status arrive (`sh -c 'echo hi; exit 5'` gives `hi` and 5). Text printed before the mark (an account whose start-up file prints a line, and a stand-in) is not part of the output. Cancelling a `sleep 600` ends it on the server and its `ssh` within 2 seconds; cancelling `find . -exec sleep 600 ';'` leaves neither the `find` nor the `sleep`. With a stand-in `ps` that prints nothing, the `find` is still ended. A script sent in two pieces with a pause runs once and whole. With the Connection's `ssh` killed first, a command stops with status 255 and no second login happens (the server's log shows one login). A fifth command waits for one of four to end. Run with `dash` and with `bash` as the server's `sh`. |
 | Regression | The commands of stage 05, and its checks C2, C4 and C8 again with a Connection open. |
 
 Mutation checks:
@@ -405,7 +528,16 @@ Mutation checks:
 - With the wipe on refusal removed, C5 fails.
 - With the `/dev/null` rule removed, C5 fails.
 - With the token check removed, C10 fails.
-- With the owner and mode check of the socket folder removed, C11 fails.
+- With the parent check of the helper's connection removed, C10 fails.
+- With server-made questions classed by their text alone, C10's classes
+  fail.
+- With the "just accepted" rule removed, C5 fails.
+- With the result taken from any line instead of the last, C8's banner
+  case fails.
+- With `ProxyCommand=false` removed from commands, C17's killed-Connection
+  case fails (a second login appears in the server's log).
+- With the watching part of the command script removed, C12 and C17's
+  cancel case fail.
 - With `setsid` removed, C13 fails.
 - With Changed key treated as Unreachable, C7 fails (the result is not
   final).
@@ -416,8 +548,8 @@ Mutation checks:
   Connections from Open Remote.
 - Stage 08 adds the retry schedule on top of the result table and the
   "needs you" result, and the Disconnect command that wipes.
-- The warning kept for a Connection after a changed key is shown by stages
-  07 and 11.
+- The warning kept for a Connection after a changed key is shown by stage
+  07.
 
 ## Validation record
 

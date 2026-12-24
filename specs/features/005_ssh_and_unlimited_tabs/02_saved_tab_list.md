@@ -94,9 +94,15 @@ An operation:
 
 ## Reading
 
-Every read and write of the catalog already happens under the registry lock
-(`registry.lock`), including the 250 ms observation of each Instance. That
-stays, and the rules below rely on it.
+Every read and write of the catalog happens under the registry lock
+(`registry.lock`), including the 250 ms observation of each Instance. One
+reader does not take it today, `Registry::unconfirmed` (used by
+`transact_made`); from this stage it does. The rules below rely on the
+lock.
+
+The Image sits behind a mutex inside `Registry`, because many readers take
+`&self` (`snapshot`, `page`, `dead_stream`, `created_at`, `close_survey`,
+`unconfirmed` and others) and each must be able to refresh it.
 
 **Loading** (a full read), under the lock:
 
@@ -105,36 +111,64 @@ stays, and the rules below rely on it.
    within the file, and that exactly N records fill B bytes; audit the base
    as a whole. Any other magic is refused as today (`Unsupported recovery
    catalog; existing data retained`).
-2. Read blocks in order from the end of the base. A block is **valid** when
-   it lies wholly inside the file, its length is between 21 and 4 MiB, its
-   CRC matches, its generation is one more than the previous and its
-   operations decode and apply (next section).
-3. The first invalid block ends the journal. It is taken for an append that
-   never finished: the holder of the lock cuts the file back to the end of
-   the last valid block and syncs it. No error is reported, because that
-   change was never acknowledged.
-4. A base that fails its checks is damage. Startup, or the operation, stops
-   with the existing texts (`Recovery catalog is damaged or truncated;
-   existing data retained`, `Invalid session catalog record`, and the
-   others), and the file is left as it is.
+2. Read blocks in order from the end of the base. A block is **complete**
+   when its length field is between 21 and 4 MiB, the block lies wholly
+   inside the file, and its CRC matches. A complete block must also have a
+   generation one more than the previous and operations that decode and
+   apply (next section).
+3. **An unfinished append** is the one thing that is cut without an error.
+   It can only be the last thing in the file, and it is exactly one of:
+   - fewer than 4 bytes are left for a length field;
+   - every byte from here to the end of the file is zero;
+   - the length field is between 21 and 4 MiB and the block would reach
+     past the end of the file;
+   - the block ends exactly at the end of the file and its CRC does not
+     match.
 
-An unfinished append is at most one block: appends happen one at a time
-under the lock, and the next one starts only after the tail has been checked.
-So an invalid region of more than 4 MiB plus 4 bytes is not an unfinished
-append. It is damage, and is refused like a damaged base with the file left
-as it is. Within that bound, damage to a block cannot be told from an
-unfinished append, and the blocks after it are cut with it. That is how an
-append-only log usually behaves and it is accepted here; the base, which
-holds almost everything, keeps its full audit.
+   The holder of the lock cuts the file back to the end of the last
+   complete block and syncs it. No error is reported, because a change
+   whose block did not reach the disk whole was never acknowledged.
+4. **Everything else is damage**, and is refused with the file left as it
+   is: a base that fails its checks; a block with a matching CRC whose
+   generation does not follow, or whose operations do not decode (for
+   example a record kind this ede does not know) or do not apply; a length
+   field outside 21 to 4 MiB that is not covered by step 3; a block with a
+   wrong CRC that is followed by further bytes. Startup, or the operation,
+   stops with the existing texts (`Recovery catalog is damaged or
+   truncated; existing data retained`, `Invalid session catalog record`,
+   `Unknown session record kind`, and the others).
+
+An append is one `write` of a whole block, made under the lock, and the
+next append starts only after the tail has been checked. A crash can
+therefore leave at most one unfinished block, as a prefix of it or as
+zeros, at the end of the file, which is what step 3 describes. A complete
+block is never cut: its change may have been acknowledged, and objects of
+the recovery store that it replaced may already be gone
+(`registry.rs` reclaims them after the commit). The one case that can not
+be told apart is damage inside the very last block; it is treated as an
+unfinished append.
 
 **Refreshing** the Image, under the lock, before any use of it:
 
-- Same file identity and same length as the Image's valid length: nothing to
-  do. This is the whole cost of an idle observation: one `fstat`.
-- Same identity, longer: read and apply the new blocks as in steps 2 and 3,
+The Image keeps the catalog file **open**. While the descriptor is open
+the file's inode number can not be given to another file, so comparing it
+with the path's is sound. (Without that, a catalog replaced twice by
+rename can come back under its old number: seen on ext4.)
+
+- `stat` of the path gives the same device and inode as `fstat` of the
+  Image's descriptor, and the same length as the Image's valid length:
+  nothing to do. This is the whole cost of an idle observation: two calls
+  and no read.
+- The same file, longer: read and apply the new blocks as in steps 2 to 4,
   then `sync_data` the file once so that nothing is acted on before it is
   durable (the role `verify`'s directory sync has today).
-- Another identity, or shorter: load in full, then sync the profile folder.
+- Another file at the path, or a shorter one: open it, load in full, sync
+  the profile folder, and close the old descriptor.
+
+When that `sync_data` fails, the operation fails with the error, the
+Image's valid length does not advance, and the next refresh reads and
+syncs the same blocks again. When the cut of step 3 fails, the operation
+fails with the error and nothing else changes.
 
 ## Applying and checking a change
 
@@ -179,18 +213,31 @@ Under the lock, after refreshing the Image:
 2. Check the recovery reserve as `publish` does today (`Options::reserve`).
 3. Append the block with one write at the Image's valid length.
 4. If the write fails, cut the file back to the valid length and report the
-   error. The change was not made.
+   error. The change was not made. If that cut fails too, the Image is
+   marked as needing it: every later operation of this Instance first
+   tries the cut again and fails with its error while it does not
+   succeed. Other Instances treat what is there by the rules of Reading.
 5. `sync_data`. On success the change is made: apply it to the Image and
-   answer `ChangeStatus::Committed`. On failure the block is visible but may
-   not be durable: answer `ChangeStatus::Uncertain` and keep the request ID,
-   exactly as a failed directory sync is handled today. `resolve` syncs
-   again and looks for the receipt.
+   answer `ChangeStatus::Committed`. On failure the block is whole in the
+   file and other Instances will read it, but it may not be durable: apply
+   it to the Image all the same, advance the valid length, remember that a
+   sync is owed, and answer `ChangeStatus::Uncertain` with the request ID,
+   as a failed directory sync is handled today. `resolve`, and every later
+   operation of this Instance, syncs first. `unconfirmed` answers from the
+   Image, so `transact_made` sees the change it is asking about.
 6. Fault injection points: `IoPoint::Write` before step 3 and
    `IoPoint::Sync` before step 5. A compaction keeps `IoPoint::Publish` and
    `IoPoint::DirectorySync`.
 
-`transact_made` in [`profile.rs`](../../../src/recovery/profile.rs) and the
-receipts work as today. Every change still goes through `Registry::change`.
+`transact_made` in [`profile.rs`](../../../src/recovery/profile.rs) works
+as today. Every change still goes through `Registry::change`.
+
+**Receipts.** Today every rewrite drops the receipts of Instances that are
+no longer running and writes this Instance's receipt last. A block does
+the same: it carries a remove for each receipt of a dead Instance that the
+Image still holds, and the put of its own receipt, which moves to the end
+of the records like any replaced Tab. The order of records therefore
+stays the one `0.4.0` produces.
 
 ## Compaction
 
@@ -210,7 +257,12 @@ Receipts of Instances that are no longer running are dropped, as today.
   folder in `instances/` has a locked `lease`.
 - At exit an Instance waits up to one second for the registry lock (today
   `Drop for Registry` only tries once). Without the lock it leaves its
-  folder for the next sweep and the catalog in journal mode.
+  folder for the next sweep and the catalog in journal mode. So "at rest
+  after a normal quit" holds when the last Instance got the lock; several
+  Instances ending in the same second, and a run in which the editor
+  thread is given only its 250 ms to end (Stdin or lost output,
+  [`runtime.rs`](../../../src/runtime.rs)), can leave journal mode behind.
+  The next 0.5.0 start and quit puts that right.
 - An Instance that finds an at-rest catalog under the lock while it is
   running (identity changed, magic `EDECAT02`) converts it again.
 - After a crash the catalog stays in journal mode. The next 0.5.0 start
@@ -220,7 +272,11 @@ Receipts of Instances that are no longer running are dropped, as today.
 
 - **Marker.** Every 0.5.0 Instance creates the file
   `instances/<id>/format` containing `3` and a line feed, after its `lease`
-  and before it releases the registry lock.
+  and before it releases the registry lock. From this stage on an
+  Instance's folder is removed, at exit and by the sweep, with everything
+  in it and without following links, under the liveness rule of
+  [stage 01](01_working_files.md); `remove_dir` alone would fail on
+  `format` and on a `state` file a crash left half written.
 - **Refusing to start beside an older ede.** Under the registry lock, before
   the catalog is touched, the Instance looks at every other folder in
   `instances/`. One with a locked `lease` and no `format` file, or a number
@@ -253,16 +309,16 @@ Where the README describes upgrading:
 
 | Check | Criterion |
 | --- | --- |
-| C1 | Every kind of change (`Change` in `registry.rs`: new, close, move, views, place, dissolve, group rename, group view, retarget, Session create, rename, close, folder panel) applied through the journal gives the same records, in the same order, as 0.4.0's rewrite gives for the same sequence. The existing catalog tests pass unchanged against the new store. |
+| C1 | Every kind of change (`Change` in `registry.rs`: new, close, move, views, place, dissolve, group rename, group view, retarget, Session create, rename, close, folder panel) applied through the journal gives the same records, in the same order, as 0.4.0's rewrite gives for the same sequence, also when the catalog holds receipts of Instances that are no longer running. The existing catalog tests pass unchanged against the new store. |
 | C2 | For a sequence of at least 50 mixed changes, the file is cut at every byte position inside each newly appended block and loaded. Every cut gives exactly the state before that change, with the file cut back to the previous block's end; the complete block gives the state after. No cut gives an error or any other state. |
-| C3 | In the last block, each single byte is changed in turn: the load gives the state before that change and cuts the block. An invalid block followed by more than 4 MiB plus 4 bytes is refused as damage and the file is left untouched. A changed byte in the header, or one in the base that breaks a record or an invariant, is refused with the existing texts. |
-| C4 | A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade. A failed sync answers `Uncertain`; `resolve` then answers committed with the same generation, and a restart finds the change. |
+| C3 | **Unfinished or damaged.** In the last block, each single byte is changed in turn: the load gives the state before that change and cuts the block, except where the changed length field makes it one of the damage cases, which is refused. A tail of zeros is cut. In a block that is **not** the last, a changed byte is refused as damage with the file left untouched, and so are: a complete block with a generation that does not follow, a complete block holding a record of an unknown kind, and a complete block whose operations do not apply. A changed byte in the header, or one in the base that breaks a record or an invariant, is refused with the existing texts. In every refused case no object of the recovery store is removed. |
+| C4 | A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade; when the cut fails as well, the next operation retries it first and fails until it succeeds. A failed sync answers `Uncertain`, the Image holds the change, `unconfirmed` reports it, and `resolve` then answers committed with the same generation; a restart finds the change. A refresh whose sync fails returns the error and does not advance: the next refresh reads the same blocks again. |
 | C5 | Two Instances (two `Registry` values on one profile, on their own threads, released together by a barrier) each make 500 changes. Both end with the same Image, all 1,000 changes are there, generations are consecutive, and each Instance observed every generation of the other in order. |
 | C6 | A compaction by one Instance while another holds an older Image: the other's next observation loads the new file and sees every change. A compaction killed before its rename leaves the old catalog valid, and the stage file is swept at the next start. A compaction whose folder sync fails answers `Uncertain` and resolves as today. |
-| C7 | With five Sessions of 2,000 Tabs: adding a Tab grows the file by no more than the Tab's record plus 64 bytes and the receipt's put; over 1,000 such changes no full load happens (a test counter); the median time of one change in a release build is under 20 ms on the Linux CI runner. The numbers for 150, 2,000 and 10,000 Tabs are recorded. |
-| C8 | An idle Instance's observation does one `fstat` and no read (a test counter) while the catalog does not change. |
+| C7 | With five Sessions of 2,000 Tabs: adding a Tab grows the file by no more than the Tab's record, its Session's record (which the change rewrites because `membership` changes; a folder Session's can be tens of KiB), the receipt's put and 64 bytes; over 1,000 such changes no full load happens (a test counter); the median time of one change in a release build is under 20 ms on the Linux CI runner. The numbers for 150, 2,000 and 10,000 Tabs are recorded. |
+| C8 | An idle Instance's observation does one `stat` and one `fstat` and no read (a test counter) while the catalog does not change. While an Instance holds its Image, the catalog is replaced by rename twice by a second `Registry`, with files of the same length: the Instance's next read shows the new content. |
 | C9 | A catalog file written by ede 0.4.0 (a fixture checked in under `fixtures/`, with Sessions, a folder Session, pins, groups, scratches, a remote row with a cache, and receipts) is opened, converted to journal mode and, with no change made, written at rest on exit. The result is byte for byte the fixture, except that receipts of Instances that are not running are gone. |
-| C10 | After a clean quit of the last Instance the catalog's magic is `EDECAT02` and it passes the `EDECAT02` reader and audit. After a quit of one of two Instances it is still `EDECAT03`. After SIGKILL of the only Instance it is `EDECAT03`, and the next start shows every change that was acknowledged before the kill. |
+| C10 | After a clean quit of the last Instance, in which it got the registry lock, the catalog's magic is `EDECAT02` and it passes the `EDECAT02` reader and audit. After a quit of one of two Instances it is still `EDECAT03`. After SIGKILL of the only Instance it is `EDECAT03`, and the next start shows every change that was acknowledged before the kill. |
 | C11 | With a locked `lease` in an `instances/` folder that has no `format` file, startup stops with the message above, the catalog's bytes are unchanged, and no new folder is left in `instances/`. The same folder with its `lease` unlocked does not stop startup. |
 | C12 | The 0.4.0 reader (today's `Reader::open`, kept as it is for at-rest files) refuses an `EDECAT03` file with `Unsupported session catalog`, and `upgrade_locked` of 0.4.0 refuses it before creating or removing anything. Checked with a frozen copy of the two 0.4.0 functions under `#[cfg(test)]`. |
 | C13 | A terminal test with two real ede processes on one profile: a Tab opened in one appears in the other within the existing budget; both quit; the catalog is at rest. |
@@ -275,6 +331,12 @@ Mutation checks:
   the cut (a block is appended behind garbage).
 - With the generation check of a block removed, a test that appends a
   replayed older block fails.
+- With a complete block that fails to apply cut instead of refused, C3
+  fails.
+- With the Image's descriptor closed between refreshes and the identity
+  taken from the path alone, C8's replace-twice case fails on a file
+  system that reuses the number (the test makes it so by keeping no other
+  file open), or is recorded as not reproducible there.
 - With step 5's `sync_data` removed, C4's failed-sync case fails.
 - With the per-block invariant check removed, a test that asks for a Tab
   with a duplicate order fails at the load instead of at the change.

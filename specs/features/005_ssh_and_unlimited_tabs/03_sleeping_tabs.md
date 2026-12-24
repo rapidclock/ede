@@ -31,7 +31,8 @@ until the last Tab is loaded.
 
 A Tab goes from not loaded to awake by loading, exactly as a restored Tab
 loads today (`Request::Open`, `Request::Restore`), and from asleep to awake
-by waking. It never goes back to not loaded.
+by waking. It goes back to not loaded in one case only: a sleeping scratch
+that another Instance changed (see the table of operations below).
 
 ## Which Tabs stay awake
 
@@ -57,7 +58,14 @@ the 12:
   checkpoint is running;
 - a search, the highlighter or any other reader still holds a snapshot of
   its document (the document's lease count is not zero);
-- a dialog about it is open (Close, Quit, conflict, failed open, Details);
+- a staged transaction on its document is open (the owner counts them from
+  this stage on: `begin_transaction` adds one, committing or dropping the
+  `StagedTransaction` takes it away);
+- a file of its document has no path of its own yet (see [Every working
+  file keeps a name](#every-working-file-keeps-a-name));
+- a dialog about it is open (Close, Quit, conflict, failed open, Details).
+  A dialog opened about a Tab that is already asleep leaves it asleep
+  until a choice needs its text;
 - it is a private saved-version comparison Tab.
 
 When the reason ends, the rule above applies again. The awake Tabs of a
@@ -70,24 +78,46 @@ Session that the Instance leaves are treated like any others.
 2. It encodes what must come back (next section) and sends
    `Request::Sleep { document, state }` to the storage owner.
 3. The owner refuses with `Error::Busy` when the document has a lease, a
-   running save, refresh check or compaction, or an open staged
-   transaction. Nothing changes then and the editor tries again later.
+   running save, refresh check or compaction, an open staged transaction
+   (by its count), or a file without a path of its own. Nothing changes
+   then and the editor tries again later.
 4. Otherwise the owner writes `state` to the file `view` in the document's
    folder, drops the document's pages from the shared caches, closes `text`,
    `lines`, `tree` and `history`, releases the document's two 32 KiB buffer
    reservations and keeps a small record in their place (below). It answers
    `Response::Asleep`.
 5. The editor replaces the Tab's `TabState` by the small state of a Tab that
-   is not loaded, keeps `modified`, and exchanges the Tab's 96 KiB charge for
-   the small one.
+   is not loaded, keeps `modified` and the Tab's `BoundView` (its caret and
+   scroll position with the version of the file they belong to), and
+   exchanges the Tab's 96 KiB charge for the small one. The `BoundView` is
+   what `publish_session_view` writes to the catalog for this Tab at Quit,
+   on a Session switch and at checkpoints, exactly as it does for an awake
+   Tab, so the position of a Tab that was asleep survives a restart as it
+   does in `0.4.0`.
 
 Nothing is synced to disk. Working files do not outlive the Instance, so
 they need to survive only while the operating system runs.
 
-Two things that are unnamed files today must have names so that they can be
-closed and reopened: the history of a restored scratch
-(`Document::restore_scratch`) and of an adopted capture
-(`live.rs`). They become `history` like any other.
+## Every working file keeps a name
+
+A file can be closed and opened again only through a path. Today several
+of a document's files have none, or live in a folder that is already
+removed. From this stage on **every file a document holds open has a path
+inside the document's own folder, for as long as the document lives**, and
+the sleeping record lists each file by that path (not by a fixed name).
+The places that change:
+
+| Where | Today | From this stage |
+| --- | --- | --- |
+| Compaction without text holes ([`compact.rs`](../../../src/document/compact.rs)) | The new generation keeps the old generation's `text` and `lines` through duplicated handles, and the old folder is removed: the live text has no name, and the new folder holds an empty `text`. Compaction runs by itself once tree and history exceed 64 MiB, about 4,100 single edits. | Before the old folder is removed, the files the new generation keeps are renamed into the new folder, over its unused ones. |
+| A fork that is swapped in (`Store::fork` in [`source.rs`](../../../src/document/source.rs): Replace All, any prepared edit, a refresh from disk) | The tree is in `fork-tree` beside an empty `tree`. | The record lists the tree by its real path. Any file the fork shares with the store it came from is renamed into the fork's folder before that store's folder is removed. |
+| A capture (`CaptureFactory::open` in [`live.rs`](../../../src/document/live.rs)) | Unlinks `text`, `lines`, `tree` and `history` at once, so that a blocked write can not leave files behind. | The files keep their names. Stage 01 removes them with the Instance's `work` folder, also after a crash. |
+| The history of a restored scratch (`Document::restore_scratch`) | An unnamed file. | `history` in the document's folder. |
+
+A document one of whose files has no path of its own (for the moment
+between a compaction or a swap and its renames) refuses to sleep with
+`Error::Busy`. A test hook lists, for any document, the files it holds
+open with their paths; the checks use it.
 
 ## What sleeping keeps, and where
 
@@ -160,6 +190,9 @@ that a full editing run never does.
   reported when its Tab is first shown.
 - **Restored Tabs** are not checked at launch. A file that has gone is
   reported when its Tab is first shown, with today's texts.
+- A Tab whose first load fails when it is shown, whether it came from the
+  command line or was restored, stays as a failed Tab with Retry and
+  Close, as a restored Tab does today. It is not removed by itself.
 - A Tab that is not loaded shows its name in the strip and the Tabs pane as
   today and has no unsaved mark. Its path, placement, pin and group work
   without loading it.
@@ -180,11 +213,13 @@ that a full editing run never does.
 | Operation | How |
 | --- | --- |
 | Show it in the strip, the Tabs pane and the Sessions pane, with its unsaved mark | From the small state |
-| Pin, unpin, add to a group, ungroup, move to another Session | Catalog changes only |
+| Pin, unpin, add to a group, ungroup | Catalog changes only |
+| Move to another Session | A Tab that is not loaded moves by its row alone; it has no document and no claim, and the guard of today's move (`Tab busy. Retry Move when ready.`) applies to it only while it is loading. A sleeping Tab is woken first and then moves as today; a move of many wakes at most four at a time. |
+| Save the Session's view (Quit, Session switch, checkpoints) | From the `BoundView` in the small state |
 | Close a Tab without unsaved edits | The owner closes the sleeping document and removes its folder |
 | Rename or move its file in the folder panel | `Request::Retarget` updates the owner's record |
 | Quit | A Tab without unsaved edits needs nothing. One with unsaved edits is asked about as today; Save wakes it. |
-| Another Instance changes a shared scratch | The Tab is marked to load again (`pending_load`) and does so when shown; a sleeping scratch has no uncheckpointed edits by the rule above |
+| Another Instance changes a shared scratch | A sleeping scratch has no uncheckpointed edits, by the rule above. Its sleeping document is closed and its folder removed; the Tab becomes not loaded (`pending_load`) and loads the new text when shown, with the caret and scroll position of its saved view, limited to the new text. Its undo steps go, as they do today when a scratch is loaded again. |
 
 Everything else wakes or loads the Tab: showing it, Save, Find and Replace
 in it, Details, a comparison with its saved version.
@@ -197,10 +232,14 @@ record:
 
 - the folder (`TempDir`), so that it is still removed when the document is
   closed or the Instance exits;
-- `Source`'s length, line total, generation and limits; `Tree`'s page count;
-  `History`'s `begin`, `cursor` and `end`;
+- the path and the expected length of every file the document held open;
+- `Source`'s length, line total, generation, limits and its `uncached` and
+  `stream_reader` flags; `Tree`'s page count and its own generation (it
+  differs from `Source`'s after a compaction); `History`'s `begin`,
+  `cursor` and `end`;
 - `current`, `baseline`, `attention`, `id`, `revision`, `pruned`,
-  `original_longest`, `cloned`.
+  `original_longest`, `cloned`, and the `captured` payload of an adopted
+  capture, which keeps counting against the live-source caps.
 
 `Source`, `LineIndex`, `Tree` and `History` gain a way to give up their file
 and take a reopened one. The cache keys of a document (`Key(generation, …)`)
@@ -214,21 +253,23 @@ sleeping document, and shutdown, remove its folder as for an awake one.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | **Editing with a sleep after every step.** A table-driven run over the editing commands (typing, deletion, paste, cut, multi-caret edits, occurrence selection, undo, redo, Replace All in the Tab, line-ending conversion, indent commands, Save, Save As, refresh from disk) is executed twice on the same input: once normally, and once with the Tab put to sleep and woken after every step (limits with `awake_tabs` 1 and a switch to another Tab and back). After every step both runs have the same text, carets, selections, scroll position, unsaved mark, revision count and undo and redo depth; at the end, undoing everything and redoing everything gives the same sequence of texts and carets. |
-| C2 | A sleeping Tab's document has no open descriptor and its folder holds `text`, `lines`, `tree`, `history` and `view`. After waking, `view` is gone. Counted on Linux through `/proc/self/fd` by path. |
+| C1 | **Editing with a sleep after every step.** A table-driven run over the editing commands (typing, deletion, paste, cut, multi-caret edits, occurrence selection, undo, redo, Replace All in the Tab, line-ending conversion, indent commands, Save, Save As, refresh from disk) is executed twice on the same input: once normally, and once with the Tab put to sleep and woken after every step (limits with `awake_tabs` 1 and a switch to another Tab and back). The run is repeated with limits that force a compaction between sleeps (the 64 MiB threshold lowered to a few pages), on a scratch restored from Recovery, and on a Stdin Tab after its input ended. After every step both runs have the same text, carets, selections, scroll position, unsaved mark, revision count and undo and redo depth; at the end, undoing everything and redoing everything gives the same sequence of texts and carets. |
+| C2 | A sleeping Tab's document has no open descriptor, and every path in its sleeping record exists inside its folder, with `view` beside them. After waking, each reopened file is the same file (device and inode) with the same length as the one held before the sleep, and `view` is gone. Run after a plain open, after a forced compaction, after Replace All, after a refresh from disk, for a restored scratch and for an adopted capture. Counted on Linux through `/proc/self/fd`. |
 | C3 | With 150 named files in a Session: after launch only the shown Tab has a folder in `work`; the process has under 40 open descriptors; first text appears within 1.5 times the time of a launch with one file; the Tab allowance in use is under 2 MiB. After cycling once through all 150 Tabs and waiting, at most 12 are awake, under 80 descriptors are open, and every Tab shows its text when visited again. |
 | C4 | Idle CPU over 30 s with 150 Tabs (all visited once) is within 1.5 times that with 10 Tabs. The file monitor's worker receives no target for a sleeping or not loaded Tab (a test counter). |
-| C5 | Each reason in "Which Tabs stay awake" keeps its Tab awake while it holds, and the Tab sleeps once it ends: a running Save (held at `IoPoint::Sync`), a queued Save, a followed file, Stdin, an HTTP(S) Tab, a paste in progress, a scratch before its checkpoint, a search holding a snapshot, an open Close dialog, a comparison Tab. With 20 followed files open, all 20 stay awake. |
+| C5 | A table-driven test with one row for **every** reason in "Which Tabs stay awake": the reason keeps its Tab awake while it holds, and the Tab sleeps once it ends. The rows: on screen; loading; a failed open waiting for Retry; a running Save (held at `IoPoint::Sync`); a queued Save; an uncertain Save; a wait for the file-save lock (held by the test); a followed file; Stdin; an HTTP(S) Tab; a paste in progress; a pending edit; a Replace All in flight; another prepared edit; a refresh being prepared; a scratch before its checkpoint; a running checkpoint; a search holding a snapshot; an open staged transaction; a file without a path (held between a compaction and its renames by a fault hook); each of the dialogs Close, Quit, conflict, failed open and Details opened on an awake Tab; a comparison Tab. A Close or Quit question opened on a Tab that is already asleep leaves it asleep. With 20 followed files open, all 20 stay awake. |
 | C6 | Unsaved edits in a sleeping named Tab: Quit asks about it; Save writes the edited text; Discard leaves the file untouched. Close of it asks as today. |
 | C7 | A sleeping clean Tab whose file is changed on disk shows the new text when woken, with `Changed on disk; refreshing` and one more undo step. A sleeping Tab with unsaved edits whose file is changed keeps its edits, and Save stops with `NAME changed on disk. Your edits are still in this tab.` |
 | C8 | A not loaded Tab whose file is removed after launch reports the failure when first shown, with today's text and dialog. A missing or unreadable file named on the command line is reported at launch; one that is not valid UTF-8 is reported when shown. |
 | C9 | The operations of the "without waking" table leave the Tab asleep (or not loaded) and work: pin, group, move to another Session and back, close, rename of its file in the folder panel followed by a wake and Save to the new path. |
 | C10 | Wake failures: with descriptors exhausted (hard limit lowered in the test) the Tab reports `Too many open files`, stays intact and wakes after descriptors are freed. With `text` shortened, or `tree` removed, the Tab becomes a failed Tab with the message above and Retry loads the file from disk. With `view` removed the Tab wakes with its text and undo steps and the notice. |
 | C11 | A sleep that the owner refuses (`Error::Busy` because of a lease) changes nothing, and the Tab sleeps after the lease is released. Controlled with a snapshot held by the test. |
-| C12 | Two Instances on one profile: a scratch edited and checkpointed in one, asleep in the other, shows the new text in the other when shown. A named Tab asleep in one and saved from the other is refreshed on waking. |
+| C12 | Two Instances on one profile: a scratch edited and checkpointed in one, asleep in the other, shows the new text in the other when shown, with the saved caret limited to the new text, and the other's sleeping folder is gone. A named Tab asleep in one and saved from the other is refreshed on waking. |
 | C13 | A sleep and a wake of a 200 MiB Tab each complete in under 20 ms (release build), and the charge of the buffer pool returns to its value before the Tab was opened while it sleeps. |
 | C14 | `Error::Asleep` is never produced in the runs of C1, C5, C9 and the terminal tests (a counter that the tests read). |
 | C15 | SIGKILL with sleeping Tabs, then a start: the dead Instance's folder is removed (stage 01), restored Tabs load from their files, scratches from their last checkpoints. A scratch that is edited and then left (with `awake_tabs` 1) is checkpointed within the usual five seconds and only then sleeps; after a SIGKILL following that interval its text is restored. |
+| C16 | **Positions of sleeping Tabs are saved.** With 30 Tabs, each left at a different caret and scroll position, of which at most 12 are awake: Quit and relaunch, and every Tab shows its position when visited. The same after a Session switch and back, and for a Tab moved while asleep. |
+| C17 | A file named on the command line that is not valid UTF-8, and a restored Tab whose file has gone, each stay as a failed Tab with Retry and Close when first shown. |
 | Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them, and the CI benchmarks. Tests that wait for every Tab to be loaded after launch are changed to visit the Tabs they need. |
 
 Mutation checks:
@@ -241,6 +282,10 @@ Mutation checks:
 - With the length check on waking removed, C10's shortened `text` case
   fails.
 - With the lease check before sleeping removed, C11 fails.
+- With the rename after a compaction removed, C1's compaction run and C2
+  fail: the woken Tab has lost its text.
+- With the `BoundView` dropped from the small state, C16 fails.
+- With any one reason removed from the list, its row of C5 fails.
 
 ## Validation record
 

@@ -29,22 +29,32 @@ The same files are left out: anything named `.git`, files over 16 MiB,
 binary files, files that are not UTF-8 text and, while **Show hidden
 files** is off, hidden files.
 
+Two differences from a local folder search remain, and the README names
+them:
+
+- **Links.** The server's `find` follows a chain of links of any length;
+  the local walk stops after three. A file that can only be reached
+  through a longer chain is found on a server and not locally.
+- **Which files were read.** The Summary's counts of files left out cover
+  the files ede read, not the files the server's `grep` passed over.
+
 ### How the files are picked
 
 1. **Capabilities.** Once per Connection ede runs one command that tells
    it whether the login allows commands, whether `find` and `grep` exist,
    and whether `grep --null` works. A login without them uses [reading the
    files](#reading-the-files).
-2. **The command.** The script is sent to `sh` on its standard input, as
-   in stage 07. The folder and the query are written into it inside single
-   quotes by the one function of stage 07.
+2. **The command.** It runs in the form of [stage
+   06](06_logging_in.md#commands-on-the-server), which is what lets
+   Cancel end it. The folder and the query are written into it inside
+   single quotes by the one function of stage 07. `COMMAND` is:
 
    ```sh
-   LC_ALL=C; export LC_ALL
-   cd -- 'FOLDER' || exit 3
-   find -L . \( -name .git -o -name '.*' ! -name . \) -prune -o \
-     -type f ! -size +32768 \
-     -exec grep --null -l -F -e 'QUERY' -- {} +
+   ( LC_ALL=C; export LC_ALL
+     cd -- 'FOLDER' || exit 3
+     exec find -L . \( -name .git -o -name '.*' ! -name . \) -prune -o \
+       -type f ! -size +32768 \
+       -exec grep --null -l -F -e 'QUERY' -- {} + )
    ```
 
    - With **Show hidden files** on, the `-name '.*'` part is left out.
@@ -66,7 +76,11 @@ files** is off, hidden files.
    then ends the command; the Summary says `Stopped after 100,000 files
    with a possible match`. Names of files that are open as Tabs are
    dropped. A file reached twice through a link is kept once (by the path
-   the server reports for it). The list is put in tree order.
+   the server reports for it). A file whose reported path has a part
+   named `.git` is dropped, and with hidden files off one with a part
+   that starts with `.` below the opened folder: `find` judges the name of
+   a link, and a link with a plain name can lead into such a folder. The
+   list is put in tree order.
 5. **Reading.** ede reads each listed file over SFTP, up to 4 at a time,
    and searches it with its own matcher, applying its own rules for
    binary and non-UTF-8 files. Results are added in tree order after the
@@ -144,14 +158,24 @@ local ones), and **Export Retained Copy**.
 - ede opens the file, reads it from the start, and then asks once a
   second for its size (`FSTAT` on the open file and `STAT` on the path)
   and reads what was added.
-- **Replaced or cut short.** The server gives no file identity. ede
-  decides as follows, and reports the boundary in Tab Details as the
-  local follower does:
-  - the path's values differ from the open file's (another size, time or
-    owner): the path names a new file. ede reads the old one to its end,
-    then follows the new one from its start;
+- **Replaced or cut short.** The server gives no file identity, and the
+  two answers above are taken at slightly different moments: on a log
+  that is being written they often differ in size or time although the
+  file is the same (seen in 7 of 300 rounds). A difference alone
+  therefore proves nothing. ede decides as follows, and reports the
+  boundary in Tab Details as the local follower does:
   - the open file is shorter than what ede has read: it was cut short;
-    ede follows from its start.
+    ede follows from its start;
+  - the path's answer differs from the open file's in size, time or
+    owner: ede opens the path anew and compares. On a busy file this
+    happens now and then and costs three small requests.
+  - **Comparing:** ede reads, through the newly opened file, the 4 KiB
+    before its position (less for a shorter file) and compares them with
+    what it has. When they match it is the same file: ede goes on with
+    the new one from its position and closes the old. When they do not
+    match, or the new file is shorter than the position, the path names a
+    new file: ede reads the old one to its end, then follows the new one
+    from its start.
 - **Not Connected.** The Tab keeps what it has and shows `waiting for
   web1` where a follower shows its state. After the reconnect ede opens
   the path again and compares the last 4 KiB before its position (less
@@ -164,7 +188,7 @@ local ones), and **Export Retained Copy**.
 
 "Find": a part on servers (how files are picked, the two cases that read
 every file, the Summary lines, the line-break limit without `grep
---null`). "Streams": Follow Remote File, how replacement is noticed
+--null`, the two differences from a local search). "Streams": Follow Remote File, how replacement is noticed
 without a file identity, what happens during a drop.
 
 ## Acceptance and checks
@@ -173,22 +197,25 @@ The fixture folder holds: matching and non-matching files, `.git` as a
 folder and as a file, hidden files and folders, a file over 16 MiB with a
 match, a binary file with a match, a file that is not UTF-8, a file with a
 line break in its name, a link to a folder inside, a link back to the top,
-an unreadable folder, and the letters `ſ` and the Kelvin sign.
+an unreadable folder, the letters `ſ` and the Kelvin sign, a link named
+`vendor` that leads to a `.git` folder outside the tree with a matching
+file, a link named `conf` that leads to a hidden folder with a matching
+file, and a matching file behind a chain of four links.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | **Same results as locally.** For a table of queries (ASCII and not, Match case on and off, Whole Word on and off, with Tab and line break, with a single quote, `$(reboot)` and a backslash), the results in the server's folder Session equal, entry for entry and in order, the results of the same tree in a local folder Session. Run against the server with commands and the one without. |
+| C1 | **Same results as locally.** For a table of queries (ASCII and not, Match case on and off, Whole Word on and off, with Tab and line break, with a single quote, `$(reboot)` and a backslash), the results in the server's folder Session equal, entry for entry and in order, the results of the same tree in a local folder Session, with one stated exception: the file behind the chain of four links is found on the server with commands and not locally. Run against the server with commands and the one without (which walks as the local search does and gives the local result exactly). |
 | C2 | **Only candidates are read.** With commands, a search in a tree of 3,000 files of which 4 match sends read requests for at most the candidate files (counted by the fault hook); without commands every file that is not left out is read. |
 | C3 | **Folding.** With Match case off, `ks` finds a file that holds only `ſ` and the Kelvin sign forms; a unit test derives, from ede's matcher, every character outside ASCII that matches an ASCII letter and fails when the list in the code differs. A query with `é` and Match case off is not given to `grep` and still finds `É`. |
-| C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode; the Summary's skip counts for files ede read are right. |
+| C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode; neither does the file behind the link `vendor`, nor, with hidden files off, the one behind `conf`. The Summary's skip counts for files ede read are right. |
 | C5 | **Links.** A file reached through a link and directly gives one result; the loop ends the walk of that branch in both modes. |
 | C6 | **Quoting.** The folder `it's $(touch /tmp/x) here` and the queries of C1 run nothing but the search (the marker file is never created) and find their matches. |
-| C7 | **Limits and cancel.** With the limit lowered in the test, the list stops with its Summary line; Cancel ends the server's command within 2 seconds (no `find` or `grep` of the test user is left) and keeps the results. |
+| C7 | **Limits and cancel.** With the limit lowered in the test, the list stops with its Summary line; Cancel ends the server's command within 2 seconds (no `find` or `grep` of the test user is left, checked while a slow stand-in `grep` is in the middle of a batch) and keeps the results. Quitting ede, and `kill -9` of ede, during a search leave none either. |
 | C8 | **Without `grep --null`** (a stand-in `grep` in the server's `PATH` that refuses it): results are right except for the file with the line break, which is not found; no error is shown. |
 | C9 | **Not Connected and dropped.** A search while cut searches the Tabs and adds the line; a cut during the search keeps the results and adds the line; nothing waits. |
 | C10 | **Replace All.** In a server's folder Session it counts Tabs and files, opens the affected files as unsaved Tabs with one Undo step each, and writes nothing to the server (the files' bytes and times are unchanged) until Save. |
 | C11 | **Follow.** Lines appended on the server appear within 2 seconds; the Tab opens at the tail; Follow Off keeps the view. A file of 64 MiB is followed from its start. |
-| C12 | **Replaced and cut short.** Rename-and-recreate (rotation), truncate-then-write, and remove-then-recreate each continue with the new content and report the boundary; nothing of the old file's end is lost in the rotation case. |
+| C12 | **Replaced and cut short.** Rename-and-recreate (rotation), truncate-then-write, and remove-then-recreate each continue with the new content and report the boundary; nothing of the old file's end is lost in the rotation case. **A busy file is not a new file:** with a writer that appends 200 lines a second for 60 seconds, and a stand-in server that answers the two size questions with different values in every round, the Tab holds every line exactly once and reports no boundary. |
 | C13 | **Follow through a drop.** Cut for 10 seconds while lines are appended: after the reconnect the Tab holds every line once. The same with a rotation during the cut: the new file is followed from its start. |
 | C14 | **Where it opens.** Follow Remote File from a local Session and from a Session on the same and on another server; Follow File in a server's Session opens in a new local Session with its line; the HTTP(S) answer; `--follow ssh://…` at launch. |
 | C15 | **Caps.** Server followers count toward the four live sources and the byte caps with local ones. |
@@ -205,6 +232,10 @@ Mutation checks:
 - With candidates not checked again by ede's matcher, C1 fails for Whole
   Word.
 - With the 4 KiB comparison after a reconnect removed, C13's rotation
+  case fails.
+- With any difference between the two answers taken as "replaced", C12's
+  busy-file case fails (lines appear twice).
+- With candidates not checked against their reported path, C4's `vendor`
   case fails.
 
 ## Validation record
