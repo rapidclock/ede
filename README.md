@@ -807,13 +807,15 @@ listed with their location and error so they can be repaired and retried.
 Persistence errors offer Retry, Save As, and Cancel; failed Close retries Close.
 Tab details keeps the checkpoint status and unresolved error visible.
 
-When you upgrade, quit the windows of older versions before you pin a tab, make a
-group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
-has any of these: it reports `Unknown session record kind` or `Session has too many
-ordinary tabs` and leaves the data in place. A 0.3.x window that is still running
-shows the same message and keeps your text, but saves nothing: Save, Save As and Quit
-fail there. To get its unsaved text out, unpin, ungroup or close the extra tabs in the
-new version, and the old window saves again.
+When you upgrade, quit every window of the older version first. ede does not start
+while ede 0.4.x or older has the same profile open, and says so. While the new version
+runs, older ones do not open the profile: they report `Unsupported recovery catalog`
+and leave the data in place. They can open it again once every window of the new
+version has quit. After a crash, start the new version and quit it once more first.
+
+ede 0.3.x cannot open a profile that has pinned tabs, groups or a session with more
+than 64 tabs: it reports `Unknown session record kind` or `Session has too many
+ordinary tabs` and leaves the data in place.
 
 ede 0.3.x also rejects a `config.toml` that binds one of the commands added for pins,
 groups and their menus, and falls back to its defaults with a warning. Those are

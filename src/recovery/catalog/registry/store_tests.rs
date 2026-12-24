@@ -1002,7 +1002,11 @@ fn a_start_beside_an_older_ede_is_refused() {
             "Quit the older ede that is using this profile, then start ede again"
         );
         assert!(bytes(&options) == before, "{marker:?}");
-        assert_eq!(instances(&options), [older.clone()], "{marker:?}");
+        assert_eq!(
+            instances(&options),
+            std::slice::from_ref(&older),
+            "{marker:?}"
+        );
     }
     unlock(&lease);
     drop(Registry::open(options.clone()).unwrap());
@@ -1042,4 +1046,92 @@ fn a_change_appends_only_itself() {
         ..
     } = activity(&other);
     assert_eq!((now, followed.len()), (loads, seen + 1));
+}
+
+/// C7: what a change costs with many Tabs, and what it costs another Instance
+/// to follow. It prints the numbers, also those for one that starts.
+///
+/// Run it in a release build: `cargo test --release --lib -- --ignored
+/// --nocapture changes_cost_the_same_with_many_tabs`.
+#[test]
+#[ignore = "a measurement: needs a release build"]
+fn changes_cost_the_same_with_many_tabs() {
+    let median = |times: &mut Vec<Duration>| {
+        times.sort_unstable();
+        times[times.len() / 2]
+    };
+    for tabs in [150, 2_000, 10_000] {
+        let lab = Lab::new();
+        let options = &lab.options;
+        // As many as fit in each session.
+        let (generation, mut rows) = saved(options);
+        let sessions = tabs / crate::TAB_LIMIT + 1;
+        for session in 0..sessions as u64 {
+            let row = Session {
+                id: Id::fresh().unwrap(),
+                ordinal: session + 1,
+                created: generation,
+                name: Some(format!("Work {session}")),
+                membership: generation,
+                focus: None,
+                folder: None,
+            };
+            let id = row.id;
+            rows.push(Record::Session(row));
+            for order in 0..(tabs / sessions) as u64 {
+                rows.push(Record::Tab(Tab {
+                    id: Id::fresh().unwrap(),
+                    session: id,
+                    order,
+                    membership: generation,
+                    placement: Placement::Ungrouped,
+                    kind: TabKind::Named {
+                        path: format!("/home/user/project/src/a/folder/file_{order}.rs").into(),
+                        diagnostic: String::new(),
+                    },
+                    view: None,
+                }));
+            }
+        }
+        let records = rows.into_iter().map(Ok);
+        let written = crate::recovery::catalog::publish(options, generation, records).unwrap();
+        written.confirmed().unwrap();
+        let length = bytes(options).len();
+
+        let start = Instant::now();
+        let mut one = Registry::open(options.clone()).unwrap();
+        let open = start.elapsed();
+        let two = Registry::open(options.clone()).unwrap();
+        let session = one.page(None).unwrap()[1].id;
+        let before = activity(&one);
+        let (mut changes, mut follows, mut idle) = (Vec::new(), Vec::new(), Vec::new());
+        for index in 0..500 {
+            let start = Instant::now();
+            let path = format!("/more/{index}");
+            let tab = named(&mut one, session, Path::new(&path));
+            let remove = TabChange::Remove {
+                at: TabAuthority::from(&tab),
+                content: None,
+            };
+            transact(&mut one, Change::Tab(remove)).unwrap();
+            changes.push(start.elapsed() / 2);
+            let start = Instant::now();
+            two.snapshot(None, Some(0)).unwrap();
+            follows.push(start.elapsed());
+            let start = Instant::now();
+            let generation = two.catalog.observe().unwrap().generation();
+            assert!(two.snapshot(None, Some(generation)).unwrap().is_none());
+            idle.push(start.elapsed() / 2);
+        }
+        assert_eq!(activity(&one).loads, before.loads, "nothing is read again");
+        let change = median(&mut changes);
+        println!(
+            "{tabs} Tabs, {length} bytes: start {open:?}, change {change:?}, follow two {:?}, \
+             look {:?}, new files {}",
+            median(&mut follows),
+            median(&mut idle),
+            activity(&one).compactions - before.compactions,
+        );
+        assert!(change < Duration::from_millis(20), "{change:?}");
+    }
 }

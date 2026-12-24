@@ -51,6 +51,10 @@ pub(super) const MAX_BLOCK_BYTES: usize = PREFIX_BYTES + *LENGTHS.end();
 
 /// One step of a change.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a change has a few of them, and most are records"
+)]
 pub(super) enum Operation {
     /// Replace the record with the same identity, or add this one.
     Put(Record),

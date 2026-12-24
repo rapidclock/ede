@@ -43,6 +43,7 @@ pub(super) struct Records {
 /// tabs that swap their orders, so more than one use is noticed only when a
 /// change is complete.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 struct Uses {
     ordinals: HashMap<u64, usize>,
     names: HashMap<UniCase<String>, usize>,
@@ -432,4 +433,238 @@ fn duplicate() -> io::Error {
 
 fn reference() -> io::Error {
     invalid("Session catalog has an invalid reference")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::{View, catalog::SavedView, catalog::StreamSource};
+
+    /// Numbers that look random and are the same in every run (xorshift).
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, end: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % end
+        }
+
+        fn one_in(&mut self, count: u64) -> bool {
+            self.below(count) == 0
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[self.below(values.len() as u64) as usize]
+        }
+
+        /// Few enough that records meet, and one that two kinds have.
+        fn session(&mut self) -> Id {
+            Id(1 + u128::from(self.below(3)))
+        }
+
+        fn tab(&mut self) -> Id {
+            Id(3 + u128::from(self.below(6)))
+        }
+
+        fn group(&mut self) -> Id {
+            Id(8 + u128::from(self.below(3)))
+        }
+
+        fn record(&mut self, generation: u64) -> Record {
+            // Now and then one that is possible only later, or never.
+            let revision = if self.one_in(30) {
+                self.pick(&[0, generation + 1])
+            } else {
+                1 + self.below(generation)
+            };
+            match self.below(8) {
+                0 | 1 => {
+                    let id = self.session();
+                    let ordinal = if self.one_in(20) {
+                        self.below(4)
+                    } else {
+                        id.0 as u64 - 1
+                    };
+                    let names = [None, Some("Work"), Some("work"), Some("Notes"), Some("")];
+                    let name = if ordinal == 0 && !self.one_in(20) {
+                        None
+                    } else {
+                        self.pick(&names)
+                    };
+                    Record::Session(Session {
+                        id,
+                        ordinal,
+                        created: 1,
+                        name: name.map(Into::into),
+                        membership: revision,
+                        focus: self.one_in(3).then(|| self.tab()),
+                        folder: None,
+                    })
+                }
+                2 => {
+                    let names = ["Docs", "docs", "Code", " "];
+                    Record::Group(Group {
+                        id: self.group(),
+                        session: self.session(),
+                        created: revision,
+                        name: self.pick(&names).into(),
+                        color: 0,
+                        collapsed: false,
+                    })
+                }
+                3 => Record::Receipt(Receipt {
+                    instance: Id(1 + u128::from(self.below(2))),
+                    request: Id(1),
+                    generation: revision,
+                }),
+                _ => {
+                    let kind = match self.below(4) {
+                        0 => TabKind::Scratch {
+                            content: revision,
+                            creator: Id(1),
+                            object: Id(1),
+                            len: 0,
+                            format: Default::default(),
+                            recovery: self.one_in(2),
+                            diagnostic: String::new(),
+                        },
+                        1 => TabKind::Stream {
+                            owner: Id(1),
+                            source: StreamSource::Follow,
+                            label: self.pick(&["log", "log", ""]).into(),
+                            remote: None,
+                        },
+                        _ => TabKind::Named {
+                            path: self.pick(&["/a", "/a", "/a", "a"]).into(),
+                            diagnostic: String::new(),
+                        },
+                    };
+                    Record::Tab(Tab {
+                        id: self.tab(),
+                        session: self.session(),
+                        order: self.below(6),
+                        membership: revision,
+                        placement: match self.below(4) {
+                            0 => Placement::Pinned,
+                            1 => Placement::Group(self.group()),
+                            _ => Placement::Ungrouped,
+                        },
+                        view: self.one_in(8).then(|| SavedView {
+                            binding: Binding::Scratch(revision),
+                            view: View::default(),
+                        }),
+                        kind,
+                    })
+                }
+            }
+        }
+
+        fn operation(&mut self, generation: u64) -> Operation {
+            match self.below(12) {
+                0 => Operation::Remove(Key::Session(self.session())),
+                1 | 2 => Operation::Remove(Key::Tab(self.tab())),
+                3 => Operation::Remove(Key::Group(self.group())),
+                _ => Operation::Put(self.record(generation)),
+            }
+        }
+    }
+
+    /// Make a change the plain way, on a list, and check everything after it.
+    fn rebuilt(rows: &[Record], operations: &[Operation], generation: u64) -> Option<Records> {
+        let mut rows = rows.to_vec();
+        let shares = |key: Key| match key {
+            Key::Receipt(_) => None,
+            Key::Session(id) | Key::Tab(id) | Key::Group(id) => Some(id),
+        };
+        for operation in operations {
+            let (key, record) = match operation {
+                Operation::Put(record) => (Key::of(record), Some(record)),
+                Operation::Remove(key) => (*key, None),
+            };
+            let at = rows.iter().position(|row| Key::of(row) == key);
+            match (at, record) {
+                (Some(at), Some(Record::Session(_))) => rows[at] = record.unwrap().clone(),
+                (Some(at), _) => {
+                    rows.remove(at);
+                    rows.extend(record.cloned());
+                }
+                (None, Some(record)) => {
+                    let mut others = rows.iter().filter_map(|row| shares(Key::of(row)));
+                    if shares(key).is_some_and(|id| others.any(|other| other == id)) {
+                        return None;
+                    }
+                    rows.push(record.clone());
+                }
+                (None, None) => return None,
+            }
+        }
+        let mut records = Records::default();
+        for row in rows {
+            records.push(row).ok()?;
+        }
+        records.audit(generation).ok()?;
+        Some(records)
+    }
+
+    /// A change is refused exactly when the whole catalog would break a rule
+    /// after it, although only what it touches is checked. A refused one, and
+    /// one that is taken back, leave everything as it was.
+    #[test]
+    fn checking_what_a_change_touches_is_enough() {
+        const CHANGES: u64 = 60_000;
+        let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+        let mut records = Records::default();
+        let default = Session {
+            id: Id(1),
+            ordinal: 0,
+            created: 1,
+            name: None,
+            membership: 1,
+            focus: None,
+            folder: None,
+        };
+        records.push(Record::Session(default)).unwrap();
+        let (mut made, mut touched) = (0, 0);
+        let mut most = 0;
+        for change in 0..CHANGES {
+            let generation = 5 + change % 3;
+            let count = 1 + numbers.below(4);
+            let operations: Vec<_> = (0..count).map(|_| numbers.operation(generation)).collect();
+            let before: Vec<_> = records.iter().cloned().collect();
+            // The generation goes back and forth here, which it never does.
+            if records.audit(generation).is_err() {
+                continue;
+            }
+            touched += 1;
+            let expected = rebuilt(&before, &operations, generation);
+            let applied = records.apply(operations.clone(), generation);
+            assert_eq!(
+                applied.is_ok(),
+                expected.is_some(),
+                "{before:#?}{operations:#?}"
+            );
+            let Ok(undo) = applied else {
+                assert!(records.iter().eq(&before), "{operations:#?}");
+                continue;
+            };
+            made += 1;
+            let after: Vec<_> = records.iter().cloned().collect();
+            assert!(after.iter().eq(expected.unwrap().iter()), "{operations:#?}");
+            most = most.max(after.len());
+            if numbers.one_in(3) {
+                records.revert(undo);
+                assert!(records.iter().eq(&before));
+                let all = rebuilt(&before, &[], generation).unwrap();
+                assert_eq!(records.uses, all.uses);
+            }
+        }
+        // Enough of them were possible, with enough records to refer to.
+        assert!(
+            made > touched / 20 && made < touched * 19 / 20,
+            "{made} of {touched}"
+        );
+        assert!(most >= 10, "{most} records");
+    }
 }

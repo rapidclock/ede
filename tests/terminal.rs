@@ -12850,7 +12850,9 @@ fn two_instances_share_the_catalog_and_the_last_puts_it_to_rest() {
     second.expect_status("No open tabs");
     first.new_scratch();
     second.expect("Untitled 1");
-    second.new_scratch();
+    // Ctrl+N: a new scratch.
+    second.send(b"\x0e");
+    second.expect_active_tab("Untitled 2");
     first.expect("Untitled 2");
     first.send(b"\x11");
     assert!(first.wait().success());

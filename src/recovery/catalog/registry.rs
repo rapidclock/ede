@@ -346,14 +346,18 @@ impl Registry {
         }
         operations.push(Operation::Put(Record::Receipt(receipt)));
         let obsolete = update.obsolete_objects(rows);
+        // Not in measurements, which run in a release build.
         #[cfg(test)]
-        let expected = ede_0_4::rewritten(rows, &update, receipt, &instances);
+        let expected =
+            cfg!(debug_assertions).then(|| ede_0_4::rewritten(rows, &update, receipt, &instances));
         let outcome = catalog.publish(&self.options, &operations)?;
         #[cfg(test)]
-        assert!(
-            expected.iter().eq(catalog.records().iter()),
-            "ede 0.4 would have written {expected:#?}"
-        );
+        if let Some(expected) = expected {
+            assert!(
+                expected.iter().eq(catalog.records().iter()),
+                "ede 0.4 would have written {expected:#?}"
+            );
+        }
         self.published_tabs = Some((
             request,
             update
