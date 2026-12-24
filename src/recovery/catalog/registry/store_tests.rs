@@ -864,6 +864,71 @@ fn the_last_instance_leaves_what_ede_0_4_reads() {
     assert_eq!(view.tabs, [tab]);
 }
 
+/// C9: what ede 0.4 wrote comes back as it was when ede is opened and quit
+/// again, except for the receipts of Instances that are gone. The fixture was
+/// written by the code of that release.
+#[test]
+fn a_catalog_of_ede_0_4_comes_back_as_it_was() {
+    let written = include_bytes!("../fixtures/catalog_0_4_0");
+    let lab = Lab::new();
+    let options = &lab.options;
+    let read = || {
+        let rows = ede_0_4::Reader::open(&catalog(options)).unwrap();
+        let generation = rows.generation;
+        (generation, rows.map(Result::unwrap).collect::<Vec<_>>())
+    };
+    fs::write(catalog(options), written).unwrap();
+    let (generation, mut rows) = read();
+    let every = rows.len();
+    let registry = Registry::open(options.clone()).unwrap();
+    assert_eq!(&bytes(options)[..8], b"EDECAT03");
+    assert_eq!(names(&known(&registry).1), ["Work", "project"]);
+    drop(registry);
+
+    rows.retain(|row| !matches!(row, Record::Receipt(_)));
+    assert_eq!(rows.len(), every - 2, "two were running");
+    assert_eq!(read(), (generation, rows.clone()));
+    let mut expected = written[..16].to_vec();
+    expected.extend((rows.len() as u64).to_le_bytes());
+    for row in rows {
+        codec::write_record(&mut expected, row).unwrap();
+    }
+    assert!(bytes(options) == expected);
+    ede_0_4::upgrade_locked(options).unwrap();
+}
+
+/// C12: ede 0.4 refuses the catalog of a running ede and leaves everything as
+/// it is.
+#[test]
+fn ede_0_4_refuses_the_catalog_of_a_running_ede() {
+    let work = Fixture::new("ab");
+    let files = || {
+        let mut found = Vec::new();
+        let mut folders = vec![work.options.root.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => folders.push(path.clone()),
+                    false => found.push((path.clone(), fs::read(&path).unwrap())),
+                }
+                found.push((path, Vec::new()));
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = files();
+    let refused = ede_0_4::upgrade_locked(&work.options).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Unsupported recovery catalog; existing data retained"
+    );
+    let refused = ede_0_4::Reader::open(&catalog(&work.options)).err();
+    assert_eq!(refused.unwrap().to_string(), "Unsupported session catalog");
+    assert!(files() == before);
+}
+
 /// The last Instance waits for the lock when it quits, but not for long.
 #[test]
 fn a_quit_waits_for_the_lock() {

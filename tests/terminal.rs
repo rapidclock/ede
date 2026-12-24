@@ -10809,7 +10809,7 @@ fn damaged_catalog_is_refused_and_retained() {
     let catalog = profile.join("catalog");
     let original = std::fs::read(&catalog).unwrap();
     let mut future = original.clone();
-    future[..8].copy_from_slice(b"EDECAT03");
+    future[..8].copy_from_slice(b"EDECAT04");
     let truncated = original[..original.len() - 1].to_vec();
     for (bytes, message) in [
         (
@@ -12831,6 +12831,41 @@ fn a_second_instance_leaves_the_working_files_of_the_first() {
     assert_eq!(std::fs::read(&paths[0]).unwrap(), b"!first text\n");
     first.send(b"\x11");
     assert!(first.wait().success());
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// The catalog has the form that ede 0.4 refuses while any ede runs, and after
+/// a crash. The last one that quits leaves it as ede 0.4 reads it. What one
+/// does the other shows, however each of them ends.
+#[test]
+fn two_instances_share_the_catalog_and_the_last_puts_it_to_rest() {
+    use nix::sys::signal::{Signal, kill};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let magic = || std::fs::read(profile.join("catalog")).unwrap()[..8].to_vec();
+    let mut first = recovery_editor(&profile);
+    first.expect_status("No open tabs");
+    assert_eq!(magic(), b"EDECAT03");
+    let mut second = recovery_editor(&profile);
+    second.expect_status("No open tabs");
+    first.new_scratch();
+    second.expect("Untitled 1");
+    second.new_scratch();
+    first.expect("Untitled 2");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    assert_eq!(magic(), b"EDECAT03", "the second one runs");
+
+    kill(second.editor_pid(), Signal::SIGKILL).unwrap();
+    assert_eq!(second.wait().code(), Some(128 + 9));
+    assert_eq!(magic(), b"EDECAT03", "nobody could put it to rest");
+    let mut third = recovery_editor(&profile);
+    third.expect("Untitled 1");
+    third.expect("Untitled 2");
+    third.expect_ready();
+    third.send(b"\x11");
+    assert!(third.wait().success());
+    assert_eq!(magic(), b"EDECAT02");
     assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
 }
 

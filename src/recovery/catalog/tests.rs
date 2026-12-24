@@ -1595,6 +1595,8 @@ fn profile_crash_checkpoint_child() {
         "sync" => IoPoint::Sync,
         "publish" => IoPoint::Publish,
         "journal" => IoPoint::JournalSync,
+        // The catalog is put to rest, before and after it is replaced.
+        "stage" => IoPoint::Publish,
         "quit" => IoPoint::DirectorySync,
         _ => panic!("invalid test-only crash point"),
     };
@@ -1627,7 +1629,11 @@ fn profile_crash_checkpoint_child() {
     registry
         .claim(at, Some(content), registry::Work::Dirty)
         .unwrap();
-    gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let arm = || gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let quit = std::env::var("EDE_PROFILE_CRASH_POINT").unwrap() == "stage";
+    if !quit {
+        arm();
+    }
     let object = scratch_object(&registry, "complete B");
     crate::recovery::profile::transact_tab(
         &mut registry,
@@ -1639,7 +1645,9 @@ fn profile_crash_checkpoint_child() {
         },
     )
     .unwrap();
-    // The catalog is put to rest.
+    if quit {
+        arm();
+    }
     drop(registry);
     panic!("the parent must terminate the blocked checkpoint");
 }
@@ -1659,7 +1667,7 @@ impl Drop for KillOnDrop {
 /// object exists, and the next open removes every stage the crash left.
 #[test]
 fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
-    for point in ["write", "sync", "publish", "journal", "quit"] {
+    for point in ["write", "sync", "publish", "journal", "stage", "quit"] {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         // The killed child cannot remove its document working directories,
@@ -1707,7 +1715,7 @@ fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
             .unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        let expected = if matches!(point, "journal" | "quit") {
+        let expected = if matches!(point, "journal" | "stage" | "quit") {
             "complete B"
         } else {
             "complete A"

@@ -347,7 +347,7 @@ impl Registry {
         operations.push(Operation::Put(Record::Receipt(receipt)));
         let obsolete = update.obsolete_objects(rows);
         #[cfg(test)]
-        let expected = rewrite::rewritten(rows, &update, receipt, &instances);
+        let expected = ede_0_4::rewritten(rows, &update, receipt, &instances);
         let outcome = catalog.publish(&self.options, &operations)?;
         #[cfg(test)]
         assert!(
@@ -755,6 +755,6 @@ pub(super) fn instance_is_live(instances: &Path, instance: Id) -> io::Result<boo
 }
 
 #[cfg(test)]
-mod rewrite;
+mod ede_0_4;
 #[cfg(test)]
 mod store_tests;
