@@ -177,7 +177,7 @@ Measured on the candidate with the release build, against 0.4.0 where
 | 2,000 Tabs: processor use while idle | at most 1.5 times that of 10 Tabs |
 | 2,000 Tabs: memory | recorded |
 | Adding a Tab to the catalog at 150, 2,000 and 5 × 2,000 Tabs | recorded; no growth with the number of Tabs beyond 2 times |
-| Local 200 MiB file: open, typing, Save, 64 MiB paste | at most 1.5 times 0.4.0 (stage 01's rule) |
+| Local 200 MiB file: open, typing, Save, 64 MiB paste | at most 1.5 times 0.4.0 with its temporary folder on the same disk as the profile (stage 01's rule). Against 0.4.0 with a memory-backed temporary folder the open is recorded only: stage 01 measured 1.56 times and [kept the cause](01_working_files.md#speed-and-the-8-mib-sync) |
 | Server file of 1 MiB and 200 MiB: open and save, on the real link | recorded with the link's round trip time |
 | Folder of 5,000 entries on the real link | recorded |
 | Reconnect after a 20 second cut | recorded |

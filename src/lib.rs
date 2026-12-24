@@ -34,6 +34,7 @@ mod terminal;
 mod test_support;
 mod text;
 mod ui;
+mod working_folder;
 
 use std::{
     fmt, io,

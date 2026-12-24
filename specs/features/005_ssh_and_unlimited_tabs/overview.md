@@ -428,7 +428,11 @@ finds one of them wrong amends the stage and lists it under Amendments.
 
 ## Amendments
 
-None yet.
+| Stage that taught it | File | Amendment |
+| --- | --- | --- |
+| 01 | [01](01_working_files.md#implementation-notes-and-amendments) | The stage's own text was corrected after the build: the desktop clipboard has no early thread; an early paste is staged and then refused as in 0.4.0; `Startup::Legacy` uses its store's folder; the sweep removes a dead Instance's whole folder in the background; checks C1, C4 and C7 to C10 say how they are made. Opening a 200 MiB file is 1.56 times slower than 0.4.0 with a memory-backed temporary folder and equal to 0.4.0 with that folder on disk; the 8 MiB sync that causes it stays. |
+| 01 | [02](02_saved_tab_list.md#older-versions) | The sweep removes a dead Instance's whole folder since stage 01. Stage 02 only adds `format` to what `remove_instance` removes. |
+| 01 | [12](12_final_checks.md) | The speed bound for a local 200 MiB file is against 0.4.0 with its temporary folder on the same disk as the profile. |
 
 ## Validation record
 

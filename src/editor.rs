@@ -16,6 +16,7 @@ use crate::{
     text::{
         self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
     },
+    working_folder::WorkingFolder,
 };
 use std::{
     collections::VecDeque,
@@ -888,12 +889,17 @@ impl Editor {
         self.view_cancel.syntax.clone()
     }
     /// Start storage and coordinator workers with an optional initial path.
+    ///
+    /// The profile `recovery` names is opened on the editor's own thread.
+    /// `folder` is told where working files go once it is open, or that there
+    /// is no such place when it cannot be opened.
     pub fn new(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
         recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
+        folder: WorkingFolder,
     ) -> std::io::Result<Self> {
         Self::with_options(
             launch_directory,
@@ -902,17 +908,22 @@ impl Editor {
             syntax_program,
             syntax_config_directory,
             OpenOptions::default(),
+            folder,
         )
     }
 
     /// Supply storage policy and fault boundaries while retaining the normal worker loop.
+    ///
+    /// The working directory in `options` is not used: it is always the one
+    /// of the profile (see [`Self::new`]).
     pub(crate) fn with_options(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
         recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
-        options: OpenOptions,
+        mut options: OpenOptions,
+        folder: WorkingFolder,
     ) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(256);
         let (event_sender, events) = mpsc::sync_channel(16);
@@ -932,6 +943,28 @@ impl Editor {
         let worker = thread::Builder::new()
             .name("ede-editor".into())
             .spawn(move || {
+                // The profile comes first: it has the folder that everything
+                // else puts its working files in.
+                let (work, shared, legacy) = match recovery {
+                    crate::recovery::Startup::Legacy(store) => {
+                        (store.profile_root().to_owned(), None, Some(store))
+                    }
+                    crate::recovery::Startup::Profile(profile) => {
+                        let root = profile.root.clone();
+                        match shared::Shared::new(profile) {
+                            Ok(shared) => (shared.work().to_owned(), Some(shared), None),
+                            Err(error) => {
+                                folder.fail();
+                                let message = shared::unusable(&root, error);
+                                let _ = event_sender.send(Event::ProfileUnavailable(message));
+                                stopping.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+                };
+                options.working_directory = Some(work.clone());
+                folder.set(work);
                 match StorageService::with_stop_flag(options, stopping.clone(), save_profile) {
                     Ok(service) => {
                         let mut coordinator = Coordinator::new(
@@ -943,28 +976,17 @@ impl Editor {
                             active,
                             view_cancellation,
                         );
-                        match recovery {
-                            crate::recovery::Startup::Legacy(store) => {
-                                coordinator = coordinator.with_retention(store);
-                            }
-                            crate::recovery::Startup::Profile(options) => {
-                                let root = options.root.clone();
-                                match shared::Shared::new(options) {
-                                    Ok(shared) => coordinator.shared = Some(shared),
-                                    Err(error) => {
-                                        coordinator.event(Event::ProfileUnavailable(
-                                            shared::unusable(&root, error),
-                                        ));
-                                        coordinator.stop.store(true, Ordering::Release);
-                                        return;
-                                    }
-                                }
-                                if let Err(error) = coordinator.start_file_monitor() {
-                                    coordinator.event(Event::ProfileUnavailable(error.to_string()));
-                                    coordinator.stop.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
+                        if let Some(store) = legacy {
+                            coordinator = coordinator.with_retention(store);
+                        }
+                        coordinator.shared = shared;
+                        if coordinator.shared.is_some()
+                            && let Err(error) = coordinator.start_file_monitor()
+                        {
+                            coordinator.event(Event::ProfileUnavailable(error.to_string()));
+                            coordinator.stop.store(true, Ordering::Release);
+                            coordinator.close();
+                            return;
                         }
                         coordinator.syntax = syntax_state::State::new(syntax_config_directory);
                         coordinator.run(launch_directory, startup);
@@ -976,6 +998,9 @@ impl Editor {
                                 message: error.to_string(),
                                 ..Screen::default()
                             });
+                        }
+                        if let Some(shared) = shared {
+                            shared.shutdown();
                         }
                     }
                 }
@@ -1422,6 +1447,7 @@ impl Coordinator {
         ) {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
+            self.close();
             return;
         }
         if let Some(source) = startup.source
@@ -1478,6 +1504,12 @@ impl Coordinator {
                 Err(_) => break,
             }
         }
+        self.close();
+    }
+    /// End every worker, in an order that lets each hand its working files
+    /// to the next, and close the profile last. Closing it removes the
+    /// Instance's folder with all that is left in it.
+    fn close(mut self) {
         self.stop_streams();
         // Cancelled capture threads retire their working files to the
         // storage reclaimer as they end, so the storage shutdown below can
@@ -1670,6 +1702,20 @@ impl Coordinator {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),
         }
+    }
+
+    /// Where files that the editor creates for its own use go. The documents'
+    /// go in the same folder. There is no other place to fall back to.
+    fn working_folder(&self) -> std::io::Result<&Path> {
+        self.service
+            .working_directory()
+            .ok_or_else(|| std::io::Error::other("No folder for working files"))
+    }
+
+    /// The folder for the result list of a search that keeps one.
+    fn list_folder(&self, kept: bool) -> std::io::Result<Option<PathBuf>> {
+        kept.then(|| self.working_folder().map(Path::to_owned))
+            .transpose()
     }
 
     fn snapshot(&mut self) -> Result<Snapshot, Error> {
@@ -3022,12 +3068,15 @@ mod tests {
     /// A coordinator whose saves publish under `profile`'s file-save lock,
     /// as a window attached to that profile does in production.
     pub(super) fn coordinator_with_profile(
-        options: OpenOptions,
+        mut options: OpenOptions,
         profile: Option<&std::path::Path>,
     ) -> Coordinator {
         crate::provide_descriptor_headroom();
         let (_, inbox) = mpsc::sync_channel(256);
         let (events, _) = mpsc::sync_channel(16);
+        options
+            .working_directory
+            .get_or_insert_with(std::env::temp_dir);
         let service = StorageService::with_stop_flag(
             options,
             Arc::new(AtomicBool::new(false)),
@@ -3069,7 +3118,7 @@ mod tests {
         let (events, inbox) = mpsc::sync_channel(16);
         worker.events = events;
         let paste = |worker: &mut Coordinator, bytes: &[u8], generation| {
-            let mut spool = crate::spool::Spool::new().unwrap();
+            let mut spool = crate::spool::Spool::temporary();
             spool.append(bytes).unwrap();
             worker
                 .action(Action::FieldPaste(Arc::new(spool), generation))
@@ -3241,7 +3290,7 @@ mod tests {
             epoch: 0,
             cut: false,
             sequence: 1,
-            spool: Arc::new(Spool::new().unwrap()),
+            spool: Arc::new(Spool::temporary()),
             settings: crate::settings::Values::default(),
             generation: 1,
             authority: authority.clone(),
@@ -3584,7 +3633,7 @@ mod tests {
     #[test]
     fn large_paste_and_invalid_payload_are_atomic() {
         let mut worker = coordinator(OpenOptions::default());
-        let mut paste = Spool::new().unwrap();
+        let mut paste = Spool::temporary();
         let block = "界\r\n".repeat(16_385);
         for _ in 0..16 {
             paste.append(block.as_bytes()).unwrap();
@@ -3604,7 +3653,7 @@ mod tests {
         worker.action(Action::Command(Command::Paste)).unwrap();
         assert_eq!(worker.snapshot().unwrap().len(), length * 2);
         let position = worker.tab.screen.position;
-        let mut invalid = Spool::new().unwrap();
+        let mut invalid = Spool::temporary();
         invalid.append(b"valid\xffinvalid").unwrap();
         assert!(worker.action(Action::Paste(Arc::new(invalid))).is_err());
         assert_eq!(worker.tab.screen.position, position);
@@ -3682,6 +3731,66 @@ mod tests {
             Ok(Event::Proceed(77, After::Quit))
         ));
     }
+    /// Without room on the profile's disk, opening a file and editing fail
+    /// with the reason, and only those: open Tabs stay as they are and can be
+    /// read, and everything works again once there is room.
+    #[test]
+    fn a_full_disk_refuses_only_what_needs_a_working_file() {
+        /// While set, no disk space is left for working files.
+        #[derive(Debug, Default)]
+        struct Full(AtomicBool);
+        impl document::FaultInjector for Full {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Reserve && self.0.load(Ordering::Acquire) {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            }
+        }
+        const REASON: &str = "insufficient working disk space";
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        std::fs::write(path("one.txt"), "first").unwrap();
+        std::fs::write(path("two.txt"), "second").unwrap();
+        let full = Arc::new(Full::default());
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(full.clone()),
+            ..OpenOptions::default()
+        });
+        worker.open_and_switch(&path("one.txt")).unwrap();
+        let one = worker.tab.screen.tab.unwrap();
+
+        full.0.store(true, Ordering::Release);
+        let (events, seen) = mpsc::sync_channel(16);
+        worker.events = events;
+        assert!(worker.open_and_switch(&path("two.txt")).is_err());
+        let failed: Vec<_> = seen
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::OpenFailed(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(failed.as_slice(), [message] if message.contains("two.txt") && message.contains(REASON)),
+            "{failed:?}"
+        );
+        worker.switch_tab(one).unwrap();
+        assert_eq!(contents(&mut worker), "first");
+        let refused = worker.action(Action::Insert("!".into())).unwrap_err();
+        assert!(refused.to_string().contains(REASON), "{refused}");
+        assert_eq!(contents(&mut worker), "first");
+
+        full.0.store(false, Ordering::Release);
+        worker.action(Action::Insert("!".into())).unwrap();
+        assert_eq!(contents(&mut worker), "!first");
+        worker.action(Action::Save(None)).unwrap();
+        saved(&mut worker);
+        assert_eq!(std::fs::read(path("one.txt")).unwrap(), b"!first");
+        worker.open_and_switch(&path("two.txt")).unwrap();
+        assert_eq!(contents(&mut worker), "second");
+    }
+
     /// Block publication or directory sync until the test has issued cancellation.
     #[derive(Debug)]
     pub(super) struct SaveGate {
@@ -4131,6 +4240,7 @@ mod tests {
                     faults,
                     ..Default::default()
                 },
+                WorkingFolder::default(),
             )
             .unwrap()
         };
@@ -5241,7 +5351,7 @@ mod ordering_tests {
         assert_eq!(editor.used.bytes.load(Ordering::Acquire), 1 << 20);
         assert!(!editor.submit(Action::ClearSelection));
         drop(inbox.recv().unwrap());
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         spool.append(b"cancel this").unwrap();
         assert!(editor.submit(Action::Paste(Arc::new(spool))));
         editor.cancel();
@@ -5686,6 +5796,7 @@ mod ordering_tests {
         let fault = Arc::new(Fault::default());
         let options = OpenOptions {
             faults: Some(fault.clone()),
+            working_directory: Some(std::env::temp_dir()),
             ..OpenOptions::default()
         };
         let (_, receiver) = mpsc::sync_channel(256);

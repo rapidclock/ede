@@ -1047,6 +1047,7 @@ pub(super) mod tests {
                 undo_transactions: 1,
                 ..StorageLimits::default()
             },
+            working_directory: Some(root.to_owned()),
             ..OpenOptions::default()
         })
         .unwrap();

@@ -12238,22 +12238,345 @@ fn keyboard_switches_and_closes_a_tab_from_the_strip() {
     process.assert_restored();
 }
 
-// ---- Coverage review: startup races and exit cleanup ----
+// ---- Working files in the profile, and exit cleanup ----
 
-/// Names left in `directory` that look like an ede document working
-/// directory (`ede-` followed by random characters).
-fn working_directories(directory: &std::path::Path) -> Vec<String> {
-    std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("ede-"))
+/// Everything directly in `directory`; nothing when it does not exist.
+fn entries(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(directory) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{}: {error}", directory.display()),
+    }
+}
+
+/// The folder of every Instance `profile` knows, running or left behind.
+fn instance_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
+    entries(&profile.join("instances"))
+}
+
+/// The document folders (`ede-` and random characters) of every Instance of
+/// `profile`.
+fn document_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
+    instance_folders(profile)
+        .iter()
+        .flat_map(|instance| entries(&instance.join("work")))
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("ede-")
+        })
         .collect()
 }
 
-/// Quitting with a followed file open, normally or by SIGTERM, removes every
-/// working directory ede made in `TMPDIR`, including the one the capture
-/// thread still owns when the editor shuts down. Several runs each, since
-/// the capture thread used to lose the race against process exit about
+/// Check that nobody but the user can enter `folder` or read what is in it.
+/// ede removes files while this looks at them; those are passed over.
+fn assert_private(folder: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(folder).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o700, "{}", folder.display());
+    for path in entries(folder) {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            assert_private(&path);
+        } else {
+            let mode = metadata.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+    }
+}
+
+/// The regular files that process `pid` has open. A file without a name,
+/// such as a paste being received, still shows the folder it was made in.
+#[cfg(target_os = "linux")]
+fn open_files(pid: Pid) -> Vec<std::path::PathBuf> {
+    entries(std::path::Path::new(&format!("/proc/{pid}/fd")))
+        .iter()
+        .filter(|descriptor| {
+            // Follows the link to the open file itself, deleted or not.
+            std::fs::metadata(descriptor).is_ok_and(|metadata| metadata.is_file())
+        })
+        .filter_map(|descriptor| std::fs::read_link(descriptor).ok())
+        .collect()
+}
+
+/// Wait until `ready`, taking in the editor's output meanwhile.
+#[track_caller]
+fn wait_until(process: &mut PtyChild, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = support::deadline();
+    while !ready() {
+        process.drain();
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// One running editor, its profile, and the folder with the files it opens.
+struct WorkingFiles<'a> {
+    profile: &'a std::path::Path,
+    /// Every regular file the editor has open is in here or in the profile.
+    files: &'a std::path::Path,
+}
+
+impl WorkingFiles<'_> {
+    /// Check that `process` made nothing in the system's temporary folder and
+    /// that its working files are private. On Linux, also check every file it
+    /// has open, and return how many of its working files have no name: the
+    /// paste being received and the list of a search.
+    #[track_caller]
+    fn check(&self, process: &PtyChild) -> usize {
+        let temporary = process.temporary.as_ref().unwrap().path();
+        assert_eq!(entries(temporary), Vec::<std::path::PathBuf>::new());
+        let instances = instance_folders(self.profile);
+        let [instance] = instances.as_slice() else {
+            panic!("expected one Instance: {instances:?}");
+        };
+        let work = instance.join("work");
+        assert_private(&work);
+        #[cfg(target_os = "linux")]
+        {
+            let mut unnamed = 0;
+            for path in open_files(process.editor_pid()) {
+                assert!(
+                    path.starts_with(self.profile) || path.starts_with(self.files),
+                    "open outside the profile: {}",
+                    path.display()
+                );
+                unnamed += usize::from(path.parent() == Some(&work));
+            }
+            unnamed
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.files;
+            0
+        }
+    }
+
+    /// Wait until `process` has a working file without a name.
+    #[track_caller]
+    fn expect_unnamed(&self, process: &mut PtyChild, what: &str) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let deadline = support::deadline();
+        while self.check(process) == 0 {
+            process.drain();
+            assert!(Instant::now() < deadline, "{what} never got a file");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Everything ede writes for its own use while it runs is in its Instance's
+/// folder inside the profile, private to the user, and gone after Quit. The
+/// system's temporary folder stays empty throughout. Covers opened, refreshed,
+/// replaced and saved files, a followed file, an HTTP Tab, a search's result
+/// list, and a paste that starts before the profile is open.
+#[test]
+fn working_files_stay_in_the_profile() {
+    use nix::fcntl::{Flock, FlockArg};
+    let root = tempfile::tempdir().unwrap();
+    // The kernel reports open files by their real path.
+    let root = root.path().canonicalize().unwrap();
+    let profile = root.join("state");
+    let files = root.join("files");
+    let config = root.join("config");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::create_dir_all(config.join("ede")).unwrap();
+    std::fs::write(
+        config.join("ede/config.toml"),
+        "[remote]\nenabled = true\n\n[remote.http]\nallowed_domains = ['127.0.0.1']\n",
+    )
+    .unwrap();
+    let one = files.join("one.txt");
+    let two = files.join("two.txt");
+    let log = files.join("app.log");
+    std::fs::write(&one, "apple one\n").unwrap();
+    std::fs::write(&two, "apple two\n").unwrap();
+    std::fs::write(&log, "apple log\n").unwrap();
+    let port = serve_once_per_connection(b"apple page\n", "text/plain");
+    let url = format!("http://127.0.0.1:{port}/page.txt");
+    let launch = |args: &[&std::ffi::OsStr]| {
+        PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            args,
+            Some(&profile),
+            Some(&config),
+            None,
+        )
+    };
+    let mut first = launch(&[]);
+    first.expect_status("No open tabs");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    let names = |directory: &std::path::Path| {
+        let mut names: Vec<_> = entries(directory)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let left_by_first = names(&profile);
+
+    // While the profile's lock is held, ede cannot open the profile, and so
+    // has no folder yet when the paste starts.
+    let lock = File::open(profile.join("registry.lock")).unwrap();
+    let lock = Flock::lock(lock, FlockArg::LockExclusive).unwrap();
+    let mut process = launch(&[one.as_os_str(), two.as_os_str()]);
+    let working = WorkingFiles {
+        profile: &profile,
+        files: &files,
+    };
+    process.expect_ready();
+    process.send(b"\x1b[200~");
+    process.barrier();
+    process.send(b"early ");
+    process.expect_input_read();
+    let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    drop(lock.unlock().unwrap());
+    wait_until(&mut process, "the profile never opened", || {
+        instance_folders(&profile)
+            .iter()
+            .any(|instance| instance.join("work").exists())
+    });
+    working.expect_unnamed(&mut process, "the early paste");
+    process.send(&[b'p'; 100 << 10]);
+    working.check(&process);
+    process.send(b"\x1b[201~");
+    // No Tab was open when this paste started, so ede refuses it, as before.
+    // By then it has also closed the paste's file, and takes another paste.
+    process.expect_status("Paste requires editor or path field focus");
+    process.expect_body("apple one", support::timeout());
+    process.expect_status("Ln 1, Col 1 ");
+
+    // A paste of more than the reader's 64 KiB buffer, into a loaded file.
+    process.send(b"\x1b[200~");
+    process.send(&b"pasted line\n".repeat(20 << 10));
+    working.expect_unnamed(&mut process, "the paste");
+    process.send(b"PASTE_END\x1b[201~");
+    process.expect_body("PASTE_ENDapple one", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    working.check(&process);
+
+    // Refresh, HTTP and Follow.
+    process.send(b"\x1b[19~");
+    process.expect_body("apple two", support::timeout());
+    process.expect_status("Ready");
+    std::fs::write(&two, "apple two\napple again\n").unwrap();
+    process.expect_body("apple again", support::timeout());
+    run_action(&mut process, "File", 2);
+    process.send(url.as_bytes());
+    process.send(b"\r");
+    process.expect_body("apple page", support::timeout());
+    run_action(&mut process, "Streams", 0);
+    process.expect("Follow file");
+    process.send(b"\t\x01");
+    process.send(log.as_os_str().as_encoded_bytes());
+    process.send(b"\r");
+    process.expect_body("apple log", support::timeout());
+    process.expect_status("Waiting for more");
+    working.check(&process);
+
+    // The result list of a search, then Replace All over several Tabs.
+    process.click_label("two.txt", 1);
+    process.expect_body("apple two", support::timeout());
+    process.send(b"\x08apple\tpear");
+    process.expect("pear");
+    process.click_label("› Options", 1);
+    process.click_label("[Current tab]", 1);
+    process.expect("Current session<");
+    process.click_label("[Find]", 1);
+    // The count is final only once the whole Session has been searched.
+    process.expect(" of 5 matches");
+    working.expect_unnamed(&mut process, "the result list");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.send(b"\x1b[D\r");
+    process.expect_absent("confirm scope");
+    process.expect("2 changed documents");
+    working.check(&process);
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+    // Replace All leaves either file on screen, and ede takes no Save until a
+    // clicked Tab is on screen. Coming from a third Tab, its text shows when.
+    process.barrier();
+    process.click_label("page.txt", 1);
+    process.expect_body("apple page", support::timeout());
+    process.click_label("two.txt", 1);
+    process.expect_body("pear two", support::timeout());
+    process.send(b"\x13");
+    process.expect_absent("* two.txt");
+    // The names in the strip have moved. A click on the old frame is ignored.
+    process.barrier();
+    process.click_label("one.txt", 1);
+    process.expect_body("pear one", support::timeout());
+    process.send(b"\x13");
+    process.expect_absent("* one.txt");
+    working.check(&process);
+    assert_eq!(
+        std::fs::read_to_string(&two).unwrap(),
+        "pear two\npear again\n"
+    );
+    let saved = std::fs::read_to_string(&one).unwrap();
+    assert!(saved.ends_with("PASTE_ENDpear one\n"));
+
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    let mut left = names(&profile);
+    // Saving a file makes this lock, as in earlier versions.
+    left.retain(|name| name != "file-save.lock");
+    assert_eq!(left, left_by_first);
+}
+
+/// Text read from a pipe is kept in the profile as well, while the producer
+/// still writes and after its end.
+#[test]
+fn piped_input_is_kept_in_the_profile() {
+    let (mut process, mut producer) = piped_editor();
+    let root = process._state_root.as_ref().unwrap().path();
+    let root = root.canonicalize().unwrap();
+    let profile = root.join("state");
+    let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+    let working = WorkingFiles {
+        profile: &profile,
+        files: &root,
+    };
+    producer.write_all(b"piped apple\n").unwrap();
+    process.expect_body("piped apple", support::timeout());
+    working.check(&process);
+    assert_eq!(document_folders(&profile).len(), 1);
+    producer.write_all(b"last line\n").unwrap();
+    drop(producer);
+    process.expect_status("Editable scratch");
+    process.expect_body("last line", support::timeout());
+    process.send(b"typed");
+    process.expect_body("typed", support::timeout());
+    working.check(&process);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// Quitting with a followed file open, normally or by SIGTERM, removes the
+/// Instance's folder with every document folder in it, including the one the
+/// capture thread still owns when the editor shuts down. Several runs each,
+/// since the capture thread used to lose the race against process exit about
 /// half of the time.
 #[test]
 fn quitting_while_following_leaves_no_working_directory() {
@@ -12266,11 +12589,12 @@ fn quitting_while_following_leaves_no_working_directory() {
             [std::ffi::OsStr::new("--follow"), path.as_os_str()],
         );
         let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+        let profile = process._state_root.as_ref().unwrap().path().join("state");
         process.expect_body("followed line", support::timeout());
         process.expect_status("Waiting for more");
         assert!(
-            !working_directories(&temporary).is_empty(),
-            "the follow capture should work in TMPDIR"
+            !document_folders(&profile).is_empty(),
+            "the follow capture should work in the profile"
         );
         if terminate {
             nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
@@ -12283,9 +12607,497 @@ fn quitting_while_following_leaves_no_working_directory() {
         }
         process.assert_restored();
         assert_eq!(
-            working_directories(&temporary),
-            Vec::<String>::new(),
-            "run {run} (SIGTERM: {terminate}) left working directories"
+            instance_folders(&profile),
+            Vec::<std::path::PathBuf>::new(),
+            "run {run} (SIGTERM: {terminate}) left working files"
+        );
+        assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    }
+}
+
+/// What ede was doing when it was killed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Killed {
+    Idle,
+    TwentyTabs,
+    Loading,
+    Saving,
+    Replacing,
+    Following,
+}
+
+/// ede killed by SIGKILL cannot clean up. Whatever it was doing, the next start
+/// with the profile shows the Session's Tabs and soon removes what the dead
+/// Instance left. No file of the user is damaged.
+#[test]
+fn a_killed_instance_is_cleared_by_the_next_start() {
+    const LARGE: usize = 64 << 20;
+    for killed in [
+        Killed::Idle,
+        Killed::TwentyTabs,
+        Killed::Loading,
+        Killed::Saving,
+        Killed::Replacing,
+        Killed::Following,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("state");
+        let files = root.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let count = match killed {
+            Killed::Idle => 0,
+            Killed::TwentyTabs | Killed::Replacing => 20,
+            _ => 1,
+        };
+        let paths: Vec<_> = (0..count)
+            .map(|index| {
+                let path = files.join(format!("file{index:02}.txt"));
+                let text = if matches!(killed, Killed::Loading | Killed::Saving) {
+                    let mut text = b"apple line\n".repeat(LARGE / 11 + 1);
+                    text.truncate(LARGE);
+                    text
+                } else {
+                    format!("apple {index}\n").into_bytes()
+                };
+                std::fs::write(&path, text).unwrap();
+                path
+            })
+            .collect();
+        let mut args: Vec<&std::ffi::OsStr> = Vec::new();
+        if killed == Killed::Following {
+            args.push("--follow".as_ref());
+        }
+        args.extend(paths.iter().map(|path| path.as_os_str()));
+        let mut process = PtyChild::editor_with_state(Some("xterm-256color"), args, Some(&profile));
+        match killed {
+            Killed::Idle => process.expect_status("No open tabs"),
+            Killed::Loading => {
+                wait_until(&mut process, "the file never started to load", || {
+                    document_folders(&profile)
+                        .iter()
+                        .any(|folder| folder.join("text").exists())
+                });
+            }
+            Killed::Following => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Waiting for more");
+            }
+            Killed::Saving => {
+                process.expect_body("apple line", support::timeout());
+                process.expect_status("Ready");
+                process.send(b"!");
+                process.expect_body("!apple line", support::timeout());
+                process.send(b"\x13");
+                // Save writes a new file beside the old one first.
+                wait_until(&mut process, "Save never started", || {
+                    entries(&files).len() > 1
+                });
+            }
+            Killed::TwentyTabs | Killed::Replacing => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Ready");
+                wait_until(&mut process, "not every Tab was loaded", || {
+                    document_folders(&profile).len() >= count
+                });
+            }
+        }
+        if killed == Killed::Replacing {
+            process.send(b"\x08apple\tpear");
+            process.expect("pear");
+            process.click_label("› Options", 1);
+            process.click_label("[Current tab]", 1);
+            process.expect("Current session<");
+            process.click_label("[Find]", 1);
+            process.expect("1 of 20 matches");
+            process.click_label("[Replace All]", 1);
+            process.expect("Replace all — confirm scope");
+            process.send(b"\x1b[D\r");
+        }
+        kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+        process.expect_raw("EDE_EXIT:137");
+        // The shell waits for a line. ede may have been killed before it had
+        // its settings, which sending a key waits for.
+        process.keep_alive = false;
+        process.reply(b"\n");
+        assert_eq!(process.wait().code(), Some(137), "{killed:?}");
+        let left = instance_folders(&profile);
+        let [dead] = left.as_slice() else {
+            panic!("{killed:?}: expected the dead Instance: {left:?}");
+        };
+        assert!(dead.join("work").exists(), "{killed:?}");
+
+        let started = Instant::now();
+        let mut next = PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        );
+        next.expect_status("No open tabs");
+        wait_until(&mut next, "the dead Instance's folder stayed", || {
+            !dead.exists()
+        });
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "{killed:?}: gone in {took:?}"
+        );
+        match killed {
+            // The Tab of a followed file ends with its Instance.
+            Killed::Idle | Killed::Following => {}
+            Killed::TwentyTabs | Killed::Replacing => {
+                next.choose_session("Session 1");
+                next.expect_body("apple 0", support::timeout());
+                next.expect("file00.txt");
+                next.expect("file01.txt");
+                // Shift+F8 or F7 goes back from the first Tab to the last.
+                next.send(b"\x1b[18~");
+                next.expect_body("apple 19", support::timeout());
+            }
+            Killed::Loading | Killed::Saving => {
+                next.choose_session("Session 1");
+                next.expect_body("apple line", support::timeout());
+                next.expect("file00.txt");
+                next.expect_status("Ready");
+            }
+        }
+        for (index, path) in paths.iter().enumerate() {
+            let text = std::fs::read(path).unwrap();
+            let text = text.strip_prefix(b"!").unwrap_or(&text);
+            if matches!(killed, Killed::Loading | Killed::Saving) {
+                assert_eq!(text.len(), LARGE, "{killed:?}");
+                assert!(text.starts_with(b"apple line\n"), "{killed:?}");
+            } else {
+                assert_eq!(text, format!("apple {index}\n").as_bytes(), "{killed:?}");
+            }
+        }
+        next.send(b"\x11");
+        assert!(next.wait().success(), "{killed:?}");
+        assert_eq!(
+            instance_folders(&profile),
+            Vec::<std::path::PathBuf>::new(),
+            "{killed:?}"
+        );
+    }
+}
+
+/// A second Instance on the same profile, starting and quitting, leaves the
+/// working files of the first alone: its Tabs still read, edit and save.
+#[test]
+fn a_second_instance_leaves_the_working_files_of_the_first() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let paths = ["one.txt", "two.txt"].map(|name| root.path().join(name));
+    for (path, text) in paths.iter().zip(["first text\n", "second text\n"]) {
+        std::fs::write(path, text).unwrap();
+    }
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    first.expect_body("first text", support::timeout());
+    first.expect_status("Ready");
+    wait_until(&mut first, "not every Tab was loaded", || {
+        document_folders(&profile).len() == 2
+    });
+    let [instance] = instance_folders(&profile).try_into().unwrap();
+    let files = |folder: &std::path::Path| {
+        let mut names: Vec<_> = entries(folder)
+            .iter()
+            .flat_map(|path| entries(path).into_iter().chain([path.clone()]))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files(&instance.join("work"));
+    assert!(before.len() > 2, "{before:?}");
+
+    let mut second = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    second.expect_status("No open tabs");
+    assert_eq!(instance_folders(&profile).len(), 2);
+    assert_eq!(files(&instance.join("work")), before);
+    first.send(b"!");
+    first.expect_body("!first text", support::timeout());
+    first.send(b"\x1b[19~");
+    first.expect_body("second text", support::timeout());
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    assert_eq!(instance_folders(&profile), std::slice::from_ref(&instance));
+    assert_eq!(files(&instance.join("work")), before);
+    first.send(b"\x1b[18~");
+    first.expect_body("!first text", support::timeout());
+    first.send(b"\x13");
+    first.expect_status("Saved");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"!first text\n");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// Too little space on the profile's disk fails only what needs more of it,
+/// with the reason. Open Tabs can still be read, nothing in them is lost, and
+/// ede can be ended and shows the scratch's last checkpoint when it starts
+/// again.
+///
+/// `EDE_TEST_SMALL_DISK` is an empty folder on a file system with between 530
+/// and 700 MiB of free space, of which ede keeps 512 MiB free. On Linux:
+/// `mount -t tmpfs -o size=600m tmpfs FOLDER`.
+#[test]
+#[ignore = "needs a small file system: set EDE_TEST_SMALL_DISK"]
+fn a_full_disk_fails_only_what_needs_space() {
+    let disk = std::env::var_os("EDE_TEST_SMALL_DISK").expect("set EDE_TEST_SMALL_DISK");
+    let root = tempfile::tempdir_in(disk).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let one = files.path().join("one.txt");
+    let two = files.path().join("two.txt");
+    std::fs::write(&one, "first text\n").unwrap();
+    std::fs::write(&two, "second text\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&one], Some(&profile));
+    process.expect_body("first text", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"\x0e");
+    process.expect("Untitled");
+    process.expect_status("Ready");
+    process.send(b"checkpointed");
+    process.expect_body("checkpointed", support::timeout());
+    wait_until(&mut process, "the scratch was never checkpointed", || {
+        entries(&profile.join("objects"))
+            .iter()
+            .any(|object| std::fs::read(object).is_ok_and(|text| text == b"checkpointed"))
+    });
+
+    let filler = root.path().join("filler");
+    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.send(b"\t\x01");
+    process.send(two.as_os_str().as_encoded_bytes());
+    process.send(b"\r");
+    // ede says so when it lists the new Tab in the catalog, the first thing
+    // here that needs space. Later steps need some for a working file.
+    let refused = |process: &mut PtyChild, reason: &str| {
+        process.expect(reason);
+        process.expect("Dismiss");
+        process.send(b"\r");
+        process.expect_absent("Dismiss");
+    };
+    refused(&mut process, "Insufficient recovery disk space");
+    process.click_label("one.txt", 1);
+    process.expect_status("2 lines · 11 B");
+    process.barrier();
+    if process.parser.screen().contents().contains("Dismiss") {
+        // Showing the Tab again compared it with its file.
+        refused(&mut process, "insufficient working disk space");
+    }
+    process.expect_body("first text", support::timeout());
+    process.send(b"!");
+    refused(&mut process, "insufficient working disk space");
+    process.expect_body("first text", support::timeout());
+    process.expect_absent("!first text");
+
+    std::fs::remove_file(&filler).unwrap();
+    process.send(b"!");
+    process.expect_body("!first text", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
+    // Quit first saves where the scratch's caret is, and says why it cannot.
+    process.send(b"\x11");
+    refused(&mut process, "Insufficient recovery disk space");
+    process.expect_body("!first text", support::timeout());
+    kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+    assert_eq!(process.wait().code(), Some(143));
+    process.assert_restored();
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    std::fs::remove_file(&filler).unwrap();
+    let mut next = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    next.choose_session("Session 1");
+    next.expect_body("!first text", support::timeout());
+    next.expect_status("Ready");
+    next.click_label("Untitled", 1);
+    next.expect_body("checkpointed", support::timeout());
+    next.send(b"\x11");
+    assert!(next.wait().success());
+}
+
+/// Removing the working files of an Instance holds nobody up, however large
+/// they are: `EDE_BENCH_MIB` (2,048) in 2,000 files, first left by an Instance
+/// that was killed and then by one that quits. Meanwhile a start shows its
+/// text and another Instance opens Tabs, which changes the shared catalog.
+#[test]
+#[ignore = "writes 4 GiB; run in release mode"]
+fn removing_large_working_files_holds_nobody_up() {
+    let size = std::env::var("EDE_BENCH_MIB").map_or(2048, |value| value.parse().unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let path = root.path().join("file.txt");
+    std::fs::write(&path, "hello\n").unwrap();
+    let block = vec![b'x'; (size << 20) / 2000];
+    let plant = |instance: &std::path::Path| {
+        for number in 0..2000 {
+            let name = format!("planted-{number}");
+            std::fs::write(instance.join("work").join(name), &block).unwrap();
+        }
+        // Data that is not on the disk yet is removed for free.
+        nix::unistd::sync();
+    };
+    let start = |profile: &std::path::Path| {
+        let started = Instant::now();
+        let mut process = PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::slice::from_ref(&path),
+            Some(profile),
+        );
+        process.expect_body("hello", support::timeout());
+        (process, started.elapsed())
+    };
+    // Open Tabs while `busy` holds, and return the slowest one. Each is given
+    // some text, so that the size on screen shows when the next one is there.
+    let open_tabs = |process: &mut PtyChild, busy: &dyn Fn() -> bool| {
+        let (mut slowest, mut count) = (Duration::ZERO, 0);
+        while busy() || count < 5 {
+            count += 1;
+            let started = Instant::now();
+            process.send(b"\x0e");
+            process.expect_status("1 line · 0 B");
+            slowest = slowest.max(started.elapsed());
+            process.send(b"hello");
+            process.expect_body("hello", support::timeout());
+        }
+        (slowest, count)
+    };
+
+    let (mut process, empty) = start(&root.path().join("other"));
+    let (usual, _) = open_tabs(&mut process, &|| false);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    // Left by a killed Instance.
+    let (mut killed, _) = start(&profile);
+    let [dead] = instance_folders(&profile).try_into().unwrap();
+    plant(&dead);
+    kill(killed.editor_pid(), Signal::SIGKILL).unwrap();
+    assert_eq!(killed.wait().code(), Some(137));
+    let (mut process, full) = start(&profile);
+    let left = dead.exists();
+    let (during_sweep, tabs) = open_tabs(&mut process, &|| dead.exists());
+    eprintln!(
+        "large_work first_text_ms empty={:.0} full={:.0} still_there={left}",
+        empty.as_secs_f64() * 1e3,
+        full.as_secs_f64() * 1e3
+    );
+    eprintln!(
+        "large_work tab_ms usual={:.0} during_sweep={:.0} tabs={tabs}",
+        usual.as_secs_f64() * 1e3,
+        during_sweep.as_secs_f64() * 1e3
+    );
+
+    // Left by an Instance that quits.
+    let before = instance_folders(&profile);
+    let (mut quits, _) = start(&profile);
+    let quitting = instance_folders(&profile)
+        .into_iter()
+        .find(|instance| !before.contains(instance))
+        .unwrap();
+    plant(&quitting);
+    let started = Instant::now();
+    quits.send(b"\x11");
+    let (during_quit, tabs) = open_tabs(&mut process, &|| quitting.exists());
+    eprintln!(
+        "large_work tab_ms during_quit={:.0} tabs={tabs} quit_ms={:.0}",
+        during_quit.as_secs_f64() * 1e3,
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    assert!(quits.wait().success());
+    let limit = usual + Duration::from_millis(100);
+    assert!(during_sweep < limit && during_quit < limit);
+    assert!(full < empty + Duration::from_millis(100));
+}
+
+/// How long the steps take that go through working files: opening a file of
+/// `EDE_BENCH_MIB` (200) until it can be edited, typing in it, saving it, and
+/// pasting `EDE_PASTE_MIB` (64) into a new scratch. `EDE_BENCH_EDITOR` names
+/// another build of ede to compare with. The files and the profile go in the
+/// folder `EDE_BENCH_PROFILE`, else in the system's temporary folder.
+#[test]
+#[ignore = "speed of the working files; run in release mode"]
+fn working_files_benchmark() {
+    let mib = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let (size, paste) = (mib("EDE_BENCH_MIB", 200), mib("EDE_PASTE_MIB", 64));
+    let binary = std::env::var_os("EDE_BENCH_EDITOR");
+    let binary = binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_ede").into());
+    let root = match std::env::var_os("EDE_BENCH_PROFILE") {
+        Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let path = root.path().join("large.txt");
+    let mut block = b"0123456789abcdef0123456789abcdef0123456789abcde\n".repeat((1 << 20) / 48 + 1);
+    block.truncate(1 << 20);
+    let mut file = File::create(&path).unwrap();
+    for _ in 0..size {
+        file.write_all(&block).unwrap();
+    }
+    file.sync_all().unwrap();
+    let mut results: [Vec<f64>; 5] = Default::default();
+    // Each run types a letter of its own, because the file keeps the others.
+    for (run, letter) in ["V", "W", "X", "Y", "Z"].into_iter().enumerate() {
+        let profile = root.path().join(format!("state{run}"));
+        let millis = |started: Instant| started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let mut process = PtyChild::other_editor(
+            &binary,
+            Some("xterm-256color"),
+            [&path],
+            Some(&profile),
+            None,
+            None,
+        );
+        process.expect_with_timeout("Ready", Duration::from_secs(120));
+        results[0].push(millis(started));
+        let mut typed = Vec::new();
+        for count in 1..=20 {
+            let started = Instant::now();
+            process.send(letter.as_bytes());
+            process.expect_body(&letter.repeat(count), support::timeout());
+            typed.push(millis(started));
+        }
+        typed.sort_by(f64::total_cmp);
+        results[1].push(typed[10]);
+        let started = Instant::now();
+        process.send(b"\x13");
+        process.expect_with_timeout("Saved", Duration::from_secs(120));
+        results[2].push(millis(started));
+        process.send(b"\x0e");
+        process.expect("Untitled");
+        process.expect_status("Ready");
+        let started = Instant::now();
+        process.send(b"\x1b[200~");
+        for _ in 0..paste * 16 {
+            process.send(&[b'p'; 64 << 10]);
+        }
+        process.send(b"PASTE_END\x1b[201~");
+        process.expect_body("PASTE_END", Duration::from_secs(120));
+        results[3].push(millis(started));
+        let started = Instant::now();
+        kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+        assert_eq!(process.wait().code(), Some(143));
+        results[4].push(millis(started));
+    }
+    for (step, times) in ["open", "type", "save", "paste", "quit"]
+        .into_iter()
+        .zip(&mut results)
+    {
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "working_files step={step} size_MiB={size} paste_MiB={paste} median_ms={:.2} min_ms={:.2} max_ms={:.2}",
+            times[2], times[0], times[4]
         );
     }
 }

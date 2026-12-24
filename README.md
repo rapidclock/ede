@@ -215,9 +215,10 @@ opens the session shows that copy with Poll off and
 fetched until you press Refresh or turn Poll on. Closing the tab deletes its
 copy, and Quit does not ask about remote tabs that will come back. Stdin and
 followed files are not restored. On exit, ede waits up to 200 ms for stdin,
-followed files and downloads to stop and remove their working files under
-`TMPDIR`; one still blocked reading, such as a stalled download, may leave its
-folder behind.
+followed files and downloads to stop and remove their working files, which are
+in the profile directory (see [Storage and architecture](#storage-and-architecture)).
+One still blocked reading, such as a stalled download, may leave its folder
+behind until ede starts again.
 
 As with a live tab, other windows of the session show a remote tab without its
 text, and cannot close it while the window that opened it is running.
@@ -798,12 +799,13 @@ A crash restores the last complete checkpoint.
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
-absolute `EDE_STATE_DIR` to use another profile. Unusable state or a damaged
-or truncated catalog stops startup with a diagnostic that names the profile
-directory; the existing data is left untouched. Failed objects remain listed with their
-location and error so they can be repaired and retried. Persistence errors offer
-Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
-checkpoint status and unresolved error visible.
+absolute `EDE_STATE_DIR` to use another profile. ede also keeps its working copies
+of open files there while it runs, so that disk needs room for them. Unusable
+state or a damaged or truncated catalog stops startup with a diagnostic that names
+the profile directory; the existing data is left untouched. Failed objects remain
+listed with their location and error so they can be repaired and retried.
+Persistence errors offer Retry, Save As, and Cancel; failed Close retries Close.
+Tab details keeps the checkpoint status and unresolved error visible.
 
 When you upgrade, quit the windows of older versions before you pin a tab, make a
 group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
@@ -1336,9 +1338,14 @@ termination retains the last complete scratch checkpoint.
 
 Ratatui/Crossterm provide rendering and mode commands. A dedicated bounded VT
 reader avoids Crossterm's whole-string paste allocation. The Unicode segmentation
-and width dependencies match Ratatui's resolved versions. Temporary files are
-private and removed when their owners exit. The design uses deliberate disk
-storage rather than depending on OS swap.
+and width dependencies match Ratatui's resolved versions.
+
+Each running ede keeps its working files in a folder of its own, in `instances/`
+in the profile directory: the paged text and undo history of open tabs, a paste
+being received, and the list of a search's results. Only your user account can
+read them. They are removed on exit and, after a crash, at the next start.
+`EDE_STATE_DIR` moves them together with the profile. The design uses deliberate
+disk storage rather than depending on OS swap.
 
 ## Development and benchmarks
 

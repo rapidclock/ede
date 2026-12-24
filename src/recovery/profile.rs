@@ -20,6 +20,9 @@ pub(crate) struct Profile {
     worker: Option<JoinHandle<()>>,
     pub(crate) objects: ObjectWriter,
     pub(crate) instance: Id,
+    /// The Instance's folder for working files. It exists until
+    /// [`Self::shutdown`] removes it with everything in it.
+    pub(crate) work: PathBuf,
 }
 
 impl Profile {
@@ -28,6 +31,7 @@ impl Profile {
         let mut registry = Registry::open(options)?;
         let objects = registry.writer();
         let instance = registry.instance();
+        let work = registry.work();
         let (inbox, jobs) = mpsc::sync_channel::<Operation>(2);
         let worker = thread::Builder::new()
             .name("ede-profile".into())
@@ -41,6 +45,7 @@ impl Profile {
             worker: Some(worker),
             objects,
             instance,
+            work,
         })
     }
 
@@ -75,6 +80,7 @@ impl Profile {
         self.submit(work)?.recv().map_err(|_| closed())?
     }
 
+    /// Close the profile and wait until the Instance's folder is removed.
     /// Join after terminal restoration has its own independent cleanup path.
     pub(crate) fn shutdown(mut self) {
         self.inbox.take();

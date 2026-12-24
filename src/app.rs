@@ -5193,7 +5193,7 @@ pub(crate) mod tests {
         let mut app = AppState::new();
         app.open_picker(picker::Mode::Save, None, None);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"destination").unwrap();
         let paste = Arc::new(spool);
         assert!(matches!(
@@ -5681,7 +5681,7 @@ mod coverage_tests {
     }
 
     fn spool(text: &str) -> Arc<crate::spool::Spool> {
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(text.as_bytes()).unwrap();
         Arc::new(spool)
     }

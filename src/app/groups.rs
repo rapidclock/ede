@@ -1523,7 +1523,7 @@ pub(crate) mod tests {
     fn a_paste_fills_the_name() {
         let mut app = session("A:a b", "b");
         app.add_tab_to_group();
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"Notes").unwrap();
         let spool = Arc::new(spool);
         let paste = |app: &mut AppState| {

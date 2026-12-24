@@ -1090,7 +1090,7 @@ mod tests {
         app.input(Input::PasteStarted(Cancellation::default()), &geometry);
         app.command(Command::Tab, &geometry);
         app.input(Input::Text("replacement".into()), &geometry);
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"query").unwrap();
         app.input(Input::Paste(Arc::new(spool)), &geometry);
         app.event(Event::FieldPaste(app.field_generation, Ok("query".into())));

@@ -575,7 +575,7 @@ mod tests {
     fn a_paste_is_part_of_the_name() {
         let mut app = open("Docs:a x");
         let window = layout(&mut app, AREA);
-        let paste = Arc::new(crate::spool::Spool::new().unwrap());
+        let paste = Arc::new(crate::spool::Spool::temporary());
         let Some(Intent::Editor(Action::FieldPaste(_, generation))) =
             app.input(Input::Paste(paste), &window)
         else {

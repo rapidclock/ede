@@ -7,6 +7,7 @@ use crate::{
     document::Cancellation,
     input::{Input, QUICK_CLICK},
     spool::Spool,
+    working_folder::WorkingFolder,
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -36,17 +37,23 @@ impl Ingress {
     /// Spawn after raw mode acquisition; no second terminal reader may run concurrently.
     ///
     /// `baseline` is the terminal size the caller laid out with; the reader
-    /// reports any difference from it as a resize.
-    pub fn new(tty: Option<File>, baseline: (u16, u16)) -> io::Result<Self> {
+    /// reports any difference from it as a resize. Pastes are staged in
+    /// `folder`. The reader starts before that folder is known, and waits for
+    /// it only when a paste comes first.
+    pub fn new(tty: Option<File>, baseline: (u16, u16), folder: WorkingFolder) -> io::Result<Self> {
         let (sender, inbox) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name("ede-input".into())
             .spawn(move || {
+                let parser = Parser::new(folder, stopping.clone());
                 let result = match tty {
-                    Some(tty) => read_terminal(tty, true, baseline, &sender, &stopping),
-                    None => read_terminal(io::stdin().lock(), false, baseline, &sender, &stopping),
+                    Some(tty) => read_terminal(tty, true, baseline, parser, &sender, &stopping),
+                    None => {
+                        let input = io::stdin().lock();
+                        read_terminal(input, false, baseline, parser, &sender, &stopping)
+                    }
                 };
                 if let Err(error) = result {
                     send(&sender, Err(error), &stopping);
@@ -135,10 +142,10 @@ fn read_terminal(
     mut input: impl Read + AsFd + AsRawFd,
     explicit_tty: bool,
     baseline: (u16, u16),
+    mut parser: Parser,
     sender: &SyncSender<io::Result<Input>>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let mut parser = Parser::default();
     let mut bytes = [0; 8192];
     let geometry = |input: &_| {
         if explicit_tty {
@@ -222,6 +229,8 @@ fn read_terminal(
 }
 /// Paste state keeps only a fixed chunk, a possible terminator prefix, and a disk file.
 struct Paste {
+    /// The file for it has not been asked for yet (see [`Parser::stage`]).
+    waiting: bool,
     spool: Option<Spool>,
     buffer: Vec<u8>,
     prefix: Vec<u8>,
@@ -237,8 +246,11 @@ const STRING_LIMIT: usize = 4 << 10;
 
 /// Incremental VT parser. Escape sequences are bounded to 128 bytes, and
 /// terminal string replies to [`STRING_LIMIT`].
-#[derive(Default)]
 struct Parser {
+    /// Where pastes are staged.
+    folder: WorkingFolder,
+    /// Set when the reader should end, also while a paste waits for `folder`.
+    stop: Arc<AtomicBool>,
     pending: Vec<u8>,
     /// A string reply longer than [`STRING_LIMIT`] is being skipped to its
     /// terminator; the last byte seen was ESC when `Some(true)`.
@@ -256,6 +268,36 @@ struct Parser {
     clicks: Clicks,
 }
 impl Parser {
+    /// A parser at the start of input.
+    fn new(folder: WorkingFolder, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            folder,
+            stop,
+            pending: Vec::new(),
+            skipping: None,
+            discarding: false,
+            paste: None,
+            outstanding: None,
+            clicks: Clicks::default(),
+        }
+    }
+
+    /// Create the file for a paste that has just started, once the folder for
+    /// it is known. This is done with the first byte after the start, so that
+    /// the start itself is reported at once: the paste goes to what is on
+    /// screen then.
+    fn stage(&mut self) {
+        let Some(paste) = &mut self.paste else { return };
+        if !std::mem::take(&mut paste.waiting) {
+            return;
+        }
+        let stopped = || self.stop.load(Ordering::Acquire);
+        match self.folder.wait(stopped).and_then(Spool::new) {
+            Ok(spool) => paste.spool = Some(spool),
+            Err(error) => paste.error = Some(error.to_string()),
+        }
+    }
+
     /// Close completed spools here, so a rejected/dismissed UI event never closes a large file.
     fn reclaim(&mut self) {
         if let Some(paste) = &mut self.paste
@@ -382,6 +424,7 @@ impl Parser {
     }
     /// Consume one byte; bracketed paste is staged before any String is constructed.
     fn push(&mut self, byte: u8) -> Vec<Input> {
+        self.stage();
         if let Some(paste) = &mut self.paste {
             const END: &[u8] = b"\x1b[201~";
             paste.prefix.push(byte);
@@ -441,19 +484,13 @@ impl Parser {
             self.pending.clear();
             self.reclaim();
             let cancel = Cancellation::default();
-            let (spool, error) = if self.outstanding.is_some() {
-                (
-                    None,
-                    Some("Busy: previous terminal paste is still pending; paste rejected".into()),
-                )
-            } else {
-                match Spool::new() {
-                    Ok(spool) => (Some(spool), None),
-                    Err(error) => (None, Some(error.to_string())),
-                }
-            };
+            let busy = self.outstanding.is_some();
+            let error = busy.then(|| {
+                "Busy: previous terminal paste is still pending; paste rejected".to_owned()
+            });
             self.paste = Some(Paste {
-                spool,
+                waiting: !busy,
+                spool: None,
                 buffer: Vec::with_capacity(64 << 10),
                 prefix: Vec::with_capacity(6),
                 cancel: cancel.clone(),
@@ -886,6 +923,14 @@ fn decode(bytes: &[u8]) -> Decoded {
 mod tests {
     use super::*;
 
+    impl Default for Parser {
+        /// A parser that can stage pastes at once, in the system's temporary
+        /// folder.
+        fn default() -> Self {
+            Self::new(WorkingFolder::temporary(), Arc::default())
+        }
+    }
+
     /// Run the reader on a PTY of `actual` size with the runtime's `baseline`
     /// and return what it reports first, if anything within `wait`.
     fn first_report(
@@ -908,7 +953,9 @@ mod tests {
         let (sender, inbox) = mpsc::sync_channel(8);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        let reader = thread::spawn(move || read_terminal(tty, true, baseline, &sender, &stopping));
+        let parser = Parser::default();
+        let reader =
+            thread::spawn(move || read_terminal(tty, true, baseline, parser, &sender, &stopping));
         let report = inbox.recv_timeout(wait).ok();
         stop.store(true, Ordering::Release);
         reader.join().unwrap().unwrap();
@@ -948,6 +995,66 @@ mod tests {
             "an unchanged size must not produce a startup resize"
         );
     }
+    /// A paste can start before the profile is open. Its start is reported at
+    /// once. Then the reader waits for the folder and loses nothing of the
+    /// paste. If the profile cannot be opened, the paste is rejected; if the
+    /// reader should stop, it does not wait on.
+    #[test]
+    fn a_paste_before_the_profile_is_open_waits_for_the_folder() {
+        const PASTE: &[u8] = b"\x1b[200~early\x1b[201~a";
+        let start = |folder: &WorkingFolder, stop: &Arc<AtomicBool>| {
+            let mut parser = Parser::new(folder.clone(), stop.clone());
+            let (sender, started) = mpsc::channel();
+            let reader = thread::spawn(move || {
+                let (start, rest) = PASTE.split_at(6);
+                let mut events = feed(&mut parser, start);
+                sender.send(events.len()).unwrap();
+                events.extend(feed(&mut parser, rest));
+                events
+            });
+            // The start is reported at once, so that the paste goes to what
+            // is on screen now, not to what is there once the folder is known.
+            let reported = started.recv_timeout(Duration::from_secs(5));
+            assert_eq!(reported, Ok(1), "the start waited for the folder");
+            thread::sleep(Duration::from_millis(50));
+            assert!(!reader.is_finished(), "staged without a folder");
+            reader
+        };
+        let rejected = |events: &[Input]| {
+            matches!(
+                events,
+                [Input::PasteStarted(_), Input::PasteRejected(_), Input::Key(key)]
+                    if key.code == KeyCode::Char('a')
+            )
+        };
+        let (folder, stop) = (WorkingFolder::default(), Arc::default());
+        let reader = start(&folder, &stop);
+        let directory = tempfile::tempdir().unwrap();
+        folder.set(directory.path().to_owned());
+        let events = reader.join().unwrap();
+        let [Input::PasteStarted(_), Input::Paste(spool), Input::Key(_)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let mut text = String::new();
+        spool.reader().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "early");
+
+        let (folder, stop) = (WorkingFolder::default(), Arc::default());
+        let reader = start(&folder, &stop);
+        folder.fail();
+        assert!(rejected(&reader.join().unwrap()));
+
+        let (folder, stop) = (WorkingFolder::default(), Arc::default());
+        let reader = start(&folder, &stop);
+        stop.store(true, Ordering::Release);
+        assert!(rejected(&reader.join().unwrap()));
+
+        // The folder it is given is the one it uses.
+        let gone = WorkingFolder::at(directory.path().join("missing"));
+        let mut parser = Parser::new(gone, Arc::default());
+        assert!(rejected(&feed(&mut parser, PASTE)));
+    }
+
     /// F14: a paste that would cut into the temporary-disk reserve is
     /// rejected with the reason, none of it becomes input, and the bytes
     /// after its terminator are decoded normally.
