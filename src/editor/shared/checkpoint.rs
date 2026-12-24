@@ -1377,6 +1377,39 @@ mod tests {
         assert_eq!(contents(&mut fresh), "uncertain");
     }
 
+    /// A tab that was opened, and that the disk did not keep, is taken away
+    /// again, and the user is told why.
+    #[test]
+    fn a_tab_that_the_disk_did_not_keep_goes_with_a_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, inbox) = window(&options, false);
+        let before = local.tabs.len();
+        disk.armed.store(true, Ordering::Release);
+        local.action(Action::New).unwrap();
+        assert_eq!(local.tabs.len(), before + 1);
+        pump(&mut local, |local| {
+            disk.forgot() && local.tabs.len() == before
+        });
+        let told: Vec<_> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Notice(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "Opened a tab. Not confirmed on disk yet: injected disk failure",
+                "Undone: the disk did not keep the last change to tabs or sessions",
+            ]
+        );
+        local.action(Action::New).unwrap();
+        assert_eq!(local.tabs.len(), before + 1);
+    }
+
     /// A checkpoint that the disk did not keep was not made: the tab says so,
     /// keeps its text, and stores it with the next one.
     #[test]

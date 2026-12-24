@@ -18,7 +18,7 @@
 use super::*;
 use crate::recovery::{
     catalog::registry::{Renamed, rebase},
-    profile::transact_request,
+    profile::{settle_first, transact_request},
 };
 use nix::libc;
 use std::{
@@ -504,7 +504,11 @@ impl Coordinator {
             let (check, check_to) = (renamed.clone(), to.clone());
             shared
                 .profile
-                .call(move |registry| registry.check_retarget(&check, &check_to))
+                .call(move |registry| {
+                    // The paths have to be those that an earlier rename left.
+                    settle_first(registry)?;
+                    registry.check_retarget(&check, &check_to)
+                })
                 .map_err(busy)?
         } else {
             vec![(renamed.from().to_path_buf(), to.clone())]
@@ -522,22 +526,29 @@ impl Coordinator {
         // Set when the catalog names the new paths but could not confirm it.
         let mut unconfirmed = None;
         if let Some(shared) = &mut self.shared {
+            let stands = spellings.clone();
             let change = Change::RetargetPaths { spellings };
             // The error of a failed update, and whether the update was
             // published all the same: the catalog was replaced and only
             // its confirmation (a directory sync) failed.
             let outcome = shared.profile.call(move |registry| {
                 let request = Id::fresh()?;
-                Ok(transact_request(registry, request, change)
-                    .map(drop)
-                    .map_err(|error| (error, registry.pending() == Some(request))))
+                let made = transact_request(registry, request, change).map(drop);
+                Ok(made.map_err(|error| {
+                    let open = registry.pending() == Some(request);
+                    if open {
+                        registry.stand_by_rename(stands);
+                    }
+                    (error, open)
+                }))
             });
             match outcome.unwrap_or_else(|error| Err((error, false))) {
                 Ok(()) => {}
                 // Every window reads the new paths from the catalog now.
                 // Undoing the rename on disk would leave them all pointing
-                // at names that do not exist, so the rename stands; the
-                // registry confirms the publication before its next change.
+                // at names that do not exist, so the rename stands. The next
+                // observation confirms the publication, or makes it again if
+                // the disk did not keep it.
                 Err((error, true)) => unconfirmed = Some(error),
                 Err((error, false)) => {
                     // Put the entry back so the tabs still match the disk.
@@ -634,6 +645,7 @@ pub(in crate::editor::shared) mod tests {
         },
     };
 
+    use crate::test_support::ForgetfulDisk;
     use std::os::unix::fs::symlink;
 
     fn options(root: &Path) -> Options {
@@ -2623,6 +2635,88 @@ pub(in crate::editor::shared) mod tests {
             local.rename_entry(&notes, OsStr::new("final")),
             Ok(root.path().join("final"))
         );
+    }
+
+    /// C-11: when the disk does not even keep the catalog update in the end,
+    /// the rename stands, and the update is made again without being asked
+    /// for: before the next rename too, which needs the paths of the first.
+    #[test]
+    fn a_rename_that_the_disk_did_not_keep_is_told_again() {
+        for at_once in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options(root.path());
+            let docs = root.path().join("docs");
+            fs::create_dir(&docs).unwrap();
+            let file = docs.join("a.txt");
+            fs::write(&file, "base").unwrap();
+            let mut peer = window(&options);
+            peer.open_and_switch(&file).unwrap();
+            settle(&mut peer, |peer| !peer.tab.screen.loading);
+            let disk = std::sync::Arc::new(ForgetfulDisk::new(options.root.join("catalog")));
+            let mut local = window(&Options {
+                faults: Some(disk.clone()),
+                ..options.clone()
+            });
+            settle(&mut local, |local| {
+                local.tab.screen.path.as_deref() == Some(file.as_path())
+                    && !local.tab.screen.loading
+            });
+            local.action(Action::Insert("local ".into())).unwrap();
+            let arm = disk.clone();
+            local.after_disk_rename = Some(Box::new(move || {
+                arm.armed.store(true, std::sync::atomic::Ordering::Release);
+            }));
+            let notes = root.path().join("notes");
+            let (events, inbox) = std::sync::mpsc::sync_channel(256);
+            local.events = events;
+            assert_eq!(
+                local.rename_entry(&docs, OsStr::new("notes")),
+                Ok(notes.clone())
+            );
+            local.after_disk_rename = None;
+            assert!(!disk.forgot(), "the disk still refuses it");
+            let mut folder = notes;
+            if at_once {
+                // The first try meets the disk's last refusal.
+                local
+                    .rename_entry(&folder, OsStr::new("final"))
+                    .unwrap_err();
+                assert!(disk.forgot());
+                let last = root.path().join("final");
+                assert_eq!(
+                    local.rename_entry(&folder, OsStr::new("final")),
+                    Ok(last.clone())
+                );
+                folder = last;
+            }
+            let moved = folder.join("a.txt");
+            // It has looked at the catalog since, which comes after the repeat.
+            settle(&mut local, |local| {
+                disk.forgot() && local.shared.as_ref().unwrap().generation.is_some()
+            });
+            let tab = local.tab.screen.tab.unwrap();
+            assert_eq!(row_path(&local, tab), Some(moved.clone()));
+            let fresh = window(&options);
+            settle(&mut peer, |peer| {
+                peer.tab.screen.path.as_deref() == Some(moved.as_path())
+            });
+            assert!(
+                fresh
+                    .tabs
+                    .iter()
+                    .any(|tab| row_path(&fresh, tab.id).as_deref() == Some(moved.as_path()))
+            );
+            local.action(Action::Save(None)).unwrap();
+            saved(&mut local);
+            assert_eq!(fs::read_to_string(&moved).unwrap(), "local base");
+            let told: Vec<_> = inbox.try_iter().collect();
+            assert!(
+                !told.iter().any(
+                    |event| matches!(event, Event::Notice(text) if text.starts_with("Undone"))
+                ),
+                "{told:?}"
+            );
+        }
     }
 
     /// A file link named like its target (`mirror/a.txt -> ../foo/a.txt`)

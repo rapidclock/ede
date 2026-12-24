@@ -10,7 +10,7 @@ use crate::recovery::{
             CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
         },
     },
-    profile::{Profile, create_session, reap_streams, transact_made, transact_tab_made},
+    profile::{Profile, create_session, reap_streams, settle, transact_made, transact_tab_made},
 };
 use std::{collections::HashMap, io, time::Instant};
 
@@ -156,6 +156,10 @@ pub(super) enum NewMembership {
     /// A remote tab's label and requested URL.
     Remote(String, String),
 }
+
+/// What the user is told when something that was done, and only had to be
+/// confirmed by the disk, is not in the catalog any more.
+const NOT_KEPT: &str = "Undone: the disk did not keep the last change to tabs or sessions";
 
 /// One background refresh of the catalog.
 struct Observation {
@@ -789,9 +793,11 @@ impl Coordinator {
 
     /// Remove shared membership only after the normal close guard has accepted it.
     ///
-    /// A row that is gone while the disk has not confirmed it is gone for good:
-    /// the tab goes with it. One that stayed could be neither stored nor closed
-    /// again, and every later checkpoint and Quit would wait for it.
+    /// A row that is gone while the disk has not confirmed it is gone for every
+    /// window: the tab goes with it. One that stayed could be neither stored nor
+    /// closed again, and every later checkpoint and Quit would wait for it.
+    /// Should the disk not keep the change, the row comes back like one that
+    /// another window has opened.
     pub(super) fn retire_shared_tab(&mut self, id: TabId) -> Result<(), Error> {
         let Some((entry, tab)) = self
             .tabs
@@ -1574,7 +1580,11 @@ impl Coordinator {
         let shared = self.shared.as_mut().expect("the profile remains loaded");
         if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
             let generation = shared.generation;
+            let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
+                if !settle(registry)? {
+                    let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
+                }
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
                 }

@@ -10,7 +10,7 @@
 //! lets those windows keep their edits and save them to the new path. Peers
 //! notice the new path when they next observe the catalog generation.
 
-use super::{Record, Records, Registry, TabUpdate, Update, invalid};
+use super::{Change, ChangeStatus, Record, Records, Registry, TabUpdate, Update, invalid};
 use crate::recovery::{
     Id,
     catalog::{Folder, Session, TabKind},
@@ -160,6 +160,43 @@ impl Registry {
         self.retargeted_rows(rows, &spellings)?;
         self.check_peer_destinations(renamed)?;
         Ok(spellings)
+    }
+
+    /// Let the rename on disk stand while its change, which had these
+    /// `spellings`, is open. Should the disk not keep the change, it has to be
+    /// made again (see [`Self::repeat_rename`]): the tabs would otherwise
+    /// name a path that no longer exists.
+    pub(crate) fn stand_by_rename(&mut self, spellings: Vec<(PathBuf, PathBuf)>) {
+        self.renamed = Some(spellings);
+    }
+
+    /// Whether a rename stands whose change is open or lost.
+    pub(crate) fn stands_by_rename(&self) -> bool {
+        self.renamed.is_some()
+    }
+
+    /// Make the change again of a rename that stands, after the disk did not
+    /// keep it. Returns whether the tabs follow the rename now. They cannot
+    /// when the entry has been renamed again since, or a tab is in the way.
+    ///
+    /// After an error it is still to be made.
+    pub(crate) fn repeat_rename(&mut self) -> io::Result<bool> {
+        let mut spellings = self.renamed.clone().unwrap_or_default();
+        spellings.retain(|(from, to)| !from.exists() && to.exists());
+        let made = if spellings.is_empty() {
+            false
+        } else {
+            match self.change(Id::fresh()?, Change::RetargetPaths { spellings }) {
+                Ok(ChangeStatus::Committed(_)) => true,
+                Ok(ChangeStatus::Uncertain { error, .. }) => return Err(error),
+                Err(error) => match error.kind() {
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData => false,
+                    _ => return Err(error),
+                },
+            }
+        };
+        self.renamed = None;
+        Ok(made)
     }
 
     /// The catalog update for a rename: every row at or inside one of the

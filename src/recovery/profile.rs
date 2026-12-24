@@ -126,9 +126,11 @@ pub(crate) fn create_session(
 
 /// Publish `change` as the generation returned, and tell what is wrong when only
 /// the disk has not confirmed it. The catalog has it by then: every window reads
-/// it, the next publication confirms it, and making it again would find it made.
-/// A caller that took it for a failure would go on without what every other
-/// window sees.
+/// it, and making it again would find it made. A caller that took it for a
+/// failure would go on without what every other window sees.
+///
+/// The next observation or publication brings it to its end (see [`settle`]).
+/// Should the disk not have kept it, the windows follow the catalog back.
 pub(crate) fn transact_made(
     registry: &mut Registry,
     request: Id,
@@ -180,6 +182,41 @@ pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<(
     Ok(())
 }
 
+/// Bring a change that is still open to its end, unless its receipt is
+/// protected: then whoever made it asks for it. Returns `false` when the disk
+/// did not keep the change, although it was reported as made.
+///
+/// A file or folder that was renamed has its new name all the same, so that
+/// change is made again.
+pub(crate) fn settle(registry: &mut Registry) -> io::Result<bool> {
+    let mut kept = true;
+    if let Some(pending) = registry.pending() {
+        if registry.receipt_is_protected(pending) {
+            return Ok(true);
+        }
+        if let Err(error) = registry.resolve(pending) {
+            if registry.pending().is_some() {
+                return Err(error);
+            }
+            kept = false;
+        }
+    }
+    if registry.stands_by_rename() {
+        kept = registry.repeat_rename()?;
+    }
+    Ok(kept)
+}
+
+/// [`settle`] before something new is done, which has to be tried again when
+/// it was planned with a change that is lost.
+pub(crate) fn settle_first(registry: &mut Registry) -> io::Result<()> {
+    if settle(registry)? {
+        return Ok(());
+    }
+    let lost = "The disk did not keep an earlier change. Try again.";
+    Err(io::Error::other(lost))
+}
+
 pub(crate) fn transact_request(
     registry: &mut Registry,
     request: Id,
@@ -195,13 +232,8 @@ pub(crate) fn transact_request(
                 "Awaiting acknowledgement of an earlier session publication",
             ));
         }
-        if let Err(error) = registry.resolve(pending) {
-            return Err(match registry.pending() {
-                Some(_) => error,
-                None => io::Error::other("The disk did not keep an earlier change. Try again."),
-            });
-        }
     }
+    settle_first(registry)?;
     match registry.change(request, change)? {
         ChangeStatus::Committed(generation) => Ok(generation),
         ChangeStatus::Uncertain { request, error } => registry.resolve(request).map_err(|_| error),

@@ -171,7 +171,8 @@ impl Coordinator {
 
     /// Publish a new named membership after the create-only file has been confirmed.
     /// Returns what is wrong when only the disk's confirmation of it is open:
-    /// the tab has its new row then, as in every other window.
+    /// the tab has its new row then, as in every other window. Should the disk
+    /// not keep the change, it is a scratch again, beside the file.
     pub(in crate::editor) fn confirm_shared_save_as(
         &mut self,
         tab: TabId,

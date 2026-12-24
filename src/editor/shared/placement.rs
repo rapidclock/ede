@@ -385,8 +385,9 @@ impl Coordinator {
         let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
             let (_, unconfirmed) = transact_made(registry, request, change)?;
-            // The change is made; if it cannot be read back now, the next
-            // observation shows it. Reading it confirms it on disk, too.
+            // The change is made, or only the disk's confirmation is open. If
+            // it cannot be read back now, the next observation shows what came
+            // of it. Reading it confirms it on disk, too.
             let view = registry.snapshot(Some(session), None).ok().flatten();
             let published = Published {
                 groups: Vec::new(),

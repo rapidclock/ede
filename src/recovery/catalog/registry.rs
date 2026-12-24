@@ -124,6 +124,9 @@ pub(crate) struct Registry {
     moved_group: Option<(Id, MovedGroup)>,
     obsolete_objects: Vec<(Id, Id)>,
     protected_receipt: Option<Id>,
+    /// A rename on disk that stands although its change is open or lost (see
+    /// [`Self::stand_by_rename`]).
+    renamed: Option<Vec<(PathBuf, PathBuf)>>,
     state: work::State,
 }
 
@@ -270,6 +273,7 @@ impl Registry {
             moved_group: None,
             obsolete_objects: Vec::new(),
             protected_receipt: None,
+            renamed: None,
             state: work::State::default(),
         })
     }
@@ -306,6 +310,7 @@ impl Registry {
         // Otherwise the disk did not keep the first attempt, and nobody has it.
         self.uncertain = None;
         self.protected_receipt = None;
+        self.obsolete_objects.clear();
         let generation = next_generation(catalog.generation())?;
         let rows = catalog.records();
         let update = match change {
@@ -401,6 +406,7 @@ impl Registry {
         };
         self.uncertain = None;
         self.protected_receipt = None;
+        self.renamed = None;
         let objects = std::mem::take(&mut self.obsolete_objects);
         maintenance::reclaim(&self.options, catalog.records(), objects);
         Ok(receipt.generation)

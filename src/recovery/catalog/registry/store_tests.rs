@@ -16,7 +16,7 @@ use crate::recovery::{
         Binding, Form, NamedVersion, SavedView, StreamSource, TabKind, codec, image::Activity,
         journal,
     },
-    profile::{transact, transact_tab},
+    profile::{settle, transact, transact_tab},
 };
 use std::{
     io::Write,
@@ -775,7 +775,7 @@ fn a_change_that_the_file_loses_was_not_made() {
 /// C4: nor is an open change made because its own Instance asks first.
 #[test]
 fn an_open_change_ends_when_the_file_has_lost_it() {
-    for resolve in [false, true] {
+    for first in ["another change", "resolve", "the same change"] {
         let directory = tempfile::tempdir().unwrap();
         let options = options(directory.path());
         let script = Arc::new(Script::default());
@@ -792,22 +792,96 @@ fn an_open_change_ends_when_the_file_has_lost_it() {
             .open(catalog(&options))
             .unwrap();
         file.set_len(start.len() as u64).unwrap();
-        if resolve {
-            one.resolve(request).unwrap_err();
-            assert_eq!(one.pending(), None);
+        let mut expected = vec!["Next"];
+        match first {
+            "resolve" => {
+                one.resolve(request).unwrap_err();
+            }
+            "the same change" => {
+                let status = one.change(request, creation("Again")).unwrap();
+                assert!(matches!(status, ChangeStatus::Committed(_)));
+                expected.insert(0, "Again");
+            }
+            // It says once that the first was lost.
+            _ => {
+                let error = transact(&mut one, creation("Next")).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "The disk did not keep an earlier change. Try again."
+                );
+            }
         }
-        // Another one says once that the first was lost, if nobody knows yet.
-        let next = transact(&mut one, creation("Next"));
-        assert_eq!(next.is_ok(), resolve);
-        if let Err(error) = next {
-            assert_eq!(
-                error.to_string(),
-                "The disk did not keep an earlier change. Try again."
-            );
-            transact(&mut one, creation("Next")).unwrap();
-        }
-        assert_eq!(names(&saved(&options).1), ["Next"]);
+        assert_eq!(one.pending(), None, "{first}");
+        transact(&mut one, creation("Next")).unwrap();
+        assert_eq!(names(&saved(&options).1), expected, "{first}");
         assert_eq!(known(&one), saved(&options));
+    }
+}
+
+/// C4: a rename on disk stands when the disk does not keep its change, which
+/// is then made again, until the disk takes it. It is not when the entry has
+/// moved on since, or a tab has the new path.
+#[test]
+fn a_rename_that_stands_is_told_again() {
+    for case in ["as it was", "renamed back", "a tab in the way"] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path());
+        let [from, to] = ["from", "to"].map(|name| directory.path().join(name));
+        fs::write(&to, "text").unwrap();
+        let script = Arc::new(Script::default());
+        let mut one = Registry::open(with(&options, &script)).unwrap();
+        let session = one.page(None).unwrap()[0].id;
+        named(&mut one, session, &from);
+        let start = bytes(&options).len();
+        script.refuse(IoPoint::JournalSync, 0, 1);
+        script.refuse(IoPoint::JournalCut, 0, 1);
+        script.refuse(IoPoint::Publish, 1, 1);
+        let spellings = vec![(from.clone(), to.clone())];
+        let rename = Change::RetargetPaths {
+            spellings: spellings.clone(),
+        };
+        let request = Id::fresh().unwrap();
+        one.change(request, rename).unwrap();
+        assert_eq!(one.pending(), Some(request));
+        one.stand_by_rename(spellings);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(catalog(&options))
+            .unwrap();
+        file.set_len(start as u64).unwrap();
+        let mut expected = vec![from.clone()];
+        match case {
+            "renamed back" => fs::rename(&to, &from).unwrap(),
+            "a tab in the way" => {
+                let mut two = Registry::open(options.clone()).unwrap();
+                named(&mut two, session, &to);
+                expected.push(to.clone());
+            }
+            _ => {
+                // The disk refuses the second attempt as well. The first of
+                // the two new files is that of the change that is lost.
+                script.refuse(IoPoint::JournalSync, 1, 1);
+                script.refuse(IoPoint::Publish, 2, 1);
+                let error = settle(&mut one).unwrap_err();
+                assert_eq!(error.to_string(), "refused JournalSync");
+                assert!(script.is_over());
+                assert!(one.stands_by_rename());
+                expected = vec![to.clone()];
+            }
+        }
+        assert_eq!(settle(&mut one).unwrap(), case == "as it was", "{case}");
+        assert!(!one.stands_by_rename());
+        assert!(settle(&mut one).unwrap(), "it is told once");
+        let view = one.snapshot(None, None).unwrap().unwrap();
+        let paths: Vec<_> = view
+            .tabs
+            .into_iter()
+            .map(|tab| match tab.kind {
+                TabKind::Named { path, .. } => path,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(paths, expected, "{case}");
     }
 }
 
