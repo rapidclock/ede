@@ -396,7 +396,9 @@ Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
 (`ede --version` reports `ede 0.4.0-dev.8`), with corrections at `0.4.0-dev.10`,
 which have [a record of their own](#record-of-the-corrections) below. The user
 approved `0.4.0` on 2026-12-23. `Cargo.toml` and the `ede` entry in `Cargo.lock`
-were then finalized, with no other change to the code.
+were then finalized, with no other change to the code. The two changes that the
+user asked for on the same day came after that and have
+[a record](#record-of-the-changes-after-the-users-test) as well.
 
 The *final build* is the release build of the last change to the code
 (`d49e52d` in pull request 68), with all corrections made until then. What ran on
@@ -540,6 +542,30 @@ above.
 - The real program took 85,000 random keys, clicks, pastes and window sizes, two windows
   on one profile and 847 starts. It never crashed, every window took input to the end,
   and every Quit ended.
+
+### Record of the changes after the user's test
+
+The [two changes](#changes-after-the-users-test) were checked with the release build of
+`d25e6a1` in pull request 70, on Linux. `c00915b`, which is later, only keeps a chip in
+view when a pinned tab comes up; A2 to A8, A10, A11 and A13 ran in tmux with that as well.
+
+| Environment | Scenarios |
+| --- | --- |
+| tmux 3.4, Ubuntu 24.04 container | all that are named [above](#record-of-the-corrections). A4 now expands a group from its chip and from its menu while an ungrouped tab is active, one of nine tabs that does not fit while the user types on, and one from the empty screen. A6 now has the pane at 20 rows with 5 tabs and at 34 with 24 tabs and two headings, or at the window's height less 2, in windows of 8 to 60 rows and 44 to 120 columns, and at the same size while rows are highlighted and checked |
+| Ptyxis 49.1, dark | A2, A3, A5 to A8, A13, A15; closing several tabs of which another window keeps two; quick clicks |
+| GNOME Terminal 3.52, xfce4-terminal, xterm 390, kitty 0.32.2 | A6, A8, A15; the same closing of several tabs |
+
+- Every scenario gave the result it has above. None was repeated on macOS, where CI
+  runs the terminal tests.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and all
+  1,647 tests with `ulimit -Sn 256` pass in the Linux container.
+- The independent reviewer found no defect. It used chips 62,398 times in 20,000 random
+  strips, and checked the pane in 1,088,754 combinations of tabs and window sizes.
+  `c00915b` answers its remarks.
+- 273 random sequences in one window, with 54,843 keys, clicks and sizes, and 60 with two
+  and three windows on a disk that fails now and then, end without a failure. They now
+  also check that an expanded group leaves the active tab, that a used chip stays in view,
+  and that only the tabs and the window change the height of the pane.
 
 ### Requirement trace
 

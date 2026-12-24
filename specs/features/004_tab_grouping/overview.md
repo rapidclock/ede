@@ -508,6 +508,8 @@ came up in stage 04. Points 35 and 36 are changes that the user asked for on
   revision.
 - Approval, 2026-12-21: the user approved decisions 13 to 32 and the
   150-tab limit after reading the specification.
+- Trial, 2026-12-23: the user tried the finished feature, approved `0.4.0` and
+  asked for decisions 35 and 36.
 - Stage results: each stage's validation record, linked from the
   [stage table](#stages). Stages 01 to 09 are merged, each after independent
   review. [Stage 08](08_integrated_live_acceptance.md#validation-record) has
