@@ -229,6 +229,8 @@ fn read_terminal(
 }
 /// Paste state keeps only a fixed chunk, a possible terminator prefix, and a disk file.
 struct Paste {
+    /// The file for it has not been asked for yet (see [`Parser::stage`]).
+    waiting: bool,
     spool: Option<Spool>,
     buffer: Vec<u8>,
     prefix: Vec<u8>,
@@ -280,10 +282,20 @@ impl Parser {
         }
     }
 
-    /// Create the file for a paste, once the folder for it is known.
-    fn stage(&self) -> io::Result<Spool> {
+    /// Create the file for a paste that has just started, once the folder for
+    /// it is known. This is done with the first byte after the start, so that
+    /// the start itself is reported at once: the paste goes to what is on
+    /// screen then.
+    fn stage(&mut self) {
+        let Some(paste) = &mut self.paste else { return };
+        if !std::mem::take(&mut paste.waiting) {
+            return;
+        }
         let stopped = || self.stop.load(Ordering::Acquire);
-        Spool::new(self.folder.wait(stopped)?)
+        match self.folder.wait(stopped).and_then(Spool::new) {
+            Ok(spool) => paste.spool = Some(spool),
+            Err(error) => paste.error = Some(error.to_string()),
+        }
     }
 
     /// Close completed spools here, so a rejected/dismissed UI event never closes a large file.
@@ -412,6 +424,7 @@ impl Parser {
     }
     /// Consume one byte; bracketed paste is staged before any String is constructed.
     fn push(&mut self, byte: u8) -> Vec<Input> {
+        self.stage();
         if let Some(paste) = &mut self.paste {
             const END: &[u8] = b"\x1b[201~";
             paste.prefix.push(byte);
@@ -471,19 +484,13 @@ impl Parser {
             self.pending.clear();
             self.reclaim();
             let cancel = Cancellation::default();
-            let (spool, error) = if self.outstanding.is_some() {
-                (
-                    None,
-                    Some("Busy: previous terminal paste is still pending; paste rejected".into()),
-                )
-            } else {
-                match self.stage() {
-                    Ok(spool) => (Some(spool), None),
-                    Err(error) => (None, Some(error.to_string())),
-                }
-            };
+            let busy = self.outstanding.is_some();
+            let error = busy.then(|| {
+                "Busy: previous terminal paste is still pending; paste rejected".to_owned()
+            });
             self.paste = Some(Paste {
-                spool,
+                waiting: !busy,
+                spool: None,
                 buffer: Vec::with_capacity(64 << 10),
                 prefix: Vec::with_capacity(6),
                 cancel: cancel.clone(),
@@ -996,7 +1003,18 @@ mod tests {
         const PASTE: &[u8] = b"\x1b[200~early\x1b[201~a";
         let start = |folder: &WorkingFolder, stop: &Arc<AtomicBool>| {
             let mut parser = Parser::new(folder.clone(), stop.clone());
-            let reader = thread::spawn(move || feed(&mut parser, PASTE));
+            let (sender, started) = mpsc::channel();
+            let reader = thread::spawn(move || {
+                let (start, rest) = PASTE.split_at(6);
+                let mut events = feed(&mut parser, start);
+                sender.send(events.len()).unwrap();
+                events.extend(feed(&mut parser, rest));
+                events
+            });
+            // The start is reported at once, so that the paste goes to what
+            // is on screen now, not to what is there once the folder is known.
+            let reported = started.recv_timeout(Duration::from_secs(5));
+            assert_eq!(reported, Ok(1), "the start waited for the folder");
             thread::sleep(Duration::from_millis(50));
             assert!(!reader.is_finished(), "staged without a folder");
             reader

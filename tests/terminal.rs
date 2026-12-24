@@ -12434,7 +12434,9 @@ fn working_files_stay_in_the_profile() {
         files: &files,
     };
     process.expect_ready();
-    process.send(b"\x1b[200~early ");
+    process.send(b"\x1b[200~");
+    process.barrier();
+    process.send(b"early ");
     process.expect_input_read();
     let temporary = process.temporary.as_ref().unwrap().path().to_owned();
     assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
@@ -12493,7 +12495,8 @@ fn working_files_stay_in_the_profile() {
     process.click_label("[Current tab]", 1);
     process.expect("Current session<");
     process.click_label("[Find]", 1);
-    process.expect(" matches");
+    // The count is final only once the whole Session has been searched.
+    process.expect(" of 5 matches");
     working.expect_unnamed(&mut process, "the result list");
     process.click_label("[Replace All]", 1);
     process.expect("Replace all — confirm scope");
@@ -12505,16 +12508,19 @@ fn working_files_stay_in_the_profile() {
     process.expect_absent("Options");
     // Replace All leaves either file on screen, and ede takes no Save until a
     // clicked Tab is on screen. Coming from a third Tab, its text shows when.
+    process.barrier();
     process.click_label("page.txt", 1);
     process.expect_body("apple page", support::timeout());
     process.click_label("two.txt", 1);
     process.expect_body("pear two", support::timeout());
     process.send(b"\x13");
-    process.expect_status("Saved");
+    process.expect_absent("* two.txt");
+    // The names in the strip have moved. A click on the old frame is ignored.
+    process.barrier();
     process.click_label("one.txt", 1);
     process.expect_body("pear one", support::timeout());
     process.send(b"\x13");
-    process.expect_status("Saved");
+    process.expect_absent("* one.txt");
     working.check(&process);
     assert_eq!(
         std::fs::read_to_string(&two).unwrap(),
