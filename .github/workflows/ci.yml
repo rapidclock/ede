@@ -39,15 +39,46 @@ permissions:
   contents: read
 
 jobs:
+  # A draft PR runs only the check job, on Ubuntu. macOS runners can take hours
+  # to pick up a job, so they are used once a PR leaves draft, together with the
+  # longer Linux jobs. Every other run executes all jobs.
+  #
+  # The draft state is read from GitHub here, not from the event. When a PR
+  # leaves draft within seconds of a push, GitHub may start only the run for
+  # the push, whose event still says "draft". Everything runs unless GitHub
+  # answers that the PR is a draft. "Re-run all jobs" reads the state again, so
+  # it starts the full set should a PR out of draft ever show only a draft run.
+  scope:
+    name: Choose jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - name: Read the draft state
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          full=true
+          if [ -n "$PR_NUMBER" ] &&
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft)" = true ]; then
+            full=false
+          fi
+          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: Format, lint, and test (${{ matrix.os }})
+    needs: scope
     strategy:
       fail-fast: false
       matrix:
-        # Draft PRs only provision a macOS runner.
         os: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft
-            && '["macos-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+          ${{ fromJSON(needs.scope.outputs.full == 'true'
+            && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -127,7 +158,8 @@ jobs:
   # Ignored for its size: the release syntax worker and its fixed heap ceiling.
   release-highlighting:
     name: Highlighting release tests (Linux)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -163,7 +195,8 @@ jobs:
 
   build-storage-bench:
     name: Build storage benchmark (Linux)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -214,7 +247,8 @@ jobs:
 
   build-terminal-bench:
     name: Build interactive benchmark (Linux)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -268,7 +302,8 @@ jobs:
 
   build-refresh-probe:
     name: Build refresh resource probe (Linux)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -552,7 +587,8 @@ jobs:
   # enforce a threshold: read the summary on the run page or the lcov file.
   coverage:
     name: Coverage report (Linux)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -625,7 +661,8 @@ jobs:
   # The tmux clipboard route on macOS, with tmux from Homebrew.
   tmux-macos:
     name: tmux integration tests (macOS)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
