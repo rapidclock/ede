@@ -14,8 +14,14 @@
 //! happen within a window, and timeouts that are product behavior under test,
 //! keep their own explicit durations.
 
+use crate::document::{FaultInjector, IoPoint};
 use std::{
-    sync::OnceLock,
+    fs, io,
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +49,65 @@ fn parse(value: Option<&str>) -> u64 {
         .and_then(|value| value.trim().parse().ok())
         .filter(|&secs| secs > 0)
         .unwrap_or(DEFAULT_SECS)
+}
+
+/// A disk that does not keep one change of the saved Tab list.
+///
+/// The change gets into the file, but the disk confirms neither it nor a new
+/// file, and does not let it be taken back. A little later the file does not
+/// have it any more and all is well again. This is what the kernel makes of a
+/// write that the disk refused.
+#[derive(Debug, Default)]
+pub(crate) struct ForgetfulDisk {
+    /// The saved Tab list.
+    pub(crate) catalog: PathBuf,
+    /// The next change is the one.
+    pub(crate) armed: AtomicBool,
+    /// The file's length before the change, and how many new files are still
+    /// refused before the file has that length again.
+    failing: Mutex<Option<(u64, usize)>>,
+}
+
+impl ForgetfulDisk {
+    pub(crate) fn new(catalog: PathBuf) -> Self {
+        Self {
+            catalog,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the change was made and is gone.
+    pub(crate) fn forgot(&self) -> bool {
+        !self.armed.load(Ordering::Acquire) && self.failing.lock().unwrap().is_none()
+    }
+}
+
+impl FaultInjector for ForgetfulDisk {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        let mut failing = self.failing.lock().unwrap();
+        if point == IoPoint::JournalWrite && self.armed.swap(false, Ordering::AcqRel) {
+            // One new file is tried for the change, one when its receipt is
+            // looked for at once, and one by whoever waits for it.
+            *failing = Some((fs::metadata(&self.catalog)?.len(), 3));
+            return Ok(());
+        }
+        let Some((length, left)) = failing.as_mut() else {
+            return Ok(());
+        };
+        match point {
+            IoPoint::Publish => {
+                *left -= 1;
+                if *left == 0 {
+                    let file = fs::OpenOptions::new().write(true).open(&self.catalog)?;
+                    file.set_len(*length)?;
+                    *failing = None;
+                }
+            }
+            IoPoint::JournalSync | IoPoint::JournalCut => {}
+            _ => return Ok(()),
+        }
+        Err(io::Error::other("injected disk failure"))
+    }
 }
 
 #[cfg(test)]

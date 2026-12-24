@@ -115,6 +115,9 @@ impl FaultInjector for InterruptPublication {
             }
             self.renamed.store(true, Ordering::Release);
         }
+        if point == IoPoint::JournalSync && self.renamed.load(Ordering::Acquire) {
+            return Err(io::Error::other("the block is not confirmed"));
+        }
         if point == IoPoint::DirectorySync && self.renamed.swap(false, Ordering::AcqRel) {
             return Err(io::Error::other("stopped after catalog rename"));
         }
@@ -447,7 +450,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
             if point == IoPoint::Publish {
                 self.0.store(true, Ordering::Release);
             }
-            if point == IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+            if point.confirms_catalog() && self.0.load(Ordering::Acquire) {
                 return Err(io::Error::other("directory sync blocked"));
             }
             Ok(())
@@ -635,6 +638,7 @@ fn ordinal_overflow_preserves_the_catalog() {
     .unwrap()
     .confirmed()
     .unwrap();
+    registry.page(None).unwrap();
     let path = options.root.join("catalog");
     let before = fs::read(&path).unwrap();
     let result = registry.change(
@@ -1142,7 +1146,7 @@ fn future_or_torn_catalog_is_refused_and_retained() {
         error.to_string()
     };
     let mut future = bytes.clone();
-    future[..8].copy_from_slice(b"EDECAT03");
+    future[..8].copy_from_slice(b"EDECAT04");
     assert_eq!(
         refused(&future),
         "Unsupported recovery catalog; existing data retained"
@@ -1304,8 +1308,9 @@ fn every_kind(options: &Options) -> Vec<u8> {
 }
 
 /// F10: every truncation and every single-byte change of a catalog with
-/// each record kind is either refused or read; nothing panics, and opening
-/// the profile never rewrites the catalog.
+/// each record kind is either refused or read; nothing panics. A catalog that
+/// is refused stays as it is. One that is read has the same rows after a start
+/// and a quit, except for the receipt of an Instance that no longer runs.
 #[test]
 fn catalog_corruption_sweep_never_panics_or_rewrites() {
     let fixture = tempfile::tempdir().unwrap();
@@ -1321,8 +1326,22 @@ fn catalog_corruption_sweep_never_panics_or_rewrites() {
             let _ = audit::validate(&path);
         });
         assert!(read.is_ok(), "reading panicked for {case}");
-        let _ = Registry::open(options.clone());
-        assert_eq!(fs::read(&path).unwrap(), contents, "{case} was rewritten");
+        let rows = || {
+            let rows = Reader::open(&path).unwrap();
+            let generation = rows.generation;
+            let rows = rows.map(Result::unwrap);
+            let rows = rows.filter(|row| !matches!(row, Record::Receipt(_)));
+            (generation, rows.collect::<Vec<_>>())
+        };
+        match Registry::open(options.clone()) {
+            Err(_) => assert!(fs::read(&path).unwrap() == contents, "{case} was rewritten"),
+            Ok(registry) => {
+                drop(registry);
+                let after = rows();
+                fs::write(&path, contents).unwrap();
+                assert_eq!(after, rows(), "{case} was changed");
+            }
+        }
     };
     for cut in 0..bytes.len() {
         let case = format!("a cut at {cut}");
@@ -1575,7 +1594,10 @@ fn profile_crash_checkpoint_child() {
         "write" => IoPoint::Write,
         "sync" => IoPoint::Sync,
         "publish" => IoPoint::Publish,
-        "directory" => IoPoint::DirectorySync,
+        "journal" => IoPoint::JournalSync,
+        // The catalog is put to rest, before and after it is replaced.
+        "stage" => IoPoint::Publish,
+        "quit" => IoPoint::DirectorySync,
         _ => panic!("invalid test-only crash point"),
     };
     let gate = Arc::new(ProfileCrashGate {
@@ -1607,7 +1629,11 @@ fn profile_crash_checkpoint_child() {
     registry
         .claim(at, Some(content), registry::Work::Dirty)
         .unwrap();
-    gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let arm = || gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let quit = std::env::var("EDE_PROFILE_CRASH_POINT").unwrap() == "stage";
+    if !quit {
+        arm();
+    }
     let object = scratch_object(&registry, "complete B");
     crate::recovery::profile::transact_tab(
         &mut registry,
@@ -1619,6 +1645,10 @@ fn profile_crash_checkpoint_child() {
         },
     )
     .unwrap();
+    if quit {
+        arm();
+    }
+    drop(registry);
     panic!("the parent must terminate the blocked checkpoint");
 }
 
@@ -1637,7 +1667,7 @@ impl Drop for KillOnDrop {
 /// object exists, and the next open removes every stage the crash left.
 #[test]
 fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
-    for point in ["write", "sync", "publish", "directory"] {
+    for point in ["write", "sync", "publish", "journal", "stage", "quit"] {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         // The killed child cannot remove its document working directories,
@@ -1685,7 +1715,7 @@ fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
             .unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        let expected = if point == "directory" {
+        let expected = if matches!(point, "journal" | "stage" | "quit") {
             "complete B"
         } else {
             "complete A"

@@ -204,15 +204,20 @@ impl Coordinator {
                 return Ok(false);
             }
             let request = acknowledgement.request;
-            match shared.profile.call(move |registry| {
-                registry.resolve(request)?;
-                registry.published_tab(request)
-            }) {
-                Ok(row) => {
-                    shared.checkpoint_ack = None;
-                    self.apply_checkpoint(acknowledgement, row)?;
-                }
-                Err(error) => self.checkpoint_failed(acknowledgement, error, true),
+            let result = shared.profile.call(move |registry| {
+                let row = registry
+                    .resolve(request)
+                    .and_then(|_| registry.published_tab(request));
+                Ok((row, registry.pending() == Some(request)))
+            });
+            let (row, uncertain) = result.unwrap_or_else(|error| (Err(error), true));
+            if !uncertain {
+                shared.checkpoint_ack = None;
+            }
+            match row {
+                Ok(row) => self.apply_checkpoint(acknowledgement, row)?,
+                // When the disk did not keep it, the text is still to be stored.
+                Err(error) => self.checkpoint_failed(acknowledgement, error, uncertain),
             }
             return Ok(true);
         }
@@ -685,6 +690,7 @@ mod tests {
     use crate::document::{FaultInjector, IoPoint};
     use crate::editor::shared::closing::tests::{profile, window};
     use crate::editor::tests::contents;
+    use crate::test_support::ForgetfulDisk;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize},
@@ -1032,7 +1038,7 @@ mod tests {
 
     impl FaultInjector for BlockState {
         fn check(&self, point: IoPoint) -> io::Result<()> {
-            if point == IoPoint::DirectorySync && self.armed.swap(false, Ordering::AcqRel) {
+            if point == IoPoint::JournalSync && self.armed.swap(false, Ordering::AcqRel) {
                 let state = self.state.get().unwrap();
                 std::fs::rename(state, state.with_extension("kept"))?;
                 std::fs::create_dir(state)?;
@@ -1236,7 +1242,7 @@ mod tests {
         }
     }
 
-    /// Fails every directory sync after an armed catalog rename until
+    /// Lets the disk confirm nothing after an armed catalog change until
     /// released, so the publication is in place but unconfirmed.
     #[derive(Debug, Default)]
     struct UnconfirmedSync {
@@ -1251,9 +1257,9 @@ mod tests {
                 IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
                     self.renamed.store(true, Ordering::Release);
                 }
-                IoPoint::DirectorySync
-                    if self.renamed.load(Ordering::Acquire)
-                        && !self.release.load(Ordering::Acquire) =>
+                _ if point.confirms_catalog()
+                    && self.renamed.load(Ordering::Acquire)
+                    && !self.release.load(Ordering::Acquire) =>
                 {
                     return Err(io::Error::other("injected directory sync failure"));
                 }
@@ -1369,6 +1375,81 @@ mod tests {
             fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
         });
         assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// A tab that was opened goes again when the disk did not keep that, and
+    /// one that was closed comes back. The user is told why.
+    #[test]
+    fn a_tab_that_the_disk_did_not_keep_goes_with_a_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, inbox) = window(&options, false);
+        for opens in [true, false] {
+            let before = local.tabs.len();
+            disk.armed.store(true, Ordering::Release);
+            let done = if opens {
+                local.action(Action::New).unwrap();
+                assert_eq!(local.tabs.len(), before + 1);
+                "Opened a tab".into()
+            } else {
+                let tab = local.tab.screen.tab.unwrap();
+                let name = local.shared_name(tab);
+                local.action(Action::RemoveTab(tab)).unwrap();
+                assert_eq!(local.tabs.len(), before - 1);
+                format!("Closed {name}")
+            };
+            pump(&mut local, |local| {
+                disk.forgot() && local.tabs.len() == before
+            });
+            let notices = inbox.try_iter().filter_map(|event| match event {
+                Event::Notice(text) => Some(text),
+                _ => None,
+            });
+            assert_eq!(
+                notices.collect::<Vec<_>>(),
+                [
+                    &format!("{done}. Not confirmed on disk yet: injected disk failure"),
+                    "The disk did not keep the last change to tabs or sessions",
+                ]
+            );
+            local.action(Action::New).unwrap();
+            assert_eq!(local.tabs.len(), before + 1);
+        }
+    }
+
+    /// A checkpoint that the disk did not keep was not made: the tab says so,
+    /// keeps its text, and stores it with the next one.
+    #[test]
+    fn a_checkpoint_that_the_disk_did_not_keep_is_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        disk.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_none()
+        });
+        assert!(disk.forgot());
+        let state = local.state(tab).unwrap();
+        assert_eq!(
+            state.screen.message,
+            "Scratch checkpoint failed: The disk did not keep the change"
+        );
+        assert!(state.attention);
+        assert_eq!(contents(&mut local), "kept");
+        pump(&mut local, |local| !local.state(tab).unwrap().attention);
+        let (mut fresh, _) = window(&options, false);
+        pump(&mut fresh, |fresh| {
+            fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
+        });
+        assert_eq!(contents(&mut fresh), "kept");
     }
 
     /// Stage 02 of tab grouping: the row an old publication returns once it is

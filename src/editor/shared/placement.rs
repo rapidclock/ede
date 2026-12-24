@@ -385,8 +385,9 @@ impl Coordinator {
         let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
             let (_, unconfirmed) = transact_made(registry, request, change)?;
-            // The change is made; if it cannot be read back now, the next
-            // observation shows it. Reading it confirms it on disk, too.
+            // The change is made, or only the disk's confirmation is open. If
+            // it cannot be read back now, the next observation shows what came
+            // of it. Reading it confirms it on disk, too.
             let view = registry.snapshot(Some(session), None).ok().flatten();
             let published = Published {
                 groups: Vec::new(),
@@ -1020,16 +1021,14 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.quit_ready);
     }
 
-    /// Fails the directory sync of the next publication after it is armed, and
-    /// `more` syncs after that one, so the publication has to be resolved by
+    /// Lets the disk refuse to confirm the next publication after it is armed,
+    /// and `more` times after that, so the publication has to be resolved by
     /// its receipt.
     #[derive(Debug, Default)]
     pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
-        /// The syncs after the publication that succeed before any fails.
-        pub(in crate::editor::shared) passes: AtomicUsize,
-        /// The syncs that are still to fail.
+        /// How often it is still to refuse.
         pub(in crate::editor::shared) left: AtomicUsize,
     }
 
@@ -1057,13 +1056,11 @@ pub(in crate::editor::shared) mod tests {
                 self.left.store(1 + more, Ordering::Release);
             }
             let left = self.left.load(Ordering::Acquire);
-            if point == IoPoint::DirectorySync && left > 0 {
-                let passes = self.passes.load(Ordering::Acquire);
-                if passes > 0 {
-                    self.passes.store(passes - 1, Ordering::Release);
-                    return Ok(());
+            if point.confirms_catalog() && left > 0 {
+                // A block that is not confirmed leads to the other sync.
+                if point == IoPoint::DirectorySync {
+                    self.left.store(left - 1, Ordering::Release);
                 }
-                self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
             Ok(())
@@ -1629,8 +1626,10 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.viewed_groups().len() == 2);
         assert_eq!(shown(&mut local), "Text:a Docs:b c");
 
-        // Still no sync: the next change is not made, and the first one stays.
+        // What another window did is not confirmed either: no change is made
+        // on top of it, and the first one stays.
         fail.left.store(1, Ordering::Release);
+        crate::editor::shared::tests::create_elsewhere(&root, "Other");
         let request = PlacementRequest::TogglePin(tab(&local, "c"));
         assert!(local.action(Action::Placement(request)).is_err());
         assert_eq!(shown(&mut local), "Text:a Docs:b c");

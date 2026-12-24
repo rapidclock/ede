@@ -7,7 +7,7 @@
 //! has admitted on the tab must not fail because of it.
 
 use super::{
-    Group, Placement, Reader, Record, Tab, TabAuthority, TabUpdate, Update, fresh_id,
+    Group, Placement, Records, Tab, TabAuthority, TabUpdate, Update, fresh_id,
     tabs::{order_after, require_session},
 };
 use crate::recovery::{
@@ -16,7 +16,7 @@ use crate::recovery::{
         self, COLORS, DisplayOrder, NameError, arriving_name, check_name, pick_color,
     },
 };
-use std::{collections::HashMap, error, fmt, io, path::Path};
+use std::{collections::HashMap, error, fmt, io};
 
 /// Tabs of one session to place together, all or none.
 pub(crate) struct PlaceBatch {
@@ -132,8 +132,12 @@ impl From<PlacementError> for io::Error {
 }
 
 /// Move the tabs of a batch, creating or emptying groups as needed.
-pub(super) fn prepare_place(path: &Path, generation: u64, batch: PlaceBatch) -> io::Result<Update> {
-    let rows = Rows::read(path, batch.session)?;
+pub(super) fn prepare_place(
+    records: &Records,
+    generation: u64,
+    batch: PlaceBatch,
+) -> io::Result<Update> {
+    let rows = Rows::read(records, batch.session)?;
     let mut requested = HashMap::with_capacity(batch.tabs.len());
     for tab in &batch.tabs {
         if requested.insert(tab.at.id, tab).is_some() {
@@ -196,7 +200,7 @@ pub(super) fn prepare_place(path: &Path, generation: u64, batch: PlaceBatch) -> 
             } else {
                 pick_color(used, groups::random()?)
             };
-            let id = fresh_id(path)?;
+            let id = fresh_id(records)?;
             created_group = Some(Group {
                 id,
                 session: batch.session,
@@ -218,8 +222,12 @@ pub(super) fn prepare_place(path: &Path, generation: u64, batch: PlaceBatch) -> 
 
 /// Ungroup every tab a section has now, including those the requesting window
 /// has not seen yet.
-pub(super) fn prepare_dissolve(path: &Path, session: Id, section: Section) -> io::Result<Update> {
-    let rows = Rows::read(path, session)?;
+pub(super) fn prepare_dissolve(
+    records: &Records,
+    session: Id,
+    section: Section,
+) -> io::Result<Update> {
+    let rows = Rows::read(records, session)?;
     let from = match section {
         Section::Pinned => Placement::Pinned,
         Section::Group(id) => {
@@ -239,13 +247,13 @@ pub(super) fn prepare_dissolve(path: &Path, session: Id, section: Section) -> io
 }
 
 pub(super) fn prepare_rename(
-    path: &Path,
+    records: &Records,
     session: Id,
     id: Id,
     expected_name: &str,
     name: &str,
 ) -> io::Result<Update> {
-    let rows = Rows::read(path, session)?;
+    let rows = Rows::read(records, session)?;
     let group = rows.group(id)?;
     if group.name != expected_name {
         return Err(PlacementError::Renamed.into());
@@ -263,11 +271,11 @@ pub(super) fn prepare_rename(
 }
 
 pub(super) fn prepare_group_view(
-    path: &Path,
+    records: &Records,
     session: Id,
     collapsed: &[(Id, bool)],
 ) -> io::Result<Update> {
-    let mut groups = Rows::read(path, session)?.groups;
+    let mut groups = Rows::read(records, session)?.groups;
     for group in &mut groups {
         if let Some((_, collapsed)) = collapsed.iter().find(|(id, _)| *id == group.id) {
             group.collapsed = *collapsed;
@@ -286,20 +294,20 @@ pub(super) fn prepare_group_view(
 /// publication, so it comes after the groups that are there and starts out
 /// expanded. Its name and color change only if one of those groups has them.
 pub(super) fn prepare_group_move(
-    path: &Path,
+    records: &Records,
     generation: u64,
     (source, destination): (Id, Id),
     id: Id,
     named: impl Iterator<Item = TabAuthority>,
 ) -> io::Result<(Group, Group)> {
-    let rows = Rows::read(path, source)?;
+    let rows = Rows::read(records, source)?;
     let group = rows.group(id)?.clone();
     let tabs = rows.tabs.iter();
     let tabs = tabs.filter(|tab| tab.placement == Placement::Group(id));
     if !tabs.map(TabAuthority::from).eq(named) {
         return Err(PlacementError::GroupChanged.into());
     }
-    let others = session_groups(path, destination)?;
+    let others = session_groups(records, destination);
     let names: Vec<_> = others.iter().map(|other| other.name.as_str()).collect();
     let used = others.iter().map(|other| other.color);
     let color = if used.clone().any(|used| used == group.color) {
@@ -319,16 +327,9 @@ pub(super) fn prepare_group_move(
 }
 
 /// The groups of a session, in no particular order.
-pub(super) fn session_groups(path: &Path, session: Id) -> io::Result<Vec<Group>> {
-    let mut groups = Vec::new();
-    for row in Reader::open(path)? {
-        if let Record::Group(group) = row?
-            && group.session == session
-        {
-            groups.push(group);
-        }
-    }
-    Ok(groups)
+pub(super) fn session_groups(records: &Records, session: Id) -> Vec<Group> {
+    let groups = records.groups().filter(|group| group.session == session);
+    groups.cloned().collect()
 }
 
 /// A session's groups and ordinary tabs in the locked catalog.
@@ -342,21 +343,15 @@ struct Rows {
 }
 
 impl Rows {
-    fn read(path: &Path, session: Id) -> io::Result<Self> {
-        require_session(path, session)?;
-        let groups = session_groups(path, session)?;
-        let mut tabs = Vec::with_capacity(crate::TAB_LIMIT);
-        let mut last = None;
-        for row in Reader::open(path)? {
-            let Record::Tab(tab) = row? else { continue };
-            if tab.session != session {
-                continue;
-            }
-            last = last.max(Some(tab.order));
-            if !tab.kind.is_retained() {
-                tabs.push(tab);
-            }
-        }
+    fn read(records: &Records, session: Id) -> io::Result<Self> {
+        require_session(records, session)?;
+        let groups = session_groups(records, session);
+        let rows = records.tabs().filter(|tab| tab.session == session);
+        let last = rows.clone().map(|tab| tab.order).max();
+        let mut tabs: Vec<_> = rows
+            .filter(|tab| !tab.kind.is_retained())
+            .cloned()
+            .collect();
         let display = DisplayOrder::new(&groups);
         tabs.sort_unstable_by_key(|tab| display.key(tab.placement, tab.order));
         Ok(Self { groups, tabs, last })
@@ -414,7 +409,7 @@ pub(super) mod tests {
     use crate::recovery::{
         Options,
         catalog::{
-            StreamSource, TabKind,
+            Reader, Record, StreamSource, TabKind,
             registry::{
                 Change, ChangeStatus, NewTab, Registry, TabChange, Work,
                 closing::tests::{FailSync, batch, create, named, options, retain, scratch},
@@ -422,7 +417,7 @@ pub(super) mod tests {
         },
         profile::{reap_streams, transact, transact_request, transact_tab},
     };
-    use std::fs;
+    use std::{fs, path::Path};
 
     /// A session "Work" with named tabs, each called by one letter.
     pub(in super::super) struct Fixture {
@@ -717,6 +712,7 @@ pub(super) mod tests {
             .unwrap()
             .confirmed()
             .unwrap();
+        work.registry.page(None).unwrap();
         let before = work.bytes();
         let error = work.place("ab", PlaceTo::Pinned).unwrap_err();
         assert_eq!(error.to_string(), "Tab ordering limit reached");
@@ -827,7 +823,7 @@ pub(super) mod tests {
             };
             work.change(Change::Place(place)).unwrap();
             let survey = work.registry.close_survey(work.session).unwrap();
-            let kept = require_session(&work.options.root.join("catalog"), kept).unwrap();
+            let kept = require_session(&work.registry.saved(), kept).unwrap();
             work.change(batch(&survey, move_all.then_some(&kept)))
                 .unwrap();
             work.session = kept.id;
@@ -1112,8 +1108,8 @@ pub(super) mod tests {
     fn an_uncertain_change_is_resolved_by_its_receipt() {
         let directory = tempfile::tempdir().unwrap();
         drop(Registry::open(options(directory.path())).unwrap());
-        // Every later publication's directory sync fails, so none is
-        // confirmed when it is made.
+        // The disk refuses every later change, so none is confirmed when it is
+        // made.
         let options = Options {
             faults: Some(std::sync::Arc::new(FailSync::default())),
             ..options(directory.path())

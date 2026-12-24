@@ -524,6 +524,13 @@ jobs:
           "$EDE_REFRESH_PROBE" --ignored --exact \
             editor::carets::tests::a_thousand_carets_type_and_move_within_budget --nocapture
 
+      # Ignored because its bound is for an optimized build: opening and closing
+      # a tab in a catalog of 150, 2,000 and 10,000 tabs.
+      - name: Measure changes of the saved tab list
+        run: |
+          "$EDE_REFRESH_PROBE" --ignored --exact \
+            recovery::catalog::registry::store_tests::changes_cost_the_same_with_many_tabs --nocapture
+
   storage-bench:
     name: Large-file storage with constrained memory (Linux)
     needs: build-storage-bench

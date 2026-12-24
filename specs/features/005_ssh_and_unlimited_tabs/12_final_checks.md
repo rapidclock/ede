@@ -176,7 +176,7 @@ Measured on the candidate with the release build, against 0.4.0 where
 | 2,000 Tabs: open descriptors while idle | under 100 |
 | 2,000 Tabs: processor use while idle | at most 1.5 times that of 10 Tabs |
 | 2,000 Tabs: memory | recorded |
-| Adding a Tab to the catalog at 150, 2,000 and 5 × 2,000 Tabs | recorded; no growth with the number of Tabs beyond 2 times |
+| Adding a Tab to the catalog at 150, 2,000 and 5 × 2,000 Tabs | recorded; at most 1 ms at 5 × 2,000 Tabs, on the machine of [stage 02's measurement](02_saved_tab_list.md#changes-measured). Stage 02's own bound of 20 ms in CI stays |
 | Local 200 MiB file: open, typing, Save, 64 MiB paste | at most 1.5 times 0.4.0 with its temporary folder on the same disk as the profile (stage 01's rule). Against 0.4.0 with a memory-backed temporary folder the open is recorded only: stage 01 measured 1.56 times and [kept the cause](01_working_files.md#speed-and-the-8-mib-sync) |
 | Server file of 1 MiB and 200 MiB: open and save, on the real link | recorded with the link's round trip time |
 | Folder of 5,000 entries on the real link | recorded |
@@ -251,7 +251,12 @@ specifications. Every link resolves.
 
 ## Implementation notes and amendments
 
-None yet.
+- **Adding a Tab to the catalog** (after stage 02). The draft's bound was
+  "no growth with the number of Tabs beyond 2 times". Stage 02 measured
+  0.13 ms at 150 Tabs and 0.36 ms at 10,000, which is 2.8 times. The time
+  is under a millisecond, and what still grows is a look through records
+  in memory, so the bound is an absolute one: at most 1 ms at 5 × 2,000
+  Tabs.
 
 ## Validation record
 

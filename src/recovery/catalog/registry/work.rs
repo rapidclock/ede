@@ -3,8 +3,7 @@
 use super::{
     KeptElsewhere, Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs,
 };
-use crate::document::Cancellation;
-use crate::recovery::{Id, catalog::TabKind, lock_file, private_open};
+use crate::recovery::{Id, catalog::TabKind, private_open};
 use std::{
     collections::BTreeMap,
     fs,
@@ -63,9 +62,7 @@ impl Registry {
         request: Id,
         destination: &Path,
     ) -> io::Result<Option<super::Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         if !self.state.claims.get(&before.id).is_some_and(|claim| {
             claim.at == before
                 && claim.transition == Some(request)
@@ -73,9 +70,9 @@ impl Registry {
         }) {
             return Err(invalid("Save As reservation no longer exists"));
         }
-        Ok(tabs::find_tab(&path, before.id)?.filter(|tab| tab.session == before.session
+        Ok(catalog.records().tab(before.id).filter(|tab| tab.session == before.session
             && tab.membership > before.membership
-            && matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())))
+            && matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())).cloned())
     }
 
     /// Transfer protected work from the reserved revision to its confirmed replacement.
@@ -86,7 +83,7 @@ impl Registry {
         request: Id,
         dirty: bool,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let claim = state
             .claims
@@ -107,11 +104,9 @@ impl Registry {
 
     /// Advertise both views during switch, then commit active presence under the same authority.
     pub(crate) fn presence(&mut self, active: Option<Id>, attaching: Option<Id>) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         for target in [active, attaching].into_iter().flatten() {
-            tabs::require_session(&path, target)?;
+            tabs::require_session(catalog.records(), target)?;
         }
         let state = State {
             active,
@@ -130,9 +125,8 @@ impl Registry {
         target: Id,
         expected: u64,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if self.verify(&path)? != expected
+        let catalog = self.catalog.verify()?;
+        if catalog.generation() != expected
             || self.state.active != previous
             || self.state.attaching != Some(target)
         {
@@ -141,7 +135,7 @@ impl Registry {
                 "Session changed during attachment; retry the switch",
             ));
         }
-        tabs::require_session(&path, target)?;
+        tabs::require_session(catalog.records(), target)?;
         let state = State {
             active: Some(target),
             attaching: None,
@@ -179,10 +173,8 @@ impl Registry {
         work: Work,
         destination: Option<PathBuf>,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let tab = tabs::require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = tabs::require_tab(catalog.records(), at)?;
         if let Some(content) = content
             && !matches!(tab.kind, TabKind::Scratch { content: current, .. } if content == current)
         {
@@ -199,7 +191,7 @@ impl Registry {
                 ));
             }
             self.check_peer_path(destination)?;
-            tabs::check_path_duplicate(&path, at.session, at.id, destination)?;
+            tabs::check_path_duplicate(catalog.records(), at.session, at.id, destination)?;
         }
         let mut state = self.state.clone();
         if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
@@ -241,10 +233,8 @@ impl Registry {
         at: TabAuthority,
         path: PathBuf,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let catalog = self.path();
-        self.verify(&catalog)?;
-        let tab = tabs::require_tab(&catalog, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = tabs::require_tab(catalog.records(), at)?;
         // A peer may have renamed the file since this window last polled;
         // its save must not publish under the old name.
         if !matches!(&tab.kind, TabKind::Named { path: current, .. } if current == &path) {
@@ -283,7 +273,7 @@ impl Registry {
     /// End the in-place save advertised by [`Registry::claim_save_in_place`],
     /// keeping any dirty claim on the tab.
     pub(crate) fn release_save_in_place(&mut self, at: TabAuthority) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let Some(claim) = state
             .claims
@@ -303,7 +293,7 @@ impl Registry {
 
     /// Release precisely the completed kind of work while retaining other claims.
     pub(crate) fn release(&mut self, at: TabAuthority, work: Work) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let Some(claim) = state.claims.get_mut(&at.id).filter(|claim| claim.at == at) else {
             return Ok(());
@@ -532,7 +522,7 @@ impl Registry {
 
     /// Replace all local claims together. Until this succeeds, peers still check the stable ID.
     pub(crate) fn finish_move(&mut self, request: Id) -> io::Result<Vec<super::Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let rows = self.published_rows(request)?.to_vec();
         if !rows
             .iter()

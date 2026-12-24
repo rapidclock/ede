@@ -1,201 +1,13 @@
-//! Validate catalog relationships without retaining all profile records in RAM.
+//! Check a whole catalog file before it is put in place or migrated.
 
-use super::{
-    Binding, Placement, Reader, Record, TabKind,
-    groups::{COLORS, valid_stored_name},
-    valid_custom_name,
-};
+use super::image::Image;
 use crate::recovery::{Catalog as LegacyCatalog, Id, PAGE_ENTRIES, invalid};
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    os::unix::ffi::OsStrExt,
-    path::Path,
-};
-use unicase::UniCase;
+use std::{collections::HashSet, io, path::Path};
 
-/// A private catalog stays pinned under the caller's registry lock throughout validation.
+/// Read a catalog file from start to end and check it, without changing it.
+/// Returns its generation.
 pub(super) fn validate(path: &Path) -> io::Result<u64> {
-    let mut records = Reader::open(path)?;
-    let generation = records.generation;
-    let mut start = 0;
-    loop {
-        let mut batch = Batch::default();
-        let mut count = 0;
-        for row in records.by_ref().take(PAGE_ENTRIES) {
-            let row = row?;
-            validate_record(&row, generation, start + count == 0)?;
-            batch.add(&row)?;
-            count += 1;
-        }
-        if count == 0 {
-            return Ok(generation);
-        }
-        let end = start + count;
-        for (index, row) in Reader::open(path)?.enumerate() {
-            batch.check(&row?, index >= end)?;
-        }
-        batch.finish()?;
-        start = end;
-    }
-}
-
-fn validate_record(row: &Record, generation: u64, first: bool) -> io::Result<()> {
-    let revision = |value| (1..=generation).contains(&value);
-    let valid = match row {
-        Record::Session(session) => {
-            (session.ordinal == 0) == first
-                && (!first || session.name.is_none())
-                && revision(session.created)
-                && revision(session.membership)
-                && session.created <= session.membership
-                && session.name.as_deref().is_none_or(valid_custom_name)
-        }
-        Record::Tab(tab) => {
-            !first
-                && revision(tab.membership)
-                && (tab.placement == Placement::Ungrouped || !tab.kind.is_retained())
-                && match &tab.kind {
-                    TabKind::Named { path, .. } => {
-                        path.is_absolute()
-                            && !path.as_os_str().as_bytes().contains(&0)
-                            && tab
-                                .view
-                                .is_none_or(|view| matches!(view.binding, Binding::Named(_)))
-                    }
-                    TabKind::Scratch { content, .. } => {
-                        revision(*content)
-                            && tab
-                                .view
-                                .is_none_or(|view| view.binding == Binding::Scratch(*content))
-                    }
-                    TabKind::Stream { label, .. } => !label.is_empty() && tab.view.is_none(),
-                }
-        }
-        // The reader has already refused a group without an ID.
-        Record::Group(group) => {
-            !first
-                && revision(group.created)
-                && group.color < COLORS
-                && valid_stored_name(&group.name)
-        }
-        Record::Receipt(receipt) => !first && revision(receipt.generation),
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid("Invalid session catalog record"))
-    }
-}
-
-/// Check uniqueness with a bounded batch of keys and references with a streamed scan.
-#[derive(Default)]
-struct Batch {
-    identities: HashSet<Id>,
-    ordinals: HashSet<u64>,
-    names: HashSet<UniCase<String>>,
-    orders: HashSet<(Id, u64)>,
-    receipts: HashSet<Id>,
-    destinations: HashSet<Id>,
-    focus: HashSet<(Id, Id)>,
-    ordinary: HashMap<Id, usize>,
-    /// Group names with their session: unique within it, ignoring case.
-    group_names: HashSet<(Id, UniCase<String>)>,
-    /// The batch's groups by session, until a tab of each is seen in that
-    /// session. The tab's own reference shows that the session exists.
-    empty_groups: HashSet<(Id, Id)>,
-    /// The session and group of the batch's grouped tabs, until the group
-    /// itself is seen in that session.
-    group_references: HashSet<(Id, Id)>,
-}
-
-impl Batch {
-    fn add(&mut self, row: &Record) -> io::Result<()> {
-        let unique = match row {
-            Record::Session(session) => {
-                self.ordinary.insert(session.id, 0);
-                if let Some(focus) = session.focus {
-                    self.focus.insert((session.id, focus));
-                }
-                self.identities.insert(session.id)
-                    && self.ordinals.insert(session.ordinal)
-                    && session
-                        .name
-                        .as_ref()
-                        .is_none_or(|name| self.names.insert(UniCase::new(name.clone())))
-            }
-            Record::Tab(tab) => {
-                self.destinations.insert(tab.session);
-                if let Placement::Group(group) = tab.placement {
-                    self.group_references.insert((tab.session, group));
-                }
-                self.identities.insert(tab.id) && self.orders.insert((tab.session, tab.order))
-            }
-            Record::Group(group) => {
-                self.empty_groups.insert((group.session, group.id));
-                self.identities.insert(group.id)
-                    && self
-                        .group_names
-                        .insert((group.session, UniCase::new(group.name.clone())))
-            }
-            Record::Receipt(receipt) => self.receipts.insert(receipt.instance),
-        };
-        check_unique(unique)
-    }
-
-    fn check(&mut self, row: &Record, later: bool) -> io::Result<()> {
-        let unique = match row {
-            Record::Session(session) => {
-                self.destinations.remove(&session.id);
-                !later
-                    || (!self.identities.contains(&session.id)
-                        && !self.ordinals.contains(&session.ordinal)
-                        && session
-                            .name
-                            .as_ref()
-                            .is_none_or(|name| !self.names.contains(&UniCase::new(name.clone()))))
-            }
-            Record::Tab(tab) => {
-                self.focus.remove(&(tab.session, tab.id));
-                if let Placement::Group(group) = tab.placement {
-                    self.empty_groups.remove(&(tab.session, group));
-                }
-                if !tab.kind.is_retained()
-                    && let Some(count) = self.ordinary.get_mut(&tab.session)
-                {
-                    *count += 1;
-                    if *count > crate::TAB_LIMIT {
-                        return Err(invalid("Session has too many ordinary tabs"));
-                    }
-                }
-                !later
-                    || (!self.identities.contains(&tab.id)
-                        && !self.orders.contains(&(tab.session, tab.order)))
-            }
-            Record::Group(group) => {
-                self.group_references.remove(&(group.session, group.id));
-                !later
-                    || (!self.identities.contains(&group.id)
-                        && !self
-                            .group_names
-                            .contains(&(group.session, UniCase::new(group.name.clone()))))
-            }
-            Record::Receipt(receipt) => !later || !self.receipts.contains(&receipt.instance),
-        };
-        check_unique(unique)
-    }
-
-    fn finish(self) -> io::Result<()> {
-        if self.destinations.is_empty()
-            && self.focus.is_empty()
-            && self.empty_groups.is_empty()
-            && self.group_references.is_empty()
-        {
-            Ok(())
-        } else {
-            Err(invalid("Session catalog has an invalid reference"))
-        }
-    }
+    Ok(Image::read(path)?.generation())
 }
 
 fn check_unique(unique: bool) -> io::Result<()> {
@@ -238,8 +50,9 @@ pub(super) fn validate_legacy(path: &Path) -> io::Result<u64> {
 mod tests {
     use super::{
         super::{
-            Group, Session, Tab,
+            Group, Placement, Record, Session, Tab, TabKind,
             codec::{write_header, write_record},
+            groups::COLORS,
         },
         *,
     };

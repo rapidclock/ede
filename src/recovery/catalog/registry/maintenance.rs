@@ -1,12 +1,15 @@
 //! Recovery cleanup performed only while the verified catalog is pinned by the registry lock.
 
-use super::{Id, Options, Reader, Record, Tab, instance_directory, instance_is_live};
+use super::{
+    Id, Options, Records, Tab, instance_directory, instance_is_live, invalid, private_open,
+};
 #[cfg(test)]
 use crate::document::IoPoint;
 use crate::recovery::catalog::TabKind;
 use std::{
+    collections::HashSet,
     fs::{self, DirBuilder},
-    io,
+    io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     thread,
@@ -30,15 +33,74 @@ pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
     }
 }
 
-pub(super) fn reclaim(options: &Options, path: &Path, object: (Id, Id)) -> io::Result<()> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && object_of(&tab) == Some(object)
-        {
-            return Ok(());
+/// Remove those of the `objects` that no tab has any more. One that cannot be
+/// removed is left to the next start.
+pub(super) fn reclaim(options: &Options, rows: &Records, objects: Vec<(Id, Id)>) {
+    if objects.is_empty() {
+        return;
+    }
+    let used: HashSet<_> = rows.tabs().filter_map(object_of).collect();
+    for object in objects {
+        if !used.contains(&object) {
+            let _ = remove_file(&options.object_path(object.0, object.1));
         }
     }
-    remove_file(&options.object_path(object.0, object.1))
+}
+
+/// The version of the profile that this ede writes, in the file `format` of
+/// its Instance's folder. Versions before 0.5 have no such file.
+const FORMAT: u32 = 3;
+
+/// Say in the new Instance's `directory` that it reads what this version
+/// writes.
+pub(super) fn write_format(directory: &Path) -> io::Result<()> {
+    writeln!(private_open(&directory.join("format"), true)?, "{FORMAT}")
+}
+
+/// Refuse to give the catalog the form that it has while this version runs
+/// when an older ede runs with the profile. That one could not read the
+/// catalog any more, and so not save either.
+///
+/// An entry that cannot be checked is not what an older ede leaves.
+pub(in crate::recovery::catalog) fn refuse_older(instances: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let Some(instance) = entry.file_name().to_str().and_then(parse_id) else {
+            continue;
+        };
+        if !instance_is_live(instances, instance).unwrap_or(false) {
+            continue;
+        }
+        let mut format = String::new();
+        let known = private_open(&entry.path().join("format"), false)
+            .and_then(|file| file.take(16).read_to_string(&mut format))
+            .is_ok_and(|_| {
+                format
+                    .trim_end()
+                    .parse()
+                    .is_ok_and(|format: u32| format >= FORMAT)
+            });
+        if !known {
+            return Err(invalid(
+                "Quit the older ede that is using this profile, then start ede again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether no other Instance runs with this profile. One that cannot be
+/// checked counts as running.
+pub(super) fn is_alone(instances: &Path, current: Id) -> bool {
+    let is_dead = |entry: io::Result<fs::DirEntry>| {
+        let instance = entry?.file_name().to_str().and_then(parse_id);
+        match instance.filter(|instance| *instance != current) {
+            Some(instance) => instance_is_live(instances, instance).map(|live| !live),
+            None => Ok(true),
+        }
+    };
+    fs::read_dir(instances)
+        .is_ok_and(|mut entries| entries.all(|entry| is_dead(entry).unwrap_or(false)))
 }
 
 /// The folder for the working files of the Instance whose own folder is
@@ -94,12 +156,13 @@ pub(super) fn remove_dead(_options: Options, dead: Vec<PathBuf>) {
         });
 }
 
-/// Remove an Instance's state, lease and folder. The folder stays, and this
+/// Remove an Instance's state, format, lease and folder. The folder stays, and this
 /// fails, while its working files are still in it (see [`remove_work`]).
 /// Without a lease the Instance counts as dead from then on.
 pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()> {
     let directory = instance_directory(&options.root.join("instances"), instance);
     remove_file(&directory.join("state"))?;
+    remove_file(&directory.join("format"))?;
     remove_file(&directory.join("lease"))?;
     match fs::remove_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -119,9 +182,14 @@ pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()>
 ///
 /// An entry that cannot be removed or checked does not stop the sweep: the
 /// rest is still cleaned, and the first error is returned at the end.
-pub(super) fn sweep(options: &Options, current: Id, dead: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(super) fn sweep(
+    options: &Options,
+    rows: &Records,
+    current: Id,
+    dead: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let instances = options.root.join("instances");
-    let catalog = options.root.join("catalog");
+    let mut unused = Vec::new();
     let mut first = Ok(());
     let mut note = |result: io::Result<()>| {
         if first.is_ok() {
@@ -168,9 +236,10 @@ pub(super) fn sweep(options: &Options, current: Id, dead: &mut Vec<PathBuf>) -> 
         } else if let Some((owner, object)) = name.split_once('-')
             && let (Some(owner), Some(object)) = (parse_id(owner), parse_id(object))
         {
-            note(reclaim(options, &catalog, (owner, object)));
+            unused.push((owner, object));
         }
     }
+    reclaim(options, rows, unused);
     for entry in fs::read_dir(&instances)? {
         let entry = match entry {
             Ok(entry) => entry,

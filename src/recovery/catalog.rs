@@ -7,7 +7,7 @@ use super::{
 #[cfg(test)]
 use crate::document::Cancellation;
 use crate::document::{Format, IoPoint};
-use codec::{MAGIC, Reader, truncated};
+use codec::{MAGIC, truncated};
 pub(crate) use groups::{Group, Placement};
 use std::{
     fs::{self, File},
@@ -20,6 +20,9 @@ mod audit;
 mod codec;
 pub(crate) mod folder;
 pub(crate) mod groups;
+mod image;
+mod journal;
+mod records;
 pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
@@ -276,7 +279,8 @@ fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
 fn upgrade(options: &Options) -> io::Result<()> {
     let registry = open_registry(options)?;
     let _guard = lock_file(&registry, &Cancellation::default())?;
-    upgrade_locked(options)
+    upgrade_locked(options)?;
+    audit::validate(&options.root.join("catalog")).map(drop)
 }
 
 fn open_registry(options: &Options) -> io::Result<File> {
@@ -289,13 +293,13 @@ fn open_registry(options: &Options) -> io::Result<File> {
     private_open(&options.root.join("registry.lock"), true)
 }
 
+/// Make sure that there is a session catalog: a new one, or the one that a
+/// legacy catalog becomes. Whether one that was there can be read is not
+/// checked.
 fn upgrade_locked(options: &Options) -> io::Result<()> {
     let path = options.root.join("catalog");
     match read_magic(&path)?.as_ref() {
-        Some(MAGIC) => {
-            audit::validate(&path)?;
-            synchronize(options)
-        }
+        Some(MAGIC | journal::MAGIC) => Ok(()),
         Some(LEGACY_MAGIC) => {
             exclude_legacy_writers(&options.root)?;
             migrate(options, &path)
@@ -550,39 +554,86 @@ impl Iterator for LegacyOrder<'_> {
     }
 }
 
-/// Publish one complete validated generation. Only the rename changes visibility.
+/// How a catalog file is written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Form {
+    /// As ede 0.2 to 0.4 read and write it, for the time that no ede runs.
+    AtRest,
+    /// With room for changes at the end, for the time that one does. Older
+    /// versions refuse it.
+    Journal,
+}
+
+/// A catalog that was just written.
+struct Written {
+    file: File,
+    length: u64,
+    publication: Publication,
+}
+
+/// Publish a complete catalog at rest, when no Instance has a copy of the one
+/// it replaces.
 fn publish(
     options: &Options,
     generation: u64,
     records: impl IntoIterator<Item = io::Result<Record>>,
 ) -> io::Result<Publication> {
+    options.reserve(&File::open(&options.root)?, 128 << 10)?;
+    let written = write_catalog(options, Form::AtRest, generation, records)?;
+    Ok(written.publication)
+}
+
+/// Write one complete validated generation. Only the rename changes visibility.
+fn write_catalog(
+    options: &Options,
+    form: Form,
+    generation: u64,
+    records: impl IntoIterator<Item = io::Result<Record>>,
+) -> io::Result<Written> {
     let mut staging = tempfile::Builder::new()
         .prefix("sessions-catalog-stage-")
         .tempfile_in(&options.root)?;
-    let mut count = 0u64;
-    {
-        let mut output = BufWriter::with_capacity(64 << 10, staging.as_file_mut());
-        codec::write_header(&mut output, generation)?;
-        for record in records {
-            options.reserve(output.get_ref(), 128 << 10)?;
-            codec::write_record(&mut output, record?)?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid("Session catalog count overflow"))?;
-        }
-        output.flush()?;
+    let mut output = BufWriter::with_capacity(64 << 10, staging.as_file_mut());
+    match form {
+        Form::AtRest => codec::write_header(&mut output, generation)?,
+        Form::Journal => output.write_all(&[0; journal::HEADER_BYTES])?,
     }
-    staging.as_file_mut().seek(SeekFrom::Start(16))?;
-    staging.write_all(&count.to_le_bytes())?;
+    let mut count = 0u64;
+    for record in records {
+        codec::write_record(&mut output, record?)?;
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("Session catalog count overflow"))?;
+    }
+    let length = output.stream_position()?;
+    output.flush()?;
+    drop(output);
+    // The header is complete only now that everything has been written.
+    match form {
+        Form::AtRest => {
+            staging.as_file_mut().seek(SeekFrom::Start(16))?;
+            staging.write_all(&count.to_le_bytes())?;
+        }
+        Form::Journal => {
+            let bytes = length - journal::HEADER_BYTES as u64;
+            staging.as_file_mut().seek(SeekFrom::Start(0))?;
+            staging.write_all(&journal::header(generation, count, bytes))?;
+        }
+    }
     audit::validate(staging.path())?;
     staging.as_file().sync_all()?;
     options.check(IoPoint::Publish)?;
-    staging
+    let file = staging
         .persist(options.root.join("catalog"))
         .map_err(|error| error.error)?;
-    Ok(match synchronize(options) {
+    let publication = match synchronize(options) {
         Ok(()) => Publication::Confirmed,
         Err(error) => Publication::Uncertain(error),
+    };
+    Ok(Written {
+        file,
+        length,
+        publication,
     })
 }
 
@@ -604,6 +655,35 @@ impl Publication {
         }
     }
 }
+
+/// The records in a catalog file, whichever form it has, for tests.
+#[cfg(test)]
+struct Reader {
+    generation: u64,
+    rows: std::vec::IntoIter<Record>,
+}
+
+#[cfg(test)]
+impl Reader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let image = image::Image::read(path)?;
+        let rows: Vec<_> = image.records().iter().cloned().collect();
+        Ok(Self {
+            generation: image.generation(),
+            rows: rows.into_iter(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl Iterator for Reader {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(Ok)
+    }
+}
+
 /// Place a scratch in Recovery, as an overflow or unloadable row would be.
 #[cfg(test)]
 pub(crate) fn retain_for_test(options: &Options, id: Id, diagnostic: &str) {

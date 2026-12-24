@@ -10,7 +10,7 @@ use crate::recovery::{
             CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
         },
     },
-    profile::{Profile, create_session, reap_streams, transact_made, transact_tab_made},
+    profile::{Profile, create_session, reap_streams, settle, transact_made, transact_tab_made},
 };
 use std::{collections::HashMap, io, time::Instant};
 
@@ -156,6 +156,11 @@ pub(super) enum NewMembership {
     /// A remote tab's label and requested URL.
     Remote(String, String),
 }
+
+/// What the user is told when something that was done, and only had to be
+/// confirmed by the disk, is not in the catalog any more. It may be something
+/// that ede saves without a word, like where the carets are.
+const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
 
 /// One background refresh of the catalog.
 struct Observation {
@@ -789,9 +794,11 @@ impl Coordinator {
 
     /// Remove shared membership only after the normal close guard has accepted it.
     ///
-    /// A row that is gone while the disk has not confirmed it is gone for good:
-    /// the tab goes with it. One that stayed could be neither stored nor closed
-    /// again, and every later checkpoint and Quit would wait for it.
+    /// A row that is gone while the disk has not confirmed it is gone for every
+    /// window: the tab goes with it. One that stayed could be neither stored nor
+    /// closed again, and every later checkpoint and Quit would wait for it.
+    /// Should the disk not keep the change, the row comes back like one that
+    /// another window has opened.
     pub(super) fn retire_shared_tab(&mut self, id: TabId) -> Result<(), Error> {
         let Some((entry, tab)) = self
             .tabs
@@ -1573,8 +1580,14 @@ impl Coordinator {
         let (parked, rows) = self.parked_rows();
         let shared = self.shared.as_mut().expect("the profile remains loaded");
         if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
-            let generation = shared.generation;
+            let mut generation = shared.generation;
+            let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
+                if !settle(registry)? {
+                    let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
+                    // Show what there is, whatever was shown before.
+                    generation = None;
+                }
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
                 }
@@ -2050,14 +2063,24 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Counts how often the disk is asked to confirm the catalog, which every
-    /// full look at it does.
-    #[derive(Debug, Default)]
-    struct CountSyncs(std::sync::atomic::AtomicUsize);
+    /// Create the session `name` from another window, whose disk works.
+    pub(super) fn create_elsewhere(root: &tempfile::TempDir, name: &str) {
+        let options = super::placement::tests::options(root);
+        let mut peer = crate::recovery::catalog::registry::Registry::open(options).unwrap();
+        let create = Change::Create {
+            name: name.into(),
+            folder: None,
+        };
+        transact(&mut peer, create).unwrap();
+    }
 
-    impl crate::document::FaultInjector for CountSyncs {
+    /// Counts how often the catalog is looked at for more than its generation.
+    #[derive(Debug, Default)]
+    struct CountLooks(std::sync::atomic::AtomicUsize);
+
+    impl crate::document::FaultInjector for CountLooks {
         fn check(&self, point: crate::document::IoPoint) -> io::Result<()> {
-            if point == crate::document::IoPoint::DirectorySync {
+            if point == crate::document::IoPoint::CatalogLook {
                 self.0.fetch_add(1, Ordering::AcqRel);
             }
             Ok(())
@@ -2091,9 +2114,9 @@ pub(in crate::editor) mod tests {
         use super::placement::tests::{loaded, open, options, pin};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
-        let syncs = Arc::new(CountSyncs::default());
+        let looks = Arc::new(CountLooks::default());
         let mut local = window(&Options {
-            faults: Some(syncs.clone()),
+            faults: Some(looks.clone()),
             ..options.clone()
         });
         open(&mut local, &root, "ab");
@@ -2134,13 +2157,13 @@ pub(in crate::editor) mod tests {
         // While nothing changes it reads nothing, also with the list of
         // sessions open, which follows every look at the catalog.
         local.action(Action::ListSessions(None)).unwrap();
-        let before = syncs.0.load(Ordering::Acquire);
+        let before = looks.0.load(Ordering::Acquire);
         let start = Instant::now();
         while start.elapsed() < 2 * POLL {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(syncs.0.load(Ordering::Acquire), before);
+        assert_eq!(looks.0.load(Ordering::Acquire), before);
         // Nothing in the session tells that there is room now.
         drop(held);
         follow(&mut local, "*b *a *c d");

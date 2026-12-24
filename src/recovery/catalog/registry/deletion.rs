@@ -7,8 +7,8 @@
 //! is being saved, or has reserved a Save As path under the target (the
 //! delete must wait).
 
-use super::{Reader, Record, Registry, lock_file};
-use crate::{document::Cancellation, editor::shared::DeleteTarget, recovery::catalog::TabKind};
+use super::Registry;
+use crate::{editor::shared::DeleteTarget, recovery::catalog::TabKind};
 use std::{collections::HashMap, io, path::PathBuf};
 
 /// Other windows' work at or under a delete target.
@@ -23,14 +23,9 @@ pub(crate) struct DeleteSurvey {
 impl Registry {
     /// Survey other live windows' claims on tabs at or under `target`.
     pub(crate) fn delete_survey(&self, target: &DeleteTarget) -> io::Result<DeleteSurvey> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         let mut rows = HashMap::new();
-        for row in Reader::open(&path)? {
-            let Record::Tab(tab) = row? else {
-                continue;
-            };
+        for tab in catalog.records().tabs() {
             if let TabKind::Named { path: file, .. } = &tab.kind
                 && target.contains(file)
             {
