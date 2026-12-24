@@ -85,8 +85,9 @@ server and the result.
   every time, no box), password, file transfer only, through the jump
   host. The jump host from the Mac with its default profile folder, whose
   path holds a blank, with the jump host as an ede target and as an ssh
-  config host. With the key the jump host refuses, Test says the login
-  was refused, and after a cut ede does not keep trying. A new server's
+  config host. With the key the jump host refuses, Test says that `ssh`
+  could not log in on the way and names the jump host, and after a cut
+  ede does not keep trying. A new server's
   question; Cancel; Accept. The account whose
   start-up file prints a line: Test reports commands correctly, and with
   a file transfer program that runs through that shell, the "prints text"

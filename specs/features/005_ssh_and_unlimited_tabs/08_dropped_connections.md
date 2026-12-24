@@ -89,14 +89,13 @@ Times are measured from the drop.
   | Refused | `the server refused the login` |
   | Changed key | `the server's key changed` |
   | Not trusted, Bad options, No file transfer, Garbled start | The first sentence of stage 06's text |
+  | Refused on the way, Not trusted on the way | `ssh could not log in on the way`, `ssh did not trust a host on the way` |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
 
-- The same holds through a jump host: stage 06 reads the reason that the
-  jump host's `ssh` gave, so a jump host that refuses the login or whose
-  key changed ends the schedule and is not tried for an hour. The reasons
-  then read `a jump host refused the login` and `a jump host's key
-  changed`. (With two or more jump hosts in a row this holds for the last
-  one only; see stage 06.)
+- The same holds through a jump host: a jump host that refuses the login
+  or whose key changed ends the schedule and is not tried for an hour
+  ([stage 06](06_logging_in.md#results-on-the-way)). With two or more
+  jump hosts in a row this holds for the last one only.
 - A changed key that the user's options accept is not a failure: the try
   succeeds with the warning of stage 06.
 - **The schedule starts again from step 1**, with a try at once, when:
