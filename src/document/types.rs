@@ -208,6 +208,11 @@ pub enum Error {
     CorruptStorage,
     /// The document was closed or belongs to another service.
     Closed,
+    /// The document's files are closed, and the request needs them. Its caller
+    /// has to wake the document first, so this is a fault of the program.
+    Asleep,
+    /// A working file of a sleeping document is gone or was cut short.
+    WorkingCopyLost,
     /// Underlying filesystem failure.
     Io(io::Error),
 }
@@ -234,6 +239,10 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("Storage busy; retry after releasing work"),
             Self::CorruptStorage => f.write_str("Invalid private storage page"),
             Self::Closed => f.write_str("Document closed"),
+            Self::Asleep => f.write_str("Document asleep"),
+            Self::WorkingCopyLost => f.write_str(
+                "ede's working copy is missing or damaged. Edits that were not saved are lost.",
+            ),
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -281,6 +290,10 @@ pub enum IoPoint {
     /// buffer permit is acquired.
     #[cfg(test)]
     Adopt,
+    /// Tests only: move a file that a compaction keeps into the folder of the
+    /// new generation; an error leaves the file without a name.
+    #[cfg(test)]
+    KeepName,
     /// Tests only: an error here makes the check of the free disk space see
     /// none left.
     #[cfg(test)]
@@ -355,6 +368,10 @@ pub struct StorageLimits {
     pub queue_entries: usize,
     /// Free disk space required beyond planned allocation.
     pub disk_reserve_bytes: u64,
+    /// How many tabs an editor keeps open at most while it is idle. The other
+    /// documents sleep (see [`Request::Sleep`](super::Request::Sleep)). The
+    /// storage API itself does not use it.
+    pub awake_tabs: usize,
 }
 impl Default for StorageLimits {
     /// Initial Stage 02 budgets; none impose a document-size cutoff.
@@ -371,6 +388,7 @@ impl Default for StorageLimits {
             leases: 8,
             queue_entries: 16,
             disk_reserve_bytes: 512 << 20,
+            awake_tabs: 12,
         }
     }
 }
@@ -386,6 +404,7 @@ impl StorageLimits {
             || self.buffer_bytes < self.text_page_bytes * 8 + self.node_page_bytes * 8 + (256 << 10)
             || self.undo_transactions == 0
             || self.leases == 0
+            || self.awake_tabs == 0
             || self.queue_entries == 0
             || self.queue_entries > 1024
             || self.leases > 1024

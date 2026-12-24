@@ -9,7 +9,7 @@ use super::{
     model::{Baseline, Document},
     platform::{self, Version},
     resources::Resources,
-    source::{Store, private_file},
+    source::{HISTORY, Store, private_file},
     tree::Entry,
     types::identity,
 };
@@ -29,6 +29,10 @@ pub struct FileObservation {
 }
 
 impl FileObservation {
+    /// The file `resolved` in the state `version`.
+    pub(super) fn new(resolved: PathBuf, version: Version) -> Self {
+        Self { resolved, version }
+    }
     /// Persist only the identity and version needed to bind initial view coordinates.
     pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {
         let version = &self.version;
@@ -206,7 +210,7 @@ impl RefreshTask {
                 .map_err(|_| Error::CorruptStorage)?
                 .original_longest;
             let history = self.history.fork_to(
-                private_file(&store.directory.path().join("history"))?,
+                private_file(&store.directory.path().join(HISTORY))?,
                 &store.source,
                 cancel,
             )?;
@@ -220,6 +224,7 @@ impl RefreshTask {
                 revision: self.before.revision(),
                 leases: Arc::new(AtomicUsize::new(0)),
                 blocking_leases: Arc::new(AtomicUsize::new(0)),
+                transactions: Arc::new(AtomicUsize::new(0)),
                 pruned: self.pruned,
             };
             let (reset, pruned) = append_replacement(
@@ -472,6 +477,7 @@ impl Document {
             // Keep one session-wide lease budget across all still-live generations.
             replacement.leases = self.leases.clone();
             replacement.blocking_leases = self.blocking_leases.clone();
+            replacement.transactions = self.transactions.clone();
             if let Ok(mut store) = replacement.store.lock() {
                 store.source.uncached = false;
                 store.tree.uncached = false;
@@ -504,10 +510,7 @@ impl Document {
 
     /// Last acknowledged target for the monitor's initial comparison.
     pub(super) fn file_observation(&self) -> Option<FileObservation> {
-        self.baseline.as_ref().map(|baseline| FileObservation {
-            resolved: baseline.resolved.clone(),
-            version: baseline.version.clone(),
-        })
+        self.baseline.as_ref().map(Baseline::observation)
     }
 }
 

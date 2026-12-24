@@ -34,6 +34,15 @@ pub(super) fn check_descriptors() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `path` is the file that `file` holds open. A path that cannot be
+/// looked at is not.
+pub(super) fn is_named(path: &Path, file: &File) -> bool {
+    let (Ok(named), Ok(held)) = (fs::symlink_metadata(path), file.metadata()) else {
+        return false;
+    };
+    (named.dev(), named.ino()) == (held.dev(), held.ino())
+}
+
 /// Copy a captured immutable prefix without holding an owner or shared cache lock.
 pub(super) fn copy_prefix(
     input: &File,

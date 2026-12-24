@@ -75,6 +75,9 @@ pub(super) struct Resources {
     pub nodes: Arc<Mutex<Cache>>,
     pub buffers: Arc<Budget>,
     pub tabs: Arc<Budget>,
+    /// Requests that needed the files of a sleeping document (see
+    /// [`Error::Asleep`]).
+    pub asleep: AtomicUsize,
 }
 impl Resources {
     /// Validate all limits before exposing a resource pool.
@@ -93,6 +96,7 @@ impl Resources {
             buffers,
             tabs: Budget::new(limits.tab_bytes, "memory for open tabs"),
             cleanup,
+            asleep: AtomicUsize::new(0),
         }))
     }
 }

@@ -6,7 +6,8 @@ use super::{
     index::Validator,
     platform::{self, Version},
     resources::Resources,
-    source::{Store, private_file},
+    source::{HISTORY, Store, private_file, replacement_file},
+    transaction::OpenTransaction,
     tree::{Entry, Root},
     types::identity,
 };
@@ -28,6 +29,53 @@ pub(super) struct Baseline {
     pub resolved: PathBuf,
     pub version: Version,
 }
+impl Baseline {
+    /// Follow a rename of the save destination, or of a folder containing
+    /// it, from `from` to `to`.
+    ///
+    /// The supplied and resolved paths move to the new location. A rename
+    /// updates the file's change time, so when the file at the new path is
+    /// the same object with otherwise unchanged metadata the baseline version
+    /// is refreshed too, and the next Save passes its baseline check. If the
+    /// file changed in the meantime the old version is kept, and Save
+    /// reports the conflict as it would for any external change.
+    pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
+        let Some(supplied) = crate::recovery::catalog::registry::rebase(&self.supplied, from, to)
+        else {
+            return;
+        };
+        let observed = fs::canonicalize(&supplied).and_then(|resolved| {
+            let version = super::platform::Version::of(&fs::metadata(&resolved)?);
+            Ok((resolved, version))
+        });
+        match observed {
+            Ok((resolved, version)) if version.unchanged_after_rename(&self.version) => {
+                self.resolved = resolved;
+                self.version = version;
+            }
+            _ => {
+                if let Some(resolved) =
+                    crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
+                {
+                    self.resolved = resolved;
+                }
+            }
+        }
+        self.supplied = supplied;
+    }
+    /// The target and version that the file monitor compares with first.
+    pub(super) fn observation(&self) -> super::FileObservation {
+        super::FileObservation::new(self.resolved.clone(), self.version.clone())
+    }
+}
+/// Whether a document needs saving: `current` is not what `baseline` has, there
+/// is none, or a save needs the user's `attention`.
+pub(super) fn is_dirty(current: &State, baseline: Option<&Baseline>, attention: bool) -> bool {
+    attention
+        || baseline.is_none_or(|saved| {
+            saved.state.identity != current.identity || saved.state.format != current.format
+        })
+}
 /// Mutable document owner. All methods performing I/O must run on a storage worker.
 pub struct Document {
     pub(super) store: Arc<Mutex<Store>>,
@@ -39,6 +87,8 @@ pub struct Document {
     pub(super) revision: Revision,
     pub(super) leases: Arc<AtomicUsize>,
     pub(super) blocking_leases: Arc<AtomicUsize>,
+    /// Staged transactions that are neither committed nor dropped.
+    pub(super) transactions: Arc<AtomicUsize>,
     pub(super) pruned: u64,
 }
 impl Document {
@@ -206,7 +256,7 @@ impl Document {
     /// Finish publication only after private bytes, tree and initial history exist.
     fn from_store(store: Store, current: State, baseline: Option<Baseline>) -> Result<Self, Error> {
         let history = History::new(
-            private_file(&store.directory.path().join("history"))?,
+            private_file(&store.directory.path().join(HISTORY))?,
             current,
         )?;
         Ok(Self {
@@ -219,6 +269,7 @@ impl Document {
             revision: Revision(0),
             leases: Arc::new(AtomicUsize::new(0)),
             blocking_leases: Arc::new(AtomicUsize::new(0)),
+            transactions: Arc::new(AtomicUsize::new(0)),
             pruned: 0,
         })
     }
@@ -232,48 +283,21 @@ impl Document {
             format,
             ..self.current
         };
-        let history = History::new(tempfile::tempfile_in(store.directory.path())?, state)?;
+        let history = History::new(
+            replacement_file(&store.directory.path().join(HISTORY))?,
+            state,
+        )?;
         self.current = state;
         self.baseline = None;
         self.history = history;
         Ok(())
     }
-    /// Follow a rename of the save destination, or of a folder containing
-    /// it, from `from` to `to`.
-    ///
-    /// The supplied and resolved paths move to the new location. A rename
-    /// updates the file's change time, so when the file at the new path is
-    /// the same object with otherwise unchanged metadata the baseline version
-    /// is refreshed too, and the next Save passes its baseline check. If the
-    /// file changed in the meantime the old version is kept, and Save
-    /// reports the conflict as it would for any external change.
+    /// Follow a rename of the save destination, or of a folder containing it
+    /// (see [`Baseline::retarget`]).
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        let Some(baseline) = &mut self.baseline else {
-            return;
-        };
-        let Some(supplied) =
-            crate::recovery::catalog::registry::rebase(&baseline.supplied, from, to)
-        else {
-            return;
-        };
-        let observed = fs::canonicalize(&supplied).and_then(|resolved| {
-            let version = super::platform::Version::of(&fs::metadata(&resolved)?);
-            Ok((resolved, version))
-        });
-        match observed {
-            Ok((resolved, version)) if version.unchanged_after_rename(&baseline.version) => {
-                baseline.resolved = resolved;
-                baseline.version = version;
-            }
-            _ => {
-                if let Some(resolved) =
-                    crate::recovery::catalog::registry::rebase(&baseline.resolved, from, to)
-                {
-                    baseline.resolved = resolved;
-                }
-            }
+        if let Some(baseline) = &mut self.baseline {
+            baseline.retarget(from, to);
         }
-        baseline.supplied = supplied;
     }
     /// Stable document identity.
     pub fn id(&self) -> DocumentId {
@@ -285,11 +309,7 @@ impl Document {
     }
     /// Whether current content differs from its acknowledged save point.
     pub fn is_dirty(&self) -> bool {
-        self.attention
-            || self.baseline.as_ref().is_none_or(|saved| {
-                saved.state.identity != self.current.identity
-                    || saved.state.format != self.current.format
-            })
+        is_dirty(&self.current, self.baseline.as_ref(), self.attention)
     }
     /// Supplied destination path, retained separately from a resolved symlink target.
     pub fn path(&self) -> Option<&Path> {
@@ -362,6 +382,7 @@ impl Document {
             reserve: store.source.limits.disk_reserve_bytes,
             resources: store.source.resources.clone(),
             _permit: store.source.resources.buffers.acquire(1024)?,
+            _open: OpenTransaction::new(&self.transactions),
             #[cfg(test)]
             faults: store.source.faults.clone(),
         })

@@ -18,6 +18,7 @@ mod refresh;
 mod resources;
 mod save;
 mod service;
+mod sleep;
 mod snapshot;
 mod source;
 mod transaction;

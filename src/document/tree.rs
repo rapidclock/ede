@@ -74,7 +74,50 @@ pub(super) struct Tree {
     pub(super) uncached: bool,
     pub(super) stream_reader: bool,
 }
+/// A [`Tree`] whose file is closed.
+pub(super) struct ClosedTree {
+    pages: u64,
+    generation: u64,
+    uncached: bool,
+    stream_reader: bool,
+}
+impl ClosedTree {
+    /// The shortest that the file can be.
+    pub(super) fn length(&self, page_size: usize) -> u64 {
+        self.pages * page_size as u64
+    }
+    /// The tree again, with its file opened by name.
+    pub(super) fn open(&self, file: File, page_size: usize, cache: Arc<Mutex<Cache>>) -> Tree {
+        Tree {
+            pages: self.pages,
+            uncached: self.uncached,
+            stream_reader: self.stream_reader,
+            ..Tree::new(file, page_size, self.generation, cache)
+        }
+    }
+}
 impl Tree {
+    /// What is needed besides the file to have this tree again.
+    pub(super) fn closed(&self) -> ClosedTree {
+        ClosedTree {
+            pages: self.pages,
+            generation: self.generation,
+            uncached: self.uncached,
+            stream_reader: self.stream_reader,
+        }
+    }
+    /// The file with the pages.
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+    /// Forget the pages of this tree that are in the shared cache.
+    pub(super) fn discard_cached(&self) -> Result<(), Error> {
+        self.cache
+            .lock()
+            .map_err(|_| Error::CorruptStorage)?
+            .discard_generation(self.generation);
+        Ok(())
+    }
     /// Create an empty arena; each page contains a header and 24-byte entries.
     pub fn new(file: File, page_size: usize, generation: u64, cache: Arc<Mutex<Cache>>) -> Self {
         let capacity = ((page_size - 32) / 24) & !1;

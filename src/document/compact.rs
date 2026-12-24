@@ -6,7 +6,7 @@ use super::{
     bitmap::Bitmap,
     history::{History, State},
     model::Document,
-    source::{Store, private_file},
+    source::{HISTORY, LINES, Store, TEXT, private_file},
     tree::Remapping,
 };
 use std::{
@@ -80,10 +80,12 @@ impl Document {
                 .checked_mul(8)
                 .ok_or(Error::ResourceLimit("node remapping overflow"))?,
         )?;
-        let text = if text_count == blocks {
-            // No text holes: retain immutable prefixes through duplicated handles. The old
-            // directory can be unlinked after the swap; these live handles own the bytes.
-            // This also avoids copying a GiB of live text just to collect dead tree pages.
+        // No text holes: keep the text and its index through duplicated handles, and move
+        // their names into the new folder at the end. This avoids copying a GiB of live
+        // text just to collect dead tree pages. Files that have lost their names are
+        // copied, which gives them names again.
+        let keep_text = text_count == blocks && old.source.is_named_in(old.directory.path());
+        let text = if keep_text {
             fresh.source = old.source.reader()?;
             None
         } else {
@@ -109,10 +111,8 @@ impl Document {
             self.history.read(self.history.begin)?,
             cancel,
         )?;
-        let mut history = History::new(
-            private_file(&fresh.directory.path().join("history"))?,
-            first,
-        )?;
+        let mut history =
+            History::new(private_file(&fresh.directory.path().join(HISTORY))?, first)?;
         let mut old_index = self.history.begin;
         let mut cursor = if old_index == self.history.cursor {
             Some(0)
@@ -143,12 +143,33 @@ impl Document {
             saved.state = copy_state(&old, &mut fresh, &maps, saved.state, cancel)?;
         }
         cancel.check()?;
+        if keep_text {
+            // The last step, so that a compaction that fails leaves the old generation its
+            // names. The new generation has the bytes through its handles in any case: when
+            // a name cannot be moved, the document only does not sleep (see `super::sleep`).
+            let _ = keep_names(&old, &fresh);
+        }
         self.store = Arc::new(Mutex::new(fresh));
         self.current = current;
         self.baseline = baseline;
         self.history = history;
         Ok(())
     }
+}
+/// Move the text and the line index that `fresh` took over from `old` into its
+/// own folder, over the empty files that it was made with.
+fn keep_names(old: &Store, fresh: &Store) -> std::io::Result<()> {
+    for name in [TEXT, LINES] {
+        #[cfg(test)]
+        if let Some(faults) = &old.source.faults {
+            faults.check(super::IoPoint::KeepName)?;
+        }
+        std::fs::rename(
+            old.directory.path().join(name),
+            fresh.directory.path().join(name),
+        )?;
+    }
+    Ok(())
 }
 /// Pack marked source blocks in their original physical order. A piece's full block
 /// interval is marked live, so it remains physically contiguous after remapping.

@@ -3,7 +3,7 @@ use super::{
     Cancellation, Document, DocumentInfo, Error, OpenOptions, Snapshot, StagedTransaction,
     history::History,
     model::Baseline,
-    source::{Store, private_file},
+    source::{HISTORY, Store, private_file},
 };
 use std::{
     fs::File,
@@ -69,7 +69,7 @@ impl EditTask {
     fn fork_document(&self, cancel: &Cancellation) -> Result<Box<Document>, Error> {
         let store = Store::fork(&self.before.reader, &self.options, cancel, |_, _| {})?;
         let history = self.history.fork_to(
-            private_file(&store.directory.path().join("history"))?,
+            private_file(&store.directory.path().join(HISTORY))?,
             &store.source,
             cancel,
         )?;
@@ -83,6 +83,7 @@ impl EditTask {
             revision: self.before.revision(),
             leases: Arc::new(AtomicUsize::new(0)),
             blocking_leases: Arc::new(AtomicUsize::new(0)),
+            transactions: Arc::new(AtomicUsize::new(0)),
             pruned: self.pruned,
         }))
     }
@@ -265,6 +266,7 @@ impl Document {
         if prepared.publish {
             prepared.candidate.leases = self.leases.clone();
             prepared.candidate.blocking_leases = self.blocking_leases.clone();
+            prepared.candidate.transactions = self.transactions.clone();
             {
                 let mut store = prepared
                     .candidate
